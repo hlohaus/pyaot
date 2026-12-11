@@ -15,6 +15,7 @@ CASES = os.path.join(ROOT, "tests", "cases")
 ERRORS = os.path.join(ROOT, "tests", "errors")
 EXAMPLES = os.path.join(ROOT, "examples")
 FFI = os.path.join(ROOT, "tests", "ffi")
+FFI_ERRORS = os.path.join(ROOT, "tests", "ffi_errors")
 BUNDLE = os.path.join(ROOT, "tests", "bundle")
 VERBOSE = "-v" in sys.argv
 
@@ -152,6 +153,21 @@ def check_error(path, tmp):
     return None
 
 
+def check_ffi_error(path, tmp):
+    """--ffi error case: must fail to compile with a line number."""
+    name = os.path.splitext(os.path.basename(path))[0]
+    binary = os.path.join(tmp, name)
+    build = run([sys.executable, "-m", "pyaot", "--ffi", path,
+                 "-o", binary], cwd=ROOT)
+    if build.returncode == 0:
+        return "compiled successfully but should have been rejected"
+    if "line " not in build.stderr:
+        return f"error message lacks a line number:\n{build.stderr}"
+    if VERBOSE:
+        print(f"    rejected as expected: {build.stderr.strip()}")
+    return None
+
+
 def main():
     passed = failed = 0
     with tempfile.TemporaryDirectory(prefix="pyaot-tests-") as tmp:
@@ -160,6 +176,7 @@ def main():
             ("case", CASES, check_program),
             ("error", ERRORS, check_error),
             ("ffi", FFI, check_ffi_program),
+            ("ffi-error", FFI_ERRORS, check_ffi_error),
             ("bundle", BUNDLE, check_bundle_program),
         ]
         for label, directory, check in groups:
