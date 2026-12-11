@@ -27,14 +27,15 @@ C_TYPE = {
     "str": "char *",
     "void": "void",
 }
-C_ZERO = {"int": "0", "float": "0.0", "bool": "0", "str": '""'}
-ANNOTATIONS = {"int": "int", "float": "float", "bool": "bool", "str": "str", "list": "list:unknown", "dict": "dict(str;unknown)", "set": "set:unknown", "tuple": "tuple()", "None": "none"}
+C_ZERO = {"int": "0", "float": "0.0", "bool": "0", "str": '""', "notimpl": "0"}
+ANNOTATIONS = {"int": "int", "float": "float", "bool": "bool", "str": "str", "list": "list:unknown", "dict": "dict(str;unknown)", "set": "set:unknown", "tuple": "tuple()", "None": "none", "bytes": "bytes", "bytearray": "bytearray"}
 BUILTINS = {"print", "len", "int", "float", "str", "bool", "abs", "min",
             "max", "range", "round", "isinstance", "dict", "list", "repr",
             "set", "frozenset", "tuple", "sum", "any", "all", "sorted",
             "reversed", "enumerate", "zip", "map", "filter", "chr", "ord",
             "hex", "oct", "bin", "open", "input", "type", "getattr",
-            "hasattr", "setattr", "id"}
+            "hasattr", "setattr", "id", "hash", "iter", "next", "callable",
+            "bytes", "bytearray"}
 DICT_VALUES = {"int", "float", "bool", "str", "unknown"}
 EXCEPTIONS = {"Exception", "BaseException", "ValueError", "TypeError",
               "KeyError", "IndexError", "ZeroDivisionError", "RuntimeError",
@@ -43,7 +44,28 @@ EXCEPTIONS = {"Exception", "BaseException", "ValueError", "TypeError",
               "ArithmeticError", "LookupError", "StopIteration",
               "NotImplementedError", "OverflowError", "PermissionError",
               "TimeoutError", "ConnectionError", "EOFError", "MemoryError",
-              "RecursionError", "SyntaxError", "IndentationError"}
+              "RecursionError", "SyntaxError", "IndentationError",
+              "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeError"}
+BINOP_DUNDERS = {
+    ast.Add: ("__add__", "__radd__", "__iadd__"),
+    ast.Sub: ("__sub__", "__rsub__", "__isub__"),
+    ast.Mult: ("__mul__", "__rmul__", "__imul__"),
+    ast.Div: ("__truediv__", "__rtruediv__", "__itruediv__"),
+    ast.FloorDiv: ("__floordiv__", "__rfloordiv__", "__ifloordiv__"),
+    ast.Mod: ("__mod__", "__rmod__", "__imod__"),
+    ast.Pow: ("__pow__", "__rpow__", "__ipow__"),
+    ast.BitAnd: ("__and__", "__rand__", "__iand__"),
+    ast.BitOr: ("__or__", "__ror__", "__ior__"),
+    ast.BitXor: ("__xor__", "__rxor__", "__ixor__"),
+    ast.LShift: ("__lshift__", "__rlshift__", "__ilshift__"),
+    ast.RShift: ("__rshift__", "__rrshift__", "__irshift__"),
+    ast.MatMult: ("__matmul__", "__rmatmul__", "__imatmul__"),
+}
+COMPARE_DUNDERS = {
+    ast.Lt: ("__lt__", "__gt__"), ast.LtE: ("__le__", "__ge__"),
+    ast.Gt: ("__gt__", "__lt__"), ast.GtE: ("__ge__", "__le__"),
+    ast.Eq: ("__eq__", "__eq__"), ast.NotEq: ("__ne__", "__ne__"),
+}
 # math shim: name -> (return type, C function or None for special-cased)
 MATH_FUNCS = {
     "sqrt": ("float", "sqrt"), "sin": ("float", "sin"),
@@ -280,7 +302,22 @@ DICT_KEY_TYPES = {"int", "float", "bool", "str"}
 
 
 def dict_key_kind(key_type):
+    if key_type == "bytes":
+        return 5  # content keys
+    if is_class(key_type):
+        return 4  # identity (pointer) keys
     return {"int": 0, "float": 1, "str": 2, "bool": 3}.get(key_type, 2)
+
+
+def dict_key_field(key_type):
+    if is_class(key_type) or key_type == "bytes":
+        return "kp"
+    return {"str": "key", "float": "kf"}.get(key_type, "ki")
+
+
+def key_arg(code, key_type):
+    return f"(void *)({code})" if is_class(key_type) \
+        or key_type == "bytes" else code
 
 
 def dict_suffix(value_type):
@@ -290,6 +327,10 @@ def dict_suffix(value_type):
 
 
 def dict_key_suffix(key_type):
+    if key_type == "bytes":
+        return "b"
+    if is_class(key_type):
+        return "p"
     return {"int": "i", "bool": "i", "float": "f"}.get(key_type, "s")
 
 
@@ -346,6 +387,10 @@ def make_list(elem_type):
     return f"list:{elem_type}"
 
 
+def is_bytes_like(t):
+    return t in ("bytes", "bytearray")
+
+
 def is_class(t):
     return isinstance(t, str) and t.startswith("class:")
 
@@ -355,7 +400,7 @@ def class_key(t):
 
 
 def c_type(t):
-    if t == "file":
+    if t in ("file", "file_bytes"):
         return "FILE *"
     if t == "environ":
         return "void *"  # os.environ pseudo-value; only .get/[]/in work
@@ -371,6 +416,12 @@ def c_type(t):
         return "char *"
     if t == "none":
         return "void *"
+    if t == "notimpl":
+        return "long long"
+    if t.startswith("iterator:"):
+        return "PyIter *"
+    if t in ("bytes", "bytearray"):
+        return "PyBytes *"
     if is_list(t) or is_set(t) or is_tuple(t):
         return "List *"
     if is_dict(t):
@@ -385,14 +436,21 @@ def c_zero(t):
     if t == "none":
         return "NULL"
     if is_dict(t) or is_class(t) or is_list(t) or is_set(t) or is_tuple(t) \
-            or t in ("file", "environ", "re_pattern", "re_match", "hash",
-                     "warnings_ctx", "str", "typeobj"):
+            or t in ("file", "file_bytes", "environ", "re_pattern",
+                     "re_match", "hash",
+                     "warnings_ctx", "str", "typeobj", "bytes",
+                     "bytearray") or t.startswith("iterator:"):
         return "NULL"
     return C_ZERO[t]
 
 
 def dict_kind(value_type):
-    return {"int": 0, "float": 1, "str": 2, "bool": 3}.get(value_type, 0)
+    # 3 doubles as bool (stored in i) and pointer identity (stored
+    # in p) for list-entry comparisons; dict-value equality uses
+    # kind 4 for pointers, chosen at the call site.
+    if value_type == "bytes":
+        return 5  # content equality
+    return {"int": 0, "float": 1, "str": 2, "bool": 3}.get(value_type, 3)
 
 
 def list_suffix(elem_type):
@@ -430,6 +488,10 @@ def promote(a, b):
     if a == "none":
         return b
     if b == "none":
+        return a
+    if a == "notimpl":
+        return b
+    if b == "notimpl":
         return a
     if is_list(a) and is_list(b):
         merged = promote(list_elem_type(a), list_elem_type(b))
@@ -480,6 +542,8 @@ class Function:
     kwarg: str | None = None                         # **kwargs name
     is_static: bool = False
     is_property: bool = False
+    is_classmethod: bool = False
+    property_kind: str | None = None  # "setter" / "deleter"
     is_async: bool = False
     is_generator: bool = False
     lambdas: dict = field(default_factory=dict)  # local name -> Function
@@ -516,6 +580,8 @@ class ClassInfo:
     class_vars: dict = field(default_factory=dict)   # name -> type
     methods: dict = field(default_factory=dict)      # name -> Function
     tid: int = 0
+    is_exception: bool = False
+    exc_base: str | None = None  # builtin exception base name
     is_dataclass: bool = False
     dataclass_defaults: dict = field(default_factory=dict)
 
@@ -601,9 +667,19 @@ C_RUNTIME = r"""
 #endif
 
 static jmp_buf *py_handler = NULL;
+static PYAOT_UNUSED int py_notimpl_flag = 0;
 static const char *py_exc_msg = "";
+static PYAOT_UNUSED void *py_exc_obj = NULL;
 static PYAOT_UNUSED void py_die(const char *msg) {
     py_exc_msg = msg;
+    py_exc_obj = NULL;
+    if (py_handler) longjmp(*py_handler, 1);
+    fprintf(stderr, "%s\n", msg);
+    exit(1);
+}
+static PYAOT_UNUSED void py_die_obj(const char *msg, void *obj) {
+    py_exc_msg = msg;
+    py_exc_obj = obj;
     if (py_handler) longjmp(*py_handler, 1);
     fprintf(stderr, "%s\n", msg);
     exit(1);
@@ -624,7 +700,13 @@ static PYAOT_UNUSED int py_exc_matches(const char *name) {
     if (strcmp(name, "LookupError") == 0)
         return py_exc_matches("KeyError") || py_exc_matches("IndexError");
     if (strcmp(name, "OSError") == 0 || strcmp(name, "IOError") == 0)
-        return py_exc_matches("FileNotFoundError") || py_exc_matches("OSError");
+        return py_exc_matches("FileNotFoundError") ||
+               py_exc_matches("PermissionError") ||
+               py_exc_matches("TimeoutError") ||
+               py_exc_matches("ConnectionError");
+    if (strcmp(name, "ValueError") == 0 || strcmp(name, "UnicodeError") == 0)
+        return py_exc_matches("UnicodeDecodeError") ||
+               py_exc_matches("UnicodeEncodeError");
     return 0;
 }
 static PYAOT_UNUSED long long py_floordiv_ll(long long a, long long b) {
@@ -874,6 +956,46 @@ static PYAOT_UNUSED List *py_list_copy(List *a) {
     py_list_extend(r, a);
     return r;
 }
+typedef struct {
+    List *list;
+    long long idx;
+} PyIter;
+static PYAOT_UNUSED long long py_hash_int(long long v) {
+    if (v == -1) return -2;
+    return v;
+}
+static PYAOT_UNUSED long long py_hash_float(double v) {
+    if (v == (double)(long long)v && v < 9.0e18 && v > -9.0e18)
+        return py_hash_int((long long)v);
+    unsigned long long bits;
+    memcpy(&bits, &v, sizeof(bits));
+    long long h = (long long)(bits ^ (bits >> 32));
+    return h == -1 ? -2 : h;
+}
+static PYAOT_UNUSED long long py_hash_str(const char *s) {
+    /* FNV-1a; differs from CPython's salted hash (documented). */
+    unsigned long long h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    long long r = (long long)h;
+    return r == -1 ? -2 : r;
+}
+static PYAOT_UNUSED long long py_hash_ptr(void *p) {
+    long long h = (long long)((uintptr_t)p >> 4);
+    return h == -1 ? -2 : h;
+}
+static PYAOT_UNUSED PyIter *py_iter_new(List *l) {
+    PyIter *it = (PyIter *)malloc(sizeof(PyIter));
+    if (!it) py_die("MemoryError");
+    it->list = l; it->idx = 0;
+    return it;
+}
+static PYAOT_UNUSED ListEntry *py_iter_next_entry(PyIter *it) {
+    if (it->idx >= it->list->len) py_die("StopIteration");
+    return &it->list->data[it->idx++];
+}
 static PYAOT_UNUSED List *py_list_slice(List *l, long long start, long long stop,
                                         long long step, int has_start, int has_stop) {
     List *out = py_list_new();
@@ -987,11 +1109,14 @@ static PYAOT_UNUSED void py_list_remove_at(List *l, long long idx) {
     for (long long i = idx; i + 1 < l->len; i++) l->data[i] = l->data[i + 1];
     l->len--;
 }
+typedef struct PyBytes PyBytes;
+static PYAOT_UNUSED int py_bytes_eq(PyBytes *a, PyBytes *b);
 static PYAOT_UNUSED int py_entry_eq_kind(ListEntry *a, int kind, long long i,
                                          double f, const char *s, void *p) {
     if (kind == 0) return a->i == i;
     if (kind == 1) return a->f == f;
     if (kind == 2) return strcmp(a->s, s) == 0;
+    if (kind == 5) return py_bytes_eq((PyBytes *)a->p, (PyBytes *)p);
     return a->p == p;
 }
 static PYAOT_UNUSED int py_list_contains_kind(List *l, int kind, long long i,
@@ -1092,12 +1217,889 @@ static PYAOT_UNUSED void py_list_insert_entry(List *l, long long idx) {
     l->data[idx].i = 0; l->data[idx].f = 0.0;
     l->data[idx].s = (char *)""; l->data[idx].p = NULL;
 }
+/* ---- bytes / bytearray ---- */
+struct PyBytes {
+    long long len;
+    long long cap;
+    unsigned char *data;
+    int mutable_;
+};
+static PYAOT_UNUSED PyBytes *py_bytes_alloc(long long len, int mutable_) {
+    PyBytes *b = (PyBytes *)malloc(sizeof(PyBytes));
+    if (!b) py_die("MemoryError");
+    b->len = len;
+    b->cap = len > 0 ? len : 1;
+    b->data = (unsigned char *)malloc((size_t)b->cap);
+    if (!b->data) py_die("MemoryError");
+    b->mutable_ = mutable_;
+    return b;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_new(const unsigned char *data,
+                                          long long len, int mutable_) {
+    PyBytes *b = py_bytes_alloc(len, mutable_);
+    if (len > 0) memcpy(b->data, data, (size_t)len);
+    return b;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_from_cstr(const char *s, int mutable_) {
+    return py_bytes_new((const unsigned char *)s,
+                        (long long)strlen(s), mutable_);
+}
+static PYAOT_UNUSED PyBytes *py_bytes_zeros(long long len, int mutable_) {
+    if (len < 0) py_die("ValueError: negative count");
+    PyBytes *b = py_bytes_alloc(len, mutable_);
+    memset(b->data, 0, (size_t)len);
+    return b;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_copy(PyBytes *b, int mutable_) {
+    return py_bytes_new(b->data, b->len, mutable_);
+}
+static PYAOT_UNUSED void py_bytes_reserve(PyBytes *b, long long need) {
+    if (need > b->cap) {
+        while (b->cap < need) b->cap *= 2;
+        b->data = (unsigned char *)realloc(b->data, (size_t)b->cap);
+        if (!b->data) py_die("MemoryError");
+    }
+}
+static PYAOT_UNUSED PyBytes *py_bytes_concat(PyBytes *a, PyBytes *b,
+                                             int mutable_) {
+    PyBytes *r = py_bytes_alloc(a->len + b->len, mutable_);
+    memcpy(r->data, a->data, (size_t)a->len);
+    memcpy(r->data + a->len, b->data, (size_t)b->len);
+    return r;
+}
+static PYAOT_UNUSED void py_bytes_extend_inplace(PyBytes *a, PyBytes *b) {
+    py_bytes_reserve(a, a->len + b->len);
+    memcpy(a->data + a->len, b->data, (size_t)b->len);
+    a->len += b->len;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_repeat(PyBytes *a, long long n,
+                                             int mutable_) {
+    if (n <= 0) return py_bytes_alloc(0, mutable_);
+    PyBytes *r = py_bytes_alloc(a->len * n, mutable_);
+    for (long long i = 0; i < n; i++)
+        memcpy(r->data + i * a->len, a->data, (size_t)a->len);
+    return r;
+}
+static PYAOT_UNUSED long long py_bytes_index(PyBytes *b, long long i) {
+    if (i < 0) i += b->len;
+    if (i < 0 || i >= b->len) py_die("IndexError: index out of range");
+    return b->data[i];
+}
+static PYAOT_UNUSED void py_bytes_set(PyBytes *b, long long i, long long v) {
+    if (i < 0) i += b->len;
+    if (i < 0 || i >= b->len)
+        py_die("IndexError: bytearray index out of range");
+    if (v < 0 || v > 255)
+        py_die("ValueError: byte must be in range(0, 256)");
+    b->data[i] = (unsigned char)v;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_slice(PyBytes *b, long long start,
+                                            long long stop, long long step,
+                                            int has_start, int has_stop,
+                                            int mutable_) {
+    if (step == 0) py_die("ValueError: slice step cannot be zero");
+    long long n = b->len;
+    long long lo = step > 0 ? 0 : -1;
+    long long hi = step > 0 ? n : n - 1;
+    long long a = has_start ? start : (step > 0 ? 0 : n - 1);
+    long long z = has_stop ? stop : (step > 0 ? n : -1);
+    if (a < 0) a += n;
+    if (z < 0 && has_stop) z += n;
+    if (a < lo) a = lo;
+    if (a > hi) a = hi;
+    if (z < lo) z = lo;
+    if (z > hi) z = hi;
+    long long count = 0;
+    if (step > 0) { if (a < z) count = (z - a + step - 1) / step; }
+    else { if (z < a) count = (a - z - step - 1) / (-step); }
+    PyBytes *r = py_bytes_alloc(count, mutable_);
+    long long j = 0;
+    if (step > 0) {
+        for (long long i = a; i < z; i += step) r->data[j++] = b->data[i];
+    } else {
+        for (long long i = a; i > z; i += step) r->data[j++] = b->data[i];
+    }
+    return r;
+}
+static PYAOT_UNUSED int py_bytes_eq(PyBytes *a, PyBytes *b) {
+    return a->len == b->len &&
+           (a->len == 0 || memcmp(a->data, b->data, (size_t)a->len) == 0);
+}
+static PYAOT_UNUSED long long py_bytes_cmp(PyBytes *a, PyBytes *b) {
+    long long n = a->len < b->len ? a->len : b->len;
+    int c = n ? memcmp(a->data, b->data, (size_t)n) : 0;
+    if (c != 0) return c < 0 ? -1 : 1;
+    if (a->len == b->len) return 0;
+    return a->len < b->len ? -1 : 1;
+}
+static PYAOT_UNUSED long long py_bytes_find_from(PyBytes *b, PyBytes *sub,
+                                                 long long start,
+                                                 long long end) {
+    long long n = b->len;
+    if (start < 0) start += n;
+    if (start < 0) start = 0;
+    if (end < 0) end += n;
+    if (end > n) end = n;
+    if (sub->len == 0) return start <= end ? start : -1;
+    for (long long i = start; i + sub->len <= end; i++)
+        if (memcmp(b->data + i, sub->data, (size_t)sub->len) == 0)
+            return i;
+    return -1;
+}
+static PYAOT_UNUSED long long py_bytes_rfind_from(PyBytes *b, PyBytes *sub,
+                                                  long long start,
+                                                  long long end) {
+    long long n = b->len;
+    if (start < 0) start += n;
+    if (start < 0) start = 0;
+    if (end < 0) end += n;
+    if (end > n) end = n;
+    if (sub->len == 0) return end >= start ? end : -1;
+    for (long long i = end - sub->len; i >= start; i--)
+        if (memcmp(b->data + i, sub->data, (size_t)sub->len) == 0)
+            return i;
+    return -1;
+}
+static PYAOT_UNUSED char *py_bytes_repr(PyBytes *b) {
+    /* CPython repr: b'...' or bytearray(b'...'), quote chosen to
+       minimise escapes, \t \n \r, printable ASCII as-is. */
+    int has_single = 0, has_double = 0;
+    for (long long i = 0; i < b->len; i++) {
+        if (b->data[i] == '\'') has_single = 1;
+        if (b->data[i] == '"') has_double = 1;
+    }
+    char quote = (has_single && !has_double) ? '"' : '\'';
+    size_t cap = (size_t)b->len * 4 + 16;
+    char *out = (char *)malloc(cap);
+    if (!out) py_die("MemoryError");
+    size_t n = 0;
+    if (b->mutable_) n += (size_t)sprintf(out + n, "bytearray(");
+    out[n++] = 'b';
+    out[n++] = quote;
+    for (long long i = 0; i < b->len; i++) {
+        unsigned char c = b->data[i];
+        if (c == (unsigned char)quote || c == '\\') {
+            out[n++] = '\\'; out[n++] = (char)c;
+        } else if (c == '\t') { out[n++] = '\\'; out[n++] = 't'; }
+        else if (c == '\n') { out[n++] = '\\'; out[n++] = 'n'; }
+        else if (c == '\r') { out[n++] = '\\'; out[n++] = 'r'; }
+        else if (c >= 32 && c < 127) out[n++] = (char)c;
+        else n += (size_t)sprintf(out + n, "\\x%02x", c);
+    }
+    out[n++] = quote;
+    if (b->mutable_) out[n++] = ')';
+    out[n] = '\0';
+    return out;
+}
+static PYAOT_UNUSED int py_utf8_valid(const unsigned char *s, long long n,
+                                      long long *bad_pos) {
+    long long i = 0;
+    while (i < n) {
+        unsigned char c = s[i];
+        if (c < 0x80) { i++; continue; }
+        int cont;
+        unsigned long cp, min_cp;
+        if ((c & 0xE0) == 0xC0) { cont = 1; cp = c & 0x1F; min_cp = 0x80; }
+        else if ((c & 0xF0) == 0xE0) { cont = 2; cp = c & 0x0F; min_cp = 0x800; }
+        else if ((c & 0xF8) == 0xF0) { cont = 3; cp = c & 0x07; min_cp = 0x10000; }
+        else { *bad_pos = i; return 0; }
+        if (i + cont >= n) { *bad_pos = i; return 0; }
+        for (int k = 1; k <= cont; k++) {
+            unsigned char cc = s[i + k];
+            if ((cc & 0xC0) != 0x80) { *bad_pos = i; return 0; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (cp < min_cp || cp > 0x10FFFF ||
+            (cp >= 0xD800 && cp <= 0xDFFF)) { *bad_pos = i; return 0; }
+        i += cont + 1;
+    }
+    return 1;
+}
+static PYAOT_UNUSED char *py_bytes_decode_utf8(PyBytes *b, const char *errors) {
+    long long bad = -1;
+    if (py_utf8_valid(b->data, b->len, &bad)) {
+        char *out = (char *)malloc((size_t)b->len + 1);
+        if (!out) py_die("MemoryError");
+        memcpy(out, b->data, (size_t)b->len);
+        out[b->len] = '\0';
+        return out;
+    }
+    if (errors && strcmp(errors, "ignore") == 0) {
+        char *out = (char *)malloc((size_t)b->len + 1);
+        if (!out) py_die("MemoryError");
+        long long o = 0, i = 0;
+        while (i < b->len) {
+            long long bad2 = -1;
+            if (py_utf8_valid(b->data + i, b->len - i, &bad2)) {
+                memcpy(out + o, b->data + i, (size_t)(b->len - i));
+                o += b->len - i;
+                break;
+            }
+            memcpy(out + o, b->data + i, (size_t)bad2);
+            o += bad2;
+            i += bad2 + 1;
+        }
+        out[o] = '\0';
+        return out;
+    }
+    if (errors && strcmp(errors, "replace") == 0) {
+        /* U+FFFD per invalid byte (CPython groups some sequences;
+           documented difference). */
+        char *out = (char *)malloc((size_t)b->len * 3 + 1);
+        if (!out) py_die("MemoryError");
+        long long o = 0, i = 0;
+        while (i < b->len) {
+            long long bad2 = -1;
+            if (py_utf8_valid(b->data + i, b->len - i, &bad2)) {
+                memcpy(out + o, b->data + i, (size_t)(b->len - i));
+                o += b->len - i;
+                break;
+            }
+            memcpy(out + o, b->data + i, (size_t)bad2);
+            o += bad2;
+            memcpy(out + o, "\xef\xbf\xbd", 3);
+            o += 3;
+            i += bad2 + 1;
+        }
+        out[o] = '\0';
+        return out;
+    }
+    char msg[160];
+    snprintf(msg, sizeof msg,
+             "UnicodeDecodeError: 'utf-8' codec can't decode byte "
+             "0x%02x in position %lld: invalid start byte",
+             b->data[bad], bad);
+    py_die(msg);
+    return NULL;
+}
+static PYAOT_UNUSED PyBytes *py_str_encode_utf8(const char *s) {
+    /* pyaot str holds UTF-8 bytes already. */
+    return py_bytes_from_cstr(s, 0);
+}
+static PYAOT_UNUSED char *py_bytes_hex(PyBytes *b) {
+    static const char *hex = "0123456789abcdef";
+    char *out = (char *)malloc((size_t)b->len * 2 + 1);
+    if (!out) py_die("MemoryError");
+    for (long long i = 0; i < b->len; i++) {
+        out[2 * i] = hex[b->data[i] >> 4];
+        out[2 * i + 1] = hex[b->data[i] & 15];
+    }
+    out[2 * b->len] = '\0';
+    return out;
+}
+static PYAOT_UNUSED char *py_bytes_decode_ascii(PyBytes *b,
+                                                const char *errors) {
+    char *out = (char *)malloc((size_t)b->len * 3 + 1);
+    if (!out) py_die("MemoryError");
+    long long o = 0;
+    for (long long i = 0; i < b->len; i++) {
+        unsigned char c = b->data[i];
+        if (c < 128) { out[o++] = (char)c; continue; }
+        if (errors && strcmp(errors, "ignore") == 0) continue;
+        if (errors && strcmp(errors, "replace") == 0) {
+            memcpy(out + o, "\xef\xbf\xbd", 3);
+            o += 3;
+            continue;
+        }
+        char msg[160];
+        snprintf(msg, sizeof msg,
+                 "UnicodeDecodeError: 'ascii' codec can't decode byte "
+                 "0x%02x in position %lld: ordinal not in range(128)",
+                 c, i);
+        py_die(msg);
+    }
+    out[o] = '\0';
+    return out;
+}
+static PYAOT_UNUSED PyBytes *py_str_encode_ascii(const char *s,
+                                                 const char *errors) {
+    PyBytes *b = py_bytes_alloc((long long)strlen(s) + 1, 0);
+    long long o = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 128) { b->data[o++] = *p; continue; }
+        /* skip one UTF-8 sequence */
+        int cont = (*p & 0xE0) == 0xC0 ? 1 : (*p & 0xF0) == 0xE0 ? 2
+                   : (*p & 0xF8) == 0xF0 ? 3 : 0;
+        if (errors && strcmp(errors, "ignore") == 0) {
+            p += cont;
+            continue;
+        }
+        if (errors && strcmp(errors, "replace") == 0) {
+            b->data[o++] = '?';
+            p += cont;
+            continue;
+        }
+        py_die("UnicodeEncodeError: 'ascii' codec can't encode "
+               "character: ordinal not in range(128)");
+    }
+    b->len = o;
+    return b;
+}
+static PYAOT_UNUSED char *py_bytes_hex_sep(PyBytes *b, PyBytes *sep,
+                                           long long bytes_per_sep) {
+    if (sep->len != 1)
+        py_die("ValueError: sep must be length 1.");
+    if (bytes_per_sep == 0) return py_bytes_hex(b);
+    long long step = bytes_per_sep < 0 ? -bytes_per_sep : bytes_per_sep;
+    long long groups = b->len ? (b->len + step - 1) / step : 0;
+    char *out = (char *)malloc((size_t)b->len * 2 + (size_t)groups + 1);
+    if (!out) py_die("MemoryError");
+    static const char *hex = "0123456789abcdef";
+    long long o = 0;
+    for (long long i = 0; i < b->len; i++) {
+        if (i > 0) {
+            int at_boundary = bytes_per_sep > 0
+                ? (i % step == 0)
+                : ((b->len - i) % step == 0);
+            if (at_boundary) out[o++] = (char)sep->data[0];
+        }
+        out[o++] = hex[b->data[i] >> 4];
+        out[o++] = hex[b->data[i] & 15];
+    }
+    out[o] = '\0';
+    return out;
+}
+static PYAOT_UNUSED int py_hex_val(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_fromhex(const char *s, int mutable_) {
+    long long n = (long long)strlen(s);
+    PyBytes *b = py_bytes_alloc(n / 2 + 1, mutable_);
+    long long o = 0, i = 0;
+    int hi = -1;
+    for (; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+            c == '\v' || c == '\f')
+            continue;
+        int v = py_hex_val(c);
+        if (v < 0)
+            py_die("ValueError: non-hexadecimal number found in "
+                   "fromhex() arg");
+        if (hi < 0) hi = v;
+        else { b->data[o++] = (unsigned char)(hi * 16 + v); hi = -1; }
+    }
+    if (hi >= 0)
+        py_die("ValueError: non-hexadecimal number found in fromhex() arg");
+    b->len = o;
+    return b;
+}
+static PYAOT_UNUSED long long py_bytes_count(PyBytes *b, PyBytes *sub,
+                                             long long start, long long end) {
+    if (sub->len == 0) {
+        long long n = b->len;
+        if (start < 0) start += n;
+        if (start < 0) start = 0;
+        if (end < 0) end += n;
+        if (end > n) end = n;
+        return end >= start ? end - start + 1 : 0;
+    }
+    long long count = 0, pos = start;
+    while (1) {
+        long long found = py_bytes_find_from(b, sub, pos, end);
+        if (found < 0) break;
+        count++;
+        pos = found + sub->len;
+    }
+    return count;
+}
+static PYAOT_UNUSED int py_bytes_startswith(PyBytes *b, PyBytes *prefix,
+                                            long long start, long long end) {
+    long long n = b->len;
+    if (start < 0) start += n;
+    if (start < 0) start = 0;
+    if (end < 0) end += n;
+    if (end > n) end = n;
+    if (start > end) return prefix->len == 0 && start == end;
+    if (prefix->len > end - start) return 0;
+    return memcmp(b->data + start, prefix->data,
+                  (size_t)prefix->len) == 0;
+}
+static PYAOT_UNUSED int py_bytes_endswith(PyBytes *b, PyBytes *suffix,
+                                          long long start, long long end) {
+    long long n = b->len;
+    if (start < 0) start += n;
+    if (start < 0) start = 0;
+    if (end < 0) end += n;
+    if (end > n) end = n;
+    if (suffix->len > end - start) return 0;
+    return memcmp(b->data + end - suffix->len, suffix->data,
+                  (size_t)suffix->len) == 0;
+}
+static PYAOT_UNUSED int py_byte_is_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+           c == '\v' || c == '\f';
+}
+static PYAOT_UNUSED PyBytes *py_bytes_strip(PyBytes *b, PyBytes *chars,
+                                            int left, int right,
+                                            int mutable_) {
+    long long a = 0, z = b->len;
+    if (left) {
+        while (a < z) {
+            unsigned char c = b->data[a];
+            int strip = chars ? (memchr(chars->data, c,
+                                        (size_t)chars->len) != NULL)
+                              : py_byte_is_space(c);
+            if (!strip) break;
+            a++;
+        }
+    }
+    if (right) {
+        while (z > a) {
+            unsigned char c = b->data[z - 1];
+            int strip = chars ? (memchr(chars->data, c,
+                                        (size_t)chars->len) != NULL)
+                              : py_byte_is_space(c);
+            if (!strip) break;
+            z--;
+        }
+    }
+    return py_bytes_new(b->data + a, z - a, mutable_);
+}
+static PYAOT_UNUSED PyBytes *py_bytes_replace(PyBytes *b, PyBytes *old,
+                                              PyBytes *new_,
+                                              long long count,
+                                              int mutable_) {
+    PyBytes *r = py_bytes_alloc(b->len + 16, mutable_);
+    r->len = 0;
+    long long pos = 0, done = 0;
+    while (count < 0 || done < count) {
+        long long found = py_bytes_find_from(b, old, pos, b->len);
+        if (found < 0) break;
+        long long chunk = found - pos;
+        py_bytes_reserve(r, r->len + chunk + new_->len + 1);
+        memcpy(r->data + r->len, b->data + pos, (size_t)chunk);
+        r->len += chunk;
+        memcpy(r->data + r->len, new_->data, (size_t)new_->len);
+        r->len += new_->len;
+        pos = found + (old->len ? old->len : 1);
+        if (old->len == 0 && found < b->len) {
+            py_bytes_reserve(r, r->len + 2);
+            r->data[r->len++] = b->data[found];
+        }
+        done++;
+        if (old->len == 0 && found >= b->len) break;
+    }
+    py_bytes_reserve(r, r->len + (b->len - pos) + 1);
+    memcpy(r->data + r->len, b->data + pos, (size_t)(b->len - pos));
+    r->len += b->len - pos;
+    return r;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_case(PyBytes *b, int mode,
+                                           int mutable_) {
+    /* mode: 0 upper, 1 lower, 2 swapcase, 3 capitalize, 4 title */
+    PyBytes *r = py_bytes_copy(b, mutable_);
+    int prev_alpha = 0;
+    for (long long i = 0; i < r->len; i++) {
+        unsigned char c = r->data[i];
+        int is_alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (mode == 0 && c >= 'a' && c <= 'z') r->data[i] = c - 32;
+        else if (mode == 1 && c >= 'A' && c <= 'Z') r->data[i] = c + 32;
+        else if (mode == 2 && c >= 'a' && c <= 'z') r->data[i] = c - 32;
+        else if (mode == 2 && c >= 'A' && c <= 'Z') r->data[i] = c + 32;
+        else if (mode == 3) {
+            if (i == 0 && c >= 'a' && c <= 'z') r->data[i] = c - 32;
+            else if (i > 0 && c >= 'A' && c <= 'Z') r->data[i] = c + 32;
+        } else if (mode == 4) {
+            if (!prev_alpha && c >= 'a' && c <= 'z') r->data[i] = c - 32;
+            else if (prev_alpha && c >= 'A' && c <= 'Z')
+                r->data[i] = c + 32;
+        }
+        prev_alpha = is_alpha;
+    }
+    return r;
+}
+static PYAOT_UNUSED int py_bytes_is(PyBytes *b, int mode) {
+    /* 0 isdigit 1 isalpha 2 isalnum 3 isspace 4 islower 5 isupper
+       6 isascii 7 istitle */
+    if (mode == 6) {
+        for (long long i = 0; i < b->len; i++)
+            if (b->data[i] >= 128) return 0;
+        return 1;
+    }
+    if (b->len == 0) return 0;
+    int has_alpha = 0, has_lower = 0, has_upper = 0;
+    int prev_alpha = 0, title_ok = 1;
+    for (long long i = 0; i < b->len; i++) {
+        unsigned char c = b->data[i];
+        int digit = c >= '0' && c <= '9';
+        int lower = c >= 'a' && c <= 'z';
+        int upper = c >= 'A' && c <= 'Z';
+        if (mode == 0 && !digit) return 0;
+        if (mode == 1 && !lower && !upper) return 0;
+        if (mode == 2 && !digit && !lower && !upper) return 0;
+        if (mode == 3 && !py_byte_is_space(c)) return 0;
+        if (lower) { has_alpha = 1; has_lower = 1; }
+        if (upper) { has_alpha = 1; has_upper = 1; }
+        if (mode == 7) {
+            if (!prev_alpha && lower) title_ok = 0;
+            if (prev_alpha && upper) title_ok = 0;
+        }
+        prev_alpha = lower || upper;
+    }
+    if (mode == 4) return has_alpha && !has_upper;
+    if (mode == 5) return has_alpha && !has_lower;
+    if (mode == 7) return has_alpha && title_ok;
+    return 1;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_pad(PyBytes *b, long long width,
+                                          unsigned char fill, int mode,
+                                          int mutable_) {
+    /* mode: 0 ljust, 1 rjust, 2 center, 3 zfill */
+    if (width <= b->len) return py_bytes_copy(b, mutable_);
+    long long pad = width - b->len;
+    PyBytes *r = py_bytes_alloc(width, mutable_);
+    if (mode == 0) {
+        memcpy(r->data, b->data, (size_t)b->len);
+        memset(r->data + b->len, fill, (size_t)pad);
+    } else if (mode == 1) {
+        memset(r->data, fill, (size_t)pad);
+        memcpy(r->data + pad, b->data, (size_t)b->len);
+    } else if (mode == 2) {
+        long long left = pad / 2 + (pad & width & 1);
+        memset(r->data, fill, (size_t)left);
+        memcpy(r->data + left, b->data, (size_t)b->len);
+        memset(r->data + left + b->len, fill, (size_t)(pad - left));
+    } else {
+        long long sign = (b->len > 0 &&
+                          (b->data[0] == '+' || b->data[0] == '-')) ? 1 : 0;
+        if (sign) r->data[0] = b->data[0];
+        memset(r->data + sign, '0', (size_t)pad);
+        memcpy(r->data + sign + pad, b->data + sign,
+               (size_t)(b->len - sign));
+    }
+    return r;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_join(PyBytes *sep, List *parts,
+                                           int mutable_) {
+    long long total = 0;
+    for (long long i = 0; i < parts->len; i++) {
+        PyBytes *p = (PyBytes *)parts->data[i].p;
+        total += p->len + (i ? sep->len : 0);
+    }
+    PyBytes *r = py_bytes_alloc(total, mutable_);
+    long long o = 0;
+    for (long long i = 0; i < parts->len; i++) {
+        if (i) {
+            memcpy(r->data + o, sep->data, (size_t)sep->len);
+            o += sep->len;
+        }
+        PyBytes *p = (PyBytes *)parts->data[i].p;
+        memcpy(r->data + o, p->data, (size_t)p->len);
+        o += p->len;
+    }
+    return r;
+}
+static PYAOT_UNUSED void py_bytes_append_byte(PyBytes *b, long long v) {
+    if (v < 0 || v > 255)
+        py_die("ValueError: byte must be in range(0, 256)");
+    py_bytes_reserve(b, b->len + 1);
+    b->data[b->len++] = (unsigned char)v;
+}
+static PYAOT_UNUSED long long py_bytes_pop(PyBytes *b, long long i) {
+    if (b->len == 0) py_die("IndexError: pop from empty bytearray");
+    if (i < 0) i += b->len;
+    if (i < 0 || i >= b->len)
+        py_die("IndexError: pop index out of range");
+    long long v = b->data[i];
+    memmove(b->data + i, b->data + i + 1, (size_t)(b->len - i - 1));
+    b->len--;
+    return v;
+}
+static PYAOT_UNUSED void py_bytes_insert(PyBytes *b, long long i,
+                                         long long v) {
+    if (v < 0 || v > 255)
+        py_die("ValueError: byte must be in range(0, 256)");
+    if (i < 0) i += b->len;
+    if (i < 0) i = 0;
+    if (i > b->len) i = b->len;
+    py_bytes_reserve(b, b->len + 1);
+    memmove(b->data + i + 1, b->data + i, (size_t)(b->len - i));
+    b->data[i] = (unsigned char)v;
+    b->len++;
+}
+static PYAOT_UNUSED void py_bytes_del_slice(PyBytes *b, long long start,
+                                            long long stop, long long step,
+                                            int has_start, int has_stop) {
+    if (step != 1)
+        py_die("ValueError: extended slice deletion is not supported");
+    long long n = b->len;
+    long long a = has_start ? start : 0;
+    long long z = has_stop ? stop : n;
+    if (a < 0) a += n;
+    if (z < 0) z += n;
+    if (a < 0) a = 0;
+    if (z > n) z = n;
+    if (z <= a) return;
+    memmove(b->data + a, b->data + z, (size_t)(n - z));
+    b->len -= z - a;
+}
+static PYAOT_UNUSED void py_bytes_assign_slice(PyBytes *b, long long start,
+                                               long long stop,
+                                               int has_start, int has_stop,
+                                               PyBytes *value) {
+    long long n = b->len;
+    long long a = has_start ? start : 0;
+    long long z = has_stop ? stop : n;
+    if (a < 0) a += n;
+    if (z < 0) z += n;
+    if (a < 0) a = 0;
+    if (a > n) a = n;
+    if (z < a) z = a;
+    if (z > n) z = n;
+    long long new_len = n - (z - a) + value->len;
+    py_bytes_reserve(b, new_len + 1);
+    memmove(b->data + a + value->len, b->data + z, (size_t)(n - z));
+    memcpy(b->data + a, value->data, (size_t)value->len);
+    b->len = new_len;
+}
+static PYAOT_UNUSED PyBytes *py_int_to_bytes(long long v, long long length,
+                                             int big_endian, int signed_) {
+    if (length < 0) py_die("ValueError: length argument must be non-negative");
+    if (!signed_ && v < 0)
+        py_die("OverflowError: can't convert negative int to unsigned");
+    if (length < 8) {
+        long long limit = 1LL << (length * 8);
+        if (signed_) {
+            if (v >= limit / 2 || v < -limit / 2)
+                py_die("OverflowError: int too large to convert");
+        } else if (v >= limit) {
+            py_die("OverflowError: int too large to convert");
+        }
+    }
+    PyBytes *b = py_bytes_alloc(length, 0);
+    unsigned long long uv = (unsigned long long)v;
+    for (long long i = 0; i < length; i++) {
+        int shift = big_endian ? (int)(length - 1 - i) * 8 : (int)i * 8;
+        b->data[i] = shift >= 64 ? (v < 0 ? 0xFF : 0)
+                                 : (unsigned char)(uv >> shift);
+    }
+    return b;
+}
+static PYAOT_UNUSED long long py_int_from_bytes(PyBytes *b, int big_endian,
+                                                int signed_) {
+    if (b->len > 8) {
+        /* allow leading sign-extension bytes */
+        unsigned char ext = (signed_ && b->len > 0 &&
+                             (big_endian ? (b->data[0] & 0x80)
+                                         : (b->data[b->len - 1] & 0x80)))
+                                ? 0xFF : 0;
+        for (long long i = 0; i < b->len - 8; i++) {
+            unsigned char c = big_endian ? b->data[i]
+                                         : b->data[b->len - 1 - i];
+            if (c != ext)
+                py_die("OverflowError: int too large to convert");
+        }
+    }
+    unsigned long long uv = 0;
+    long long n = b->len < 8 ? b->len : 8;
+    for (long long i = 0; i < n; i++) {
+        unsigned char c;
+        if (big_endian) c = b->data[b->len - n + i];
+        else c = b->data[i];
+        if (big_endian) uv = (uv << 8) | c;
+        else uv |= (unsigned long long)c << (i * 8);
+    }
+    if (signed_ && b->len > 0) {
+        int neg = big_endian ? (b->data[0] & 0x80)
+                             : (b->data[b->len - 1] & 0x80);
+        if (neg && b->len < 8)
+            uv |= (~0ULL << (b->len * 8));
+    }
+    return (long long)uv;
+}
+static PYAOT_UNUSED long long py_hash_bytes(PyBytes *b) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (long long i = 0; i < b->len; i++) {
+        h ^= b->data[i];
+        h *= 1099511628211ULL;
+    }
+    long long r = (long long)h;
+    return r == -1 ? -2 : r;
+}
+static PYAOT_UNUSED List *py_bytes_split(PyBytes *b, PyBytes *sep,
+                                         long long maxsplit, int mutable_) {
+    List *out = py_list_new();
+    if (sep == NULL) {
+        long long i = 0, splits = 0;
+        while (i < b->len) {
+            while (i < b->len && py_byte_is_space(b->data[i])) i++;
+            if (i >= b->len) break;
+            if (maxsplit >= 0 && splits >= maxsplit) {
+                py_list_append_p(out, py_bytes_new(
+                    b->data + i, b->len - i, mutable_));
+                return out;
+            }
+            long long start = i;
+            while (i < b->len && !py_byte_is_space(b->data[i])) i++;
+            py_list_append_p(out, py_bytes_new(
+                b->data + start, i - start, mutable_));
+            splits++;
+        }
+        return out;
+    }
+    if (sep->len == 0) py_die("ValueError: empty separator");
+    long long pos = 0, splits = 0;
+    while (maxsplit < 0 || splits < maxsplit) {
+        long long found = py_bytes_find_from(b, sep, pos, b->len);
+        if (found < 0) break;
+        py_list_append_p(out, py_bytes_new(
+            b->data + pos, found - pos, mutable_));
+        pos = found + sep->len;
+        splits++;
+    }
+    py_list_append_p(out, py_bytes_new(b->data + pos, b->len - pos,
+                                       mutable_));
+    return out;
+}
+static PYAOT_UNUSED List *py_bytes_rsplit(PyBytes *b, PyBytes *sep,
+                                          long long maxsplit,
+                                          int mutable_) {
+    if (maxsplit < 0) return py_bytes_split(b, sep, -1, mutable_);
+    List *out = py_list_new();
+    if (sep == NULL) {
+        long long i = b->len, splits = 0;
+        List *rev = py_list_new();
+        while (i > 0) {
+            while (i > 0 && py_byte_is_space(b->data[i - 1])) i--;
+            if (i <= 0) break;
+            if (splits >= maxsplit) {
+                py_list_append_p(rev, py_bytes_new(b->data, i, mutable_));
+                i = 0;
+                break;
+            }
+            long long end = i;
+            while (i > 0 && !py_byte_is_space(b->data[i - 1])) i--;
+            py_list_append_p(rev, py_bytes_new(
+                b->data + i, end - i, mutable_));
+            splits++;
+        }
+        for (long long j = rev->len - 1; j >= 0; j--)
+            py_list_append_p(out, rev->data[j].p);
+        return out;
+    }
+    if (sep->len == 0) py_die("ValueError: empty separator");
+    List *rev = py_list_new();
+    long long end = b->len, splits = 0;
+    while (splits < maxsplit) {
+        long long found = py_bytes_rfind_from(b, sep, 0, end);
+        if (found < 0) break;
+        py_list_append_p(rev, py_bytes_new(
+            b->data + found + sep->len, end - found - sep->len, mutable_));
+        end = found;
+        splits++;
+    }
+    py_list_append_p(rev, py_bytes_new(b->data, end, mutable_));
+    for (long long j = rev->len - 1; j >= 0; j--)
+        py_list_append_p(out, rev->data[j].p);
+    return out;
+}
+static PYAOT_UNUSED List *py_bytes_splitlines(PyBytes *b, int keepends,
+                                              int mutable_) {
+    List *out = py_list_new();
+    long long start = 0;
+    for (long long i = 0; i < b->len; i++) {
+        unsigned char c = b->data[i];
+        if (c == '\n' || c == '\r' || c == '\v' || c == '\f' ||
+            c == 0x1c || c == 0x1d || c == 0x1e || c == 0x85) {
+            long long end = i;
+            long long next = i + 1;
+            if (c == '\r' && next < b->len && b->data[next] == '\n')
+                next++;
+            py_list_append_p(out, py_bytes_new(
+                b->data + start, (keepends ? next : end) - start,
+                mutable_));
+            start = next;
+            i = next - 1;
+        }
+    }
+    if (start < b->len)
+        py_list_append_p(out, py_bytes_new(
+            b->data + start, b->len - start, mutable_));
+    return out;
+}
+static PYAOT_UNUSED List *py_bytes_partition(PyBytes *b, PyBytes *sep,
+                                             int from_right, int mutable_) {
+    if (sep->len == 0) py_die("ValueError: empty separator");
+    long long found = from_right
+        ? py_bytes_rfind_from(b, sep, 0, b->len)
+        : py_bytes_find_from(b, sep, 0, b->len);
+    List *out = py_list_new();
+    if (found < 0) {
+        if (from_right) {
+            py_list_append_p(out, py_bytes_alloc(0, mutable_));
+            py_list_append_p(out, py_bytes_alloc(0, mutable_));
+            py_list_append_p(out, py_bytes_copy(b, mutable_));
+        } else {
+            py_list_append_p(out, py_bytes_copy(b, mutable_));
+            py_list_append_p(out, py_bytes_alloc(0, mutable_));
+            py_list_append_p(out, py_bytes_alloc(0, mutable_));
+        }
+        return out;
+    }
+    py_list_append_p(out, py_bytes_new(b->data, found, mutable_));
+    py_list_append_p(out, py_bytes_copy(sep, mutable_));
+    py_list_append_p(out, py_bytes_new(
+        b->data + found + sep->len, b->len - found - sep->len, mutable_));
+    return out;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_from_list(List *l, int mutable_) {
+    PyBytes *b = py_bytes_alloc(l->len, mutable_);
+    for (long long i = 0; i < l->len; i++) {
+        long long v = l->data[i].i;
+        if (v < 0 || v > 255)
+            py_die("ValueError: bytes must be in range(0, 256)");
+        b->data[i] = (unsigned char)v;
+    }
+    return b;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_expandtabs(PyBytes *b,
+                                                 long long tabsize,
+                                                 int mutable_) {
+    PyBytes *r = py_bytes_alloc(b->len + 16, mutable_);
+    r->len = 0;
+    long long col = 0;
+    for (long long i = 0; i < b->len; i++) {
+        unsigned char c = b->data[i];
+        if (c == '\t' && tabsize > 0) {
+            long long spaces = tabsize - (col % tabsize);
+            py_bytes_reserve(r, r->len + spaces + 1);
+            memset(r->data + r->len, ' ', (size_t)spaces);
+            r->len += spaces;
+            col += spaces;
+        } else {
+            py_bytes_reserve(r, r->len + 2);
+            r->data[r->len++] = c;
+            col = (c == '\n' || c == '\r') ? 0 : col + 1;
+        }
+    }
+    return r;
+}
+static PYAOT_UNUSED PyBytes *py_bytes_removeprefix(PyBytes *b,
+                                                   PyBytes *prefix,
+                                                   int mutable_) {
+    if (py_bytes_startswith(b, prefix, 0, b->len))
+        return py_bytes_new(b->data + prefix->len,
+                            b->len - prefix->len, mutable_);
+    return py_bytes_copy(b, mutable_);
+}
+static PYAOT_UNUSED PyBytes *py_bytes_removesuffix(PyBytes *b,
+                                                   PyBytes *suffix,
+                                                   int mutable_) {
+    if (suffix->len > 0 && py_bytes_endswith(b, suffix, 0, b->len))
+        return py_bytes_new(b->data, b->len - suffix->len, mutable_);
+    return py_bytes_copy(b, mutable_);
+}
 /* ---- dict[K, V]: insertion-ordered, linear search. Key kinds:
    0 int, 1 float, 2 str, 3 bool. Value stored in i/f/s/p fields. ---- */
 typedef struct {
     char *key;        /* str key, or printed form of int/float/bool key */
     long long ki;
     double kf;
+    void *kp;         /* identity key (class instance) */
     long long i;
     double f;
     char *s;
@@ -1149,10 +2151,18 @@ static PYAOT_UNUSED long long py_dict_find_f(Dict *d, double key) {
         if (d->data[i].kf == key) return i;
     return -1;
 }
+static PYAOT_UNUSED long long py_dict_find_p(Dict *d, void *key) {
+    for (long long i = 0; i < d->len; i++)
+        if (d->data[i].kp == key) return i;
+    return -1;
+}
+static PYAOT_UNUSED long long py_dict_find_b(Dict *d, void *key);
 static PYAOT_UNUSED long long py_dict_find_entry(Dict *d, DictEntry *e) {
     if (d->key_kind == 0 || d->key_kind == 3)
         return py_dict_find_i(d, e->ki);
     if (d->key_kind == 1) return py_dict_find_f(d, e->kf);
+    if (d->key_kind == 4) return py_dict_find_p(d, e->kp);
+    if (d->key_kind == 5) return py_dict_find_b(d, e->kp);
     return py_dict_find_s(d, e->key);
 }
 static PYAOT_UNUSED DictEntry *py_dict_new_entry(Dict *d) {
@@ -1163,7 +2173,7 @@ static PYAOT_UNUSED DictEntry *py_dict_new_entry(Dict *d) {
         if (!d->data) py_die("MemoryError");
     }
     DictEntry *e = &d->data[d->len++];
-    e->key = (char *)""; e->ki = 0; e->kf = 0.0;
+    e->key = (char *)""; e->ki = 0; e->kf = 0.0; e->kp = NULL;
     e->i = 0; e->f = 0.0; e->s = (char *)""; e->p = NULL;
     return e;
 }
@@ -1189,6 +2199,14 @@ static PYAOT_UNUSED DictEntry *py_dict_slot_f(Dict *d, double key) {
     DictEntry *e = py_dict_new_entry(d);
     e->kf = key;
     e->key = py_float_to_str(key);
+    return e;
+}
+static PYAOT_UNUSED DictEntry *py_dict_slot_p(Dict *d, void *key) {
+    long long i = py_dict_find_p(d, key);
+    if (i >= 0) return &d->data[i];
+    DictEntry *e = py_dict_new_entry(d);
+    e->kp = key;
+    e->key = py_strdup("<object>");
     return e;
 }
 static PYAOT_UNUSED void py_dict_key_error(const char *key_repr) {
@@ -1271,6 +2289,23 @@ PY_DICT_OPS(s, const char *, py_dict_find_s, py_dict_slot_s,
 PY_DICT_OPS(i, long long, py_dict_find_i, py_dict_slot_i,
             d->key_kind == 3 ? (k ? "True" : "False") : py_int_to_str(k))
 PY_DICT_OPS(f, double, py_dict_find_f, py_dict_slot_f, py_float_to_str(k))
+PY_DICT_OPS(p, void *, py_dict_find_p, py_dict_slot_p, "<object>")
+static PYAOT_UNUSED long long py_dict_find_b(Dict *d, void *key) {
+    for (long long i = 0; i < d->len; i++)
+        if (py_bytes_eq((PyBytes *)d->data[i].kp, (PyBytes *)key))
+            return i;
+    return -1;
+}
+static PYAOT_UNUSED DictEntry *py_dict_slot_b(Dict *d, void *key) {
+    long long i = py_dict_find_b(d, key);
+    if (i >= 0) return &d->data[i];
+    DictEntry *e = py_dict_new_entry(d);
+    e->kp = key;
+    e->key = py_bytes_repr((PyBytes *)key);
+    return e;
+}
+PY_DICT_OPS(b, void *, py_dict_find_b, py_dict_slot_b,
+            py_bytes_repr((PyBytes *)k))
 #undef PY_DICT_OPS
 static PYAOT_UNUSED void py_dict_clear(Dict *d) { d->len = 0; }
 static PYAOT_UNUSED void py_dict_update(Dict *d, Dict *other) {
@@ -1287,6 +2322,7 @@ static PYAOT_UNUSED void py_dict_update(Dict *d, Dict *other) {
             e->key = py_strdup(src->key);
             e->ki = src->ki;
             e->kf = src->kf;
+            e->kp = src->kp;
         }
         e->i = src->i; e->f = src->f; e->s = src->s; e->p = src->p;
     }
@@ -1306,6 +2342,10 @@ static PYAOT_UNUSED int py_dict_eq(Dict *a, Dict *b, int kind) {
             if (!py_str_eq_nullable(a->data[i].s, b->data[j].s)) return 0;
         }
         else if (kind == 4) { if (a->data[i].p != b->data[j].p) return 0; }
+        else if (kind == 5) {
+            if (!py_bytes_eq((PyBytes *)a->data[i].p,
+                             (PyBytes *)b->data[j].p)) return 0;
+        }
         else if (a->data[i].i != b->data[j].i) return 0;
     }
     return 1;
@@ -2066,6 +3106,30 @@ static PYAOT_UNUSED char *py_file_readline(FILE *f) {
     buf[len] = '\0';
     return buf;
 }
+static PYAOT_UNUSED PyBytes *py_file_read_bytes(FILE *f, long long size) {
+    PyBytes *b = py_bytes_alloc(0, 0);
+    unsigned char chunk[4096];
+    while (size < 0 || b->len < size) {
+        size_t want = sizeof chunk;
+        if (size >= 0 && size - b->len < (long long)want)
+            want = (size_t)(size - b->len);
+        size_t got = fread(chunk, 1, want, f);
+        if (got == 0) break;
+        py_bytes_reserve(b, b->len + (long long)got);
+        memcpy(b->data + b->len, chunk, got);
+        b->len += (long long)got;
+    }
+    return b;
+}
+static PYAOT_UNUSED PyBytes *py_file_readline_bytes(FILE *f) {
+    PyBytes *b = py_bytes_alloc(0, 0);
+    int ch;
+    while ((ch = fgetc(f)) != EOF) {
+        py_bytes_append_byte(b, ch);
+        if (ch == '\n') break;
+    }
+    return b;
+}
 static PYAOT_UNUSED FILE *py_open_file(const char *path, const char *mode) {
     FILE *f = fopen(path, mode);
     if (!f) {
@@ -2543,7 +3607,7 @@ static PYAOT_UNUSED char *py_uuid4_str(void) {
              b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
     return out;
 }
-/* base64 (str in, str out: pyaot has no bytes type) */
+/* base64: bytes in/out (b64decode also accepts str) */
 static PYAOT_UNUSED char *py_b64encode_str(const char *s, int urlsafe) {
     static const char std_alpha[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2603,6 +3667,64 @@ static PYAOT_UNUSED char *py_b64decode_str(const char *s, int urlsafe,
         if (t[i + 3] != '=') py_buf_putc(&out, (char)(((v[2] & 3) << 6) | v[3]));
     }
     return out.buf;
+}
+static PYAOT_UNUSED PyBytes *py_b64encode_bytes(PyBytes *in, int urlsafe) {
+    static const char std_alpha[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static const char url_alpha[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const char *alpha = urlsafe ? url_alpha : std_alpha;
+    PyBytes *out = py_bytes_alloc(((in->len + 2) / 3) * 4, 0);
+    long long o = 0;
+    for (long long i = 0; i < in->len; i += 3) {
+        unsigned int a = in->data[i];
+        unsigned int b = i + 1 < in->len ? in->data[i + 1] : 0;
+        unsigned int c = i + 2 < in->len ? in->data[i + 2] : 0;
+        out->data[o++] = (unsigned char)alpha[a >> 2];
+        out->data[o++] = (unsigned char)alpha[((a & 3) << 4) | (b >> 4)];
+        out->data[o++] = (unsigned char)(i + 1 < in->len
+            ? alpha[((b & 15) << 2) | (c >> 6)] : '=');
+        out->data[o++] = (unsigned char)(i + 2 < in->len
+            ? alpha[c & 63] : '=');
+    }
+    return out;
+}
+static PYAOT_UNUSED PyBytes *py_b64decode_bytes(PyBytes *in, int urlsafe,
+                                                int validate) {
+    PyBytes *clean = py_bytes_alloc(in->len, 0);
+    long long m = 0;
+    for (long long i = 0; i < in->len; i++) {
+        unsigned char c = in->data[i];
+        if (py_b64_value((char)c, urlsafe) >= 0 || c == '=')
+            clean->data[m++] = c;
+        else if (validate)
+            py_die("ValueError: Only base64 data is allowed");
+    }
+    clean->len = m;
+    long long pad = 0;
+    while (pad < m && clean->data[m - 1 - pad] == '=') pad++;
+    if (m % 4 != 0 || pad > 2)
+        py_die("ValueError: Invalid base64-encoded string: "
+               "number of data characters cannot be 1 more than a "
+               "multiple of 4 or padding is incorrect");
+    for (long long i = 0; i + pad < m; i++)
+        if (clean->data[i] == '=')
+            py_die("ValueError: Excess data after padding");
+    PyBytes *out = py_bytes_alloc((m / 4) * 3, 0);
+    long long o = 0;
+    for (long long i = 0; i < m; i += 4) {
+        int v[4];
+        for (int j = 0; j < 4; j++)
+            v[j] = clean->data[i + j] == '='
+                       ? 0 : py_b64_value((char)clean->data[i + j], urlsafe);
+        out->data[o++] = (unsigned char)((v[0] << 2) | (v[1] >> 4));
+        if (clean->data[i + 2] != '=')
+            out->data[o++] = (unsigned char)(((v[1] & 15) << 4) | (v[2] >> 2));
+        if (clean->data[i + 3] != '=')
+            out->data[o++] = (unsigned char)(((v[2] & 3) << 6) | v[3]);
+    }
+    out->len = o;
+    return out;
 }
 /* json */
 static PYAOT_UNUSED void py_buf_put_utf8(PyBuf *b, unsigned int cp) {
@@ -4563,9 +5685,9 @@ static PYAOT_UNUSED void py_hash_block(PyHash *hs, const unsigned char *p) {
     else if (hs->algo <= 3) py_sha256_block(hs->h32, p);
     else py_sha512_block(hs->h64, p);
 }
-static PYAOT_UNUSED void py_hash_update(PyHash *hs, const char *data) {
-    const unsigned char *p = (const unsigned char *)data;
-    size_t n = strlen(data);
+static PYAOT_UNUSED void py_hash_update(PyHash *hs, PyBytes *data) {
+    const unsigned char *p = data->data;
+    size_t n = (size_t)data->len;
     hs->total += n;
     int bs = py_hash_blocksize(hs->algo);
     while (n > 0) {
@@ -4632,7 +5754,7 @@ static PYAOT_UNUSED void py_hash_final(PyHash *orig, unsigned char *out) {
                 out[8*i+j] = (unsigned char)(hs.h64[i] >> (56 - 8*j));
     }
 }
-static PYAOT_UNUSED PyHash *py_hash_new(int algo, const char *data) {
+static PYAOT_UNUSED PyHash *py_hash_new(int algo, PyBytes *data) {
     PyHash *hs = (PyHash *)malloc(sizeof(PyHash));
     if (!hs) py_die("MemoryError");
     py_hash_init(hs, algo);
@@ -4640,7 +5762,7 @@ static PYAOT_UNUSED PyHash *py_hash_new(int algo, const char *data) {
     return hs;
 }
 static PYAOT_UNUSED PyHash *py_hash_named(const char *name,
-                                          const char *data) {
+                                          PyBytes *data) {
     static const char *names[] = {"md5", "sha1", "sha224", "sha256",
                                   "sha384", "sha512"};
     for (int i = 0; i < 6; i++)
@@ -4662,16 +5784,11 @@ static PYAOT_UNUSED char *py_hash_hexdigest(PyHash *hs) {
     out[2*n] = '\0';
     return out;
 }
-static PYAOT_UNUSED char *py_hash_digest_str(PyHash *hs) {
-    /* raw digest as str; embedded NUL bytes truncate later str ops */
+static PYAOT_UNUSED PyBytes *py_hash_digest_bytes(PyHash *hs) {
     unsigned char digest[64];
     py_hash_final(hs, digest);
     int n = py_hash_digestsize(hs->algo);
-    char *out = (char *)malloc((size_t)n + 1);
-    if (!out) py_die("MemoryError");
-    memcpy(out, digest, (size_t)n);
-    out[n] = '\0';
-    return out;
+    return py_bytes_new(digest, n, 0);
 }
 static PYAOT_UNUSED PyHash *py_hash_copy(PyHash *hs) {
     PyHash *out = (PyHash *)malloc(sizeof(PyHash));
@@ -4708,6 +5825,20 @@ def c_escape(s: str) -> str:
             out.append("\\r")
         elif 32 <= byte < 127:
             out.append(ch)
+        else:
+            out.append(f"\\{byte:03o}")
+    return '"' + "".join(out) + '"'
+
+
+def c_bytes_escape(data: bytes) -> str:
+    out = []
+    for byte in data:
+        if byte == 34:
+            out.append('\\"')
+        elif byte == 92:
+            out.append("\\\\")
+        elif 32 <= byte < 127:
+            out.append(chr(byte))
         else:
             out.append(f"\\{byte:03o}")
     return '"' + "".join(out) + '"'
@@ -4768,7 +5899,8 @@ def annotation_type(node, owner, compiler=None, module=None):
                 vt = annotation_type(node.slice.elts[1], owner, compiler,
                                      module)
                 return make_dict(vt or "unknown",
-                                 kt if kt in DICT_KEY_TYPES else "str")
+                                 kt if kt in DICT_KEY_TYPES
+                                 or is_class(kt) else "str")
             return make_dict("unknown")
         if head_name in ("Tuple", "tuple"):
             if isinstance(node.slice, ast.Tuple):
@@ -4832,10 +5964,10 @@ def annotation_type(node, owner, compiler=None, module=None):
                 raise CompileError("dict annotation must be dict[str, V]", node)
             kt = annotation_type(node.slice.elts[0], owner, compiler, module)
             vt = annotation_type(node.slice.elts[1], owner, compiler, module)
-            if kt not in DICT_KEY_TYPES:
+            if kt not in DICT_KEY_TYPES and not is_class(kt):
                 raise CompileError(
-                    "dict keys must be int, float, bool, or str in pyaot",
-                    node)
+                    "dict keys must be int, float, bool, str, or a "
+                    "class in pyaot", node)
             return make_dict(vt, kt)
     if isinstance(node, ast.Attribute) and compiler is not None and module is not None:
         # helper.ClassName annotation
@@ -4861,6 +5993,1159 @@ def target_names(node):
             names += target_names(elt)
         return names
     return []
+
+
+# ---------- match statement lowering ----------
+# `match` is lowered to if/elif chains before collection/inference.
+# The subject is evaluated once into a temp; each case becomes
+#   if <pattern test>: <bindings>; if <guard>: matched=True; <body>
+# guarded by a matched-flag so a failed guard moves to the next case
+# (and never to another alternative of the same or-pattern).
+# Bindings are only executed after the whole pattern test passes, so a
+# failed pattern leaves capture names untouched, as in CPython.
+
+def _mk_name(name, node, ctx=None):
+    n = ast.Name(id=name, ctx=ctx or ast.Load())
+    return ast.copy_location(n, node)
+
+
+def _mk_const(value, node):
+    return ast.copy_location(ast.Constant(value=value), node)
+
+
+def _mk_call(func_name, args, node):
+    return ast.copy_location(ast.Call(
+        func=_mk_name(func_name, node), args=args, keywords=[]), node)
+
+
+def _mk_compare(left, op, right, node):
+    return ast.copy_location(ast.Compare(
+        left=left, ops=[op], comparators=[right]), node)
+
+
+def _mk_and(parts, node):
+    parts = [p for p in parts if p is not None]
+    if not parts:
+        return _mk_const(True, node)
+    if len(parts) == 1:
+        return parts[0]
+    return ast.copy_location(
+        ast.BoolOp(op=ast.And(), values=parts), node)
+
+
+def _mk_or(parts, node):
+    if len(parts) == 1:
+        return parts[0]
+    return ast.copy_location(
+        ast.BoolOp(op=ast.Or(), values=parts), node)
+
+
+class _MatchLowerer(ast.NodeTransformer):
+    def __init__(self, tree):
+        self.counter = 0
+        self.used_names = {n.id for n in ast.walk(tree)
+                           if isinstance(n, ast.Name)}
+        # class name -> positional pattern attribute names, from
+        # __match_args__ literal or @dataclass field order (this module)
+        self.class_match_args = {}
+        for stmt in tree.body:
+            if not isinstance(stmt, ast.ClassDef):
+                continue
+            dec_names = [d.id if isinstance(d, ast.Name) else
+                         d.attr if isinstance(d, ast.Attribute) else
+                         d.func.id if isinstance(d, ast.Call)
+                         and isinstance(d.func, ast.Name) else None
+                         for d in stmt.decorator_list]
+            fields = []
+            match_args = None
+            for item in stmt.body:
+                if isinstance(item, ast.AnnAssign) \
+                        and isinstance(item.target, ast.Name):
+                    fields.append(item.target.id)
+                if isinstance(item, ast.Assign) and len(item.targets) == 1 \
+                        and isinstance(item.targets[0], ast.Name) \
+                        and item.targets[0].id == "__match_args__" \
+                        and isinstance(item.value, (ast.Tuple, ast.List)) \
+                        and all(isinstance(e, ast.Constant)
+                                and isinstance(e.value, str)
+                                for e in item.value.elts):
+                    match_args = [e.value for e in item.value.elts]
+            if match_args is not None:
+                self.class_match_args[stmt.name] = match_args
+            elif "dataclass" in dec_names:
+                self.class_match_args[stmt.name] = fields
+
+    def _temp(self, base):
+        while True:
+            self.counter += 1
+            name = f"__pyaot_{base}_{self.counter}"
+            if name not in self.used_names:
+                self.used_names.add(name)
+                return name
+
+    def visit_Match(self, node):
+        # Lower nested matches in subject/case bodies first.
+        node.subject = self.visit(node.subject)
+        for case in node.cases:
+            case.body = [self.visit(s) for s in case.body]
+            if case.guard is not None:
+                case.guard = self.visit(case.guard)
+        subj = self._temp("match")
+        matched = self._temp("matched")
+        stmts = [
+            ast.copy_location(ast.Assign(
+                targets=[_mk_name(subj, node, ast.Store())],
+                value=node.subject), node),
+            ast.copy_location(ast.Assign(
+                targets=[_mk_name(matched, node, ast.Store())],
+                value=_mk_const(False, node)), node),
+        ]
+        for case in node.cases:
+            alternatives = case.pattern.patterns \
+                if isinstance(case.pattern, ast.MatchOr) \
+                else [case.pattern]
+            # capture-name consistency across alternatives (CPython
+            # requires the same names; ast.parse already enforces it,
+            # but check so the error is ours and clear)
+            alt_data = []
+            for alt in alternatives:
+                test, bindings = self._pattern(
+                    alt, lambda node=node: _mk_name(subj, node))
+                alt_data.append((test, bindings))
+            names0 = {name for name, _ in alt_data[0][1]}
+            for _test, bindings in alt_data[1:]:
+                if {name for name, _ in bindings} != names0:
+                    raise CompileError(
+                        "or-pattern alternatives must bind the same names",
+                        case.pattern)
+            case_stmts = []
+            for test, bindings in alt_data:
+                inner = [
+                    ast.copy_location(ast.Assign(
+                        targets=[_mk_name(name, case.pattern, ast.Store())],
+                        value=value), case.pattern)
+                    for name, value in bindings]
+                body = [ast.copy_location(ast.Assign(
+                    targets=[_mk_name(matched, node, ast.Store())],
+                    value=_mk_const(True, node)), node)] + case.body
+                if case.guard is not None:
+                    inner.append(ast.copy_location(ast.If(
+                        test=case.guard, body=body, orelse=[]), node))
+                else:
+                    inner.extend(body)
+                case_stmts.append((test, inner))
+            # if/elif chain over alternatives
+            chain = []
+            for test, inner in reversed(case_stmts):
+                chain = [ast.copy_location(ast.If(
+                    test=test, body=inner, orelse=chain), node)]
+            stmts.append(ast.copy_location(ast.If(
+                test=ast.copy_location(ast.UnaryOp(
+                    op=ast.Not(), operand=_mk_name(matched, node)), node),
+                body=chain, orelse=[]), node))
+        for stmt in stmts:
+            ast.fix_missing_locations(stmt)
+        return stmts
+
+    def _pattern(self, pat, subj_fn):
+        """Return (test expr, [(capture name, value expr), ...]).
+
+        subj_fn() builds a fresh expression for the (sub)subject.
+        """
+        node = pat
+        if isinstance(pat, ast.MatchValue):
+            return _mk_compare(subj_fn(), ast.Eq(), pat.value, node), []
+        if isinstance(pat, ast.MatchSingleton):
+            if pat.value is None:
+                return _mk_compare(subj_fn(), ast.Is(),
+                                   _mk_const(None, node), node), []
+            # True/False: identity, not equality (1 does not match True)
+            return _mk_and([
+                _mk_call("isinstance", [subj_fn(), _mk_name("bool", node)],
+                         node),
+                _mk_compare(subj_fn(), ast.Eq(),
+                            _mk_const(pat.value, node), node)], node), []
+        if isinstance(pat, ast.MatchAs):
+            if pat.pattern is None:
+                if pat.name is None:
+                    return _mk_const(True, node), []
+                return _mk_const(True, node), [(pat.name, subj_fn())]
+            test, bindings = self._pattern(pat.pattern, subj_fn)
+            if pat.name is not None:
+                bindings = bindings + [(pat.name, subj_fn())]
+            return test, bindings
+        if isinstance(pat, ast.MatchOr):
+            tests, all_bindings = [], []
+            for alt in pat.patterns:
+                test, bindings = self._pattern(alt, subj_fn)
+                tests.append(test)
+                all_bindings.append(bindings)
+            names0 = [name for name, _ in all_bindings[0]]
+            for bindings in all_bindings[1:]:
+                if [name for name, _ in bindings] != names0:
+                    raise CompileError(
+                        "nested or-pattern alternatives must bind the "
+                        "same names in the same positions", pat)
+            # Binding values must agree across alternatives (they are
+            # all paths from the same subject in the common cases).
+            merged = []
+            for i, name in enumerate(names0):
+                values = [b[i][1] for b in all_bindings]
+                dumps = {ast.dump(v) for v in values}
+                if len(dumps) != 1:
+                    raise CompileError(
+                        f"nested or-pattern capture {name!r} binds "
+                        "different values in different alternatives; "
+                        "not supported in pyaot (use a top-level "
+                        "or-pattern)", pat)
+                merged.append((name, values[0]))
+            return _mk_or(tests, node), merged
+        if isinstance(pat, ast.MatchSequence):
+            return self._sequence_pattern(pat, subj_fn)
+        if isinstance(pat, ast.MatchMapping):
+            return self._mapping_pattern(pat, subj_fn)
+        if isinstance(pat, ast.MatchClass):
+            return self._class_pattern(pat, subj_fn)
+        if isinstance(pat, ast.MatchStar):
+            raise CompileError(
+                "star pattern is only supported inside a sequence pattern",
+                pat)
+        raise CompileError(
+            f"unsupported match pattern: {type(pat).__name__}", pat)
+
+    def _index(self, subj_fn, index, node):
+        return ast.copy_location(ast.Subscript(
+            value=subj_fn(), slice=_mk_const(index, node),
+            ctx=ast.Load()), node)
+
+    def _sequence_pattern(self, pat, subj_fn):
+        node = pat
+        stars = [i for i, p in enumerate(pat.patterns)
+                 if isinstance(p, ast.MatchStar)]
+        if len(stars) > 1:
+            raise CompileError(
+                "multiple star patterns in one sequence pattern", pat)
+        tests = [_mk_call(
+            "isinstance",
+            [subj_fn(), ast.copy_location(ast.Tuple(
+                elts=[_mk_name("list", node), _mk_name("tuple", node)],
+                ctx=ast.Load()), node)], node)]
+        bindings = []
+        n = len(pat.patterns)
+        if stars:
+            star_i = stars[0]
+            tests.append(_mk_compare(
+                _mk_call("len", [subj_fn()], node), ast.GtE(),
+                _mk_const(n - 1, node), node))
+        else:
+            tests.append(_mk_compare(
+                _mk_call("len", [subj_fn()], node), ast.Eq(),
+                _mk_const(n, node), node))
+        for i, sub in enumerate(pat.patterns):
+            if isinstance(sub, ast.MatchStar):
+                if sub.name is not None:
+                    tail = n - 1 - i
+                    upper = None
+                    if tail:
+                        upper = ast.copy_location(ast.BinOp(
+                            left=_mk_call("len", [subj_fn()], node),
+                            op=ast.Sub(), right=_mk_const(tail, node)), node)
+                    slice_node = ast.copy_location(ast.Slice(
+                        lower=_mk_const(i, node), upper=upper, step=None),
+                        node)
+                    value = ast.copy_location(ast.Subscript(
+                        value=subj_fn(), slice=slice_node,
+                        ctx=ast.Load()), node)
+                    bindings.append((sub.name, value))
+                continue
+            if stars and i > stars[0]:
+                index = i - n  # negative index from the end
+            else:
+                index = i
+            test, sub_bindings = self._pattern(
+                sub, lambda index=index: self._index(subj_fn, index, node))
+            tests.append(test)
+            bindings.extend(sub_bindings)
+        return _mk_and(tests, node), bindings
+
+    def _mapping_pattern(self, pat, subj_fn):
+        node = pat
+        tests = [_mk_call("isinstance",
+                          [subj_fn(), _mk_name("dict", node)], node)]
+        bindings = []
+        key_nodes = []
+        for key, sub in zip(pat.keys, pat.patterns):
+            key_nodes.append(key)
+            tests.append(_mk_compare(
+                key, ast.In(), subj_fn(), node))
+            test, sub_bindings = self._pattern(
+                sub, lambda key=key: ast.copy_location(ast.Subscript(
+                    value=subj_fn(), slice=key, ctx=ast.Load()), node))
+            tests.append(test)
+            bindings.extend(sub_bindings)
+        if pat.rest is not None:
+            # rest = {k: v for k, v in subj.items() if k not in keys}
+            k_name = self._temp("mk")
+            v_name = self._temp("mv")
+            cond = _mk_and([
+                _mk_compare(_mk_name(k_name, node), ast.NotEq(), key, node)
+                for key in key_nodes], node)
+            comp = ast.copy_location(ast.DictComp(
+                key=_mk_name(k_name, node),
+                value=_mk_name(v_name, node),
+                generators=[ast.copy_location(ast.comprehension(
+                    target=ast.copy_location(ast.Tuple(
+                        elts=[_mk_name(k_name, node, ast.Store()),
+                              _mk_name(v_name, node, ast.Store())],
+                        ctx=ast.Store()), node),
+                    iter=ast.copy_location(ast.Call(
+                        func=ast.copy_location(ast.Attribute(
+                            value=subj_fn(), attr="items",
+                            ctx=ast.Load()), node),
+                        args=[], keywords=[]), node),
+                    ifs=[cond] if key_nodes else [],
+                    is_async=0), node)]), node)
+            bindings.append((pat.rest, comp))
+        return _mk_and(tests, node), bindings
+
+    def _class_pattern(self, pat, subj_fn):
+        node = pat
+        cls = pat.cls
+        builtin_names = {"int", "float", "bool", "str", "list", "dict",
+                         "set", "tuple", "bytes", "bytearray"}
+        if isinstance(cls, ast.Name) and cls.id in builtin_names:
+            if pat.kwd_attrs:
+                raise CompileError(
+                    f"keyword patterns are not supported for builtin "
+                    f"class {cls.id!r} in pyaot match", pat)
+            if len(pat.patterns) > 1:
+                raise CompileError(
+                    f"builtin class pattern {cls.id}(...) takes at most "
+                    "one positional pattern", pat)
+            tests = [_mk_call("isinstance", [subj_fn(), cls], node)]
+            bindings = []
+            if pat.patterns:
+                test, bindings = self._pattern(pat.patterns[0], subj_fn)
+                tests.append(test)
+            return _mk_and(tests, node), bindings
+        tests = [_mk_call("isinstance", [subj_fn(), cls], node)]
+        bindings = []
+        if pat.patterns:
+            cls_name = cls.id if isinstance(cls, ast.Name) else None
+            attrs = self.class_match_args.get(cls_name) \
+                if cls_name else None
+            if attrs is None:
+                raise CompileError(
+                    "positional class patterns need __match_args__ or "
+                    "@dataclass on a class defined in this module; "
+                    "use keyword patterns (Cls(attr=pattern)) otherwise",
+                    pat)
+            if len(pat.patterns) > len(attrs):
+                raise CompileError(
+                    f"class pattern has {len(pat.patterns)} positional "
+                    f"patterns but __match_args__ has {len(attrs)}", pat)
+            for attr, sub in zip(attrs, pat.patterns):
+                test, sub_bindings = self._pattern(
+                    sub, lambda attr=attr: ast.copy_location(
+                        ast.Attribute(value=subj_fn(), attr=attr,
+                                      ctx=ast.Load()), node))
+                tests.append(test)
+                bindings.extend(sub_bindings)
+        for attr, sub in zip(pat.kwd_attrs, pat.kwd_patterns):
+            test, sub_bindings = self._pattern(
+                sub, lambda attr=attr: ast.copy_location(
+                    ast.Attribute(value=subj_fn(), attr=attr,
+                                  ctx=ast.Load()), node))
+            tests.append(test)
+            bindings.extend(sub_bindings)
+        return _mk_and(tests, node), bindings
+
+
+def _lower_match(tree):
+    if any(isinstance(n, ast.Match) for n in ast.walk(tree)):
+        tree = _MatchLowerer(tree).visit(tree)
+        ast.fix_missing_locations(tree)
+    return tree
+
+
+# ---- closures: nested functions and capturing lambdas ----
+# A nested function (or lambda) becomes an instance of a generated
+# class __pyaot_closure_N with a __call__ method.  Captured enclosing
+# locals live in one-element list cells shared between the enclosing
+# function and every closure capturing them, so nonlocal mutation and
+# late binding match CPython.  Defaults that reference enclosing
+# locals are evaluated at definition time and stored in
+# __default_<param> fields; call sites that omit the argument fill it
+# from the field (see CodeGenerator.closure_default_overrides).
+
+def _fn_params(node):
+    args = node.args
+    names = [a.arg for a in args.posonlyargs + args.args]
+    if args.vararg:
+        names.append(args.vararg.arg)
+    names += [a.arg for a in args.kwonlyargs]
+    if args.kwarg:
+        names.append(args.kwarg.arg)
+    return names
+
+
+def _target_name_set(target):
+    names = set()
+    for sub in ast.walk(target):
+        if isinstance(sub, ast.Name):
+            names.add(sub.id)
+    return names
+
+
+def _fn_locals(node):
+    """(locals, declared_globals, declared_nonlocals) for a function
+    or lambda node.  Comprehension targets are comprehension-local,
+    but a walrus inside a comprehension binds here (PEP 572)."""
+    locals_ = set(_fn_params(node))
+    globals_ = set()
+    nonlocals_ = set()
+    body = node.body if isinstance(node.body, list) else [node.body]
+
+    def visit(n, in_comp=False):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            locals_.add(n.name)
+            return
+        if isinstance(n, ast.ClassDef):
+            locals_.add(n.name)
+            return
+        if isinstance(n, ast.Lambda):
+            return
+        if isinstance(n, ast.Global):
+            globals_.update(n.names)
+            return
+        if isinstance(n, ast.Nonlocal):
+            nonlocals_.update(n.names)
+            return
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp,
+                          ast.GeneratorExp)):
+            for gen in n.generators:
+                visit(gen.iter, in_comp)
+                for cond in gen.ifs:
+                    visit(cond, True)
+            if isinstance(n, ast.DictComp):
+                visit(n.key, True)
+                visit(n.value, True)
+            else:
+                visit(n.elt, True)
+            return
+        if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
+            locals_.add(n.target.id)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) \
+                and not in_comp:
+            locals_.add(n.id)
+        if isinstance(n, ast.ExceptHandler) and n.name:
+            locals_.add(n.name)
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            for alias in n.names:
+                locals_.add((alias.asname or alias.name).split(".")[0])
+        for child in ast.iter_child_nodes(n):
+            visit(child, in_comp)
+
+    for stmt in body:
+        visit(stmt)
+    locals_ -= globals_
+    locals_ -= nonlocals_
+    return locals_, globals_, nonlocals_
+
+
+def _free_vars(node):
+    """Names a function/lambda loads from enclosing scopes."""
+    locals_, globals_, nonlocals_ = _fn_locals(node)
+    free = set(nonlocals_)
+    body = node.body if isinstance(node.body, list) else [node.body]
+
+    def visit(n, bound=frozenset()):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            free.update(_free_vars(n) - locals_ - bound)
+            return
+        if isinstance(n, ast.ClassDef):
+            return  # nested classes are rejected elsewhere
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp,
+                          ast.GeneratorExp)):
+            inner_bound = set(bound)
+            for i, gen in enumerate(n.generators):
+                visit(gen.iter, bound if i == 0 else inner_bound)
+                inner_bound |= _target_name_set(gen.target)
+                for cond in gen.ifs:
+                    visit(cond, inner_bound)
+            if isinstance(n, ast.DictComp):
+                visit(n.key, inner_bound)
+                visit(n.value, inner_bound)
+            else:
+                visit(n.elt, inner_bound)
+            return
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+            if n.id not in locals_ and n.id not in bound \
+                    and n.id not in globals_:
+                free.add(n.id)
+            return
+        if isinstance(n, ast.AnnAssign):
+            visit(n.target, bound)
+            if n.value is not None:
+                visit(n.value, bound)
+            return
+        if isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name):
+            if n.target.id not in locals_ and n.target.id not in bound \
+                    and n.target.id not in globals_:
+                free.add(n.target.id)
+        for child in ast.iter_child_nodes(n):
+            if isinstance(child, ast.expr) or isinstance(child, ast.stmt) \
+                    or isinstance(child, ast.ExceptHandler) \
+                    or isinstance(child, ast.withitem) \
+                    or isinstance(child, ast.keyword):
+                visit(child, bound)
+
+    for stmt in body:
+        visit(stmt)
+    return free
+
+
+class _ClosureLowerer:
+    def __init__(self, tree):
+        self.tree = tree
+        self.counter = 0
+        self.classes = []
+        self.module_names = {
+            stmt.name for stmt in tree.body
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef))}
+
+    def lower(self):
+        for stmt in self.tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.process_function(stmt, {})
+            elif isinstance(stmt, ast.ClassDef):
+                for sub in stmt.body:
+                    if isinstance(sub, (ast.FunctionDef,
+                                        ast.AsyncFunctionDef)):
+                        self.process_function(sub, {})
+            else:
+                self.process_module_stmt(stmt)
+        # Closure classes first so their method defaults are
+        # initialised before module code runs.
+        self.tree.body = self.classes + self.tree.body
+        ast.fix_missing_locations(self.tree)
+        return self.tree
+
+    def process_module_stmt(self, stmt):
+        # Lambdas at module level become closure instances (captures
+        # of module variables are globals, read at call time).
+        key_lambdas = set()
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.Call):
+                for kw in sub.keywords:
+                    if kw.arg == "key" and isinstance(kw.value, ast.Lambda):
+                        key_lambdas.add(id(kw.value))
+                if isinstance(sub.func, ast.Name) and sub.func.id in (
+                        "map", "filter") and sub.args \
+                        and isinstance(sub.args[0], ast.Lambda):
+                    key_lambdas.add(id(sub.args[0]))
+
+        def visit(n):
+            if id(n) in key_lambdas:
+                return n
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # def inside a compound statement at module level
+                inst, _caps = self.make_closure(n, set(), {}, None)
+                return ast.Assign(
+                    targets=[ast.Name(id=n.name, ctx=ast.Store())],
+                    value=inst)
+            if isinstance(n, ast.ClassDef):
+                return n
+            if isinstance(n, ast.Lambda):
+                inst, _caps = self.make_closure(n, set(), {}, None)
+                return inst
+            for field, value in ast.iter_fields(n):
+                if isinstance(value, list):
+                    setattr(n, field, [visit(v) if isinstance(
+                        v, ast.AST) else v for v in value])
+                elif isinstance(value, ast.AST):
+                    setattr(n, field, visit(value))
+            return n
+        visit(stmt)
+
+    def process_function(self, fn, capture_fields):
+        """Transform nested defs/lambdas in fn's body.  capture_fields
+        maps names captured from further out to closure field names
+        (access via self.<field>[0])."""
+        locals_, globals_, nonlocals_ = _fn_locals(fn)
+        nested = []  # (node, parent_list, index) for defs; lambdas via map
+        lambda_map = {}
+
+        def collect(n, comp_targets=frozenset()):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                nested.append(n)
+                return
+            if isinstance(n, ast.ClassDef):
+                return
+            if isinstance(n, ast.Lambda):
+                lambda_map[id(n)] = (n, comp_targets)
+                return
+            if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp,
+                              ast.GeneratorExp)):
+                targets = set(comp_targets)
+                for gen in n.generators:
+                    collect(gen.iter, comp_targets)
+                    targets |= _target_name_set(gen.target)
+                    for cond in gen.ifs:
+                        collect(cond, targets)
+                if isinstance(n, ast.DictComp):
+                    collect(n.key, targets)
+                    collect(n.value, targets)
+                else:
+                    collect(n.elt, targets)
+                return
+            for child in ast.iter_child_nodes(n):
+                collect(child, comp_targets)
+
+        body = fn.body if isinstance(fn.body, list) else [fn.body]
+        for stmt in body:
+            collect(stmt)
+
+        # Key lambdas (sorted/map/filter/list.sort key=) stay inline;
+        # they execute in this scope, so captures read the cell.
+        key_lambdas = set()
+
+        def find_keys(n):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                              ast.Lambda, ast.ClassDef)):
+                return
+            if isinstance(n, ast.Call):
+                for kw in n.keywords:
+                    if kw.arg == "key" and isinstance(kw.value, ast.Lambda):
+                        key_lambdas.add(id(kw.value))
+                if isinstance(n.func, ast.Name) and n.func.id in (
+                        "map", "filter") and n.args \
+                        and isinstance(n.args[0], ast.Lambda):
+                    key_lambdas.add(id(n.args[0]))
+            for child in ast.iter_child_nodes(n):
+                find_keys(child)
+
+        for stmt in body:
+            find_keys(stmt)
+        for kid in key_lambdas:
+            lam = lambda_map.pop(kid, (None, None))[0]
+            if lam is not None and (lam.args.defaults
+                                    or any(d is not None for d in
+                                           lam.args.kw_defaults)
+                                    or lam.args.vararg or lam.args.kwarg
+                                    or lam.args.kwonlyargs):
+                raise CompileError(
+                    "key lambda with defaults/*args/**kwargs is not "
+                    "supported; assign the lambda to a name first", lam)
+
+        captured_locals = set()
+        replacements = {}  # id(node) -> replacement node/expr
+        for node in nested:
+            inst, caps = self.make_closure(
+                node, locals_, capture_fields, fn,
+                def_name=node.name)
+            captured_locals |= caps
+            replacements[id(node)] = ast.Assign(
+                targets=[ast.Name(id=node.name, ctx=ast.Store())],
+                value=inst)
+        for node, comp_targets in lambda_map.values():
+            free = _free_vars(node)
+            bad = free & comp_targets
+            if bad:
+                raise CompileError(
+                    f"lambda capturing comprehension variable "
+                    f"{sorted(bad)[0]!r} is not supported; bind it with "
+                    "a default argument (lambda x=x: ...)", node)
+            inst, caps = self.make_closure(node, locals_, capture_fields,
+                                           fn)
+            captured_locals |= caps
+            replacements[id(node)] = inst
+
+        if not replacements and not capture_fields:
+            return
+        # Rewrite accesses to captured locals through their cells.
+        cell_names = {name: f"__pyaot_cell_{name}"
+                      for name in captured_locals}
+        if isinstance(fn.body, list):
+            fn.body = [self.rewrite(stmt, cell_names, replacements,
+                                    key_lambdas)
+                       for stmt in fn.body]
+            # Cell initialisation at function entry.
+            params = set(_fn_params(fn))
+            inits = []
+            for name in sorted(captured_locals):
+                init_value = (ast.Name(id=name, ctx=ast.Load())
+                              if name in params
+                              else ast.Constant(value=None))
+                inits.append(ast.Assign(
+                    targets=[ast.Name(id=cell_names[name],
+                                      ctx=ast.Store())],
+                    value=ast.List(elts=[init_value], ctx=ast.Load())))
+            insert_at = 0
+            if fn.body and isinstance(fn.body[0], ast.Expr) \
+                    and isinstance(fn.body[0].value, ast.Constant) \
+                    and isinstance(fn.body[0].value.value, str):
+                insert_at = 1
+            fn.body[insert_at:insert_at] = inits
+        else:
+            fn.body = self.rewrite(fn.body, cell_names, replacements,
+                                   key_lambdas)
+
+    def rewrite(self, node, cell_names, replacements, key_lambdas,
+                comp_bound=frozenset()):
+        if id(node) in replacements:
+            repl = replacements[id(node)]
+            # Default-value arguments of the instantiation are read
+            # in this scope; rewrite captured-local reads in them
+            # (cell arguments themselves are left alone).
+            if isinstance(repl, ast.Assign) and len(repl.targets) == 1 \
+                    and isinstance(repl.targets[0], ast.Name) \
+                    and repl.targets[0].id in cell_names:
+                repl.targets[0] = ast.Subscript(
+                    value=ast.Name(
+                        id=cell_names[repl.targets[0].id],
+                        ctx=ast.Load()),
+                    slice=ast.Constant(value=0), ctx=ast.Store())
+            call = repl.value if isinstance(repl, ast.Assign) else repl
+            if isinstance(call, ast.Call):
+                new_args = []
+                for arg in call.args:
+                    if isinstance(arg, ast.Name) and arg.id.startswith(
+                            "__pyaot_cell_"):
+                        new_args.append(arg)
+                    elif isinstance(arg, ast.Attribute) and isinstance(
+                            arg.value, ast.Name) \
+                            and arg.value.id == "self" and arg.attr.startswith(
+                                "__pyaot_cell_"):
+                        new_args.append(arg)
+                    else:
+                        new_args.append(self.rewrite(
+                            arg, cell_names, replacements, key_lambdas,
+                            comp_bound))
+                call.args = new_args
+            return repl
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef)):
+            return node
+        if isinstance(node, ast.Lambda):
+            if id(node) in key_lambdas:
+                bound = comp_bound | set(_fn_params(node))
+                node.body = self.rewrite(node.body, cell_names,
+                                         replacements, key_lambdas, bound)
+                return node
+            return node  # already replaced via replacements
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp,
+                             ast.GeneratorExp)):
+            bound = set(comp_bound)
+            for i, gen in enumerate(node.generators):
+                gen.iter = self.rewrite(
+                    gen.iter, cell_names, replacements, key_lambdas,
+                    comp_bound if i == 0 else bound)
+                bound |= _target_name_set(gen.target)
+                gen.ifs = [self.rewrite(c, cell_names, replacements,
+                                        key_lambdas, bound)
+                           for c in gen.ifs]
+            if isinstance(node, ast.DictComp):
+                node.key = self.rewrite(node.key, cell_names,
+                                        replacements, key_lambdas, bound)
+                node.value = self.rewrite(node.value, cell_names,
+                                          replacements, key_lambdas, bound)
+            else:
+                node.elt = self.rewrite(node.elt, cell_names,
+                                        replacements, key_lambdas, bound)
+            return node
+        if isinstance(node, ast.AnnAssign) \
+                and isinstance(node.target, ast.Name) \
+                and node.target.id in cell_names \
+                and node.target.id not in comp_bound:
+            if node.value is None:
+                return ast.Pass()
+            return ast.Assign(
+                targets=[ast.Subscript(
+                    value=ast.Name(id=cell_names[node.target.id],
+                                   ctx=ast.Load()),
+                    slice=ast.Constant(value=0), ctx=ast.Store())],
+                value=self.rewrite(node.value, cell_names, replacements,
+                                   key_lambdas, comp_bound))
+        if isinstance(node, ast.NamedExpr) \
+                and isinstance(node.target, ast.Name) \
+                and node.target.id in cell_names \
+                and node.target.id not in comp_bound:
+            raise CompileError(
+                f"walrus assignment to captured variable "
+                f"{node.target.id!r} is not supported", node)
+        if isinstance(node, ast.Delete):
+            for target in node.targets:
+                if isinstance(target, ast.Name) \
+                        and target.id in cell_names:
+                    raise CompileError(
+                        f"del of captured variable {target.id!r} is "
+                        "not supported", node)
+        if isinstance(node, ast.Name) and node.id in cell_names \
+                and node.id not in comp_bound:
+            return ast.Subscript(
+                value=ast.Name(id=cell_names[node.id], ctx=ast.Load()),
+                slice=ast.Constant(value=0), ctx=node.ctx)
+        # For/with/except targets that are captured: keep the plain
+        # binding, then sync into the cell at the top of the body.
+        sync_names = []
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            sync_names = [n for n in _target_name_set(node.target)
+                          if n in cell_names and n not in comp_bound]
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    sync_names += [n for n in
+                                   _target_name_set(item.optional_vars)
+                                   if n in cell_names
+                                   and n not in comp_bound]
+        elif isinstance(node, ast.ExceptHandler) and node.name \
+                and node.name in cell_names:
+            sync_names = [node.name]
+        exempt = comp_bound | set(sync_names)
+        for field, value in ast.iter_fields(node):
+            bound = exempt if field in ("target", "optional_vars") \
+                else comp_bound
+            if isinstance(value, list):
+                setattr(node, field, [
+                    self.rewrite(v, cell_names, replacements, key_lambdas,
+                                 bound)
+                    if isinstance(v, ast.AST) else v for v in value])
+            elif isinstance(value, ast.AST):
+                setattr(node, field, self.rewrite(
+                    value, cell_names, replacements, key_lambdas, bound))
+        if sync_names and getattr(node, "body", None):
+            syncs = [ast.Assign(
+                targets=[ast.Subscript(
+                    value=ast.Name(id=cell_names[name], ctx=ast.Load()),
+                    slice=ast.Constant(value=0), ctx=ast.Store())],
+                value=ast.Name(id=name, ctx=ast.Load()))
+                for name in sync_names]
+            node.body = syncs + list(node.body)
+        return node
+
+    def make_closure(self, node, enclosing_locals, capture_fields,
+                     enclosing_fn, def_name=None):
+        """Create closure class for nested def/lambda node; return
+        (instantiation expr, captured enclosing locals)."""
+        is_def = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        if is_def:
+            for dec in node.decorator_list:
+                dec_name = dec.id if isinstance(dec, ast.Name) else \
+                    dec.attr if isinstance(dec, ast.Attribute) else None
+                if dec_name not in ("lru_cache", "cache"):
+                    raise CompileError(
+                        f"decorator @{dec_name} on a nested function is "
+                        "not supported (only @lru_cache/@cache, ignored)",
+                        dec)
+        free = _free_vars(node)
+        if def_name and def_name in free:
+            pass  # recursion: the def name is an enclosing local
+        captures = []  # (name, kind) kind: 'local' | 'field'
+        for name in sorted(free):
+            if name in enclosing_locals:
+                captures.append((name, "local"))
+            elif name in capture_fields:
+                captures.append((name, "field"))
+        self.counter += 1
+        class_name = f"__pyaot_closure_{self.counter}"
+        fields = {}  # capture name -> field name
+        for name, _kind in captures:
+            fields[name] = f"__pyaot_cell_{name}"
+
+        # Defaults referencing enclosing locals/captures are stored
+        # in fields, evaluated at definition time.
+        args = node.args
+        default_fields = {}  # param -> (field, default expr)
+        positional = args.posonlyargs + args.args
+        defaulted = positional[len(positional) - len(args.defaults):] \
+            if args.defaults else []
+        for param, default in zip(defaulted, args.defaults):
+            if self._refs_enclosing(default, enclosing_locals,
+                                    capture_fields):
+                default_fields[param.arg] = (
+                    f"__pyaot_default_{param.arg}", default)
+        for param, default in zip(args.kwonlyargs, args.kw_defaults):
+            if default is not None and self._refs_enclosing(
+                    default, enclosing_locals, capture_fields):
+                default_fields[param.arg] = (
+                    f"__pyaot_default_{param.arg}", default)
+
+        # Process the nested body first (its own nested defs), with
+        # pass-through capture fields known.
+        if not is_def and not isinstance(node.body, list):
+            node.body = [ast.Return(value=node.body)]
+        self.process_function(node, fields)
+
+        # Rewrite capture accesses in the body to self.<field>[0]
+        # and drop nonlocal declarations for captures.
+        if isinstance(node.body, list):
+            node.body = [s for s in node.body
+                         if not (isinstance(s, ast.Nonlocal)
+                                 and set(s.names) <= set(fields))]
+            for stmt in node.body:
+                if isinstance(stmt, ast.Nonlocal):
+                    stmt.names = [n for n in stmt.names
+                                  if n not in fields]
+            node.body = [self.rewrite_captures(s, fields)
+                         for s in node.body]
+        else:
+            node.body = self.rewrite_captures(node.body, fields)
+
+        # Build __call__ from the nested function/lambda.
+        import copy as _copy
+        call_args = _copy.deepcopy(args)
+        # Replace stored defaults with a placeholder; call sites
+        # fill from the field.
+        new_defaults = []
+        for param, default in zip(defaulted, args.defaults):
+            new_defaults.append(
+                ast.Constant(value=None)
+                if param.arg in default_fields
+                else _copy.deepcopy(default))
+        call_args.defaults = new_defaults
+        call_args.kw_defaults = [
+            ast.Constant(value=None)
+            if param.arg in default_fields else _copy.deepcopy(d)
+            for param, d in zip(args.kwonlyargs, args.kw_defaults)]
+        call_args.args = [ast.arg(arg="self")] + call_args.posonlyargs \
+            + call_args.args
+        call_args.posonlyargs = []
+        if is_def:
+            call_body = node.body
+            returns = node.returns
+            is_async = isinstance(node, ast.AsyncFunctionDef)
+        else:
+            call_body = node.body
+            returns = None
+            is_async = False
+        # Dead-branch assignments pin parameter types from fields.
+        prologue = []
+        for param, (field, _expr) in default_fields.items():
+            prologue.append(ast.If(
+                test=ast.Constant(value=False),
+                body=[ast.Assign(
+                    targets=[ast.Name(id=param, ctx=ast.Store())],
+                    value=ast.Attribute(
+                        value=ast.Name(id="self", ctx=ast.Load()),
+                        attr=field, ctx=ast.Load()))],
+                orelse=[]))
+        call_fn = (ast.AsyncFunctionDef if is_async
+                   else ast.FunctionDef)(
+            name="__call__", args=call_args,
+            body=prologue + list(call_body), decorator_list=[],
+            returns=returns)
+        init_params = [ast.arg(arg="self")]
+        init_body = []
+        for name, _kind in captures:
+            init_params.append(ast.arg(arg=fields[name]))
+            init_body.append(ast.Assign(
+                targets=[ast.Attribute(
+                    value=ast.Name(id="self", ctx=ast.Load()),
+                    attr=fields[name], ctx=ast.Store())],
+                value=ast.Name(id=fields[name], ctx=ast.Load())))
+        for param, (field, _expr) in default_fields.items():
+            init_params.append(ast.arg(arg=field))
+            init_body.append(ast.Assign(
+                targets=[ast.Attribute(
+                    value=ast.Name(id="self", ctx=ast.Load()),
+                    attr=field, ctx=ast.Store())],
+                value=ast.Name(id=field, ctx=ast.Load())))
+        if not init_body:
+            init_body = [ast.Pass()]
+        init_fn = ast.FunctionDef(
+            name="__init__",
+            args=ast.arguments(posonlyargs=[], args=init_params,
+                               vararg=None, kwonlyargs=[],
+                               kw_defaults=[], kwarg=None, defaults=[]),
+            body=init_body, decorator_list=[], returns=None)
+        class_node = ast.ClassDef(
+            name=class_name, bases=[], keywords=[],
+            body=[init_fn, call_fn], decorator_list=[])
+        self.classes.append(class_node)
+
+        # Instantiation arguments: cells and default values, read in
+        # the enclosing scope (captured locals via their cell name;
+        # pass-through captures via self.<field>; defaults rewritten
+        # for captured-local reads).
+        inst_args = []
+        for name, kind in captures:
+            if kind == "local":
+                inst_args.append(ast.Name(id=f"__pyaot_cell_{name}",
+                                          ctx=ast.Load()))
+            else:
+                inst_args.append(ast.Attribute(
+                    value=ast.Name(id="self", ctx=ast.Load()),
+                    attr=capture_fields[name], ctx=ast.Load()))
+        cell_names = {name: f"__pyaot_cell_{name}"
+                      for name, kind in captures if kind == "local"}
+        for param, (field, expr) in default_fields.items():
+            inst_args.append(self.rewrite_default(
+                expr, cell_names, capture_fields))
+        inst = ast.Call(
+            func=ast.Name(id=class_name, ctx=ast.Load()),
+            args=inst_args, keywords=[])
+        ast.copy_location(inst, node)
+        captured_locals = {name for name, kind in captures
+                           if kind == "local"}
+        return inst, captured_locals
+
+    def _refs_enclosing(self, expr, enclosing_locals, capture_fields):
+        # Any default that reads a variable is evaluated at
+        # definition time and stored in a field (CPython semantics);
+        # constant defaults stay as method defaults.
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) \
+                    and sub.id not in self.module_names \
+                    and sub.id not in ("True", "False", "None"):
+                return True
+        return False
+
+    def rewrite_default(self, expr, cell_names, capture_fields):
+        import copy as _copy
+        expr = _copy.deepcopy(expr)
+
+        def visit(n):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                if n.id in cell_names:
+                    return ast.Subscript(
+                        value=ast.Name(id=cell_names[n.id],
+                                       ctx=ast.Load()),
+                        slice=ast.Constant(value=0), ctx=ast.Load())
+                if n.id in capture_fields:
+                    return ast.Subscript(
+                        value=ast.Attribute(
+                            value=ast.Name(id="self", ctx=ast.Load()),
+                            attr=capture_fields[n.id], ctx=ast.Load()),
+                        slice=ast.Constant(value=0), ctx=ast.Load())
+                return n
+            if isinstance(n, ast.Lambda):
+                return n
+            for field, value in ast.iter_fields(n):
+                if isinstance(value, list):
+                    setattr(n, field, [visit(v) if isinstance(
+                        v, ast.AST) else v for v in value])
+                elif isinstance(value, ast.AST):
+                    setattr(n, field, visit(value))
+            return n
+        return visit(expr)
+
+    def rewrite_captures(self, node, fields, comp_bound=frozenset()):
+        if not fields:
+            return node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef)):
+            return node  # nested closures already transformed
+        if isinstance(node, ast.Lambda):
+            # Only key lambdas remain as Lambda nodes; they execute
+            # inline in this scope.
+            bound = comp_bound | set(_fn_params(node))
+            node.body = self.rewrite_captures(node.body, fields, bound)
+            return node
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp,
+                             ast.GeneratorExp)):
+            bound = set(comp_bound)
+            for i, gen in enumerate(node.generators):
+                gen.iter = self.rewrite_captures(
+                    gen.iter, fields, comp_bound if i == 0 else bound)
+                bound |= _target_name_set(gen.target)
+                gen.ifs = [self.rewrite_captures(c, fields, bound)
+                           for c in gen.ifs]
+            if isinstance(node, ast.DictComp):
+                node.key = self.rewrite_captures(node.key, fields, bound)
+                node.value = self.rewrite_captures(node.value, fields,
+                                                   bound)
+            else:
+                node.elt = self.rewrite_captures(node.elt, fields, bound)
+            return node
+        if isinstance(node, ast.Name) and node.id in fields \
+                and node.id not in comp_bound:
+            return ast.Subscript(
+                value=ast.Attribute(
+                    value=ast.Name(id="self", ctx=ast.Load()),
+                    attr=fields[node.id], ctx=ast.Load()),
+                slice=ast.Constant(value=0), ctx=node.ctx)
+        for field, value in ast.iter_fields(node):
+            if isinstance(value, list):
+                setattr(node, field, [
+                    self.rewrite_captures(v, fields, comp_bound)
+                    if isinstance(v, ast.AST) else v for v in value])
+            elif isinstance(value, ast.AST):
+                setattr(node, field, self.rewrite_captures(
+                    value, fields, comp_bound))
+        return node
+
+
+def _lower_closures(tree):
+    return _ClosureLowerer(tree).lower()
+
+
+class _ExceptVarRenamer(ast.NodeTransformer):
+    """Rename each `except ... as e` binding to a unique name.
+
+    CPython deletes the name at the end of the handler, so each
+    handler's binding is a distinct variable; renaming lets pyaot's
+    one-static-type-per-variable inference give each its own type
+    (e.g. a user exception instance in one handler, str in another).
+    """
+
+    def __init__(self):
+        self.counter = 0
+        self.stack = []  # (old, new)
+
+    def visit_Try(self, node):
+        node.body = [self.visit(stmt) for stmt in node.body]
+        for handler in node.handlers:
+            if handler.type is not None:
+                handler.type = self.visit(handler.type)
+            if handler.name:
+                self.counter += 1
+                new = f"__pyaot_exc_{self.counter}_{handler.name}"
+                self.stack.append((handler.name, new))
+                handler.name = new
+                handler.body = [self.visit(stmt)
+                                for stmt in handler.body]
+                self.stack.pop()
+            else:
+                handler.body = [self.visit(stmt)
+                                for stmt in handler.body]
+        node.orelse = [self.visit(stmt) for stmt in node.orelse]
+        node.finalbody = [self.visit(stmt) for stmt in node.finalbody]
+        return node
+
+    def _shadowed(self, node):
+        # Nested function/lambda parameters shadow outer except names.
+        params = set()
+        args = node.args
+        for a in list(args.posonlyargs) + list(args.args) + \
+                list(args.kwonlyargs):
+            params.add(a.arg)
+        if args.vararg:
+            params.add(args.vararg.arg)
+        if args.kwarg:
+            params.add(args.kwarg.arg)
+        saved = self.stack
+        self.stack = [(o, n) for o, n in saved if o not in params]
+        try:
+            return self.generic_visit(node)
+        finally:
+            self.stack = saved
+
+    visit_FunctionDef = _shadowed
+    visit_AsyncFunctionDef = _shadowed
+    visit_Lambda = _shadowed
+
+    def visit_Name(self, node):
+        for old, new in reversed(self.stack):
+            if node.id == old:
+                node.id = new
+                break
+        return node
+
+
+def _rename_except_vars(tree):
+    return _ExceptVarRenamer().visit(tree)
 
 
 class Compiler:
@@ -4897,7 +7182,8 @@ class Compiler:
             raise CompileError(f"circular import detected: {cycle}")
         if name in self.modules:
             return self.modules[name]
-        module = Module(name=name, path=path, tree=self._parse(source, path or name))
+        module = Module(name=name, path=path, tree=_lower_closures(_rename_except_vars(
+            _lower_match(self._parse(source, path or name)))))
         if path and path != "<input>":
             directory = os.path.dirname(os.path.abspath(path))
             if name != "__main__" and "." in name:
@@ -5137,10 +7423,15 @@ class Compiler:
                     mod_name = module.imports[base.value.id]
                     if mod_name not in SHIM_MODULES and base.attr in self.modules[mod_name].classes:
                         base_key = f"{self.modules[mod_name].prefix}.{base.attr}"
-                if base_key is None:
+                if base_key is None and isinstance(base, ast.Name) \
+                        and base.id in EXCEPTIONS:
+                    info.is_exception = True
+                    info.exc_base = base.id
+                elif base_key is None:
                     raise CompileError(
                         "base class must be a class defined in this program "
-                        "(single inheritance only)", base)
+                        "or a builtin exception (single inheritance only)",
+                        base)
                 info.base_key = base_key
             # Inheritance cycle check.
             seen, cur = set(), info
@@ -5151,11 +7442,15 @@ class Compiler:
                 cur = self.classes.get(cur.base_key) if cur.base_key else None
             for item in stmt.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if item.name in info.methods:
+                    fn = self._make_function(
+                        item, module, owner_class=info.key)
+                    reg_name = item.name
+                    if fn.property_kind:
+                        reg_name = f"__pyaot_{fn.property_kind}_{item.name}"
+                    if reg_name in info.methods:
                         raise CompileError(
                             f"duplicate method {item.name!r} in class {info.name!r}", item)
-                    info.methods[item.name] = self._make_function(
-                        item, module, owner_class=info.key)
+                    info.methods[reg_name] = fn
                 elif isinstance(item, (ast.Assign, ast.AnnAssign)):
                     targets = item.targets if isinstance(item, ast.Assign) else [item.target]
                     for t in targets:
@@ -5184,6 +7479,59 @@ class Compiler:
                         f"{type(item).__name__} (only methods and simple "
                         "class variables are supported)", item)
             self._synthesize_dataclass(info, module)
+            self._synthesize_exception(info, module)
+            for reg_name, fn in info.methods.items():
+                if fn.property_kind:
+                    _d, getter = self.find_method(info.key, fn.name)
+                    if getter is None or not getter.is_property:
+                        raise CompileError(
+                            f"@{fn.name}.{fn.property_kind} has no "
+                            f"@property {fn.name!r} in class "
+                            f"{info.name!r} or its bases", fn.node)
+
+    def _synthesize_exception(self, info, module):
+        # Inherit exception-ness from a user exception base.
+        cur = self.classes.get(info.base_key) if info.base_key else None
+        seen = set()
+        while cur is not None and cur.key not in seen:
+            seen.add(cur.key)
+            if cur.is_exception:
+                info.is_exception = True
+                if info.exc_base is None:
+                    info.exc_base = cur.exc_base
+                break
+            cur = self.classes.get(cur.base_key) if cur.base_key else None
+        if not info.is_exception:
+            return
+        if "args" not in info.fields and not any(
+                "args" in cand.fields
+                for cand in self.class_hierarchy(info.key)):
+            info.fields["args"] = make_list("str")
+        if "__init__" not in info.methods and self.find_method(
+                info.key, "__init__")[1] is None:
+            node = ast.FunctionDef(
+                name="__init__",
+                args=ast.arguments(
+                    posonlyargs=[],
+                    args=[ast.arg(arg="self", annotation=None),
+                          ast.arg(arg="message", annotation=None)],
+                    vararg=None, kwonlyargs=[], kw_defaults=[],
+                    kwarg=None, defaults=[ast.Constant(value="")]),
+                body=[ast.Assign(
+                    targets=[ast.Attribute(
+                        value=ast.Name(id="self", ctx=ast.Load()),
+                        attr="args", ctx=ast.Store())],
+                    value=ast.List(
+                        elts=[ast.Name(id="message", ctx=ast.Load())],
+                        ctx=ast.Load()))],
+                decorator_list=[], returns=None)
+            ast.copy_location(node, info.node)
+            for stmt in ast.walk(node):
+                if not hasattr(stmt, "lineno"):
+                    ast.copy_location(stmt, info.node)
+            fn = self._make_function(node, module, owner_class=info.key)
+            fn.param_types["message"] = "str"
+            info.methods["__init__"] = fn
 
     def _synthesize_dataclass(self, info, module):
         if not info.is_dataclass:
@@ -5285,6 +7633,65 @@ class Compiler:
     def is_subclass(self, sub_key, super_key):
         return any(info.key == super_key for info in self.class_hierarchy(sub_key))
 
+    def resolve_exception_name(self, module, name):
+        """Class key if name is a user exception class, else None."""
+        key = self.resolve_class_name(module, name)
+        if key and self.classes[key].is_exception:
+            return key
+        return None
+
+    def builtin_exc_ancestors(self, name):
+        parents = {
+            "ZeroDivisionError": {"ArithmeticError"},
+            "OverflowError": {"ArithmeticError"},
+            "KeyError": {"LookupError"},
+            "IndexError": {"LookupError"},
+            "FileNotFoundError": {"OSError", "IOError"},
+            "PermissionError": {"OSError", "IOError"},
+            "TimeoutError": {"OSError", "IOError"},
+            "ConnectionError": {"OSError", "IOError"},
+            "UnicodeDecodeError": {"UnicodeError", "ValueError"},
+            "UnicodeEncodeError": {"UnicodeError", "ValueError"},
+            "ModuleNotFoundError": {"ImportError"},
+            "IndentationError": {"SyntaxError"},
+        }
+        out = {name, "Exception", "BaseException"}
+        out.update(parents.get(name, set()))
+        return out
+
+    def exc_match_names(self, module, name_node):
+        """Runtime exception names that an except clause matches."""
+        if isinstance(name_node, ast.Name):
+            key = self.resolve_exception_name(module, name_node.id)
+            if key:
+                names = [self.classes[key].name]
+                for info in self.classes.values():
+                    if info.key != key and info.is_exception \
+                            and self.is_subclass(info.key, key):
+                        names.append(info.name)
+                return names
+            if name_node.id in EXCEPTIONS:
+                names = [name_node.id]
+                for info in self.classes.values():
+                    if info.is_exception and info.exc_base and \
+                            name_node.id in self.builtin_exc_ancestors(
+                                info.exc_base):
+                        names.append(info.name)
+                return names
+        return None
+
+    def has_subclasses(self, key):
+        return any(info.key != key and self.is_subclass(info.key, key)
+                   for info in self.classes.values())
+
+    def cls_owner_key(self, scope, name):
+        """Owner class key if name is the cls param of a classmethod."""
+        fn = scope.function if scope is not None else None
+        if fn is not None and fn.is_classmethod and fn.params \
+                and fn.params[0] == name:
+            return fn.owner_class
+        return None
+
     def find_method(self, key, name):
         """(defining ClassInfo, Function) or (None, None)."""
         for info in self.class_hierarchy(key):
@@ -5369,12 +7776,24 @@ class Compiler:
     def _make_function(self, node, module, owner_class=None):
         if owner_class is None and node.name in BUILTINS:
             raise CompileError(f"redefining builtin {node.name!r} is not supported", node)
-        is_static = is_property = False
+        is_static = is_property = is_classmethod = False
+        property_kind = None
         for dec in node.decorator_list:
             dec_name = dec.id if isinstance(dec, ast.Name) else \
                 dec.attr if isinstance(dec, ast.Attribute) else None
             if dec_name == "staticmethod" and owner_class is not None:
                 is_static = True
+            elif dec_name == "classmethod" and owner_class is not None:
+                is_classmethod = True
+            elif dec_name in ("setter", "deleter") \
+                    and owner_class is not None \
+                    and isinstance(dec, ast.Attribute) \
+                    and isinstance(dec.value, ast.Name):
+                if dec.value.id != node.name:
+                    raise CompileError(
+                        f"@{dec.value.id}.{dec_name} must decorate a "
+                        f"method named {dec.value.id!r}", dec)
+                property_kind = dec_name
             elif dec_name == "property" and owner_class is not None:
                 is_property = True
             elif dec_name in ("lru_cache", "cache", "cached_property"):
@@ -5391,12 +7810,19 @@ class Compiler:
             else:
                 raise CompileError(
                     "decorators are not supported except @staticmethod, "
-                    "@property, and @lru_cache/@cache (ignored)", dec)
+                    "@classmethod, @property (with .setter/.deleter), "
+                    "and @lru_cache/@cache (ignored)", dec)
         args = node.args
         fn = Function(name=node.name, node=node, module=module,
                       owner_class=owner_class)
         fn.is_static = is_static
         fn.is_property = is_property
+        fn.is_classmethod = is_classmethod
+        fn.property_kind = property_kind
+        if property_kind and owner_class:
+            mod, cls = owner_class.rsplit(".", 1)
+            fn.c_name_override = \
+                f"fn_{mod}_{cls}_{node.name}__{property_kind}"
         fn.is_async = isinstance(node, ast.AsyncFunctionDef)
         fn.params = [a.arg for a in args.posonlyargs] + [a.arg for a in args.args]
         fn.kwonly = [a.arg for a in args.kwonlyargs]
@@ -5414,7 +7840,8 @@ class Compiler:
             if not fn.params:
                 raise CompileError(
                     f"method {node.name!r} must take self as first parameter", node)
-            fn.param_types[fn.params[0]] = "class:" + owner_class
+            fn.param_types[fn.params[0]] = \
+                "typeobj" if is_classmethod else "class:" + owner_class
         all_args = positional + list(args.kwonlyargs)
         if args.vararg:
             all_args.append(args.vararg)
@@ -5461,7 +7888,7 @@ class Compiler:
                         fn.locals.setdefault(name, "unknown")
             elif isinstance(sub, ast.ExceptHandler) and sub.name:
                 if sub.name not in fn.declared_globals and sub.name not in fn.all_params:
-                    fn.locals.setdefault(sub.name, "str")
+                    fn.locals.setdefault(sub.name, "unknown")
             elif isinstance(sub, ast.withitem) and sub.optional_vars is not None:
                 for name in target_names(sub.optional_vars):
                     if name not in fn.declared_globals and name not in fn.all_params:
@@ -5520,7 +7947,7 @@ class Compiler:
                 for name in target_names(node.target):
                     module.module_vars.setdefault(name, "unknown")
             elif isinstance(node, ast.ExceptHandler) and node.name:
-                module.module_vars.setdefault(node.name, "str")
+                module.module_vars.setdefault(node.name, "unknown")
             elif isinstance(node, ast.withitem) and node.optional_vars is not None:
                 for name in target_names(node.optional_vars):
                     module.module_vars.setdefault(name, "unknown")
@@ -5709,16 +8136,16 @@ class Compiler:
                     self.set_type(self.var_table(scope, node.target.id),
                                   node.target.id, vt, node)
                 else:
-                    result = self.binop_type(cur, node.op, vt, node)
+                    result = self.aug_type(cur, node.op, vt, node)
                     self.set_type(self.var_table(scope, node.target.id),
                                   node.target.id, result, node)
             elif isinstance(node.target, ast.Subscript):
                 elem = self.check_subscript_target(node.target, scope)
-                result = self.binop_type(elem, node.op, vt, node)
+                result = self.aug_type(elem, node.op, vt, node)
                 self.infer_subscript_assign(node.target, result, scope, node)
             elif isinstance(node.target, ast.Attribute):
                 cur = self.expr_type(node.target, scope)
-                result = self.binop_type(cur, node.op, vt, node)
+                result = self.aug_type(cur, node.op, vt, node)
                 self.infer_attribute_assign(node.target, result, scope, node)
             else:
                 raise CompileError("unsupported augmented assignment target", node)
@@ -5760,7 +8187,18 @@ class Compiler:
                 if isinstance(target, ast.Name):
                     continue
                 if isinstance(target, ast.Attribute):
-                    self.expr_type(target.value, scope)
+                    obj_t = self.expr_type(target.value, scope)
+                    if is_class(obj_t):
+                        _d, getter = self.find_method(
+                            class_key(obj_t), target.attr)
+                        if getter is not None and getter.is_property \
+                                and self.find_method(
+                                    class_key(obj_t),
+                                    f"__pyaot_deleter_{target.attr}")[1] \
+                                is None:
+                            raise CompileError(
+                                f"property {target.attr!r} has no "
+                                "deleter", node)
                     continue
                 if not isinstance(target, ast.Subscript):
                     raise CompileError(
@@ -5771,7 +8209,8 @@ class Compiler:
                                  target.slice.step):
                         if part is not None:
                             self.expr_type(part, scope)
-                    if not is_list(base) and base != "unknown":
+                    if not is_list(base) and base not in (
+                            "unknown", "bytearray"):
                         raise CompileError(
                             f"cannot del a slice of {base}", node)
                     continue
@@ -5785,6 +8224,18 @@ class Compiler:
                 elif is_list(base):
                     if idx not in ("int", "bool", "unknown"):
                         raise CompileError("list index must be int", node)
+                elif base == "bytearray":
+                    pass
+                elif base == "bytes":
+                    raise CompileError(
+                        "'bytes' object does not support item deletion",
+                        node)
+                elif is_class(base):
+                    if self.dunder(base, "__delitem__")[1] is None:
+                        raise CompileError(
+                            f"cannot del items of {base} (define "
+                            "__delitem__ on the class)", node)
+                    self.dunder_return(base, "__delitem__", [idx], node)
                 elif base != "unknown":
                     raise CompileError(f"cannot del items of {base}", node)
         elif isinstance(node, ast.With):
@@ -5812,6 +8263,8 @@ class Compiler:
                     for name_node in names:
                         ok = isinstance(name_node, ast.Name) and (
                             name_node.id in EXCEPTIONS or
+                            self.resolve_exception_name(
+                                scope.module, name_node.id) or
                             scope.module.from_imports.get(name_node.id)
                             == ("re", "error"))
                         if isinstance(name_node, ast.Attribute) \
@@ -5822,11 +8275,18 @@ class Compiler:
                             ok = True
                         if not ok:
                             raise CompileError(
-                                "except clause must name a builtin exception "
-                                f"({', '.join(sorted(EXCEPTIONS))})", handler)
+                                "except clause must name a builtin or "
+                                "user-defined exception class", handler)
                 if handler.name:
+                    handler_t = "str"
+                    if handler.type is not None and isinstance(
+                            handler.type, ast.Name):
+                        key = self.resolve_exception_name(
+                            scope.module, handler.type.id)
+                        if key:
+                            handler_t = "class:" + key
                     self.set_type(self.var_table(scope, handler.name),
-                                  handler.name, "str", handler)
+                                  handler.name, handler_t, handler)
                 self.infer_stmts(handler.body, scope)
             self.infer_stmts(node.orelse, scope)
             self.infer_stmts(node.finalbody, scope)
@@ -5839,10 +8299,21 @@ class Compiler:
                         self.expr_type(a, scope)
                 elif isinstance(exc, ast.Name) and exc.id in EXCEPTIONS:
                     pass
+                elif isinstance(exc, ast.Call) and isinstance(
+                        exc.func, ast.Name) and self.resolve_exception_name(
+                        scope.module, exc.func.id):
+                    self.expr_type(exc, scope)
+                elif isinstance(exc, ast.Name) and \
+                        self.resolve_exception_name(scope.module, exc.id):
+                    pass
                 else:
-                    raise CompileError(
-                        "raise is only supported for builtin exceptions, "
-                        "e.g. raise ValueError('msg')", node)
+                    t = self.expr_type(exc, scope)
+                    if not (is_class(t) and self.classes[
+                            class_key(t)].is_exception):
+                        raise CompileError(
+                            "raise is only supported for builtin or "
+                            "user-defined exception classes, e.g. "
+                            "raise ValueError('msg')", node)
         elif isinstance(node, ast.Assert):
             self.expr_type(node.test, scope)
             if node.msg is not None:
@@ -6064,6 +8535,37 @@ class Compiler:
     def infer_subscript_assign(self, target, value_type, scope, node):
         base_node = target.value
         base = self.expr_type(base_node, scope)
+        if base == "bytes":
+            raise CompileError(
+                "'bytes' object does not support item assignment "
+                "(use bytearray)", node)
+        if base == "bytearray":
+            if isinstance(target.slice, ast.Slice):
+                if not (is_bytes_like(value_type)
+                        or value_type == "unknown"
+                        or (is_list(value_type)
+                            and list_elem_type(value_type)
+                            in ("int", "bool", "unknown"))):
+                    raise CompileError(
+                        "bytearray slice assignment needs bytes, "
+                        "bytearray, or list[int]", node)
+            elif value_type not in ("int", "bool", "unknown"):
+                raise CompileError(
+                    "bytearray item assignment needs an int", node)
+            return
+        if is_class(base):
+            if isinstance(target.slice, ast.Slice):
+                raise CompileError(
+                    "slice assignment on a class instance is not "
+                    "supported in pyaot (no slice type)", node)
+            if self.dunder(base, "__setitem__")[1] is None:
+                raise CompileError(
+                    f"cannot assign items on {base} (define __setitem__ "
+                    "on the class)", node)
+            idx_t = self.expr_type(target.slice, scope)
+            self.dunder_return(base, "__setitem__", [idx_t, value_type],
+                               node)
+            return
         if isinstance(target.slice, ast.Slice):
             if is_list(base) and is_list(value_type):
                 if isinstance(base_node, ast.Name):
@@ -6082,12 +8584,15 @@ class Compiler:
                     f"list element type conflict: {list_elem_type(base)} vs {value_type}",
                     node)
             return
+        if base == "unknown" and isinstance(base_node, ast.Attribute):
+            return  # field type not known yet; defer to fixpoint
         if is_dict(base) or base == "unknown":
             key_t = dict_key_type(base) if is_dict(base) else "str"
             if isinstance(target.slice, ast.Slice):
                 return
             kt = self.expr_type(target.slice, scope)
-            if kt in DICT_KEY_TYPES:
+            if kt in DICT_KEY_TYPES or is_class(kt):
+                self.check_hashable(kt, target.slice)
                 key_t = kt
             if isinstance(base_node, ast.Name):
                 self.set_type(self.var_table(scope, base_node.id),
@@ -6133,6 +8638,21 @@ class Compiler:
                 "(read-only)", node)
         if is_class(obj_type):
             info = self.classes[class_key(obj_type)]
+            _d, getter = self.find_method(info.key, attr)
+            if getter is not None and getter.is_property:
+                _d2, setter = self.find_method(
+                    info.key, f"__pyaot_setter_{attr}")
+                if setter is None:
+                    raise CompileError(
+                        f"property {attr!r} has no setter "
+                        f"(define @{attr}.setter)", node)
+                if len(setter.all_params) != 2:
+                    raise CompileError(
+                        f"property setter {attr!r} must take "
+                        "(self, value)", node)
+                self.set_type(setter.param_types, setter.all_params[1],
+                              value_type, node, what="parameter")
+                return
             # Assigning defines/updates the instance field on the exact class
             # (inherited field: update the defining class).
             owner = info
@@ -6157,15 +8677,19 @@ class Compiler:
                          node.slice.step):
                 if part is not None:
                     self.expr_type(part, scope)
-            if is_list(base):
+            if is_list(base) or base == "bytearray":
                 return base
             if base == "unknown":
                 return "unknown"
             raise CompileError(
-                f"slice assignment is only supported on lists, not {base}",
-                node)
+                f"slice assignment is only supported on lists and "
+                f"bytearray, not {base}", node)
         base = self.expr_type(node.value, scope)
         idx = self.expr_type(node.slice, scope)
+        if is_class(base):
+            if self.dunder(base, "__getitem__")[1] is not None:
+                return self.dunder_return(base, "__getitem__", [idx], node)
+            return "unknown"
         if is_list(base):
             if idx not in ("int", "bool", "unknown"):
                 raise CompileError("list index must be int", node)
@@ -6177,6 +8701,8 @@ class Compiler:
                     f"dict key must be {dict_key_type(base)}, not {idx}",
                     node)
             return dict_value_type(base)
+        if is_bytes_like(base):
+            return "int"
         if base == "unknown":
             return "unknown"
         raise CompileError(f"only list/dict item assignment is supported, not {base}", node)
@@ -6193,8 +8719,32 @@ class Compiler:
                     raise CompileError("range() arguments must be int", a)
             return "int"
         t = self.expr_type(it, scope)
+        if t.startswith("iterator:"):
+            return t[len("iterator:"):]
+        if is_class(t):
+            if self.dunder(t, "__iter__")[1] is not None:
+                iter_t = self.dunder_return(t, "__iter__", [], node)
+                if is_list(iter_t):
+                    return list_elem_type(iter_t)
+                if iter_t.startswith("iterator:"):
+                    return iter_t[len("iterator:"):]
+                if is_class(iter_t) and \
+                        self.dunder(iter_t, "__next__")[1] is not None:
+                    return self.dunder_return(iter_t, "__next__", [], node)
+                if iter_t == "unknown":
+                    return "unknown"
+                raise CompileError(
+                    "__iter__ must return a list or an iterator object "
+                    f"with __next__ in pyaot, not {iter_t}", node)
+            if self.dunder(t, "__getitem__")[1] is not None:
+                return self.dunder_return(t, "__getitem__", ["int"], node)
+            raise CompileError(
+                f"cannot iterate over {t} (define __iter__ on the class)",
+                node)
         if is_list(t):
             return list_elem_type(t)
+        if is_bytes_like(t):
+            return "int"
         if t == "str":
             return "str"
         if is_dict(t):
@@ -6216,9 +8766,117 @@ class Compiler:
             return "unknown"
         raise CompileError(
             f"cannot iterate over {t}; use range(), a list, a string, a dict, "
-            "a set, or a tuple", node)
+            "a set, a tuple, or a class with __iter__", node)
+
+
+    # ---------- operator/protocol dunders ----------
+    def check_hashable(self, t, node, what="dict key"):
+        """Class instances are identity-hashable unless __eq__ is
+        defined without __hash__ (unhashable, as in CPython) or both
+        are custom (needs generated hash/eq callbacks: unsupported)."""
+        if is_class(t):
+            has_eq = self.dunder(t, "__eq__")[1] is not None
+            has_hash = self.dunder(t, "__hash__")[1] is not None
+            if has_eq and not has_hash:
+                raise CompileError(
+                    f"unhashable type: {t} defines __eq__ without "
+                    "__hash__", node)
+            if has_eq and has_hash:
+                raise CompileError(
+                    f"{what} of type {t} with custom __eq__/__hash__ is "
+                    "not supported in pyaot (identity keys only); "
+                    "use a scalar key", node)
+        elif t == "bytearray":
+            raise CompileError("unhashable type: 'bytearray'", node)
+        elif is_list(t) or is_dict(t) or is_set(t):
+            raise CompileError(f"unhashable type: {t}", node)
+
+    def dunder(self, t, name):
+        """(defining ClassInfo, Function) for dunder on class type t."""
+        if not is_class(t):
+            return None, None
+        return self.find_method(class_key(t), name)
+
+    def infer_dunder_args(self, method, arg_types, node):
+        params = method.all_params[1:]
+        annotated = {a.arg for a in method.node.args.args
+                     if a.annotation is not None}
+        for param, arg_t in zip(params, arg_types):
+            if param in annotated:
+                continue  # annotation pins the parameter type
+            if param == method.vararg:
+                arg_t = make_list(arg_t)
+            self.set_type(method.param_types, param, arg_t, node,
+                          what="parameter")
+
+    def dunder_applicable(self, method, arg_t, pos=0):
+        """Can this dunder be called with an argument of type arg_t?
+        A dunder whose parameter type is already known (annotation or
+        earlier inference) and incompatible is not applicable, so
+        e.g. Vec.__eq__(other: Vec) is skipped for vec == 5, matching
+        the usual isinstance-guard outcome (False)."""
+        params = method.all_params[1:]
+        if pos >= len(params):
+            return True
+        param_t = method.param_types.get(params[pos], "unknown")
+        if param_t == "unknown" or arg_t == "unknown":
+            return True
+        if is_class(param_t) and is_class(arg_t):
+            return self.is_subclass(class_key(arg_t), class_key(param_t))
+        if arg_t == "none" and is_class(param_t):
+            return True
+        return self.promote_type(arg_t, param_t) is not None
+
+    def dunder_return(self, t, name, arg_types, node):
+        _defining, method = self.dunder(t, name)
+        if method is None:
+            return None
+        self.infer_dunder_args(method, arg_types, node)
+        return method.return_type
+
+    def binop_dunder_type(self, lt, op, rt, node):
+        """Result type via __add__/__radd__ etc., or None."""
+        names = BINOP_DUNDERS.get(type(op))
+        if names is None:
+            return None
+        fwd, refl, _inplace = names
+        results = []
+        if is_class(lt) and self.dunder(lt, fwd)[1] is not None \
+                and self.dunder_applicable(self.dunder(lt, fwd)[1], rt):
+            results.append(self.dunder_return(lt, fwd, [rt], node))
+        if is_class(rt) and self.dunder(rt, refl)[1] is not None \
+                and self.dunder_applicable(self.dunder(rt, refl)[1], lt):
+            results.append(self.dunder_return(rt, refl, [lt], node))
+        if not results:
+            return None
+        result = results[0]
+        for other in results[1:]:
+            merged = self.promote_type(result, other)
+            if merged is not None:
+                result = merged
+        return result
+
+    def aug_type(self, lt, op, rt, node):
+        names = BINOP_DUNDERS.get(type(op))
+        if names is not None and is_class(lt) \
+                and self.dunder(lt, names[2])[1] is not None \
+                and self.dunder_applicable(
+                    self.dunder(lt, names[2])[1], rt):
+            return self.dunder_return(lt, names[2], [rt], node)
+        return self.binop_type(lt, op, rt, node)
 
     def binop_type(self, lt, op, rt, node):
+        if is_class(lt) or is_class(rt):
+            result = self.binop_dunder_type(lt, op, rt, node)
+            if result is not None:
+                return result
+            if is_class(lt):
+                names = BINOP_DUNDERS.get(type(op), ("?",))
+                raise CompileError(
+                    f"unsupported operation {type(op).__name__} on {lt} "
+                    f"and {rt} (define {names[0]} on the class)", node)
+            # builtin left operand: fall through; its handler errors
+            # if the operation is not supported for it either
         if lt == "str" and isinstance(op, ast.Mod):
             return "str"
         if isinstance(op, ast.BitOr) and (is_dict(lt) or is_dict(rt)):
@@ -6247,6 +8905,21 @@ class Compiler:
                 f"unsupported operation {type(op).__name__} on {lt} and {rt}", node)
         if lt == "unknown" or rt == "unknown":
             return "unknown"
+        if is_bytes_like(lt) or is_bytes_like(rt):
+            if isinstance(op, ast.Add) and is_bytes_like(lt) \
+                    and is_bytes_like(rt):
+                return lt
+            if isinstance(op, ast.Mult) and (
+                    (is_bytes_like(lt) and rt in ("int", "bool"))
+                    or (is_bytes_like(rt) and lt in ("int", "bool"))):
+                return lt if is_bytes_like(lt) else rt
+            if isinstance(op, ast.Mod) and is_bytes_like(lt):
+                raise CompileError(
+                    "bytes %-formatting is not supported in pyaot; "
+                    "use an f-string and .encode()", node)
+            raise CompileError(
+                f"unsupported operation {type(op).__name__} on {lt} "
+                f"and {rt} (bytes + bytes, bytes * int)", node)
         if lt == "str" or rt == "str":
             if isinstance(op, ast.Mod) and lt == "str":
                 return "str"
@@ -6359,6 +9032,12 @@ class Compiler:
         if obj_type == "typeobj":
             if attr == "__name__":
                 return "str"
+            if isinstance(obj, ast.Name):
+                cls_key = self.cls_owner_key(scope, obj.id)
+                if cls_key:
+                    owner = self.find_class_var(cls_key, attr)
+                    if owner is not None:
+                        return owner.class_vars[attr]
             raise CompileError(
                 f"type object has no attribute {attr!r} in pyaot "
                 "(__name__ only)", node)
@@ -6395,11 +9074,19 @@ class Compiler:
                 return "float"
             if isinstance(v, str):
                 return "str"
+            if isinstance(v, bytes):
+                return "bytes"
             if v is None:
                 return "none"
             raise CompileError(f"unsupported literal: {type(v).__name__}", node)
         if isinstance(node, ast.Name):
             module = scope.module
+            if node.id == "NotImplemented" and not (
+                    scope.function is not None and (
+                        node.id in scope.function.all_params
+                        or node.id in scope.function.locals)) \
+                    and node.id not in module.module_vars:
+                return "notimpl"
             if node.id in module.functions:
                 raise CompileError(
                     f"function {node.id!r} used as a value is not supported", node)
@@ -6443,6 +9130,14 @@ class Compiler:
             t = self.expr_type(node.operand, scope)
             if isinstance(node.op, ast.Not):
                 return "bool"
+            if is_class(t):
+                dunder_name = {ast.USub: "__neg__", ast.UAdd: "__pos__",
+                               ast.Invert: "__invert__"}.get(type(node.op))
+                if dunder_name and self.dunder(t, dunder_name)[1] is not None:
+                    return self.dunder_return(t, dunder_name, [], node)
+                raise CompileError(
+                    f"unary {type(node.op).__name__} on {t} is not supported "
+                    f"(define {dunder_name} on the class)", node)
             if isinstance(node.op, ast.Invert):
                 if t in ("int", "bool", "unknown"):
                     return "int"
@@ -6460,10 +9155,19 @@ class Compiler:
             for op, lt, rt in zip(node.ops, types, types[1:]):
                 if isinstance(op, (ast.In, ast.NotIn)):
                     if rt not in ("str", "unknown", "environ") and not is_dict(rt) \
-                            and not is_list(rt) and not is_set(rt) and not is_tuple(rt):
+                            and not is_list(rt) and not is_set(rt) and not is_tuple(rt) \
+                            and not is_bytes_like(rt) \
+                            and not (is_class(rt) and any(
+                                self.dunder(rt, d)[1] is not None
+                                for d in ("__contains__", "__iter__",
+                                          "__getitem__"))):
                         raise CompileError(
-                            "in operator needs a list, string, dict, set, or tuple "
-                            "on the right", node)
+                            "in operator needs a list, string, dict, set, tuple, "
+                            "or class with __contains__ on the right", node)
+                    if is_class(rt) and self.dunder(rt, "__contains__")[1] is not None \
+                            and self.dunder_applicable(
+                                self.dunder(rt, "__contains__")[1], lt):
+                        self.dunder_return(rt, "__contains__", [lt], node)
                     if is_dict(rt) and lt not in (
                             dict_key_type(rt), "unknown") and not (
                             dict_key_type(rt) == "int" and lt == "bool"):
@@ -6478,16 +9182,46 @@ class Compiler:
                             and "none" not in (lt, rt) and "unknown" not in (lt, rt):
                         raise CompileError(
                             "is/is not is only supported for None checks", node)
-                    if lt != "unknown" and rt != "unknown" \
+                    if isinstance(op, (ast.Is, ast.IsNot)) \
+                            and lt != "unknown" and rt != "unknown" \
                             and self.promote_type(lt, rt) is None:
                         raise CompileError(f"cannot compare {lt} with {rt}", node)
+                    # ==/!= between incompatible types is False/True,
+                    # as in CPython (also needed for match value patterns)
+                    if is_class(lt) and self.dunder(lt, "__eq__")[1] is not None \
+                            and self.dunder_applicable(
+                                self.dunder(lt, "__eq__")[1], rt):
+                        self.dunder_return(lt, "__eq__", [rt], node)
+                    if is_class(rt) and self.dunder(rt, "__eq__")[1] is not None \
+                            and self.dunder_applicable(
+                                self.dunder(rt, "__eq__")[1], lt):
+                        self.dunder_return(rt, "__eq__", [lt], node)
+                    if isinstance(op, ast.NotEq) and is_class(lt) \
+                            and self.dunder(lt, "__ne__")[1] is not None \
+                            and self.dunder_applicable(
+                                self.dunder(lt, "__ne__")[1], rt):
+                        self.dunder_return(lt, "__ne__", [rt], node)
                 elif isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
                     if is_set(lt) and is_set(rt):
                         continue  # subset/superset comparisons
+                    fwd, refl = COMPARE_DUNDERS[type(op)]
+                    if is_class(lt) and self.dunder(lt, fwd)[1] is not None \
+                            and self.dunder_applicable(
+                                self.dunder(lt, fwd)[1], rt):
+                        self.dunder_return(lt, fwd, [rt], node)
+                        continue
+                    if is_class(rt) and self.dunder(rt, refl)[1] is not None \
+                            and self.dunder_applicable(
+                                self.dunder(rt, refl)[1], lt):
+                        self.dunder_return(rt, refl, [lt], node)
+                        continue
+                    if is_bytes_like(lt) and is_bytes_like(rt):
+                        continue
                     if is_dict(lt) or is_dict(rt) or is_class(lt) or is_class(rt) \
                             or is_list(lt) or is_tuple(lt):
                         raise CompileError(
-                            f"ordering comparison on {lt} and {rt} is not supported", node)
+                            f"ordering comparison on {lt} and {rt} is not supported "
+                            f"(define {fwd} on the class)", node)
                     if lt != "unknown" and rt != "unknown" and promote(lt, rt) is None:
                         raise CompileError(f"cannot compare {lt} with {rt}", node)
                 else:
@@ -6546,11 +9280,13 @@ class Compiler:
                         f"set elements must have one type, found {elem_type} and {t}",
                         elt)
                 elem_type = merged
-            if is_class(elem_type) or is_list(elem_type) or is_dict(elem_type) \
+            if is_list(elem_type) or is_dict(elem_type) \
                     or is_tuple(elem_type) or is_set(elem_type):
                 raise CompileError(
                     f"set elements of type {elem_type} are not supported "
-                    "(int/float/bool/str only)", node)
+                    "(int/float/bool/str or identity-hashable instances)",
+                    node)
+            self.check_hashable(elem_type, node, what="set element")
             return make_set(elem_type)
         if isinstance(node, ast.Tuple):
             elem_types = []
@@ -6593,10 +9329,12 @@ class Compiler:
                         key_type = km
                     continue
                 kt = self.expr_type(k_node, scope)
-                if kt not in DICT_KEY_TYPES and kt != "unknown":
+                if kt not in DICT_KEY_TYPES and kt != "unknown" \
+                        and not is_class(kt) and kt != "bytes":
                     raise CompileError(
-                        f"dict keys must be int, float, bool, or str, "
-                        f"not {kt}", k_node)
+                        f"dict keys must be int, float, bool, str, or a "
+                        f"class instance, not {kt}", k_node)
+                self.check_hashable(kt, k_node)
                 km = promote(key_type, kt)
                 if km is None:
                     raise CompileError(
@@ -6623,7 +9361,12 @@ class Compiler:
                         pt = self.expr_type(part, scope)
                         if pt not in ("int", "bool", "unknown"):
                             raise CompileError("slice bounds must be int", part)
-                if is_list(base) or base == "str":
+                if is_class(base):
+                    raise CompileError(
+                        "slice subscript on a class instance is not "
+                        "supported in pyaot (no slice type to pass to "
+                        "__getitem__)", node)
+                if is_list(base) or base == "str" or is_bytes_like(base):
                     return base
                 if is_tuple(base):
                     elems = tuple_elem_types(base)
@@ -6652,6 +9395,10 @@ class Compiler:
                 if idx not in ("int", "bool", "unknown"):
                     raise CompileError("string index must be int", node)
                 return "str"
+            if is_bytes_like(base):
+                if idx not in ("int", "bool", "unknown"):
+                    raise CompileError("bytes index must be int", node)
+                return "int"
             if is_dict(base):
                 if idx not in (dict_key_type(base), "unknown") and not (
                         dict_key_type(base) == "int" and idx == "bool"):
@@ -6688,6 +9435,12 @@ class Compiler:
                 return "str"
             if is_set(base):
                 raise CompileError("sets are not subscriptable", node)
+            if is_class(base):
+                if self.dunder(base, "__getitem__")[1] is not None:
+                    return self.dunder_return(base, "__getitem__", [idx], node)
+                raise CompileError(
+                    f"cannot index {base} (define __getitem__ on the class)",
+                    node)
             if base == "unknown":
                 return "unknown"
             raise CompileError(f"cannot index {base}", node)
@@ -6695,15 +9448,18 @@ class Compiler:
             self.infer_generators(node.generators, scope, node)
             elem_t = self.expr_type(node.elt, scope)
             if isinstance(node, ast.SetComp):
+                self.check_hashable(elem_t, node.elt, what="set element")
                 return make_set(elem_t)
             return make_list(elem_t)
         if isinstance(node, ast.DictComp):
             self.infer_generators(node.generators, scope, node)
             kt = self.expr_type(node.key, scope)
-            if kt not in DICT_KEY_TYPES and kt != "unknown":
+            if kt not in DICT_KEY_TYPES and kt != "unknown" \
+                    and not is_class(kt) and kt != "bytes":
                 raise CompileError(
                     "dict comprehension keys must be int, float, bool, "
-                    "or str", node.key)
+                    "str, or a class instance", node.key)
+            self.check_hashable(kt, node.key)
             vt = self.expr_type(node.value, scope)
             return make_dict(vt, kt if kt != "unknown" else "str")
         if isinstance(node, ast.Await):
@@ -7281,7 +10037,9 @@ class Compiler:
             return "void"
         if mod == "base64":
             kwargs = ("validate",) if name == "b64decode" else ()
-            self._shim_arg_types(mod, name, node, scope, 1, 1, {"str"},
+            allowed = {"bytes", "bytearray", "str"} \
+                if name.endswith("b64decode") else {"bytes", "bytearray"}
+            self._shim_arg_types(mod, name, node, scope, 1, 1, allowed,
                                  kwargs_allowed=kwargs)
             for kw in node.keywords:
                 if not (isinstance(kw.value, ast.Constant)
@@ -7289,15 +10047,27 @@ class Compiler:
                     raise CompileError(
                         "base64.b64decode() validate= must be a "
                         "True/False literal in pyaot", kw.value)
-            return "str"
+            return "bytes"
         if mod == "re":
             return self._re_shim_call_type(name, node, scope)
         if mod == "hashlib":
             if name == "new":
-                self._shim_arg_types(mod, name, node, scope, 1, 2, {"str"},
-                                     kwargs_allowed=("usedforsecurity",))
+                if not (1 <= len(node.args) <= 2):
+                    raise CompileError(
+                        "hashlib.new() takes name[, data]", node)
+                t = self.expr_type(node.args[0], scope)
+                if t not in ("str", "unknown"):
+                    raise CompileError(
+                        "hashlib.new() name must be str", node)
+                if len(node.args) > 1:
+                    t = self.expr_type(node.args[1], scope)
+                    if not (is_bytes_like(t) or t == "unknown"):
+                        raise CompileError(
+                            "hashlib.new() data must be bytes-like; "
+                            "encode str first", node)
                 return "hash"
-            self._shim_arg_types(mod, name, node, scope, 0, 1, {"str"},
+            self._shim_arg_types(mod, name, node, scope, 0, 1,
+                                 {"bytes", "bytearray"},
                                  kwargs_allowed=("usedforsecurity",))
             return "hash"
         if mod == "warnings":
@@ -7410,15 +10180,42 @@ class Compiler:
     def call_type(self, node, scope):
         func = node.func
         if isinstance(func, ast.Attribute):
+            # obj.attr(...) could be a method call or calling a
+            # callable stored in a field; method_call_type handles
+            # the method case, fields fall through there too.
             return self.method_call_type(node, scope)
         if not isinstance(func, ast.Name):
-            raise CompileError("unsupported call target", node)
+            func_t = self.expr_type(func, scope)
+            if func_t in ("unknown", "none", "void"):
+                for a in node.args:
+                    self.expr_type(a, scope)
+                return "unknown"
+            if is_class(func_t) and self.dunder(func_t, "__call__")[1] is not None:
+                _, method = self.dunder(func_t, "__call__")
+                self._check_call_args(method, node, scope, skip_self=True)
+                return method.return_type
+            raise CompileError(
+                "unsupported call target (only functions, methods, "
+                "classes, and instances with __call__ are callable)",
+                node)
         name = func.id
         module = scope.module
         if scope.function is not None and name in scope.function.lambdas:
             fn = scope.function.lambdas[name]
             self._check_call_args(fn, node, scope)
             return fn.return_type
+        var_t = self.lookup_type(scope, name)
+        cls_key = self.cls_owner_key(scope, name)
+        if cls_key:
+            return self._constructor_type(cls_key, node, scope)
+        if is_class(var_t):
+            if self.dunder(var_t, "__call__")[1] is None:
+                raise CompileError(
+                    f"{var_t} instance is not callable "
+                    "(define __call__ on the class)", node)
+            _, method = self.dunder(var_t, "__call__")
+            self._check_call_args(method, node, scope, skip_self=True)
+            return method.return_type
         if name in module.functions:
             fn = module.functions[name]
             self._check_call_args(fn, node, scope)
@@ -7447,6 +10244,14 @@ class Compiler:
                 return fn.return_type
             raise CompileError(f"imported {name!r} is not callable here", node)
         if name not in BUILTINS:
+            if var_t == "unknown" and (
+                    name in module.module_vars
+                    or (scope.function is not None and (
+                        name in scope.function.locals
+                        or name in scope.function.all_params))):
+                for a in node.args:
+                    self.expr_type(a, scope)
+                return "unknown"
             raise CompileError(f"call to undefined function {name!r}", node)
         return self.builtin_type(name, node, scope)
 
@@ -7467,6 +10272,11 @@ class Compiler:
                 raise CompileError("super() is only supported inside a method", node)
             base_key = self.classes[fn.owner_class].base_key
             if base_key is None:
+                if self.classes[fn.owner_class].is_exception \
+                        and attr == "__init__":
+                    for a in node.args:
+                        self.expr_type(a, scope)
+                    return "void"
                 raise CompileError(
                     f"class {self.classes[fn.owner_class].name!r} has no base class "
                     "for super()", node)
@@ -7485,8 +10295,45 @@ class Compiler:
                     raise CompileError(
                         f"class {self.classes[key].name!r} has no method {attr!r}",
                         node)
-                self._check_call_args(method, node, scope, skip_self=False)
+                self._check_call_args(
+                    method, node, scope,
+                    skip_self=method.is_classmethod)
                 return method.return_type
+            cls_key = self.cls_owner_key(scope, obj.id)
+            if cls_key:
+                _, method = self.find_method(cls_key, attr)
+                if method is None or not (method.is_static
+                                          or method.is_classmethod):
+                    raise CompileError(
+                        f"cls.{attr}() is only supported for "
+                        "@staticmethod/@classmethod in pyaot", node)
+                self._check_call_args(
+                    method, node, scope,
+                    skip_self=method.is_classmethod)
+                return method.return_type
+        if isinstance(obj, ast.Name) and obj.id in ("bytes", "bytearray") \
+                and attr == "fromhex":
+            if len(node.args) != 1 or node.keywords:
+                raise CompileError("fromhex() takes one string", node)
+            t = self.expr_type(node.args[0], scope)
+            if t not in ("str", "unknown"):
+                raise CompileError("fromhex() argument must be str", node)
+            return obj.id
+        if isinstance(obj, ast.Name) and obj.id == "int" \
+                and attr == "from_bytes":
+            if not (1 <= len(node.args) <= 3):
+                raise CompileError(
+                    "int.from_bytes() takes bytes, byteorder, signed",
+                    node)
+            t = self.expr_type(node.args[0], scope)
+            if not (is_bytes_like(t) or t == "unknown"):
+                raise CompileError(
+                    "int.from_bytes() argument must be bytes-like", node)
+            for a in node.args[1:]:
+                self.expr_type(a, scope)
+            for kw in node.keywords:
+                self.expr_type(kw.value, scope)
+            return "int"
         # module.func(...) / module.Class(...) / math.func(...)
         if isinstance(obj, ast.Name) and obj.id in scope.module.imports:
             mod_name = scope.module.imports[obj.id]
@@ -7580,14 +10427,31 @@ class Compiler:
                     raise CompileError("list.copy() takes no arguments", node)
                 return base
             raise CompileError(f"unsupported list method .{attr}()", node)
+        if base in ("int", "bool") and attr == "to_bytes":
+            if len(node.args) > 3:
+                raise CompileError(
+                    "int.to_bytes() takes length, byteorder, signed",
+                    node)
+            for a in node.args:
+                self.expr_type(a, scope)
+            for kw in node.keywords:
+                if kw.arg not in ("length", "byteorder", "signed"):
+                    raise CompileError(
+                        f"int.to_bytes() keyword {kw.arg!r} is not "
+                        "supported", node)
+                self.expr_type(kw.value, scope)
+            return "bytes"
         if base == "str":
             return self.str_method_type(attr, node, scope)
+        if is_bytes_like(base):
+            return self.bytes_method_type(base, attr, node, scope)
         if is_set(base):
             elem_t = set_elem_type(base)
             if attr in ("add", "remove", "discard"):
                 if len(node.args) != 1 or node.keywords:
                     raise CompileError(f"set.{attr}() takes one argument", node)
                 t = self.expr_type(node.args[0], scope)
+                self.check_hashable(t, node.args[0], what="set element")
                 if isinstance(obj, ast.Name):
                     self.set_type(self.var_table(scope, obj.id), obj.id,
                                   make_set(t), node)
@@ -7623,17 +10487,25 @@ class Compiler:
                 self.expr_type(node.args[0], scope)
                 return "int"
             raise CompileError(f"unsupported tuple method .{attr}()", node)
-        if base == "file":
-            if attr == "read":
-                return "str"
-            if attr == "readline":
-                return "str"
+        if base in ("file", "file_bytes"):
+            binary = base == "file_bytes"
+            if attr in ("read", "readline"):
+                for a in node.args:
+                    self.expr_type(a, scope)
+                return "bytes" if binary else "str"
             if attr == "readlines":
-                return make_list("str")
+                return make_list("bytes" if binary else "str")
             if attr == "write":
                 if len(node.args) != 1:
-                    raise CompileError("file.write() takes one string", node)
-                self.expr_type(node.args[0], scope)
+                    raise CompileError("file.write() takes one argument",
+                                       node)
+                t = self.expr_type(node.args[0], scope)
+                if binary and not (is_bytes_like(t) or t == "unknown"):
+                    raise CompileError(
+                        "binary file.write() takes bytes-like", node)
+                if not binary and t not in ("str", "unknown"):
+                    raise CompileError(
+                        "text file.write() takes str", node)
                 return "int"
             if attr == "close":
                 return "void"
@@ -7645,13 +10517,13 @@ class Compiler:
         if base == "hash":
             if attr == "update":
                 self._shim_arg_types("hashlib", "update", node, scope,
-                                     1, 1, {"str"})
+                                     1, 1, {"bytes", "bytearray"})
                 return "void"
             if attr in ("hexdigest", "digest"):
                 if node.args or node.keywords:
                     raise CompileError(
                         f"hash.{attr}() takes no arguments", node)
-                return "str"
+                return "str" if attr == "hexdigest" else "bytes"
             if attr == "copy":
                 if node.args or node.keywords:
                     raise CompileError("hash.copy() takes no arguments",
@@ -7673,6 +10545,14 @@ class Compiler:
         if is_class(base):
             _, method = self.find_method(class_key(base), attr)
             if method is None:
+                fields = self.all_fields(class_key(base))
+                field_t = fields.get(attr, "unknown")
+                if is_class(field_t) and \
+                        self.dunder(field_t, "__call__")[1] is not None:
+                    _, call_m = self.dunder(field_t, "__call__")
+                    self._check_call_args(call_m, node, scope,
+                                          skip_self=True)
+                    return call_m.return_type
                 raise CompileError(
                     f"class {self.classes[class_key(base)].name!r} has no method {attr!r}",
                     node)
@@ -7846,27 +10726,257 @@ class Compiler:
             for kw in node.keywords:
                 self.expr_type(kw.value, scope)
             return "str"
-        if attr in ("encode", "decode"):
-            # pyaot has no bytes type: str holds UTF-8 bytes, so
-            # encode()/decode() are the identity (documented).
-            if len(args) > 1 or node.keywords:
+        if attr == "decode":
+            raise CompileError(
+                "'str' object has no attribute 'decode' "
+                "(bytes.decode() decodes to str)", node)
+        if attr == "encode":
+            if len(args) > 2:
                 raise CompileError(
-                    f"str.{attr}() takes an optional encoding", node)
-            if args:
-                enc = args[0]
-                if not (isinstance(enc, ast.Constant)
-                        and isinstance(enc.value, str)
-                        and enc.value.lower().replace("_", "-")
-                        in ("utf-8", "utf8")):
+                    "str.encode() takes encoding and optional errors",
+                    node)
+            enc_node = args[0] if args else None
+            for kw in node.keywords:
+                if kw.arg == "encoding":
+                    enc_node = kw.value
+                elif kw.arg != "errors":
                     raise CompileError(
-                        f"str.{attr}() only supports utf-8 in pyaot "
-                        "(str holds UTF-8 bytes; there is no bytes type)",
-                        enc)
-            return "str"
+                        f"str.encode() keyword {kw.arg!r} is not "
+                        "supported", node)
+            if enc_node is not None and not (
+                    isinstance(enc_node, ast.Constant)
+                    and isinstance(enc_node.value, str)
+                    and enc_node.value.lower().replace("_", "-")
+                    in ("utf-8", "utf8", "ascii", "us-ascii")):
+                raise CompileError(
+                    "str.encode() only supports utf-8/ascii in pyaot",
+                    enc_node)
+            return "bytes"
         if attr == "format":
             raise CompileError(
                 "str.format() is not supported; use an f-string", node)
         raise CompileError(f"unsupported str method .{attr}()", node)
+
+    def bytes_method_type(self, base, attr, node, scope):
+        args = node.args
+        mutable = base == "bytearray"
+
+        def arg_types():
+            return [self.expr_type(a, scope) for a in args]
+
+        def check_bytes_arg(t, what="argument"):
+            if not (is_bytes_like(t) or t in ("int", "bool", "unknown")):
+                raise CompileError(
+                    f"{base}.{attr}() {what} must be bytes-like or int, "
+                    f"not {t}", node)
+
+        if attr == "decode":
+            if len(args) > 2:
+                raise CompileError(
+                    "bytes.decode() takes encoding and optional errors",
+                    node)
+            enc_node = args[0] if args else None
+            for kw in node.keywords:
+                if kw.arg == "encoding":
+                    enc_node = kw.value
+                elif kw.arg != "errors":
+                    raise CompileError(
+                        f"bytes.decode() keyword {kw.arg!r} is not "
+                        "supported", node)
+            if enc_node is not None and not (
+                    isinstance(enc_node, ast.Constant)
+                    and isinstance(enc_node.value, str)
+                    and enc_node.value.lower().replace("_", "-")
+                    in ("utf-8", "utf8", "ascii", "us-ascii")):
+                raise CompileError(
+                    "bytes.decode() only supports utf-8/ascii in pyaot",
+                    enc_node)
+            return "str"
+        if attr == "hex":
+            if len(args) > 2 or node.keywords:
+                raise CompileError(
+                    "bytes.hex() takes optional sep and bytes_per_sep",
+                    node)
+            arg_types()
+            return "str"
+        if attr in ("upper", "lower", "title", "capitalize", "swapcase",
+                    "expandtabs"):
+            if attr == "expandtabs":
+                if len(args) > 1 or node.keywords:
+                    raise CompileError(
+                        "expandtabs() takes optional tabsize", node)
+                arg_types()
+            elif args or node.keywords:
+                raise CompileError(f"{base}.{attr}() takes no arguments",
+                                   node)
+            return base
+        if attr in ("isdigit", "isalpha", "isalnum", "isspace",
+                    "islower", "isupper", "isascii", "istitle"):
+            if args or node.keywords:
+                raise CompileError(f"{base}.{attr}() takes no arguments",
+                                   node)
+            return "bool"
+        if attr in ("strip", "lstrip", "rstrip"):
+            if len(args) > 1 or node.keywords:
+                raise CompileError(
+                    f"{base}.{attr}() takes optional chars", node)
+            for t in arg_types():
+                if not (is_bytes_like(t) or t in ("none", "unknown")):
+                    raise CompileError(
+                        f"{base}.{attr}() chars must be bytes-like",
+                        node)
+            return base
+        if attr in ("split", "rsplit"):
+            if len(args) > 2:
+                raise CompileError(
+                    f"{base}.{attr}() takes sep and maxsplit", node)
+            types = arg_types()
+            if types and not (is_bytes_like(types[0])
+                              or types[0] in ("none", "unknown")):
+                raise CompileError(
+                    f"{base}.{attr}() separator must be bytes-like",
+                    node)
+            for kw in node.keywords:
+                if kw.arg not in ("sep", "maxsplit"):
+                    raise CompileError(
+                        f"{base}.{attr}() keyword {kw.arg!r} is not "
+                        "supported", node)
+                self.expr_type(kw.value, scope)
+            return make_list(base)
+        if attr == "splitlines":
+            if len(args) > 1:
+                raise CompileError(
+                    "splitlines() takes optional keepends", node)
+            arg_types()
+            for kw in node.keywords:
+                if kw.arg != "keepends":
+                    raise CompileError(
+                        f"splitlines() keyword {kw.arg!r} is not "
+                        "supported", node)
+                self.expr_type(kw.value, scope)
+            return make_list(base)
+        if attr == "join":
+            if len(args) != 1 or node.keywords:
+                raise CompileError("join() takes one iterable", node)
+            t = self.expr_type(args[0], scope)
+            if is_list(t):
+                if not (is_bytes_like(list_elem_type(t))
+                        or list_elem_type(t) == "unknown"):
+                    raise CompileError(
+                        "join() needs a list of bytes-like values", node)
+            elif is_tuple(t):
+                pass
+            elif t != "unknown":
+                raise CompileError(
+                    "join() needs a list of bytes-like values in pyaot",
+                    node)
+            return base
+        if attr in ("find", "rfind", "index", "rindex", "count"):
+            if not (1 <= len(args) <= 3) or node.keywords:
+                raise CompileError(
+                    f"{base}.{attr}() takes sub and optional start/end",
+                    node)
+            types = arg_types()
+            check_bytes_arg(types[0], "sub")
+            return "int"
+        if attr in ("startswith", "endswith"):
+            if not (1 <= len(args) <= 3) or node.keywords:
+                raise CompileError(
+                    f"{base}.{attr}() takes prefix and optional "
+                    "start/end", node)
+            types = arg_types()
+            if not (is_bytes_like(types[0]) or is_tuple(types[0])
+                    or types[0] == "unknown"):
+                raise CompileError(
+                    f"{base}.{attr}() argument must be bytes-like or "
+                    "a tuple of bytes-like", node)
+            return "bool"
+        if attr == "replace":
+            if len(args) not in (2, 3) or node.keywords:
+                raise CompileError(
+                    "replace() takes old, new, and optional count", node)
+            types = arg_types()
+            for t in types[:2]:
+                if not (is_bytes_like(t) or t == "unknown"):
+                    raise CompileError(
+                        "replace() old/new must be bytes-like", node)
+            return base
+        if attr in ("center", "ljust", "rjust", "zfill"):
+            if attr == "zfill":
+                if len(args) != 1 or node.keywords:
+                    raise CompileError("zfill() takes width", node)
+            elif not (1 <= len(args) <= 2) or node.keywords:
+                raise CompileError(
+                    f"{base}.{attr}() takes width and optional fill",
+                    node)
+            types = arg_types()
+            if len(types) == 2 and not (is_bytes_like(types[1])
+                                        or types[1] == "unknown"):
+                raise CompileError(
+                    f"{base}.{attr}() fill must be a single byte",
+                    node)
+            return base
+        if attr in ("removeprefix", "removesuffix"):
+            if len(args) != 1 or node.keywords:
+                raise CompileError(f"{attr}() takes one argument", node)
+            types = arg_types()
+            if not (is_bytes_like(types[0]) or types[0] == "unknown"):
+                raise CompileError(
+                    f"{attr}() argument must be bytes-like", node)
+            return base
+        if attr in ("partition", "rpartition"):
+            if len(args) != 1 or node.keywords:
+                raise CompileError(f"{attr}() takes sep", node)
+            types = arg_types()
+            if not (is_bytes_like(types[0]) or types[0] == "unknown"):
+                raise CompileError(
+                    f"{attr}() separator must be bytes-like", node)
+            return make_tuple([base, base, base])
+        if mutable and attr in ("append", "insert", "extend", "remove",
+                                "clear", "reverse", "copy", "pop"):
+            if attr == "append":
+                if len(args) != 1 or node.keywords:
+                    raise CompileError("append() takes one int", node)
+                arg_types()
+                return "void"
+            if attr == "insert":
+                if len(args) != 2 or node.keywords:
+                    raise CompileError("insert() takes index and int",
+                                       node)
+                arg_types()
+                return "void"
+            if attr == "extend":
+                if len(args) != 1 or node.keywords:
+                    raise CompileError("extend() takes one iterable",
+                                       node)
+                t = self.expr_type(args[0], scope)
+                if not (is_bytes_like(t) or is_list(t)
+                        or t == "unknown"):
+                    raise CompileError(
+                        "bytearray.extend() needs bytes-like or "
+                        "list[int]", node)
+                return "void"
+            if attr == "remove":
+                if len(args) != 1 or node.keywords:
+                    raise CompileError("remove() takes one int", node)
+                arg_types()
+                return "void"
+            if attr in ("clear", "reverse"):
+                if args or node.keywords:
+                    raise CompileError(f"{attr}() takes no arguments",
+                                       node)
+                return "void"
+            if attr == "copy":
+                if args or node.keywords:
+                    raise CompileError("copy() takes no arguments", node)
+                return "bytearray"
+            if attr == "pop":
+                if len(args) > 1 or node.keywords:
+                    raise CompileError(
+                        "pop() takes optional index", node)
+                arg_types()
+                return "int"
+        raise CompileError(f"unsupported {base} method .{attr}()", node)
 
     def dict_method_type(self, base, attr, node, scope):
         value_t = dict_value_type(base)
@@ -7971,6 +11081,15 @@ class Compiler:
                 self.set_type(fn.param_types, fn.params[0], elem_t, node,
                               what="parameter")
                 return fn.return_type
+        func_t = self.expr_type(func_node, scope)
+        if is_class(func_t) and self.dunder(func_t, "__call__")[1] is not None:
+            _d, method = self.dunder(func_t, "__call__")
+            params = method.all_params[1:]
+            if not params:
+                raise CompileError(
+                    "callable here must take one argument", node)
+            self.infer_dunder_args(method, [elem_t], node)
+            return method.return_type
         raise CompileError(
             "expected a lambda or a function name here", func_node)
 
@@ -7998,7 +11117,7 @@ class Compiler:
             for cls_node in cls_nodes:
                 if isinstance(cls_node, ast.Name) and cls_node.id in (
                         "int", "float", "bool", "str", "list", "dict",
-                        "set", "tuple", "object"):
+                        "set", "tuple", "object", "bytes", "bytearray"):
                     continue
                 key = None
                 if isinstance(cls_node, ast.Name):
@@ -8028,6 +11147,73 @@ class Compiler:
                 raise CompileError("id() takes one argument", node)
             self.expr_type(args[0], scope)
             return "int"
+        if name == "hash":
+            if len(args) != 1 or kwargs:
+                raise CompileError("hash() takes one argument", node)
+            t = self.expr_type(args[0], scope)
+            if is_class(t):
+                if self.dunder(t, "__hash__")[1] is not None:
+                    self.dunder_return(t, "__hash__", [], node)
+                    return "int"
+                if self.dunder(t, "__eq__")[1] is not None:
+                    raise CompileError(
+                        f"unhashable type: {t} defines __eq__ without "
+                        "__hash__", node)
+                return "int"  # identity hash
+            if t in ("int", "bool", "float", "str", "none", "unknown",
+                     "bytes"):
+                return "int"
+            if is_tuple(t):
+                return "int"
+            raise CompileError(f"unhashable type: {t}", node)
+        if name == "callable":
+            if len(args) != 1 or kwargs:
+                raise CompileError("callable() takes one argument", node)
+            if isinstance(args[0], ast.Name) and (
+                    args[0].id in scope.module.functions
+                    or self.resolve_class_name(scope.module, args[0].id)
+                    or args[0].id in BUILTINS):
+                return "bool"
+            t = self.expr_type(args[0], scope)
+            return "bool"
+        if name == "iter":
+            if len(args) != 1 or kwargs:
+                raise CompileError("iter() takes one argument in pyaot", node)
+            t = self.expr_type(args[0], scope)
+            if t == "unknown":
+                return "unknown"
+            if t.startswith("iterator:"):
+                return t
+            if is_class(t):
+                if self.dunder(t, "__iter__")[1] is None:
+                    raise CompileError(
+                        f"{t} is not iterable (define __iter__)", node)
+                iter_t = self.dunder_return(t, "__iter__", [], node)
+                if is_list(iter_t):
+                    return "iterator:" + list_elem_type(iter_t)
+                return iter_t
+            elem_t = self.iterable_target_types(args[0], scope, node)[0]
+            return "iterator:" + elem_t
+        if name == "next":
+            if not (1 <= len(args) <= 2) or kwargs:
+                raise CompileError("next() takes an iterator and optional default", node)
+            t = self.expr_type(args[0], scope)
+            if t == "unknown":
+                if len(args) == 2:
+                    self.expr_type(args[1], scope)
+                return "unknown"
+            if t.startswith("iterator:"):
+                elem_t = t[len("iterator:"):]
+            elif is_class(t) and self.dunder(t, "__next__")[1] is not None:
+                elem_t = self.dunder_return(t, "__next__", [], node)
+            else:
+                raise CompileError(
+                    f"next() argument is not an iterator: {t}", node)
+            if len(args) == 2:
+                default_t = self.expr_type(args[1], scope)
+                merged = self.promote_type(elem_t, default_t)
+                return merged if merged is not None else elem_t
+            return elem_t
         if name in ("getattr", "hasattr", "setattr"):
             need = {"getattr": (2, 3), "hasattr": (2, 2),
                     "setattr": (3, 3)}[name]
@@ -8067,6 +11253,47 @@ class Compiler:
                 merged = self.promote_type(result, dt)
                 return merged if merged is not None else result
             return result
+        if name in ("bytes", "bytearray"):
+            if len(args) == 0 and not kwargs:
+                return name
+            if len(args) == 1 and not kwargs:
+                t = self.expr_type(args[0], scope)
+                if t in ("int", "bool", "bytes", "bytearray", "unknown"):
+                    return name
+                if is_list(t) and list_elem_type(t) in (
+                        "int", "bool", "unknown"):
+                    return name
+                if is_tuple(t):
+                    return name
+                if is_class(t) or t.startswith("iterator:"):
+                    elem_t = self.iterable_target_types(
+                        args[0], scope, node)[0]
+                    if elem_t in ("int", "bool", "unknown"):
+                        return name
+                if t == "str":
+                    raise CompileError(
+                        f"{name}(str) needs an encoding argument, "
+                        f"e.g. {name}(s, 'utf-8')", node)
+                raise CompileError(
+                    f"{name}() argument must be int, bytes, bytearray, "
+                    f"or an iterable of ints, not {t}", node)
+            if len(args) == 2 and not kwargs:
+                t = self.expr_type(args[0], scope)
+                enc = args[1]
+                if t != "str":
+                    raise CompileError(
+                        f"{name}(source, encoding) needs a str source",
+                        node)
+                if not (isinstance(enc, ast.Constant)
+                        and isinstance(enc.value, str)
+                        and enc.value.lower().replace("_", "-")
+                        in ("utf-8", "utf8", "ascii", "us-ascii")):
+                    raise CompileError(
+                        f"{name}() only supports utf-8/ascii encoding "
+                        "in pyaot", enc)
+                return name
+            raise CompileError(
+                f"{name}() takes at most source and encoding", node)
         if name == "list":
             if len(args) == 0:
                 return make_list("unknown")
@@ -8093,8 +11320,12 @@ class Compiler:
                     return make_list("str")
                 if is_dict(t):
                     return make_list(dict_key_type(t))
+                if is_class(t) or t.startswith("iterator:") \
+                        or is_bytes_like(t):
+                    return make_list(
+                        self.iterable_target_types(args[0], scope, node)[0])
             raise CompileError(
-                "list() takes no arguments or one list/set/tuple/str/dict", node)
+                "list() takes no arguments or one iterable", node)
         if name in ("set", "frozenset"):
             if len(args) == 0:
                 return make_set("unknown")
@@ -8108,6 +11339,9 @@ class Compiler:
                     return make_set("str")
                 if is_dict(t):
                     return make_set(dict_key_type(t))
+                if is_class(t) or t.startswith("iterator:"):
+                    return make_set(
+                        self.iterable_target_types(args[0], scope, node)[0])
             raise CompileError("set() takes no arguments or one iterable", node)
         if name == "tuple":
             if len(args) == 0:
@@ -8198,12 +11432,26 @@ class Compiler:
                 f"{name}() is only supported as a for-loop/comprehension iterable",
                 node)
         if name == "open":
-            if not (1 <= len(args) <= 2) or kwargs:
+            mode_node = args[1] if len(args) > 1 else None
+            for kw in kwargs:
+                if kw.arg == "mode":
+                    mode_node = kw.value
+                elif kw.arg != "encoding":
+                    raise CompileError(
+                        f"open() keyword {kw.arg!r} is not supported "
+                        "in pyaot", node)
+            if not (1 <= len(args) <= 2):
                 raise CompileError("open() takes a path and optional mode", node)
             for a in args:
                 t = self.expr_type(a, scope)
                 if t not in ("str", "unknown"):
                     raise CompileError("open() arguments must be strings", node)
+            for kw in kwargs:
+                self.expr_type(kw.value, scope)
+            if mode_node is not None and isinstance(mode_node, ast.Constant) \
+                    and isinstance(mode_node.value, str) \
+                    and "b" in mode_node.value:
+                return "file_bytes"
             return "file"
         if name == "input":
             if len(args) > 1 or kwargs:
@@ -8216,6 +11464,7 @@ class Compiler:
             raise CompileError("range() is only supported as a for-loop iterable", node)
         if name == "len":
             if len(args) != 1 or (types[0] not in ("str", "unknown")
+                                  and not is_bytes_like(types[0])
                                   and not is_dict(types[0]) and not is_list(types[0])
                                   and not is_set(types[0]) and not is_tuple(types[0])
                                   and not (is_class(types[0]) and self.find_method(
@@ -8229,7 +11478,17 @@ class Compiler:
                 raise CompileError(f"{name}() takes exactly one argument in pyaot", node)
             if types[0] == "void":
                 raise CompileError(f"{name}() of a void call", node)
-            if name in ("int", "float") and (is_dict(types[0]) or is_class(types[0])
+            if name in ("int", "float") and is_class(types[0]):
+                dunders = ("__int__", "__index__", "__trunc__") \
+                    if name == "int" else ("__float__", "__int__", "__index__")
+                for d in dunders:
+                    if self.dunder(types[0], d)[1] is not None:
+                        self.dunder_return(types[0], d, [], node)
+                        return name
+                raise CompileError(
+                    f"{name}() of {types[0]} needs {dunders[0]} on the class",
+                    node)
+            if name in ("int", "float") and (is_dict(types[0])
                                              or types[0] == "none"
                                              or is_list(types[0])):
                 raise CompileError(f"{name}() of {types[0]} is not supported", node)
@@ -8239,7 +11498,15 @@ class Compiler:
                 raise CompileError("repr() takes exactly one argument", node)
             return "str"
         if name == "abs":
-            if len(args) != 1 or types[0] not in NUMERIC | {"unknown"}:
+            if len(args) != 1:
+                raise CompileError("abs() takes one argument", node)
+            if is_class(types[0]):
+                if self.dunder(types[0], "__abs__")[1] is None:
+                    raise CompileError(
+                        f"abs() of {types[0]} needs __abs__ on the class",
+                        node)
+                return self.dunder_return(types[0], "__abs__", [], node)
+            if types[0] not in NUMERIC | {"unknown"}:
                 raise CompileError("abs() takes one numeric argument", node)
             return "int" if types[0] in ("int", "bool") else types[0]
         if name in ("min", "max"):
@@ -8297,10 +11564,13 @@ class CodeGenerator:
             for name in method_names:
                 if name == "__init__":
                     continue
+                _d, _m = compiler.find_method(info.key, name)
                 for sub in compiler.classes.values():
                     if sub.key != info.key \
                             and compiler.is_subclass(sub.key, info.key) \
-                            and name in sub.methods:
+                            and (name in sub.methods
+                                 or (_m is not None
+                                     and _m.is_classmethod)):
                         self.dispatches.add((info.key, name))
                         break
 
@@ -8315,6 +11585,14 @@ class CodeGenerator:
         self._extra_decls.append(decl)
 
     def cast(self, code, from_t, to_t):
+        if from_t == "notimpl" and to_t not in (None, "unknown", "notimpl"):
+            zero = c_zero(to_t) if to_t != "str" else '""'
+            if is_class(to_t) or is_dict(to_t) or is_list(to_t) \
+                    or is_set(to_t) or is_tuple(to_t) or to_t in (
+                        "str", "re_pattern", "re_match", "hash", "file",
+                        "warnings_ctx") or to_t.startswith("iterator:"):
+                zero = f"({c_type(to_t)})NULL"
+            return f"((void)({code}), {zero})"
         if from_t == "none" and to_t not in (None, "unknown", "none"):
             if is_class(to_t) or is_dict(to_t) or is_list(to_t) \
                     or is_set(to_t) or is_tuple(to_t) or to_t in (
@@ -8326,6 +11604,13 @@ class CodeGenerator:
             return code
         if is_class(to_t) and (is_class(from_t) or from_t == "void *"):
             return f"({c_type(to_t)})({code})"
+        if (is_class(to_t) or is_list(to_t) or is_dict(to_t)
+                or is_set(to_t) or is_tuple(to_t)) \
+                and from_t in NUMERIC:
+            return f"({c_type(to_t)})(uintptr_t)({code})"
+        if (is_class(to_t) or is_list(to_t) or is_dict(to_t)
+                or is_set(to_t) or is_tuple(to_t)) and from_t == "str":
+            return f"({c_type(to_t)})(void *)({code})"
         if to_t == "float" and from_t in NUMERIC:
             return f"(double)({code})"
         if to_t == "int" and from_t in NUMERIC:
@@ -8446,7 +11731,7 @@ class CodeGenerator:
     def signature(self, fn):
         params = ", ".join(
             f"{c_type(fn.param_types[p])} v_{p}" for p in fn.all_params) or "void"
-        return f"static {c_type(fn.return_type)} {fn.c_name}({params})"
+        return f"static PYAOT_UNUSED {c_type(fn.return_type)} {fn.c_name}({params})"
 
     def constructor_signature(self, info):
         _, init = self.c.find_method(info.key, "__init__")
@@ -8456,7 +11741,7 @@ class CodeGenerator:
             params = ", ".join(
                 f"{c_type(init.param_types[p])} v_{p}"
                 for p in init.all_params[1:]) or "void"
-        return (f"static struct {info.struct_name} *"
+        return (f"static PYAOT_UNUSED struct {info.struct_name} *"
                 f"new_{info.module.prefix}_{info.name}({params})")
 
     def gen_constructor(self, info):
@@ -8486,9 +11771,12 @@ class CodeGenerator:
     def dispatch_signature(self, key, name):
         info = self.c.classes[key]
         _, method = self.c.find_method(key, name)
-        params = [f"struct {info.struct_name} *v_self"] + [
+        params = [f"struct {info.struct_name} *v_self"]
+        if method.is_classmethod:
+            params.append("char *v_cls")
+        params += [
             f"{c_type(method.param_types[p])} v_{p}" for p in method.all_params[1:]]
-        return (f"static {c_type(method.return_type)} "
+        return (f"static PYAOT_UNUSED {c_type(method.return_type)} "
                 f"dispatch_{info.module.prefix}_{info.name}_{name}"
                 f"({', '.join(params)})")
 
@@ -8502,13 +11790,19 @@ class CodeGenerator:
             if sub.key == key or not c.is_subclass(sub.key, key):
                 continue
             defining, impl = c.find_method(sub.key, name)
-            if defining is None or defining.key == key:
+            if defining is None:
+                continue
+            if defining.key == key and not impl.is_classmethod:
                 continue
             # Only emit a case for the class that defines the override;
             # subclasses inheriting it share the defining class's tid
             # check via their own case below.
-            self_arg = [] if impl.is_static else \
-                [f"(struct {defining.struct_name} *)v_self"]
+            if impl.is_classmethod:
+                self_arg = [c_escape(sub.name)]
+            elif impl.is_static:
+                self_arg = []
+            else:
+                self_arg = [f"(struct {defining.struct_name} *)v_self"]
             rest = impl.all_params if impl.is_static else impl.all_params[1:]
             args = ", ".join(
                 self_arg +
@@ -8524,8 +11818,12 @@ class CodeGenerator:
         self.emit(1, "default: break;")
         self.emit(1, "}")
         defining, impl = c.find_method(key, name)
-        self_arg = [] if impl.is_static else \
-            [f"(struct {defining.struct_name} *)v_self"]
+        if impl.is_classmethod:
+            self_arg = ["v_cls"]
+        elif impl.is_static:
+            self_arg = []
+        else:
+            self_arg = [f"(struct {defining.struct_name} *)v_self"]
         rest = impl.all_params if impl.is_static else impl.all_params[1:]
         args = ", ".join(
             self_arg +
@@ -8719,10 +12017,36 @@ class CodeGenerator:
                         f"{self.c_name(scope, target.id, target)} = "
                         f"{c_zero(t)};")
                 elif isinstance(target, ast.Attribute):
-                    lvalue, t = self.attribute_lvalue(target, scope)
-                    self.emit(indent, f"{lvalue} = {c_zero(t)};")
+                    obj_code, obj_t = self.gen_expr(target.value, scope)
+                    if is_class(obj_t) and self.c.find_method(
+                            class_key(obj_t),
+                            f"__pyaot_deleter_{target.attr}")[1] is not None:
+                        call = self.method_call_code_args(
+                            obj_code, obj_t,
+                            f"__pyaot_deleter_{target.attr}", [])
+                        self.emit(indent, f"{call};")
+                    else:
+                        lvalue, t = self.attribute_lvalue(target, scope)
+                        self.emit(indent, f"{lvalue} = {c_zero(t)};")
                 elif isinstance(target.slice, ast.Slice):
                     base, _bt = self.gen_expr(target.value, scope)
+                    if _bt == "bytearray":
+                        sl = target.slice
+
+                        def bound_ba2(part):
+                            if part is None:
+                                return "0", "0"
+                            c0, _t0 = self.gen_expr(part, scope)
+                            return c0, "1"
+                        start, has_start = bound_ba2(sl.lower)
+                        stop, has_stop = bound_ba2(sl.upper)
+                        step = self.gen_expr(sl.step, scope)[0] \
+                            if sl.step else "1"
+                        self.emit(
+                            indent,
+                            f"py_bytes_del_slice({base}, {start}, "
+                            f"{stop}, {step}, {has_start}, {has_stop});")
+                        continue
                     sl = target.slice
                     def bound2(part):
                         if part is None:
@@ -8739,24 +12063,61 @@ class CodeGenerator:
                         f"{step}, {has_start}, {has_stop});")
                 else:
                     base, bt = self.gen_expr(target.value, scope)
-                    idx, _ = self.gen_expr(target.slice, scope)
-                    if is_list(bt):
+                    idx, idx_t = self.gen_expr(target.slice, scope)
+                    if is_class(bt):
+                        call = self.dunder_call_code(
+                            base, bt, "__delitem__", [idx], [idx_t],
+                            "void", None, node, what="item deletion")
+                        self.emit(indent, f"{call};")
+                    elif is_list(bt):
                         self.emit(indent,
                                   f"py_list_remove_at({base}, {idx});")
+                    elif bt == "bytearray":
+                        self.emit(indent,
+                                  f"(void)py_bytes_pop({base}, {idx});")
                     else:
                         ks = dict_key_suffix(dict_key_type(bt))
                         self.emit(indent,
-                                  f"py_dict_del_{ks}({base}, {idx});")
+                                  f"py_dict_del_{ks}({base}, {key_arg(idx, dict_key_type(bt))});")
         elif isinstance(node, ast.With):
             self.gen_with(node, scope, indent)
         elif isinstance(node, ast.Try):
             self.gen_try(node, scope, indent)
         elif isinstance(node, ast.Raise):
             if node.exc is None:
-                self.emit(indent, "py_die(py_exc_msg);")
+                self.emit(indent, "py_die_obj(py_exc_msg, py_exc_obj);")
             else:
                 exc = node.exc
-                if isinstance(exc, ast.Call):
+                user_key = None
+                if isinstance(exc, ast.Call) and isinstance(
+                        exc.func, ast.Name):
+                    user_key = self.c.resolve_exception_name(
+                        scope.module, exc.func.id)
+                elif isinstance(exc, ast.Name):
+                    user_key = self.c.resolve_exception_name(
+                        scope.module, exc.id)
+                if user_key:
+                    info = self.c.classes[user_key]
+                    if isinstance(exc, ast.Call):
+                        code, t = self.gen_expr(exc, scope)
+                    else:
+                        empty = ast.Call(func=exc, args=[], keywords=[])
+                        ast.copy_location(empty, exc)
+                        code, t = self.gen_expr(empty, scope)
+                    tmp = self.temp("exc")
+                    self.extra_decl(f"{c_type(t)} {tmp};")
+                    msg = self.to_str(tmp, t, node)
+                    self.emit(indent, "{")
+                    self.emit(indent + 1, f"{tmp} = {code};")
+                    self.emit(
+                        indent + 1,
+                        f"py_die_obj({msg}[0] ? py_str_concat("
+                        f"{c_escape(info.name + ': ')}, {msg}) "
+                        f": {c_escape(info.name)}, {tmp});")
+                    self.emit(indent, "}")
+                elif isinstance(exc, ast.Call) and isinstance(
+                        exc.func, ast.Name) \
+                        and exc.func.id in EXCEPTIONS:
                     name = exc.func.id
                     if exc.args:
                         code, t = self.gen_expr(exc.args[0], scope)
@@ -8765,8 +12126,33 @@ class CodeGenerator:
                                   f'py_die(py_str_concat("{name}: ", {msg}));')
                     else:
                         self.emit(indent, f'py_die("{name}");')
-                else:
+                elif isinstance(exc, ast.Name) and exc.id in EXCEPTIONS:
                     self.emit(indent, f'py_die("{exc.id}");')
+                else:
+                    code, t = self.gen_expr(exc, scope)
+                    if not (is_class(t) and self.c.classes[
+                            class_key(t)].is_exception):
+                        raise CompileError(
+                            "raise needs an exception instance", node)
+                    info = self.c.classes[class_key(t)]
+                    tmp = self.temp("exc")
+                    self.extra_decl(f"{c_type(t)} {tmp};")
+                    msg = self.to_str(tmp, t, node)
+                    name_code = c_escape(info.name)
+                    for sub in self.c.classes.values():
+                        if sub.key != info.key and sub.is_exception \
+                                and self.c.is_subclass(sub.key, info.key):
+                            name_code = (
+                                f"({tmp}->_tid == {sub.tid} ? "
+                                f"{c_escape(sub.name)} : {name_code})")
+                    self.emit(indent, "{")
+                    self.emit(indent + 1, f"{tmp} = {code};")
+                    self.emit(
+                        indent + 1,
+                        f"py_die_obj({msg}[0] ? py_str_concat("
+                        f"py_str_concat({name_code}, \": \"), {msg}) "
+                        f": {name_code}, {tmp});")
+                    self.emit(indent, "}")
         elif isinstance(node, ast.Assert):
             code, t = self.gen_expr(node.test, scope)
             if node.msg is not None:
@@ -8828,7 +12214,7 @@ class CodeGenerator:
                 if exit_m is not None:
                     closers.append(
                         f"(void){self.method_call_code(tmp, t, '__exit__', None)};")
-            elif t == "file":
+            elif t in ("file", "file_bytes"):
                 value_code, value_t = tmp, t
                 closers.append(f"(void)fclose({tmp});")
             else:
@@ -8877,17 +12263,30 @@ class CodeGenerator:
             else:
                 names = handler.type.elts if isinstance(
                     handler.type, ast.Tuple) else [handler.type]
-                cond = " || ".join(
-                    'py_exc_matches("re.error")'
-                    if isinstance(n, ast.Attribute)
-                    or scope.module.from_imports.get(getattr(n, "id", ""))
-                    == ("re", "error")
-                    else f'py_exc_matches("{n.id}")' for n in names)
+                parts = []
+                for n in names:
+                    if isinstance(n, ast.Attribute) or \
+                            scope.module.from_imports.get(
+                                getattr(n, "id", "")) == ("re", "error"):
+                        parts.append('py_exc_matches("re.error")')
+                    else:
+                        match_names = self.c.exc_match_names(
+                            scope.module, n) or [n.id]
+                        parts.extend(
+                            f'py_exc_matches("{m}")' for m in match_names)
+                cond = " || ".join(parts)
             keyword = "if" if i == 0 else "else if"
             self.emit(indent + 2, f"{keyword} ({cond}) {{")
             if handler.name:
                 var_c = self.c_name(scope, handler.name, handler)
-                self.emit(indent + 3, f"{var_c} = py_strdup(py_exc_str());")
+                handler_t = self.c.lookup_type(scope, handler.name)
+                if is_class(handler_t):
+                    self.emit(
+                        indent + 3,
+                        f"{var_c} = ({c_type(handler_t)})py_exc_obj;")
+                else:
+                    self.emit(indent + 3,
+                              f"{var_c} = py_strdup(py_exc_str());")
             self.gen_block(handler.body, scope, indent + 3)
             self.emit(indent + 2, "}")
         if node.handlers:
@@ -8903,7 +12302,47 @@ class CodeGenerator:
             self.emit(indent, f"g_default_{fn.c_name}_{param} = "
                               f"{self.cast(code, t, fn.param_types[param])};")
 
-    def build_call_codes(self, fn, node, scope, skip_self=False):
+    def closure_default_overrides(self, obj_code, obj_type, method):
+        """For a closure instance, omitted arguments whose defaults
+        captured enclosing locals are filled from __pyaot_default_*
+        fields instead of the placeholder global default."""
+        if not is_class(obj_type):
+            return {}
+        info = self.c.classes[class_key(obj_type)]
+        if not info.name.startswith("__pyaot_closure_"):
+            return {}
+        fields = self.c.all_fields(class_key(obj_type))
+        overrides = {}
+        for param in method.all_params[1:]:
+            field = f"__pyaot_default_{param}"
+            if field in fields:
+                overrides[param] = f"(({obj_code})->f_{field})"
+        return overrides
+
+    def closure_call_code(self, obj_code, obj_type, method, node, scope):
+        """Call __call__ on a closure/callable instance, filling
+        captured defaults from fields with correct evaluation order."""
+        overrides = self.closure_default_overrides(obj_code, obj_type,
+                                                  method)
+        if overrides and "(" in obj_code:
+            tmp = self.temp("closure")
+            self.extra_decl(f"{c_type(obj_type)} {tmp};")
+            overrides = self.closure_default_overrides(tmp, obj_type,
+                                                      method)
+            call_args = self.build_call_codes(
+                method, node, scope, skip_self=True,
+                default_overrides=overrides)
+            call = self.method_call_code_args(tmp, obj_type, "__call__",
+                                              call_args)
+            return f"({{ {tmp} = {obj_code}; {call}; }})"
+        call_args = self.build_call_codes(
+            method, node, scope, skip_self=True,
+            default_overrides=overrides)
+        return self.method_call_code_args(obj_code, obj_type, "__call__",
+                                          call_args)
+
+    def build_call_codes(self, fn, node, scope, skip_self=False,
+                         default_overrides=None):
         """C argument codes for a call to fn, in signature order."""
         assigned, vararg_nodes, vararg_starred, kwarg_entries, kwarg_starred = \
             self.c.map_call_args(fn, node, skip_self)
@@ -8913,10 +12352,12 @@ class CodeGenerator:
             codes[param] = self.cast(code, t, fn.param_types[param])
         for param in fn.params[1:] if skip_self else fn.params:
             if param not in codes:
-                codes[param] = f"g_default_{fn.c_name}_{param}"
+                codes[param] = (default_overrides or {}).get(
+                    param, f"g_default_{fn.c_name}_{param}")
         for param in fn.kwonly:
             if param not in codes:
-                codes[param] = f"g_default_{fn.c_name}_{param}"
+                codes[param] = (default_overrides or {}).get(
+                    param, f"g_default_{fn.c_name}_{param}")
         ordered = [codes[p] for p in (fn.params[1:] if skip_self else fn.params)]
         if fn.vararg:
             elem_t = list_elem_type(fn.param_types[fn.vararg])
@@ -9056,6 +12497,12 @@ class CodeGenerator:
             return (f"{{ List *{tmp} = {code}; "
                     f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
                     f"{{ {bind} {inner} }} }}")
+        if is_bytes_like(t):
+            bind = self._bind_target_str(
+                target, types, [f"{tmp}->data[{idx}]"], scope, node)
+            return (f"{{ PyBytes *{tmp} = {code}; "
+                    f"for (long long {idx} = 0; {idx} < {tmp}->len; "
+                    f"{idx}++) {{ {bind} {inner} }} }}")
         if t == "str":
             bind = self._bind_target_str(
                 target, types, [f"py_str_index({tmp}, {idx})"], scope, node)
@@ -9065,21 +12512,110 @@ class CodeGenerator:
         if is_dict(t):
             value_t = dict_value_type(t)
             field = dict_suffix(value_t)
-            key_field = {"str": "key", "float": "kf"}.get(
-                dict_key_type(t), "ki")
+            key_field = dict_key_field(dict_key_type(t))
             value_code = f"{tmp}->data[{idx}].{field}"
             if field == "p":
                 value_code = f"({c_type(value_t)}){value_code}"
+            key_code = f"{tmp}->data[{idx}].{key_field}"
+            if is_class(dict_key_type(t)):
+                key_code = f"({c_type(dict_key_type(t))}){key_code}"
             if view == "items":
-                values = [f"{tmp}->data[{idx}].{key_field}", value_code]
+                values = [key_code, value_code]
             elif view == "values":
                 values = [value_code]
             else:
-                values = [f"{tmp}->data[{idx}].{key_field}"]
+                values = [key_code]
             bind = self._bind_target_str(target, types, values, scope, node)
             return (f"{{ Dict *{tmp} = {code}; "
                     f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
                     f"{{ {bind} {inner} }} }}")
+        if t.startswith("iterator:"):
+            elem_t = types[0]
+            suffix = list_suffix(elem_t)
+            entry = f"py_iter_next_entry({tmp})"
+            value = f"{entry}->{suffix}"
+            if suffix == "p":
+                value = f"({c_type(elem_t)}){value}"
+            bind = self._bind_target_str(target, types, [value], scope, node)
+            return (f"{{ PyIter *{tmp} = {code}; while (1) {{ "
+                    f"jmp_buf _buf{tmp}; jmp_buf *_prev{tmp} = py_handler; "
+                    f"py_handler = &_buf{tmp}; "
+                    f"if (setjmp(_buf{tmp}) != 0) {{ "
+                    f"py_handler = _prev{tmp}; "
+                    f"if (py_exc_matches(\"StopIteration\")) break; "
+                    f"py_die(py_exc_msg); }} "
+                    f"{bind} py_handler = _prev{tmp}; {inner} }} }}")
+        if is_class(t):
+            if c.find_method(class_key(t), "__iter__")[1] is not None:
+                _d, iter_m = c.find_method(class_key(t), "__iter__")
+                iter_code = self.method_call_code(code, t, "__iter__",
+                                                  None)
+                if is_list(iter_m.return_type):
+                    elem_t = types[0]
+                    value = self._elem_code(tmp, idx, elem_t)
+                    bind = self._bind_target_str(target, types, [value],
+                                                 scope, node)
+                    return (f"{{ List *{tmp} = {iter_code}; "
+                            f"for (long long {idx} = 0; "
+                            f"{idx} < {tmp}->len; {idx}++) "
+                            f"{{ {bind} {inner} }} }}")
+                if is_class(iter_m.return_type) and c.find_method(
+                        class_key(iter_m.return_type), "__next__")[1] is not None:
+                    it_t = iter_m.return_type
+                    next_call = self.method_call_code(tmp, it_t,
+                                                      "__next__", None)
+                    bind = self._bind_target_str(target, types,
+                                                 [next_call], scope, node)
+                    return (f"{{ {c_type(it_t)} {tmp} = {iter_code}; "
+                            f"while (1) {{ "
+                            f"jmp_buf _buf{tmp}; "
+                            f"jmp_buf *_prev{tmp} = py_handler; "
+                            f"py_handler = &_buf{tmp}; "
+                            f"if (setjmp(_buf{tmp}) != 0) {{ "
+                            f"py_handler = _prev{tmp}; "
+                            f"if (py_exc_matches(\"StopIteration\")) break; "
+                            f"py_die(py_exc_msg); }} "
+                            f"{bind} py_handler = _prev{tmp}; "
+                            f"{inner} }} }}")
+                if iter_m.return_type.startswith("iterator:"):
+                    elem_t = types[0]
+                    suffix = list_suffix(elem_t)
+                    entry = f"py_iter_next_entry({tmp})"
+                    value = f"{entry}->{suffix}"
+                    if suffix == "p":
+                        value = f"({c_type(elem_t)}){value}"
+                    bind = self._bind_target_str(target, types, [value],
+                                                 scope, node)
+                    return (f"{{ PyIter *{tmp} = {iter_code}; while (1) {{ "
+                            f"jmp_buf _buf{tmp}; "
+                            f"jmp_buf *_prev{tmp} = py_handler; "
+                            f"py_handler = &_buf{tmp}; "
+                            f"if (setjmp(_buf{tmp}) != 0) {{ "
+                            f"py_handler = _prev{tmp}; "
+                            f"if (py_exc_matches(\"StopIteration\")) break; "
+                            f"py_die(py_exc_msg); }} "
+                            f"{bind} py_handler = _prev{tmp}; "
+                            f"{inner} }} }}")
+                raise CompileError(
+                    "__iter__ must return a list or an iterator object "
+                    "with __next__ in pyaot", node)
+            if c.find_method(class_key(t), "__getitem__")[1] is not None:
+                get_call = self.method_call_code_args(
+                    tmp, t, "__getitem__", [idx])
+                bind = self._bind_target_str(target, types, [get_call],
+                                             scope, node)
+                return (f"{{ {c_type(t)} {tmp} = {code}; "
+                        f"for (long long {idx} = 0; ; {idx}++) {{ "
+                        f"jmp_buf _buf{tmp}; "
+                        f"jmp_buf *_prev{tmp} = py_handler; "
+                        f"py_handler = &_buf{tmp}; "
+                        f"if (setjmp(_buf{tmp}) != 0) {{ "
+                        f"py_handler = _prev{tmp}; "
+                        f"if (py_exc_matches(\"IndexError\")) break; "
+                        f"py_die(py_exc_msg); }} "
+                        f"{bind} py_handler = _prev{tmp}; {inner} }} }}")
+            raise CompileError(
+                f"cannot iterate over {t} (define __iter__)", node)
         raise CompileError(f"cannot iterate over {t}", node)
 
     def gen_generators_str(self, generators, scope, inner, node):
@@ -9117,6 +12653,14 @@ class CodeGenerator:
         if is_tuple(t):
             elem_t = self.c.iterable_target_types(node, scope, node)[0]
             return f"py_list_copy({code})", elem_t
+        if is_bytes_like(t):
+            tmp, idx = self.temp("list"), self.temp("i")
+            code2 = ("({ " + f"PyBytes *_b{tmp} = {code}; "
+                     f"List *{tmp} = py_list_new(); "
+                     f"for (long long {idx} = 0; {idx} < _b{tmp}->len; "
+                     f"{idx}++) py_list_append_i({tmp}, "
+                     f"_b{tmp}->data[{idx}]); {tmp}; }})")
+            return code2, "int"
         if t == "str":
             tmp, idx = self.temp("list"), self.temp("i")
             code2 = ("({ " + f"char *_s{tmp} = {code}; List *{tmp} = py_list_new(); "
@@ -9125,7 +12669,7 @@ class CodeGenerator:
             return code2, "str"
         if is_dict(t):
             key_t = dict_key_type(t)
-            field = {"str": "key", "float": "kf"}.get(key_t, "ki")
+            field = dict_key_field(key_t)
             tmp, idx = self.temp("list"), self.temp("i")
             code2 = ("({ " + f"Dict *_d{tmp} = {code}; List *{tmp} = py_list_new(); "
                      f"for (long long {idx} = 0; {idx} < _d{tmp}->len; {idx}++) "
@@ -9142,6 +12686,24 @@ class CodeGenerator:
                                  f"py_list_append_i({tmp}, {var.id});", node)
             return (f"({{ List *{tmp} = py_list_new(); long long {var.id} = 0; "
                     f"{loop} {tmp}; }})"), "int"
+        if is_class(t) or t.startswith("iterator:"):
+            elem_t = self.c.iterable_target_types(node, scope, node)[0]
+            tmp = self.temp("list")
+            var = ast.Name(id=f"_elem{tmp}", ctx=ast.Store())
+            inner_scope = Scope(scope.module, scope.function,
+                                renames={**scope.renames,
+                                         var.id: (var.id, elem_t)})
+            suffix = list_suffix(elem_t)
+            value = var.id
+            if suffix == "p":
+                value = f"(void *)({value})"
+            loop = self.loop_str(node, var, [elem_t], inner_scope,
+                                 f"py_list_append_{suffix}({tmp}, {value});",
+                                 node)
+            return (f"({{ List *{tmp} = py_list_new(); "
+                    f"{c_type(elem_t)} {var.id} = "
+                    f"{c_zero(elem_t) if elem_t != 'str' else chr(34)+chr(34)}; "
+                    f"(void){var.id}; {loop} {tmp}; }})"), elem_t
         raise CompileError(f"cannot materialize {t} as a list", node)
 
     def key_code(self, func_node, elem_code, elem_t, scope, node):
@@ -9174,6 +12736,29 @@ class CodeGenerator:
             if fn is not None:
                 arg = self.cast(elem_code, elem_t, fn.param_types[fn.params[0]])
                 return f"{fn.c_name}({arg})", fn.return_type
+        obj_code, obj_t = self.gen_expr(func_node, scope)
+        if is_class(obj_t) and self.c.find_method(
+                class_key(obj_t), "__call__")[1] is not None:
+            _d, method = self.c.find_method(class_key(obj_t), "__call__")
+            params = method.all_params[1:]
+            overrides = self.closure_default_overrides(obj_code, obj_t,
+                                                      method)
+            codes = []
+            for i, param in enumerate(params):
+                if i == 0:
+                    codes.append(self.cast(
+                        elem_code, elem_t, method.param_types[param]))
+                elif param in overrides:
+                    codes.append(overrides[param])
+                elif param in method.defaults:
+                    codes.append(f"g_default_{method.c_name}_{param}")
+                else:
+                    raise CompileError(
+                        "callable here must take one argument "
+                        "(plus defaults)", node)
+            return (self.method_call_code_args(obj_code, obj_t,
+                                               "__call__", codes),
+                    method.return_type)
         raise CompileError("expected a lambda or a function name here", func_node)
 
     def gen_loop(self, node, scope, indent, kind):
@@ -9369,15 +12954,61 @@ class CodeGenerator:
             self.emit(indent, f"{self.c_name(scope, target.id, target)} "
                               f"= {self.cast(code, t, target_t)};")
         elif isinstance(target, ast.Attribute):
+            # property setter?
+            if not (isinstance(target.value, ast.Name) and (
+                    target.value.id in scope.module.imports
+                    or self.c.resolve_class_name(scope.module,
+                                                 target.value.id))):
+                obj_code, obj_t = self.gen_expr(target.value, scope)
+                if is_class(obj_t):
+                    _d, getter = self.c.find_method(
+                        class_key(obj_t), target.attr)
+                    if getter is not None and getter.is_property:
+                        _d2, setter = self.c.find_method(
+                            class_key(obj_t),
+                            f"__pyaot_setter_{target.attr}")
+                        if setter is None:
+                            raise CompileError(
+                                f"property {target.attr!r} has no "
+                                "setter", node)
+                        param_t = setter.param_types[setter.all_params[1]]
+                        call = self.method_call_code_args(
+                            obj_code, obj_t,
+                            f"__pyaot_setter_{target.attr}",
+                            [self.cast(code, t, param_t)])
+                        self.emit(indent, f"{call};")
+                        return
             lvalue, target_t = self.attribute_lvalue(target, scope)
             self.emit(indent, f"{lvalue} = {self.cast(code, t, target_t)};")
         elif isinstance(target, ast.Subscript):
             base, bt = self.gen_expr(target.value, scope)
             if isinstance(target.slice, ast.Slice):
+                if bt == "bytearray":
+                    sl = target.slice
+                    if sl.step is not None:
+                        raise CompileError(
+                            "bytearray extended slice assignment is "
+                            "not supported in pyaot", node)
+
+                    def bound_ba(part):
+                        if part is None:
+                            return "0", "0"
+                        c0, _t0 = self.gen_expr(part, scope)
+                        return c0, "1"
+                    start, has_start = bound_ba(sl.lower)
+                    stop, has_stop = bound_ba(sl.upper)
+                    value = code
+                    if is_list(t):
+                        value = f"py_bytes_from_list({code}, 0)"
+                    self.emit(
+                        indent,
+                        f"py_bytes_assign_slice({base}, {start}, {stop}, "
+                        f"{has_start}, {has_stop}, {value});")
+                    return
                 if not is_list(bt):
                     raise CompileError(
-                        f"slice assignment is only supported on lists, "
-                        f"not {bt}", node)
+                        f"slice assignment is only supported on lists "
+                        f"and bytearray, not {bt}", node)
                 sl = target.slice
                 def bound(part):
                     if part is None:
@@ -9396,8 +13027,20 @@ class CodeGenerator:
                     f"py_list_slice_assign({base}, {start}, {stop}, "
                     f"{step}, {has_start}, {has_stop}, {values});")
                 return
-            idx, _ = self.gen_expr(target.slice, scope)
-            if is_list(bt):
+            idx, idx_t = self.gen_expr(target.slice, scope)
+            if bt == "bytearray":
+                self.emit(indent,
+                          f"py_bytes_set({base}, {idx}, {code});")
+            elif is_class(bt):
+                if self.c.find_method(class_key(bt), "__setitem__")[1] is None:
+                    raise CompileError(
+                        f"cannot assign items on {bt} "
+                        "(define __setitem__)", node)
+                call = self.dunder_call_code(
+                    base, bt, "__setitem__", [idx, code], [idx_t, t],
+                    "void", None, node, what="item assignment")
+                self.emit(indent, f"{call};")
+            elif is_list(bt):
                 elem_t = list_elem_type(bt)
                 suffix = list_suffix(elem_t)
                 value = self.cast(code, t, elem_t)
@@ -9412,8 +13055,8 @@ class CodeGenerator:
                 if suffix == "p":
                     value = f"(void *)({value})"
                 self.emit(indent,
-                          f"py_dict_set_{ks}{suffix}({base}, {idx}, "
-                          f"{value});")
+                          f"py_dict_set_{ks}{suffix}({base}, "
+                          f"{key_arg(idx, dict_key_type(bt))}, {value});")
             else:
                 raise CompileError(f"cannot assign items on {bt}", node)
         else:
@@ -9426,12 +13069,52 @@ class CodeGenerator:
             name = node.target.id
             lt = self.declared_type(scope, name, node.target)
             lhs = self.c_name(scope, name, node.target)
+            if lt == "bytearray" and isinstance(node.op, ast.Add):
+                value = rhs
+                if is_list(rt):
+                    value = f"py_bytes_from_list({rhs}, 0)"
+                self.emit(indent,
+                          f"py_bytes_extend_inplace({lhs}, {value});")
+                return
             if is_dict(lt) and isinstance(node.op, ast.BitOr):
                 self.emit(indent, f"py_dict_update({lhs}, {rhs});")
                 return
-            new = self.binop_code(lhs, lt, node.op, rhs, rt, node)
-            self.emit(indent, f"{lhs} = {self.cast(new, self.c.binop_type(lt, node.op, rt, node), lt)};")
+            new = self.aug_code(lhs, lt, node.op, rhs, rt, node)
+            self.emit(indent, f"{lhs} = {self.cast(new, self.c.aug_type(lt, node.op, rt, node), lt)};")
         elif isinstance(node.target, ast.Attribute):
+            obj_code, obj_t = (None, "unknown")
+            if not (isinstance(node.target.value, ast.Name) and (
+                    node.target.value.id in scope.module.imports
+                    or self.c.resolve_class_name(
+                        scope.module, node.target.value.id))):
+                obj_code, obj_t = self.gen_expr(node.target.value, scope)
+            if is_class(obj_t):
+                _d, getter = self.c.find_method(
+                    class_key(obj_t), node.target.attr)
+                if getter is not None and getter.is_property:
+                    tmp = self.temp("obj")
+                    self.extra_decl(f"{c_type(obj_t)} {tmp};")
+                    cur = self.method_call_code(
+                        tmp, obj_t, node.target.attr, None)
+                    lt = getter.return_type
+                    new = self.aug_code(cur, lt, node.op, rhs, rt, node)
+                    new_t = self.c.aug_type(lt, node.op, rt, node)
+                    _d2, setter = self.c.find_method(
+                        class_key(obj_t),
+                        f"__pyaot_setter_{node.target.attr}")
+                    if setter is None:
+                        raise CompileError(
+                            f"property {node.target.attr!r} has no "
+                            "setter", node)
+                    param_t = setter.param_types[setter.all_params[1]]
+                    call = self.method_call_code_args(
+                        tmp, obj_t, f"__pyaot_setter_{node.target.attr}",
+                        [self.cast(new, new_t, param_t)])
+                    self.emit(indent, "{")
+                    self.emit(indent + 1, f"{tmp} = {obj_code};")
+                    self.emit(indent + 1, f"{call};")
+                    self.emit(indent, "}")
+                    return
             lvalue, lt = self.attribute_lvalue(node.target, scope)
             # Attribute lvalue may contain a call; evaluate object once.
             if "(" in lvalue.split("->")[0]:
@@ -9441,12 +13124,12 @@ class CodeGenerator:
                 self.emit(indent, "{")
                 self.emit(indent + 1, f"{tmp} = {obj_code};")
                 lvalue2 = f"{tmp}->f_{node.target.attr}"
-                new = self.binop_code(lvalue2, lt, node.op, rhs, rt, node)
-                self.emit(indent + 1, f"{lvalue2} = {self.cast(new, self.c.binop_type(lt, node.op, rt, node), lt)};")
+                new = self.aug_code(lvalue2, lt, node.op, rhs, rt, node)
+                self.emit(indent + 1, f"{lvalue2} = {self.cast(new, self.c.aug_type(lt, node.op, rt, node), lt)};")
                 self.emit(indent, "}")
             else:
-                new = self.binop_code(lvalue, lt, node.op, rhs, rt, node)
-                self.emit(indent, f"{lvalue} = {self.cast(new, self.c.binop_type(lt, node.op, rt, node), lt)};")
+                new = self.aug_code(lvalue, lt, node.op, rhs, rt, node)
+                self.emit(indent, f"{lvalue} = {self.cast(new, self.c.aug_type(lt, node.op, rt, node), lt)};")
         elif isinstance(node.target, ast.Subscript):
             base, bt = self.gen_expr(node.target.value, scope)
             idx, _ = self.gen_expr(node.target.slice, scope)
@@ -9460,8 +13143,8 @@ class CodeGenerator:
                 cur = f"py_list_get_{suffix}({t_list}, {t_idx})"
                 if suffix == "p":
                     cur = f"({c_type(elem_t)}){cur}"
-                new = self.binop_code(cur, elem_t, node.op, rhs, rt, node)
-                new_t = self.c.binop_type(elem_t, node.op, rt, node)
+                new = self.aug_code(cur, elem_t, node.op, rhs, rt, node)
+                new_t = self.c.aug_type(elem_t, node.op, rt, node)
                 value = self.cast(new, new_t, elem_t)
                 if suffix == "p":
                     value = f"(void *)({value})"
@@ -9476,18 +13159,44 @@ class CodeGenerator:
                 self.emit(indent + 1, f"Dict *{t_dict} = {base};")
                 self.emit(indent + 1,
                           f"{c_type(dict_key_type(bt))} {t_key} = {idx};")
-                cur = f"py_dict_get_{ks}{suffix}({t_dict}, {t_key})"
+                cur = f"py_dict_get_{ks}{suffix}({t_dict}, {key_arg(t_key, dict_key_type(bt))})"
                 if suffix == "p":
                     cur = f"({c_type(value_t)}){cur}"
-                new = self.binop_code(cur, value_t, node.op, rhs, rt, node)
+                new = self.aug_code(cur, value_t, node.op, rhs, rt, node)
                 value = self.cast(
-                    new, self.c.binop_type(value_t, node.op, rt, node),
+                    new, self.c.aug_type(value_t, node.op, rt, node),
                     value_t)
                 if suffix == "p":
                     value = f"(void *)({value})"
                 self.emit(indent + 1,
-                          f"py_dict_set_{ks}{suffix}({t_dict}, {t_key}, "
-                          f"{value});")
+                          f"py_dict_set_{ks}{suffix}({t_dict}, "
+                          f"{key_arg(t_key, dict_key_type(bt))}, {value});")
+                self.emit(indent, "}")
+            elif is_class(bt):
+                if self.c.find_method(class_key(bt), "__getitem__")[1] is None \
+                        or self.c.find_method(
+                            class_key(bt), "__setitem__")[1] is None:
+                    raise CompileError(
+                        f"cannot augmented-assign items on {bt} "
+                        "(define __getitem__/__setitem__)", node)
+                elem_t = self.c.check_subscript_target(node.target, scope)
+                t_obj, t_idx = self.temp("obj"), self.temp("idx")
+                self.emit(indent, "{")
+                self.emit(indent + 1, f"{c_type(bt)} {t_obj} = {base};")
+                idx_t = self.c.expr_type(node.target.slice, scope)
+                self.emit(indent + 1,
+                          f"{c_type(idx_t)} {t_idx} = {idx};")
+                cur = self.dunder_call_code(
+                    t_obj, bt, "__getitem__", [t_idx], [idx_t], elem_t,
+                    None, node, what="indexing")
+                new = self.aug_code(cur, elem_t, node.op, rhs, rt, node)
+                new_t = self.c.aug_type(elem_t, node.op, rt, node)
+                call = self.dunder_call_code(
+                    t_obj, bt, "__setitem__",
+                    [t_idx, self.cast(new, new_t, elem_t)],
+                    [idx_t, elem_t], "void", None, node,
+                    what="item assignment")
+                self.emit(indent + 1, f"{call};")
                 self.emit(indent, "}")
             else:
                 raise CompileError(f"cannot augmented-assign items on {bt}", node)
@@ -9553,7 +13262,9 @@ class CodeGenerator:
                     self.emit(indent + 1, "}")
             elif is_dict(t) or is_class(t) or t == "none" or is_set(t) \
                     or is_tuple(t) or t in ("re_pattern", "re_match",
-                                             "hash", "typeobj"):
+                                             "hash", "typeobj", "bytes",
+                                             "bytearray", "notimpl") \
+                    or t.startswith("iterator:"):
                 self.emit(indent + 1, f'printf("%s", {self.to_str(code, t, arg)});')
             else:
                 raise CompileError(f"cannot print value of type {t}", arg)
@@ -9562,12 +13273,16 @@ class CodeGenerator:
             self.emit(indent, "}")
 
     def truthy(self, code, t):
+        if t == "notimpl" or t.startswith("iterator:"):
+            return f"(({code}), 1)"
         if t == "environ":
             return f"(({code}), py_environ_len() != 0)"
         if t in NUMERIC:
             return f"({code} != 0)"
         if t == "str":
             return f"py_str_truthy({code})"
+        if is_bytes_like(t):
+            return f"(({code})->len != 0)"
         if is_list(t) or is_dict(t) or is_set(t) or is_tuple(t):
             return f"({code}->len != 0)"
         if t in ("re_match", "re_pattern", "hash"):
@@ -9581,7 +13296,7 @@ class CodeGenerator:
                 return (f"({self.method_call_code(code, t, '__len__', None)}"
                         f" != 0)")
             return f"(({code}), 1)"
-        if t == "file":
+        if t in ("file", "file_bytes"):
             return f"(({code}), 1)"
         if t == "typeobj":
             return f"(({code}) != NULL)"
@@ -9590,8 +13305,14 @@ class CodeGenerator:
         raise CompileError(f"value of type {t} has no truth value in pyaot")
 
     def to_str(self, code, t, node=None):
+        if t == "notimpl":
+            return f'(({code}), "NotImplemented")'
+        if t.startswith("iterator:"):
+            return f'(({code}), "<iterator>")'
         if t == "none":
             return f'(({code}), "None")'
+        if is_bytes_like(t):
+            return f"py_bytes_repr({code})"
         if t == "str":
             return f"py_str_or_none({code})"
         if t == "re_pattern":
@@ -9608,14 +13329,28 @@ class CodeGenerator:
             return f"py_float_to_str({code})"
         if t == "bool":
             return f'(({code}) ? "True" : "False")'
-        if is_list(t):
-            elem_t = list_elem_type(t)
+        if is_list(t) or is_set(t):
+            elem_t = list_elem_type(t) if is_list(t) else set_elem_type(t)
             if elem_t in ("int", "float", "bool", "str", "unknown"):
-                return f"py_list_to_str({code}, {dict_kind(elem_t)})"
-            raise CompileError(
-                f"str() of list[{elem_t}] is not supported (print() works)", node)
-        if is_set(t):
-            return f"py_set_to_str({code}, {dict_kind(set_elem_type(t))})"
+                fn = "py_list_to_str" if is_list(t) else "py_set_to_str"
+                return f"{fn}({code}, {dict_kind(elem_t)})"
+            tmp, idx, out = (self.temp("list"), self.temp("i"),
+                             self.temp("out"))
+            self.extra_decl(f"List *{tmp};")
+            self.extra_decl(f"long long {idx};")
+            self.extra_decl(f"char *{out};")
+            elem_code = f"({c_type(elem_t)}){tmp}->data[{idx}].p"
+            open_b, close_b = ("[", "]") if is_list(t) else ("{", "}")
+            empty = '""' if is_list(t) else '"set()"'
+            piece = (f"py_str_concat({idx} ? \", \" : \"\", "
+                     f"{self.to_repr(elem_code, elem_t, node)})")
+            return (f"({{ {tmp} = {code}; "
+                    f"if ({tmp}->len == 0) {out} = py_strdup({empty if is_set(t) else chr(34)+'[]'+chr(34)}); "
+                    f"else {{ {out} = py_strdup(\"{open_b}\"); "
+                    f"for ({idx} = 0; {idx} < {tmp}->len; {idx}++) "
+                    f"{out} = py_str_concat({out}, {piece}); "
+                    f"{out} = py_str_concat({out}, \"{close_b}\"); }} "
+                    f"{out}; }})")
         if is_tuple(t):
             elems = tuple_elem_types(t)
             tmp = self.temp("tuple")
@@ -9638,7 +13373,8 @@ class CodeGenerator:
             return f"({parts[0]}, {result})"
         if is_dict(t):
             value_t = dict_value_type(t)
-            if value_t in ("int", "float", "bool", "str", "unknown"):
+            if value_t in ("int", "float", "bool", "str", "unknown") \
+                    and not is_class(dict_key_type(t)):
                 return (f"py_dict_to_str({code}, "
                         f"{dict_kind(value_t)})")
             tmp, idx, out = (self.temp("dict"), self.temp("i"),
@@ -9650,9 +13386,15 @@ class CodeGenerator:
             value_code = f"{tmp}->data[{idx}].{field}"
             if field == "p":
                 value_code = f"({c_type(value_t)}){value_code}"
+            key_t = dict_key_type(t)
+            if is_class(key_t):
+                key_repr = self.to_repr(
+                    f"({c_type(key_t)}){tmp}->data[{idx}].kp", key_t, node)
+            else:
+                key_repr = (f"py_dict_key_repr({tmp}, "
+                            f"&{tmp}->data[{idx}])")
             piece = (f"py_str_concat({idx} ? \", \" : \"\", "
-                     f"py_str_concat(py_dict_key_repr({tmp}, "
-                     f"&{tmp}->data[{idx}]), py_str_concat(\": \", "
+                     f"py_str_concat({key_repr}, py_str_concat(\": \", "
                      f"{self.to_repr(value_code, value_t, node)})))")
             return (f"({{ {tmp} = {code}; {out} = py_strdup(\"{{\"); "
                     f"for ({idx} = 0; {idx} < {tmp}->len; {idx}++) "
@@ -9662,13 +13404,28 @@ class CodeGenerator:
             key = class_key(t)
             defining, method = self.c.find_method(key, "__str__")
             if method is None:
+                if self.c.find_method(key, "__repr__")[1] is not None:
+                    return self.method_call_code(code, t, "__repr__", None)
+                if self.c.classes[key].is_exception:
+                    tmp = self.temp("exc")
+                    self.extra_decl(f"{c_type(t)} {tmp};")
+                    return (f"({{ {tmp} = {code}; "
+                            f"{tmp}->f_args && {tmp}->f_args->len > 0 "
+                            f"? py_list_get_s({tmp}->f_args, 0) "
+                            f": py_strdup(\"\"); }})")
                 raise CompileError(
                     f"cannot print/str() a {self.c.classes[key].name!r} instance: "
-                    "define __str__ in the class", node)
+                    "define __str__ or __repr__ in the class", node)
             return self.method_call_code(code, t, "__str__", None)
         raise CompileError(f"cannot convert {t} to str", node)
 
     def to_repr(self, code, t, node=None):
+        if is_bytes_like(t):
+            return f"py_bytes_repr({code})"
+        if t == "notimpl":
+            return f'(({code}), "NotImplemented")'
+        if t.startswith("iterator:"):
+            return f'(({code}), "<iterator>")'
         if t == "str":
             return f"py_str_repr({code})"
         if is_class(t):
@@ -9676,18 +13433,117 @@ class CodeGenerator:
             _, method = self.c.find_method(key, "__repr__")
             if method is not None:
                 return self.method_call_code(code, t, "__repr__", None)
+            if self.c.classes[key].is_exception:
+                msg = self.to_str(code, t, node)
+                name = self.c.classes[key].name
+                tmp = self.temp("excmsg")
+                self.extra_decl(f"char *{tmp};")
+                return (f"({{ {tmp} = {msg}; {tmp}[0] ? "
+                        f"py_str_concat({c_escape(name + '(')}, "
+                        f"py_str_concat(py_str_repr({tmp}), \")\")) "
+                        f": {c_escape(name + '()')}; }})")
             # Fall back to __str__ (CPython would use a default object repr
             # with an address; documented difference).
             return self.to_str(code, t, node)
         return self.to_str(code, t, node)
 
+
+    def list_search_code(self, list_code, elem_t, value_code, value_t,
+                         mode, node):
+        """contains/index/count/remove on a list whose elements use
+        __eq__ (class elements); mode in contains/index/count/remove."""
+        tmp, idx, found = self.temp("list"), self.temp("i"), self.temp("found")
+        elem_code = f"({c_type(elem_t)}){tmp}->data[{idx}].p"
+        eq = self.compare_code(elem_code, elem_t, ast.Eq(),
+                               value_code, value_t, node)
+        if mode == "count":
+            return (f"({{ List *{tmp} = {list_code}; long long {found} = 0; "
+                    f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
+                    f"if ({eq}) {found}++; {found}; }})")
+        if mode == "contains":
+            return (f"({{ List *{tmp} = {list_code}; int {found} = 0; "
+                    f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
+                    f"if ({eq}) {{ {found} = 1; break; }} {found}; }})")
+        # index / remove: die if not found
+        die = 'py_die("ValueError: value is not in list")' \
+            if mode == "index" else \
+            'py_die("ValueError: list.remove(x): x not in list")'
+        body = f"{found} = {idx}; break;"
+        result = found if mode == "index" else \
+            f"(py_list_remove_at({tmp}, {found}), (void)0)"
+        return (f"({{ List *{tmp} = {list_code}; long long {found} = -1; "
+                f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
+                f"if ({eq}) {{ {body} }} "
+                f"if ({found} < 0) {die}; {result}; }})")
+
+    def aug_code(self, lc, lt, op, rc, rt, node):
+        """Code for `lhs op= rhs` value: __iadd__ etc. if defined,
+        else the binary operation."""
+        names = BINOP_DUNDERS.get(type(op))
+        if names is not None and is_class(lt) and self.c.find_method(
+                class_key(lt), names[2])[1] is not None \
+                and self.c.dunder_applicable(
+                    self.c.find_method(class_key(lt), names[2])[1], rt):
+            result = self.c.aug_type(lt, op, rt, node)
+            fallback = self.binop_code(lc, lt, op, rc, rt, node) \
+                if self.c.find_method(class_key(lt), names[0])[1] is not None \
+                or (is_class(rt) and self.c.find_method(
+                    class_key(rt), names[1])[1] is not None) else None
+            return self.dunder_call_code(
+                lc, lt, names[2], [rc], [rt], result, fallback, node,
+                what=type(op).__name__ + "=")
+        return self.binop_code(lc, lt, op, rc, rt, node)
+
     def binop_code(self, lc, lt, op, rc, rt, node):
         result = self.c.binop_type(lt, op, rt, node)
+        names = BINOP_DUNDERS.get(type(op))
+        if names is not None and (is_class(lt) or is_class(rt)):
+            fwd, refl, _inplace = names
+            left = (lc, lt, fwd, [rc], [rt]) \
+                if is_class(lt) and self.c.find_method(
+                    class_key(lt), fwd)[1] is not None and \
+                self.c.dunder_applicable(
+                    self.c.find_method(class_key(lt), fwd)[1], rt) else None
+            right = (rc, rt, refl, [lc], [lt]) \
+                if is_class(rt) and self.c.find_method(
+                    class_key(rt), refl)[1] is not None and \
+                self.c.dunder_applicable(
+                    self.c.find_method(class_key(rt), refl)[1], lt) else None
+            if left is not None or right is not None:
+                # Reflected-first when right type is a proper subclass
+                # of left type and overrides the reflected method.
+                order = [left, right]
+                if left is not None and right is not None \
+                        and self.c.is_subclass(class_key(rt), class_key(lt)) \
+                        and class_key(rt) != class_key(lt):
+                    defining, _m = self.c.find_method(class_key(rt), refl)
+                    if defining is not None and \
+                            defining.key != class_key(lt):
+                        order = [right, left]
+                order = [o for o in order if o is not None]
+                code = None
+                for obj_code, obj_t, attr, arg_codes, arg_types in \
+                        reversed(order):
+                    code = self.dunder_call_code(
+                        obj_code, obj_t, attr, arg_codes, arg_types,
+                        result, code, node,
+                        what=type(op).__name__)
+                return code
         if isinstance(op, ast.BitOr) and is_dict(result):
             tmp = self.temp("dict")
             self.extra_decl(f"Dict *{tmp};")
             return (f"({tmp} = py_dict_copy({lc}), "
                     f"py_dict_update({tmp}, {rc}), {tmp})")
+        if is_bytes_like(lt) and is_bytes_like(rt) \
+                and isinstance(op, ast.Add):
+            mutable = 1 if lt == "bytearray" else 0
+            return f"py_bytes_concat({lc}, {rc}, {mutable})"
+        if isinstance(op, ast.Mult) and (is_bytes_like(lt)
+                                          or is_bytes_like(rt)):
+            b_code, n_code = (lc, rc) if is_bytes_like(lt) else (rc, lc)
+            mutable = 1 if (lt if is_bytes_like(lt) else rt) \
+                == "bytearray" else 0
+            return f"py_bytes_repeat({b_code}, {n_code}, {mutable})"
         if lt == "str" and rt == "str" and isinstance(op, ast.Add):
             return f"py_str_concat({lc}, {rc})"
         if isinstance(op, ast.Mult) and "str" in (lt, rt):
@@ -9731,25 +13587,251 @@ class CodeGenerator:
         return f"({lc} {symbol} {rc})"
 
     def compare_code(self, lc, lt, op, rc, rt, node):
+        if isinstance(op, (ast.Eq, ast.NotEq)) \
+                and lt not in ("unknown", "none") \
+                and rt not in ("unknown", "none") \
+                and self.c.promote_type(lt, rt) is None \
+                and not (is_class(lt) and self.c.find_method(
+                    class_key(lt), "__eq__")[1] is not None) \
+                and not (is_class(rt) and self.c.find_method(
+                    class_key(rt), "__eq__")[1] is not None) \
+                and not (is_bytes_like(lt) and is_bytes_like(rt)):
+            # Incompatible types compare unequal, as in CPython.
+            result = "0" if isinstance(op, ast.Eq) else "1"
+            return f"(({lc}), ({rc}), {result})"
+        if isinstance(op, (ast.Eq, ast.NotEq)) and (is_class(lt)
+                                                    or is_class(rt)):
+            fwd, refl = COMPARE_DUNDERS[type(op)]
+            has_left = is_class(lt) and self.c.find_method(
+                class_key(lt), fwd)[1] is not None and \
+                self.c.dunder_applicable(
+                    self.c.find_method(class_key(lt), fwd)[1], rt)
+            has_right = is_class(rt) and self.c.find_method(
+                class_key(rt), refl)[1] is not None and \
+                self.c.dunder_applicable(
+                    self.c.find_method(class_key(rt), refl)[1], lt)
+            # __ne__ may default to negated __eq__
+            if isinstance(op, ast.NotEq) and not has_left and not has_right:
+                eq_left = is_class(lt) and self.c.find_method(
+                    class_key(lt), "__eq__")[1] is not None and \
+                    self.c.dunder_applicable(
+                        self.c.find_method(class_key(lt), "__eq__")[1], rt)
+                eq_right = is_class(rt) and self.c.find_method(
+                    class_key(rt), "__eq__")[1] is not None and \
+                    self.c.dunder_applicable(
+                        self.c.find_method(class_key(rt), "__eq__")[1], lt)
+                if not eq_left and not eq_right:
+                    if is_class(lt) and is_class(rt):
+                        ident = f"((void *)({lc}) == (void *)({rc}))"
+                    else:
+                        ident = f"((void)({lc}), (void)({rc}), 0)"
+                    return f"(!{ident})"
+            elif not has_left and not has_right:
+                if is_class(lt) and is_class(rt):
+                    return f"((void *)({lc}) == (void *)({rc}))"
+                return f"((void)({lc}), (void)({rc}), 0)"
+        if type(op) in COMPARE_DUNDERS and (is_class(lt) or is_class(rt)):
+            fwd, refl = COMPARE_DUNDERS[type(op)]
+            # __ne__ defaults to negated __eq__
+            if isinstance(op, ast.NotEq) and not (
+                    is_class(lt) and self.c.find_method(
+                        class_key(lt), "__ne__")[1] is not None
+                    and self.c.dunder_applicable(
+                        self.c.find_method(class_key(lt), "__ne__")[1], rt)
+                    ) and not (
+                    is_class(rt) and self.c.find_method(
+                        class_key(rt), "__ne__")[1] is not None
+                    and self.c.dunder_applicable(
+                        self.c.find_method(class_key(rt), "__ne__")[1], lt)):
+                if (is_class(lt) and self.c.find_method(
+                        class_key(lt), "__eq__")[1] is not None
+                        and self.c.dunder_applicable(
+                            self.c.find_method(class_key(lt), "__eq__")[1],
+                            rt)) or (
+                        is_class(rt) and self.c.find_method(
+                            class_key(rt), "__eq__")[1] is not None
+                        and self.c.dunder_applicable(
+                            self.c.find_method(class_key(rt), "__eq__")[1],
+                            lt)):
+                    eq_code = self.compare_code(lc, lt, ast.Eq(), rc, rt,
+                                                node)
+                    return f"(!{eq_code})"
+            left = (lc, lt, fwd, [rc], [rt]) \
+                if is_class(lt) and self.c.find_method(
+                    class_key(lt), fwd)[1] is not None and \
+                self.c.dunder_applicable(
+                    self.c.find_method(class_key(lt), fwd)[1], rt) else None
+            right = (rc, rt, refl, [lc], [lt]) \
+                if is_class(rt) and self.c.find_method(
+                    class_key(rt), refl)[1] is not None and \
+                self.c.dunder_applicable(
+                    self.c.find_method(class_key(rt), refl)[1], lt) else None
+            if left is not None or right is not None:
+                order = [left, right]
+                if left is not None and right is not None \
+                        and self.c.is_subclass(class_key(rt), class_key(lt)) \
+                        and class_key(rt) != class_key(lt):
+                    defining, _m = self.c.find_method(class_key(rt), refl)
+                    if defining is not None and \
+                            defining.key != class_key(lt):
+                        order = [right, left]
+                order = [o for o in order if o is not None]
+                if isinstance(op, (ast.Eq, ast.NotEq)):
+                    # Both NotImplemented: identity fallback
+                    if is_class(lt) or is_class(rt):
+                        ident = f"((void *)({lc}) == (void *)({rc}))" \
+                            if is_class(lt) and is_class(rt) else "0"
+                    else:
+                        ident = "0"
+                    code = ident if isinstance(op, ast.Eq) \
+                        else f"(!{ident})"
+                else:
+                    code = None
+                for obj_code, obj_t, attr, arg_codes, arg_types in \
+                        reversed(order):
+                    code = self.dunder_call_code(
+                        obj_code, obj_t, attr, arg_codes, arg_types,
+                        "bool", code, node, what="comparison")
+                return f"({code} != 0)"
         if lt == "typeobj" and rt == "typeobj" \
                 and isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)):
             eq = f"(strcmp({lc}, {rc}) == 0)"
             return eq if isinstance(op, (ast.Eq, ast.Is)) else f"(!{eq})"
         if isinstance(op, (ast.In, ast.NotIn)):
-            if is_list(rt):
-                suffix = list_suffix(list_elem_type(rt))
-                value = f"(void *)({lc})" if suffix == "p" else lc
-                code = f"py_list_contains_{suffix}({rc}, {value})"
+            if is_class(rt) and self.c.find_method(
+                    class_key(rt), "__contains__")[1] is not None \
+                    and self.c.dunder_applicable(
+                        self.c.find_method(class_key(rt),
+                                           "__contains__")[1], lt):
+                code = self.dunder_call_code(
+                    rc, rt, "__contains__", [lc], [lt], "bool", None,
+                    node, what="in")
+                code = f"({code} != 0)"
+            elif is_class(rt) and self.c.find_method(
+                    class_key(rt), "__iter__")[1] is not None:
+                _d, iter_m = self.c.find_method(class_key(rt), "__iter__")
+                iter_code = self.method_call_code(rc, rt, "__iter__", None)
+                if is_list(iter_m.return_type):
+                    elem_t = list_elem_type(iter_m.return_type)
+                    if is_class(elem_t) and self.c.find_method(
+                            class_key(elem_t), "__eq__")[1] is not None:
+                        tmp, idx, found = (self.temp("iter"),
+                                           self.temp("i"),
+                                           self.temp("found"))
+                        elem_code = (f"({c_type(elem_t)})"
+                                     f"{tmp}->data[{idx}].p")
+                        eq = self.compare_code(lc, lt, ast.Eq(),
+                                               elem_code, elem_t, node)
+                        code = (f"({{ List *{tmp} = {iter_code}; "
+                                f"int {found} = 0; "
+                                f"for (long long {idx} = 0; "
+                                f"{idx} < {tmp}->len; {idx}++) "
+                                f"if ({eq}) {{ {found} = 1; break; }} "
+                                f"{found}; }})")
+                    else:
+                        suffix = list_suffix(elem_t)
+                        value = f"(void *)({lc})" if suffix == "p" else lc
+                        code = (f"py_list_contains_{suffix}"
+                                f"({iter_code}, {value})")
+                elif is_class(iter_m.return_type) and self.c.find_method(
+                        class_key(iter_m.return_type), "__next__")[1] is not None:
+                    it_t = iter_m.return_type
+                    _d2, next_m = self.c.find_method(class_key(it_t),
+                                                     "__next__")
+                    elem_t = next_m.return_type
+                    tmp, found, elem = (self.temp("it"), self.temp("found"),
+                                        self.temp("elem"))
+                    eq = self.compare_code(lc, lt, ast.Eq(), elem, elem_t,
+                                           node)
+                    next_call = self.method_call_code(tmp, it_t,
+                                                      "__next__", None)
+                    code = (
+                        f"({{ {c_type(it_t)} {tmp} = {iter_code}; "
+                        f"int {found} = 0; "
+                        f"{c_type(elem_t)} {elem} = {c_zero(elem_t)}; "
+                        f"while (1) {{ jmp_buf _buf{found}; "
+                        f"jmp_buf *_prev{found} = py_handler; "
+                        f"py_handler = &_buf{found}; "
+                        f"if (setjmp(_buf{found}) == 0) {{ "
+                        f"{elem} = {next_call}; "
+                        f"py_handler = _prev{found}; }} else {{ "
+                        f"py_handler = _prev{found}; "
+                        f"if (py_exc_matches(\"StopIteration\")) break; "
+                        f"py_die(py_exc_msg); }} "
+                        f"if ({eq}) {{ {found} = 1; break; }} }} "
+                        f"{found}; }})")
+                else:
+                    raise CompileError(
+                        "__iter__ must return a list or iterator object "
+                        "for `in` in pyaot", node)
+            elif is_class(rt) and self.c.find_method(
+                    class_key(rt), "__getitem__")[1] is not None:
+                _d, get_m = self.c.find_method(class_key(rt),
+                                               "__getitem__")
+                elem_t = get_m.return_type
+                tmp, idx, found, elem = (self.temp("obj"), self.temp("i"),
+                                         self.temp("found"),
+                                         self.temp("elem"))
+                eq = self.compare_code(lc, lt, ast.Eq(), elem, elem_t,
+                                       node)
+                get_call = self.method_call_code_args(
+                    tmp, rt, "__getitem__", [idx])
+                code = (
+                    f"({{ {c_type(rt)} {tmp} = {rc}; "
+                    f"int {found} = 0; "
+                    f"{c_type(elem_t)} {elem} = {c_zero(elem_t)}; "
+                    f"for (long long {idx} = 0; ; {idx}++) {{ "
+                    f"jmp_buf _buf{found}; "
+                    f"jmp_buf *_prev{found} = py_handler; "
+                    f"py_handler = &_buf{found}; "
+                    f"if (setjmp(_buf{found}) == 0) {{ "
+                    f"{elem} = {get_call}; "
+                    f"py_handler = _prev{found}; }} else {{ "
+                    f"py_handler = _prev{found}; "
+                    f"if (py_exc_matches(\"IndexError\")) break; "
+                    f"py_die(py_exc_msg); }} "
+                    f"if ({eq}) {{ {found} = 1; break; }} }} "
+                    f"{found}; }})")
+            elif is_list(rt):
+                elem_t = list_elem_type(rt)
+                if elem_t == "bytes" and lt == "bytes":
+                    code = (f"py_list_contains_kind({rc}, 5, 0, 0.0, "
+                            f"\"\", (void *)({lc}))")
+                elif is_class(elem_t) and self.c.find_method(
+                        class_key(elem_t), "__eq__")[1] is not None:
+                    code = self.list_search_code(rc, elem_t, lc, lt,
+                                                 "contains", node)
+                else:
+                    suffix = list_suffix(elem_t)
+                    value = f"(void *)({lc})" if suffix == "p" else lc
+                    code = f"py_list_contains_{suffix}({rc}, {value})"
+            elif is_bytes_like(rt):
+                if lt in ("int", "bool"):
+                    tmp = self.temp("byte")
+                    self.extra_decl(f"long long {tmp};")
+                    sub = (f"({{ {tmp} = {lc}; "
+                           f"py_bytes_new((const unsigned char *)"
+                           f"&{tmp}, 1, 0); }})")
+                    code = (f"(py_bytes_find_from({rc}, {sub}, 0, "
+                            f"({rc})->len) >= 0)")
+                else:
+                    code = (f"(py_bytes_find_from({rc}, {lc}, 0, "
+                            f"({rc})->len) >= 0)")
             elif rt == "str":
                 code = f"(strstr({rc}, {lc}) != NULL)"
             elif rt == "environ":
                 code = f"(({rc}), py_environ_contains({lc}))"
             elif is_dict(rt):
                 ks = dict_key_suffix(dict_key_type(rt))
-                code = f"py_dict_contains_{ks}({rc}, {lc})"
+                code = f"py_dict_contains_{ks}({rc}, {key_arg(lc, dict_key_type(rt))})"
             elif is_set(rt):
-                suffix = list_suffix(set_elem_type(rt))
-                code = f"py_list_contains_{suffix}({rc}, {lc})"
+                if set_elem_type(rt) == "bytes" and lt == "bytes":
+                    code = (f"py_list_contains_kind({rc}, 5, 0, 0.0, "
+                            f"\"\", (void *)({lc}))")
+                else:
+                    suffix = list_suffix(set_elem_type(rt))
+                    value = f"(void *)({lc})" if suffix == "p" else lc
+                    code = f"py_list_contains_{suffix}({rc}, {value})"
             elif is_tuple(rt):
                 elems = tuple_elem_types(rt)
                 checks = []
@@ -9770,11 +13852,15 @@ class CodeGenerator:
                     "in operator needs a list, string, dict, set, or tuple "
                     "on the right", node)
             return f"(!{code})" if isinstance(op, ast.NotIn) else code
+        if lt == "none" and rt == "none":
+            code = f"(({lc}), ({rc}), 1)"
+            return f"(!{code})" if isinstance(op, (ast.NotEq, ast.IsNot)) else code
         if lt == "none" or rt == "none":
             other_code, other_t = (rc, rt) if lt == "none" else (lc, lt)
             if is_class(other_t) or is_dict(other_t) or is_list(other_t) \
                     or is_set(other_t) or is_tuple(other_t) or other_t in (
-                        "str", "re_pattern", "re_match", "hash", "file"):
+                        "str", "re_pattern", "re_match", "hash", "file",
+                        "bytes", "bytearray"):
                 code = f"({other_code} == NULL)"
             else:
                 code = f"(({other_code}), 0)"
@@ -9788,11 +13874,11 @@ class CodeGenerator:
             if isinstance(op, (ast.LtE, ast.Lt)):
                 code = f"(py_set_difference({lc}, {rc}, {kind})->len == 0)"
                 if isinstance(op, ast.Lt):
-                    code = f"({code} && {lc}->len < {rc}->len)"
+                    code = f"({code} && ({lc})->len < ({rc})->len)"
                 return code
             code = f"(py_set_difference({rc}, {lc}, {kind})->len == 0)"
             if isinstance(op, ast.Gt):
-                code = f"({code} && {lc}->len > {rc}->len)"
+                code = f"({code} && ({lc})->len > ({rc})->len)"
             return code
         if (is_list(lt) and is_list(rt)) or (is_tuple(lt) and is_tuple(rt)):
             if is_tuple(lt):
@@ -9817,18 +13903,25 @@ class CodeGenerator:
                         f"({' && '.join(checks) if checks else '1'}))")
                 return f"(!{code})" if isinstance(op, ast.NotEq) else code
             elem_t = list_elem_type(self.c.promote_type(lt, rt))
-            kind = dict_kind(elem_t) if elem_t in ("int", "float", "str", "bool") else 3
+            kind = dict_kind(elem_t) if elem_t in (
+                "int", "float", "str", "bool", "bytes") else 3
             code = f"py_list_eq_kind({lc}, {rc}, {kind})"
             return f"(!{code})" if isinstance(op, ast.NotEq) else code
         if is_dict(lt) and is_dict(rt):
             vt = dict_value_type(self.c.promote_type(lt, rt))
-            kind = dict_kind(vt) if vt in ("int", "float", "str", "bool") \
-                else 4
+            kind = dict_kind(vt) if vt in (
+                "int", "float", "str", "bool", "bytes") else 4
             code = f"py_dict_eq({lc}, {rc}, {kind})"
             return f"(!{code})" if isinstance(op, ast.NotEq) else code
         symbol = {ast.Eq: "==", ast.NotEq: "!=", ast.Is: "==",
                   ast.IsNot: "!=", ast.Lt: "<",
                   ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}[type(op)]
+        if is_bytes_like(lt) and is_bytes_like(rt):
+            if isinstance(op, (ast.Eq, ast.Is)):
+                return f"py_bytes_eq({lc}, {rc})"
+            if isinstance(op, (ast.NotEq, ast.IsNot)):
+                return f"(!py_bytes_eq({lc}, {rc}))"
+            return f"(py_bytes_cmp({lc}, {rc}) {symbol} 0)"
         if lt == "str" and rt == "str":
             if isinstance(op, (ast.Eq, ast.Is)):
                 return f"py_str_eq_nullable({lc}, {rc})"
@@ -9858,20 +13951,70 @@ class CodeGenerator:
             raise CompileError(
                 f"class {self.c.classes[key].name!r} has no method {attr!r}", node)
         if isinstance(node, ast.Call):
+            overrides = self.closure_default_overrides(
+                obj_code, obj_type, method) if attr == "__call__" else {}
             codes = self.build_call_codes(
-                method, node, scope, skip_self=not method.is_static)
+                method, node, scope, skip_self=not method.is_static,
+                default_overrides=overrides)
+            if method.is_classmethod:
+                codes = [c_escape(self.c.classes[key].name)] + codes
         else:
             codes = [f"g_default_{method.c_name}_{p}"
                      if p in method.defaults else c_zero(method.param_types[p])
                      for p in method.all_params[1:]]
+        return self.method_call_code_args(obj_code, obj_type, attr, codes)
+
+    def method_call_code_args(self, obj_code, obj_type, attr, codes):
+        """Call method attr on obj with pre-built argument C codes
+        (already cast to the method's parameter types by caller, or
+        raw codes cast here when lengths match the parameters)."""
+        key = class_key(obj_type)
+        defining, method = self.c.find_method(key, attr)
+        if method is None:
+            raise CompileError(
+                f"class {self.c.classes[key].name!r} has no method {attr!r}")
+        params = method.all_params[1:]
+        if len(codes) < len(params):
+            codes = list(codes) + [
+                f"g_default_{method.c_name}_{p}"
+                if p in method.defaults else c_zero(method.param_types[p])
+                for p in params[len(codes):]]
         if (key, attr) in self.dispatches:
             info = self.c.classes[key]
             return (f"dispatch_{info.module.prefix}_{info.name}_{attr}"
-                    f"({', '.join([obj_code] + codes)})")
-        if method.is_static:
+                    f"({', '.join([obj_code] + list(codes))})")
+        if method.is_static or method.is_classmethod:
             return f"{method.c_name}({', '.join(codes)})"
-        args = [f"(struct {defining.struct_name} *)({obj_code})"] + codes
+        args = [f"(struct {defining.struct_name} *)({obj_code})"] + list(codes)
         return f"{method.c_name}({', '.join(args)})"
+
+    def dunder_call_code(self, obj_code, obj_type, attr, arg_codes,
+                         arg_types, result_t, fallback_code, node,
+                         what="operation"):
+        """Call a dunder, honouring NotImplemented: if the method
+        returns NotImplemented (py_notimpl_flag), evaluate
+        fallback_code instead (reflected op), or raise TypeError
+        when fallback_code is None."""
+        _defining, method = self.c.find_method(class_key(obj_type), attr)
+        params = method.all_params[1:]
+        codes = []
+        for i, (code, t) in enumerate(zip(arg_codes, arg_types)):
+            param_t = method.param_types[params[i]] \
+                if i < len(params) else t
+            codes.append(self.cast(code, t, param_t))
+        call = self.method_call_code_args(obj_code, obj_type, attr, codes)
+        call = self.cast(call, method.return_type, result_t)
+        if result_t == "void":
+            return call
+        tmp = self.temp("dunder")
+        if fallback_code is None:
+            fallback = (f'py_die("TypeError: unsupported operand type(s) '
+                        f'for {what}"), {c_zero(result_t) if result_t != "str" else chr(34)+chr(34)}')
+        else:
+            fallback = fallback_code
+        return (f"({{ {c_type(result_t)} {tmp}; py_notimpl_flag = 0; "
+                f"{tmp} = {call}; "
+                f"py_notimpl_flag ? ({fallback}) : {tmp}; }})")
 
     def gen_expr(self, node, scope):
         """Return (C code, type)."""
@@ -9890,6 +14033,9 @@ class CodeGenerator:
                 return repr(v), "float"
             if isinstance(v, str):
                 return c_escape(v), "str"
+            if isinstance(v, bytes):
+                return (f"py_bytes_new((const unsigned char *)"
+                        f"{c_bytes_escape(v)}, {len(v)}, 0)"), "bytes"
             if v is None:
                 return "NULL", "none"
             raise CompileError(f"unsupported literal: {type(v).__name__}", node)
@@ -9902,6 +14048,10 @@ class CodeGenerator:
                     f"{name}; }})"), target_t
         if isinstance(node, ast.Name):
             module = scope.module
+            if node.id == "NotImplemented" and \
+                    c.lookup_type(scope, node.id) == "unknown" and \
+                    node.id not in module.functions:
+                return "(py_notimpl_flag = 1, 0LL)", "notimpl"
             shadowed = scope.function is not None and (
                 node.id in scope.function.all_params
                 or (node.id in scope.function.locals
@@ -9954,6 +14104,27 @@ class CodeGenerator:
                          "groupindex": make_dict("int")}[node.attr]
                     return code, t
                 if obj_t0 == "typeobj":
+                    if node.attr == "__name__":
+                        return obj_code, "str"
+                    if isinstance(node.value, ast.Name):
+                        cls_key = c.cls_owner_key(scope, node.value.id)
+                        if cls_key:
+                            owner = c.find_class_var(cls_key, node.attr)
+                            if owner is not None:
+                                code = (f"g_{owner.module.prefix}_"
+                                        f"{owner.name}_{node.attr}")
+                                for info in c.classes.values():
+                                    if info.key != cls_key and \
+                                            c.is_subclass(info.key,
+                                                          cls_key) and \
+                                            node.attr in info.class_vars:
+                                        code = (
+                                            f"(strcmp(v_{node.value.id}, "
+                                            f"{c_escape(info.name)}) == 0 "
+                                            f"? g_{info.module.prefix}_"
+                                            f"{info.name}_{node.attr} "
+                                            f": {code})")
+                                return code, owner.class_vars[node.attr]
                     return obj_code, "str"  # __name__ is the stored name
                 if obj_t0 == "re_match":
                     code = {"re": f"({obj_code})->pat",
@@ -10002,19 +14173,32 @@ class CodeGenerator:
         if isinstance(node, ast.BoolOp):
             codes = [self.gen_expr(v, scope) for v in node.values]
             result_t = c.expr_type(node, scope)
+            tmp = self.temp("boolop")
             code, t = codes[0]
-            code = self.cast(code, t, result_t)
+            parts = [f"{c_type(result_t)} {tmp} = "
+                     f"{self.cast(code, t, result_t)};"]
             for next_code, next_t in codes[1:]:
                 next_code = self.cast(next_code, next_t, result_t)
                 if isinstance(node.op, ast.And):
-                    code = f"({self.truthy(code, result_t)} ? {next_code} : {code})"
+                    parts.append(
+                        f"if ({self.truthy(tmp, result_t)}) "
+                        f"{tmp} = {next_code};")
                 else:
-                    code = f"({self.truthy(code, result_t)} ? {code} : {next_code})"
-            return code, result_t
+                    parts.append(
+                        f"if (!{self.truthy(tmp, result_t)}) "
+                        f"{tmp} = {next_code};")
+            return "({ " + " ".join(parts) + f" {tmp}; }})", result_t
         if isinstance(node, ast.UnaryOp):
             code, t = self.gen_expr(node.operand, scope)
             if isinstance(node.op, ast.Not):
                 return f"(!{self.truthy(code, t)})", "bool"
+            if is_class(t):
+                dunder_name = {ast.USub: "__neg__", ast.UAdd: "__pos__",
+                               ast.Invert: "__invert__"}[type(node.op)]
+                result_t = c.expr_type(node, scope)
+                return (self.dunder_call_code(
+                    code, t, dunder_name, [], [], result_t, None, node,
+                    what="unary operation"), result_t)
             if isinstance(node.op, ast.USub):
                 if t in ("int", "bool"):
                     return f"py_int_neg({code})", "int"
@@ -10097,7 +14281,7 @@ class CodeGenerator:
                         "bool": f"{value}, 0.0, \"\", NULL",
                         "float": f"0, {value}, \"\", NULL",
                         "str": f"0, 0.0, {value}, NULL"}.get(
-                            elem_t, f"{value}, 0.0, \"\", NULL")
+                            elem_t, f"0, 0.0, \"\", (void *)({value})")
                 parts.append(f"py_list_add_unique({tmp}, {kind}, {args})")
             parts.append(tmp)
             return "(" + ", ".join(parts) + ")", result_t
@@ -10143,7 +14327,8 @@ class CodeGenerator:
                 value = self.cast(vc, vt, value_t)
                 if suffix == "p":
                     value = f"(void *)({value})"
-                parts.append(f"py_dict_set_{ks}{suffix}({tmp}, {kc}, "
+                parts.append(f"py_dict_set_{ks}{suffix}({tmp}, "
+                             f"{key_arg(kc, dict_key_type(result_t))}, "
                              f"{value})")
             parts.append(tmp)
             return "(" + ", ".join(parts) + ")", result_t
@@ -10162,6 +14347,11 @@ class CodeGenerator:
                 if bt == "str":
                     return (f"py_str_slice({base}, {start}, {stop}, {step}, "
                             f"{has_start}, {has_stop})"), "str"
+                if is_bytes_like(bt):
+                    mutable = 1 if bt == "bytearray" else 0
+                    return (f"py_bytes_slice({base}, {start}, {stop}, "
+                            f"{step}, {has_start}, {has_stop}, "
+                            f"{mutable})"), bt
                 result_t = c.expr_type(node, scope)
                 return (f"py_list_slice({base}, {start}, {stop}, {step}, "
                         f"{has_start}, {has_stop})"), result_t
@@ -10184,14 +14374,25 @@ class CodeGenerator:
                 return code, elem_t
             if bt == "str":
                 return f"py_str_index({base}, {idx})", "str"
+            if is_bytes_like(bt):
+                return f"py_bytes_index({base}, {idx})", "int"
             if is_dict(bt):
                 value_t = dict_value_type(bt)
                 suffix = dict_suffix(value_t)
                 ks = dict_key_suffix(dict_key_type(bt))
-                code = f"py_dict_get_{ks}{suffix}({base}, {idx})"
+                code = f"py_dict_get_{ks}{suffix}({base}, {key_arg(idx, dict_key_type(bt))})"
                 if suffix == "p":
                     code = f"({c_type(value_t)}){code}"
                 return code, value_t
+            if is_class(bt):
+                if c.find_method(class_key(bt), "__getitem__")[1] is None:
+                    raise CompileError(
+                        f"cannot index {bt} (define __getitem__)", node)
+                result_t = c.expr_type(node, scope)
+                idx_t = c.expr_type(node.slice, scope)
+                return (self.dunder_call_code(
+                    base, bt, "__getitem__", [idx], [idx_t], result_t,
+                    None, node, what="indexing"), result_t)
             if bt == "re_match":
                 idx_t = c.expr_type(node.slice, scope)
                 if idx_t == "str":
@@ -10209,8 +14410,10 @@ class CodeGenerator:
             if isinstance(node, ast.SetComp):
                 kind = dict_kind(elem_t)
                 args = {"float": f"0, {value}, \"\", NULL",
-                        "str": f"0, 0.0, {value}, NULL"}.get(
-                            elem_t, f"{value}, 0.0, \"\", NULL")
+                        "str": f"0, 0.0, {value}, NULL",
+                        "int": f"{value}, 0.0, \"\", NULL",
+                        "bool": f"{value}, 0.0, \"\", NULL"}.get(
+                            elem_t, f"0, 0.0, \"\", (void *)({value})")
                 inner = f"py_list_add_unique({tmp}, {kind}, {args});"
             else:
                 suffix = list_suffix(elem_t)
@@ -10230,7 +14433,8 @@ class CodeGenerator:
             value = self.cast(vc, vt, value_t)
             if suffix == "p":
                 value = f"(void *)({value})"
-            inner = f"py_dict_set_{ks}{suffix}({tmp}, {kc}, {value});"
+            inner = (f"py_dict_set_{ks}{suffix}({tmp}, "
+                     f"{key_arg(kc, dict_key_type(result_t))}, {value});")
             loop = self.gen_generators_str(node.generators, scope, inner, node)
             return (f"({{ Dict *{tmp} = py_dict_new_kind("
                     f"{dict_key_kind(dict_key_type(result_t))}); "
@@ -10288,12 +14492,35 @@ class CodeGenerator:
         raise CompileError(
             f"format spec not supported for {t} values in pyaot", node)
 
+    def gen_call_hash(self, code, t, node):
+        if is_class(t) and self.c.find_method(
+                class_key(t), "__hash__")[1] is not None:
+            return self.method_call_code(code, t, "__hash__", None), "int"
+        if t in ("int", "bool"):
+            return f"py_hash_int({code})", "int"
+        if t == "float":
+            return f"py_hash_float({code})", "int"
+        if t == "str":
+            return f"py_hash_str({code})", "int"
+        if t == "bytes":
+            return f"py_hash_bytes({code})", "int"
+        if t == "none":
+            return f"(({code}), py_hash_int(0))", "int"
+        return f"py_hash_ptr((void *)({code}))", "int"
+
     def gen_call(self, node, scope):
         c = self.c
         func = node.func
         if isinstance(func, ast.Attribute):
             return self.gen_method_call(node, scope)
         if not isinstance(func, ast.Name):
+            func_code, func_t = self.gen_expr(func, scope)
+            if is_class(func_t) and c.find_method(
+                    class_key(func_t), "__call__")[1] is not None:
+                _d, method = c.find_method(class_key(func_t), "__call__")
+                return (self.closure_call_code(func_code, func_t, method,
+                                               node, scope),
+                        method.return_type)
             raise CompileError("unsupported call target", node)
         name = func.id
         module = scope.module
@@ -10310,10 +14537,12 @@ class CodeGenerator:
             for cls_node in cls_nodes:
                 if isinstance(cls_node, ast.Name) and cls_node.id in (
                         "int", "float", "bool", "str", "list", "dict",
-                        "set", "tuple", "object"):
+                        "set", "tuple", "object", "bytes", "bytearray"):
                     bn = cls_node.id
                     match = (
                         bn == "object"
+                        or (bn == "bytes" and obj_t == "bytes")
+                        or (bn == "bytearray" and obj_t == "bytearray")
                         or (bn == "int" and obj_t in ("int", "bool"))
                         or (bn == "float" and obj_t == "float")
                         or (bn == "bool" and obj_t == "bool")
@@ -10343,7 +14572,7 @@ class CodeGenerator:
             joined = " || ".join(checks) or "0"
             if tmp is not None:
                 return f"({tmp} = {obj_code}, ({joined}))", "bool"
-            return f"(({obj_code}), ({joined}))", "bool"
+            return f"((void)({obj_code}), ({joined}))", "bool"
         if name == "type":
             code, t = self.gen_expr(node.args[0], scope)
             if is_class(t):
@@ -10361,6 +14590,7 @@ class CodeGenerator:
                 return f"({tmp} = {code}, ({expr}))", "typeobj"
             type_name = {"int": "int", "float": "float", "bool": "bool",
                          "str": "str", "none": "NoneType",
+                         "bytes": "bytes", "bytearray": "bytearray",
                          "re_pattern": "Pattern", "re_match": "Match",
                          "hash": "HASH"}.get(t)
             if type_name is None:
@@ -10387,6 +14617,92 @@ class CodeGenerator:
                 return (f"({tmp} = {code}, "
                         f"*(long long *)&{tmp})"), "int"
             return f"((long long)(uintptr_t)({code}))", "int"
+        if name == "hash":
+            code, t = self.gen_expr(node.args[0], scope)
+            if is_class(t) and c.find_method(
+                    class_key(t), "__hash__")[1] is not None:
+                return (self.method_call_code(code, t, "__hash__", None),
+                        "int")
+            if t in ("int", "bool"):
+                return f"py_hash_int({code})", "int"
+            if t == "float":
+                return f"py_hash_float({code})", "int"
+            if t == "str":
+                return f"py_hash_str({code})", "int"
+            if t == "bytes":
+                return f"py_hash_bytes({code})", "int"
+            if t == "none":
+                return f"(({code}), py_hash_int(0))", "int"
+            if is_tuple(t):
+                tmp = self.temp("hash")
+                parts = [f"long long {tmp} = 3430008LL"]
+                for i, elem_t in enumerate(tuple_elem_types(t)):
+                    elem = f"py_list_get_{list_suffix(elem_t)}({code}, {i})"
+                    if list_suffix(elem_t) == "p":
+                        elem = f"({c_type(elem_t)}){elem}"
+                    sub, _ = self.gen_call_hash(elem, elem_t, node)
+                    parts.append(f"{tmp} = ({tmp} ^ {sub}) * 1000003LL")
+                parts.append(tmp)
+                return "({ " + "; ".join(parts) + "; })", "int"
+            # identity hash for class instances without __eq__
+            return f"py_hash_ptr((void *)({code}))", "int"
+        if name == "callable":
+            arg = node.args[0]
+            if isinstance(arg, ast.Name) and (
+                    arg.id in module.functions
+                    or c.resolve_class_name(module, arg.id)
+                    or arg.id in BUILTINS):
+                return "1", "bool"
+            code, t = self.gen_expr(arg, scope)
+            has_call = is_class(t) and c.find_method(
+                class_key(t), "__call__")[1] is not None
+            return f"((void)({code}), {1 if has_call else 0})", "bool"
+        if name == "iter":
+            code, t = self.gen_expr(node.args[0], scope)
+            if t.startswith("iterator:"):
+                return code, t
+            if is_class(t):
+                _d, iter_m = c.find_method(class_key(t), "__iter__")
+                iter_code = self.method_call_code(code, t, "__iter__",
+                                                  None)
+                if is_list(iter_m.return_type):
+                    return (f"py_iter_new({iter_code})",
+                            "iterator:" + list_elem_type(iter_m.return_type))
+                return iter_code, iter_m.return_type
+            elem_t = c.iterable_target_types(node.args[0], scope, node)[0]
+            list_code, _e = self.materialize_list(node.args[0], scope)
+            return f"py_iter_new({list_code})", "iterator:" + elem_t
+        if name == "next":
+            code, t = self.gen_expr(node.args[0], scope)
+            result_t = c.expr_type(node, scope)
+            if t.startswith("iterator:"):
+                elem_t = t[len("iterator:"):]
+                suffix = list_suffix(elem_t)
+                entry = f"py_iter_next_entry({code})"
+                elem_code = f"{entry}->{suffix}"
+                if suffix == "p":
+                    elem_code = f"({c_type(elem_t)}){elem_code}"
+            elif is_class(t):
+                elem_code = self.method_call_code(code, t, "__next__",
+                                                  None)
+                elem_t = result_t
+            else:
+                raise CompileError("next() argument is not an iterator",
+                                   node)
+            if len(node.args) == 1:
+                return self.cast(elem_code, elem_t, result_t), result_t
+            default_code, default_t = self.gen_expr(node.args[1], scope)
+            tmp, res = self.temp("next"), self.temp("res")
+            default_cast = self.cast(default_code, default_t, result_t)
+            elem_cast = self.cast(elem_code, elem_t, result_t)
+            return (f"({{ jmp_buf _buf{tmp}; jmp_buf *_prev{tmp} = py_handler; "
+                    f"{c_type(result_t)} {res}; py_handler = &_buf{tmp}; "
+                    f"if (setjmp(_buf{tmp}) == 0) {{ {res} = {elem_cast}; "
+                    f"py_handler = _prev{tmp}; }} else {{ "
+                    f"py_handler = _prev{tmp}; "
+                    f"if (py_exc_matches(\"StopIteration\")) "
+                    f"{res} = {default_cast}; else py_die(py_exc_msg); }} "
+                    f"{res}; }})"), result_t
         if name in ("getattr", "hasattr", "setattr"):
             obj_code, obj_t = self.gen_expr(node.args[0], scope)
             attr = node.args[1].value
@@ -10420,10 +14736,31 @@ class CodeGenerator:
                 default_code, default_t = self.gen_expr(node.args[2], scope)
                 return f"(({obj_code}), {default_code})", default_t
             raise CompileError(f"class has no attribute {attr!r}", node)
+        var_t = c.lookup_type(scope, name)
+        if is_class(var_t) and c.find_method(
+                class_key(var_t), "__call__")[1] is not None:
+            _d, method = c.find_method(class_key(var_t), "__call__")
+            obj_code = self.gen_expr(func, scope)[0]
+            return (self.closure_call_code(obj_code, var_t, method,
+                                           node, scope),
+                    method.return_type)
         if name in module.functions:
             fn = module.functions[name]
             call_args = self.build_call_codes(fn, node, scope)
             return f"{fn.c_name}({', '.join(call_args)})", fn.return_type
+        cls_key = c.cls_owner_key(scope, name)
+        if cls_key:
+            code, t = self.constructor_call(cls_key, node, scope)
+            for info in c.classes.values():
+                if info.key != cls_key and \
+                        c.is_subclass(info.key, cls_key):
+                    sub_code, _st = self.constructor_call(
+                        info.key, node, scope)
+                    owner = c.classes[cls_key]
+                    code = (f"(strcmp(v_{name}, {c_escape(info.name)}) "
+                            f"== 0 ? (struct {owner.struct_name} *)"
+                            f"({sub_code}) : {code})")
+            return code, t
         key = c.resolve_class_name(module, name)
         if key:
             return self.constructor_call(key, node, scope)
@@ -10457,6 +14794,31 @@ class CodeGenerator:
                 return "((void)0)", "void"
         if name == "print":
             raise CompileError("print() can only be used as a statement", node)
+        if name in ("bytes", "bytearray"):
+            mutable = 1 if name == "bytearray" else 0
+            if not codes:
+                return f"py_bytes_alloc(0, {mutable})", name
+            if len(codes) == 2:
+                enc = node.args[1].value.lower().replace("_", "-") \
+                    if isinstance(node.args[1], ast.Constant) else "utf-8"
+                if enc in ("ascii", "us-ascii"):
+                    code = (f"py_bytes_copy(py_str_encode_ascii("
+                            f"{codes[0]}, \"strict\"), {mutable})")
+                else:
+                    code = (f"py_bytes_copy(py_str_encode_utf8("
+                            f"{codes[0]}), {mutable})")
+                return code, name
+            t = types[0]
+            if t in ("int", "bool"):
+                return f"py_bytes_zeros({codes[0]}, {mutable})", name
+            if is_bytes_like(t):
+                return f"py_bytes_copy({codes[0]}, {mutable})", name
+            if is_list(t) or is_tuple(t):
+                return f"py_bytes_from_list({codes[0]}, {mutable})", name
+            if is_class(t) or t.startswith("iterator:"):
+                list_code, _e = self.materialize_list(node.args[0], scope)
+                return f"py_bytes_from_list({list_code}, {mutable})", name
+            return f"py_bytes_copy({codes[0]}, {mutable})", name
         if name == "list":
             if not codes:
                 return "py_list_new()", make_list("unknown")
@@ -10476,7 +14838,7 @@ class CodeGenerator:
                 return code, make_list("str")
             if is_dict(types[0]):
                 key_t = dict_key_type(types[0])
-                field = {"str": "key", "float": "kf"}.get(key_t, "ki")
+                field = dict_key_field(key_t)
                 tmp, idx = self.temp("list"), self.temp("i")
                 code = ("({ " + f"Dict *_d{tmp} = {codes[0]}; "
                         f"List *{tmp} = py_list_new(); "
@@ -10486,6 +14848,12 @@ class CodeGenerator:
                         f"{tmp}; }})")
                 return code, make_list(key_t)
             result_t = c.builtin_type(name, node, scope)
+            if is_bytes_like(types[0]):
+                list_code, _e = self.materialize_list(node.args[0], scope)
+                return list_code, result_t
+            if is_class(types[0]) or types[0].startswith("iterator:"):
+                list_code, _e = self.materialize_list(node.args[0], scope)
+                return list_code, result_t
             return f"py_list_copy({codes[0]})", result_t
         if name in ("set", "frozenset"):
             if not codes:
@@ -10509,6 +14877,16 @@ class CodeGenerator:
                         f"_d{tmp}->data[{idx}].ki, _d{tmp}->data[{idx}].kf, "
                         f"_d{tmp}->data[{idx}].key, NULL); {tmp}; }})")
                 return code, result_t
+            if is_class(types[0]) or types[0].startswith("iterator:") \
+                    or is_bytes_like(types[0]):
+                list_code, _e = self.materialize_list(node.args[0], scope)
+                code = ("({ " + f"List *_l{tmp} = {list_code}; "
+                        f"List *{tmp} = py_list_new(); "
+                        f"for (long long {idx} = 0; {idx} < _l{tmp}->len; {idx}++) "
+                        f"py_list_add_unique({tmp}, {kind}, _l{tmp}->data[{idx}].i, "
+                        f"_l{tmp}->data[{idx}].f, _l{tmp}->data[{idx}].s, "
+                        f"_l{tmp}->data[{idx}].p); {tmp}; }})")
+                return code, result_t
             code = ("({ " + f"List *_l{tmp} = {codes[0]}; "
                     f"List *{tmp} = py_list_new(); "
                     f"for (long long {idx} = 0; {idx} < _l{tmp}->len; {idx}++) "
@@ -10525,17 +14903,29 @@ class CodeGenerator:
                 return "py_dict_new()", make_dict("unknown")
             return f"py_dict_copy({codes[0]})", types[0]
         if name == "len":
+            if is_bytes_like(types[0]):
+                return f"(({codes[0]})->len)", "int"
             if types[0] == "str":
                 return f"py_str_len({codes[0]})", "int"
             if is_class(types[0]):
                 return (self.method_call_code(codes[0], types[0],
                                               "__len__", None), "int")
-            return f"({codes[0]}->len)", "int"
+            return f"(({codes[0]})->len)", "int"
         if name == "int":
+            if is_class(types[0]):
+                for d in ("__int__", "__index__", "__trunc__"):
+                    if c.find_method(class_key(types[0]), d)[1] is not None:
+                        return (f"((long long)({self.method_call_code(codes[0], types[0], d, None)}))",
+                                "int")
             if types[0] == "str":
                 return f"strtoll({codes[0]}, NULL, 10)", "int"
             return f"((long long)({codes[0]}))", "int"
         if name == "float":
+            if is_class(types[0]):
+                for d in ("__float__", "__int__", "__index__"):
+                    if c.find_method(class_key(types[0]), d)[1] is not None:
+                        return (f"((double)({self.method_call_code(codes[0], types[0], d, None)}))",
+                                "float")
             if types[0] == "str":
                 return f"strtod({codes[0]}, NULL)", "float"
             return f"((double)({codes[0]}))", "float"
@@ -10547,7 +14937,17 @@ class CodeGenerator:
             return self.to_repr(codes[0], types[0], node), "str"
         if name == "open":
             mode = codes[1] if len(codes) == 2 else c_escape("r")
-            return f"py_open_file({codes[0]}, {mode})", "file"
+            binary = len(node.args) > 1 and isinstance(
+                node.args[1], ast.Constant) and isinstance(
+                node.args[1].value, str) and "b" in node.args[1].value
+            for kw in node.keywords:
+                if kw.arg == "mode":
+                    mode = self.gen_expr(kw.value, scope)[0]
+                    binary = isinstance(kw.value, ast.Constant) and \
+                        isinstance(kw.value.value, str) and \
+                        "b" in kw.value.value
+            return (f"py_open_file({codes[0]}, {mode})",
+                    "file_bytes" if binary else "file")
         if name == "input":
             prompt = codes[0] if codes else c_escape("")
             tmp = self.temp("line")
@@ -10566,6 +14966,11 @@ class CodeGenerator:
                             "bin": (2, "0b")}[name]
             return f'py_int_base({codes[0]}, {base}, "{prefix}")', "str"
         if name == "abs":
+            if is_class(types[0]):
+                _d, m = c.find_method(class_key(types[0]), "__abs__")
+                return (self.method_call_code(codes[0], types[0],
+                                              "__abs__", None),
+                        m.return_type)
             if types[0] == "float":
                 return f"fabs({codes[0]})", "float"
             return f"llabs({codes[0]})", "int"
@@ -10601,9 +15006,28 @@ class CodeGenerator:
                     key_node = kw.value
             tmp = self.temp("sorted")
             if key_node is None:
+                if is_class(elem_t) and c.find_method(
+                        class_key(elem_t), "__lt__")[1] is not None:
+                    i, j = self.temp("i"), self.temp("j")
+                    left = self._elem_code(tmp, j, elem_t)
+                    right = self._elem_code(tmp, f"({j} + 1)", elem_t)
+                    gt = self.compare_code(left, elem_t, ast.Gt(),
+                                           right, elem_t, node)
+                    lt_code = self.compare_code(left, elem_t, ast.Lt(),
+                                                right, elem_t, node)
+                    code = (f"({{ List *{tmp} = {list_code}; "
+                            f"for (long long {i} = 0; {i} < {tmp}->len; {i}++) "
+                            f"for (long long {j} = 0; {j} + 1 < {tmp}->len - {i}; {j}++) "
+                            f"if (({reverse_code}) ? ({lt_code}) : ({gt})) "
+                            f"{{ ListEntry _swap{tmp} = {tmp}->data[{j}]; "
+                            f"{tmp}->data[{j}] = {tmp}->data[{j} + 1]; "
+                            f"{tmp}->data[{j} + 1] = _swap{tmp}; }} "
+                            f"{tmp}; }})")
+                    return code, make_list(elem_t)
                 if elem_t not in ("int", "float", "bool", "str"):
                     raise CompileError(
-                        f"sorted() of {elem_t} needs a key function", node)
+                        f"sorted() of {elem_t} needs a key function "
+                        "(or __lt__ on the element class)", node)
                 kind = dict_kind(elem_t)
                 return (f"({{ List *{tmp} = {list_code}; "
                         f"py_list_sort_kind({tmp}, {kind}, {reverse_code}); {tmp}; }})",
@@ -11002,14 +15426,17 @@ class CodeGenerator:
             return f"exit((int)({codes[0]}))", "void"
         if mod == "base64":
             urlsafe = "1" if name.startswith("urlsafe") else "0"
+            arg = codes[0]
+            if types[0] == "str":
+                arg = f"py_str_encode_utf8({arg})"
             if name.endswith("b64encode"):
-                return f"py_b64encode_str({codes[0]}, {urlsafe})", "str"
+                return f"py_b64encode_bytes({arg}, {urlsafe})", "bytes"
             validate = "0"
             for kw in node.keywords:
                 if kw.arg == "validate":
                     validate = "1" if kw.value.value else "0"
-            return (f"py_b64decode_str({codes[0]}, {urlsafe}, {validate})",
-                    "str")
+            return (f"py_b64decode_bytes({arg}, {urlsafe}, {validate})",
+                    "bytes")
         raise CompileError(f"{mod}.{name}() is not supported", node)
 
     def _random_choice_code(self, code, t, node):
@@ -11376,6 +15803,20 @@ class CodeGenerator:
                 and obj.func.id == "super":
             fn = scope.function
             base_key = c.classes[fn.owner_class].base_key
+            if base_key is None and c.classes[fn.owner_class].is_exception \
+                    and attr == "__init__":
+                self_code = f"v_{fn.params[0]}"
+                if node.args:
+                    code, t = self.gen_expr(node.args[0], scope)
+                    msg = self.to_str(code, t, node.args[0])
+                    tmp = self.temp("args")
+                    self.extra_decl(f"List *{tmp};")
+                    return (f"({{ {tmp} = py_list_new(); "
+                            f"py_list_append_s({tmp}, {msg}); "
+                            f"{self_code}->f_args = {tmp}; "
+                            f"((void)0); }})"), "void"
+                return (f"({self_code}->f_args = py_list_new(), "
+                        f"((void)0))"), "void"
             defining, method = c.find_method(base_key, attr)
             if method is None:
                 raise CompileError(f"base class has no method {attr!r}", node)
@@ -11386,6 +15827,34 @@ class CodeGenerator:
             call_args = [f"(struct {defining.struct_name} *)({self_code})"] + \
                 self.build_call_codes(method, node, scope, skip_self=True)
             return f"{method.c_name}({', '.join(call_args)})", method.return_type
+        if isinstance(obj, ast.Name) and obj.id in ("bytes", "bytearray") \
+                and attr == "fromhex":
+            code, _t = self.gen_expr(node.args[0], scope)
+            mutable = 1 if obj.id == "bytearray" else 0
+            return f"py_bytes_fromhex({code}, {mutable})", obj.id
+        if isinstance(obj, ast.Name) and obj.id == "int" \
+                and attr == "from_bytes":
+            code, _t = self.gen_expr(node.args[0], scope)
+            big = "1"
+            signed_code = "0"
+            order_node = node.args[1] if len(node.args) > 1 else None
+            signed_node = node.args[2] if len(node.args) > 2 else None
+            for kw in node.keywords:
+                if kw.arg == "byteorder":
+                    order_node = kw.value
+                elif kw.arg == "signed":
+                    signed_node = kw.value
+            if order_node is not None:
+                if isinstance(order_node, ast.Constant):
+                    big = "0" if order_node.value == "little" else "1"
+                else:
+                    oc, _ot = self.gen_expr(order_node, scope)
+                    big = f"(strcmp({oc}, \"little\") != 0)"
+            if signed_node is not None:
+                sc, st = self.gen_expr(signed_node, scope)
+                signed_code = self.truthy(sc, st)
+            return (f"py_int_from_bytes({code}, {big}, {signed_code})"), \
+                "int"
         # module.func(...) / module.Class(...) / math.func(...)
         if isinstance(obj, ast.Name) and obj.id in scope.module.imports:
             mod_name = scope.module.imports[obj.id]
@@ -11416,12 +15885,50 @@ class CodeGenerator:
                 if method is None:
                     raise CompileError(
                         f"class {c.classes[key].name!r} has no method {attr!r}", node)
+                if method.is_classmethod:
+                    call_args = [c_escape(c.classes[key].name)] + \
+                        self.build_call_codes(method, node, scope,
+                                              skip_self=True)
+                    return (f"{method.c_name}({', '.join(call_args)})",
+                            method.return_type)
                 if method.is_static:
                     call_args = self.build_call_codes(method, node, scope)
                     return f"{method.c_name}({', '.join(call_args)})", method.return_type
                 # unbound: first argument is self
                 call_args = self.build_call_codes(method, node, scope)
                 return f"{method.c_name}({', '.join(call_args)})", method.return_type
+            cls_key = c.cls_owner_key(scope, obj.id)
+            if cls_key:
+                defining, method = c.find_method(cls_key, attr)
+                if method is None:
+                    raise CompileError(
+                        f"cls has no method {attr!r}", node)
+                if method.is_classmethod:
+                    call_args = [f"v_{obj.id}"] + self.build_call_codes(
+                        method, node, scope, skip_self=True)
+                else:
+                    call_args = self.build_call_codes(
+                        method, node, scope)
+                code = f"{method.c_name}({', '.join(call_args)})"
+                for info in c.classes.values():
+                    if info.key != cls_key and \
+                            c.is_subclass(info.key, cls_key) and \
+                            attr in info.methods:
+                        impl = info.methods[attr]
+                        if impl.is_classmethod:
+                            sub_args = [f"v_{obj.id}"] + \
+                                self.build_call_codes(
+                                    impl, node, scope, skip_self=True)
+                        elif impl.is_static:
+                            sub_args = self.build_call_codes(
+                                impl, node, scope)
+                        else:
+                            continue
+                        code = (f"(strcmp(v_{obj.id}, "
+                                f"{c_escape(info.name)}) == 0 ? "
+                                f"{impl.c_name}({', '.join(sub_args)}) "
+                                f": {code})")
+                return code, method.return_type
         if attr in ("format", "format_map") \
                 and self.c.expr_type(obj, scope) == "str":
             return self.gen_str_format(obj, attr, node, scope)
@@ -11431,11 +15938,41 @@ class CodeGenerator:
         obj_code, obj_t = self.gen_expr(obj, scope)
         if obj_t == "environ":
             return self.shim_call("os.environ", attr, node, scope)
+        if obj_t in ("int", "bool") and attr == "to_bytes":
+            length = "1"
+            big = "1"
+            signed_code = "0"
+            length_node = node.args[0] if node.args else None
+            order_node = node.args[1] if len(node.args) > 1 else None
+            signed_node = node.args[2] if len(node.args) > 2 else None
+            for kw in node.keywords:
+                if kw.arg == "length":
+                    length_node = kw.value
+                elif kw.arg == "byteorder":
+                    order_node = kw.value
+                elif kw.arg == "signed":
+                    signed_node = kw.value
+            if length_node is not None:
+                length = self.gen_expr(length_node, scope)[0]
+            if order_node is not None:
+                if isinstance(order_node, ast.Constant):
+                    big = "0" if order_node.value == "little" else "1"
+                else:
+                    oc, _ot = self.gen_expr(order_node, scope)
+                    big = f"(strcmp({oc}, \"little\") != 0)"
+            if signed_node is not None:
+                sc, st = self.gen_expr(signed_node, scope)
+                signed_code = self.truthy(sc, st)
+            return (f"py_int_to_bytes({obj_code}, {length}, {big}, "
+                    f"{signed_code})"), "bytes"
         if is_list(obj_t):
             return self.gen_list_method(obj_code, obj_t, attr, node, scope,
                                         codes, types)
         if obj_t == "str":
             return self.gen_str_method(obj_code, attr, node, scope, codes, types)
+        if is_bytes_like(obj_t):
+            return self.gen_bytes_method(obj_code, obj_t, attr, node,
+                                         scope, codes, types)
         if is_set(obj_t):
             return self.gen_set_method(obj_code, obj_t, attr, node, scope,
                                        codes, types)
@@ -11461,18 +15998,38 @@ class CodeGenerator:
             for i, chk in reversed(checks):
                 expr = f"({chk} ? {i}LL : ({expr}))"
             return f"({tmp} = {obj_code}, ({expr}))", "int"
-        if obj_t == "file":
+        if obj_t in ("file", "file_bytes"):
+            binary = obj_t == "file_bytes"
             if attr == "read":
+                if binary:
+                    size = codes[0] if codes else "-1"
+                    return (f"py_file_read_bytes({obj_code}, {size})",
+                            "bytes")
                 return f"py_file_read_all({obj_code})", "str"
             if attr == "readline":
+                if binary:
+                    return f"py_file_readline_bytes({obj_code})", "bytes"
                 return f"py_file_readline({obj_code})", "str"
             if attr == "readlines":
                 tmp, line = self.temp("lines"), self.temp("line")
+                if binary:
+                    code = ("({ " + f"List *{tmp} = py_list_new(); "
+                            f"PyBytes *{line}; "
+                            f"while (({line} = py_file_readline_bytes"
+                            f"({obj_code}))->len > 0) "
+                            f"py_list_append_p({tmp}, {line}); {tmp}; }})")
+                    return code, make_list("bytes")
                 code = ("({ " + f"List *{tmp} = py_list_new(); char *{line}; "
                         f"while (({line} = py_file_readline({obj_code}))[0] != '\\0') "
                         f"py_list_append_s({tmp}, {line}); {tmp}; }})")
                 return code, make_list("str")
             if attr == "write":
+                if binary:
+                    tmp = self.temp("bytes")
+                    self.extra_decl(f"PyBytes *{tmp};")
+                    return (f"({tmp} = {codes[0]}, (long long)fwrite"
+                            f"({tmp}->data, 1, (size_t){tmp}->len, "
+                            f"{obj_code}))"), "int"
                 tmp = self.temp("str")
                 self.extra_decl(f"char *{tmp};")
                 return (f"({tmp} = {codes[0]}, "
@@ -11492,7 +16049,7 @@ class CodeGenerator:
             if attr == "hexdigest":
                 return f"py_hash_hexdigest({obj_code})", "str"
             if attr == "digest":
-                return f"py_hash_digest_str({obj_code})", "str"
+                return f"py_hash_digest_bytes({obj_code})", "bytes"
             if attr == "copy":
                 return f"py_hash_copy({obj_code})", "hash"
             raise CompileError(f"unsupported hash method .{attr}()", node)
@@ -11503,6 +16060,15 @@ class CodeGenerator:
         if is_class(obj_t):
             _, method = c.find_method(class_key(obj_t), attr)
             if method is None:
+                field_t = c.all_fields(class_key(obj_t)).get(attr)
+                if field_t is not None and is_class(field_t) and \
+                        c.find_method(class_key(field_t), "__call__")[1] is not None:
+                    _d, call_m = c.find_method(class_key(field_t),
+                                               "__call__")
+                    field_code = f"(({obj_code})->f_{attr})"
+                    return (self.closure_call_code(
+                        field_code, field_t, call_m, node, scope),
+                        call_m.return_type)
                 raise CompileError(
                     f"class {c.classes[class_key(obj_t)].name!r} has no method {attr!r}",
                     node)
@@ -11614,6 +16180,11 @@ class CodeGenerator:
             return (f"({tmp} = {obj_code}, {tidx} = {idx}, "
                     f"{res} = {get}, py_list_remove_at({tmp}, {tidx}), {res})"), elem_t
         if attr in ("remove", "index", "count"):
+            if is_class(elem_t) and self.c.find_method(
+                    class_key(elem_t), "__eq__")[1] is not None:
+                return (self.list_search_code(obj_code, elem_t, codes[0],
+                                              types[0], attr, node),
+                        "void" if attr == "remove" else "int")
             args = self._kind_args(codes[0], types[0], elem_t)
             if attr == "count":
                 return f"py_list_count_kind({obj_code}, {kind}, {args})", "int"
@@ -11648,6 +16219,29 @@ class CodeGenerator:
             tmp = self.temp("list")
             self.extra_decl(f"List *{tmp};")
             if key_node is None:
+                if is_class(elem_t):
+                    if self.c.find_method(class_key(elem_t),
+                                          "__lt__")[1] is None:
+                        raise CompileError(
+                            f"list.sort() of {elem_t} needs __lt__ on "
+                            "the element class or a key function", node)
+                    i, j = self.temp("i"), self.temp("j")
+                    self.extra_decl(f"long long {i};")
+                    self.extra_decl(f"long long {j};")
+                    left = self._elem_code(tmp, j, elem_t)
+                    right = self._elem_code(tmp, f"({j} + 1)", elem_t)
+                    gt = self.compare_code(left, elem_t, ast.Gt(),
+                                           right, elem_t, node)
+                    lt_code = self.compare_code(left, elem_t, ast.Lt(),
+                                                right, elem_t, node)
+                    code = (f"({tmp} = {obj_code}, "
+                            f"({{ for ({i} = 0; {i} < {tmp}->len; {i}++) "
+                            f"for ({j} = 0; {j} + 1 < {tmp}->len - {i}; {j}++) "
+                            f"if (({reverse_code}) ? ({lt_code}) : ({gt})) "
+                            f"{{ ListEntry _swap{tmp} = {tmp}->data[{j}]; "
+                            f"{tmp}->data[{j}] = {tmp}->data[{j} + 1]; "
+                            f"{tmp}->data[{j} + 1] = _swap{tmp}; }} }}))")
+                    return code, "void"
                 return (f"({tmp} = {obj_code}, "
                         f"py_list_sort_kind({tmp}, {kind}, {reverse_code}))"), "void"
             i, j = self.temp("i"), self.temp("j")
@@ -12037,9 +16631,221 @@ class CodeGenerator:
             mode = {"ljust": 0, "rjust": 1, "center": 2, "zfill": 1}[attr]
             fill = codes[1] if len(codes) == 2 else ('"0"' if attr == "zfill" else '" "')
             return f"py_str_pad({obj_code}, {codes[0]}, {fill}, {mode})", "str"
-        if attr in ("encode", "decode"):
-            return obj_code, "str"  # identity: str holds UTF-8 bytes
+        if attr == "encode":
+            enc = "utf-8"
+            errors_code = '"strict"'
+            enc_node = node.args[0] if node.args else None
+            err_node = node.args[1] if len(node.args) > 1 else None
+            for kw in node.keywords:
+                if kw.arg == "encoding":
+                    enc_node = kw.value
+                elif kw.arg == "errors":
+                    err_node = kw.value
+            if enc_node is not None and isinstance(enc_node, ast.Constant):
+                enc = enc_node.value.lower().replace("_", "-")
+            if err_node is not None:
+                errors_code = self.gen_expr(err_node, scope)[0]
+            if enc in ("ascii", "us-ascii"):
+                return (f"py_str_encode_ascii({obj_code}, "
+                        f"{errors_code})"), "bytes"
+            return f"py_str_encode_utf8({obj_code})", "bytes"
         raise CompileError(f"unsupported str method .{attr}()", node)
+
+    def gen_bytes_method(self, obj_code, obj_t, attr, node, scope,
+                         codes, types):
+        mutable = 1 if obj_t == "bytearray" else 0
+
+        def sub_code(i):
+            # bytes-like or int argument -> PyBytes*
+            if types[i] in ("int", "bool"):
+                tmp = self.temp("byte")
+                self.extra_decl(f"long long {tmp};")
+                return (f"({{ {tmp} = {codes[i]}; "
+                        f"if ({tmp} < 0 || {tmp} > 255) "
+                        f"py_die(\"ValueError: byte must be in "
+                        f"range(0, 256)\"); "
+                        f"py_bytes_new((const unsigned char *)&{tmp}, "
+                        f"1, 0); }})")
+            return codes[i]
+
+        def opt_int(i, default):
+            return codes[i] if len(codes) > i else default
+
+        if attr == "decode":
+            enc = "utf-8"
+            errors_code = '"strict"'
+            enc_node = node.args[0] if node.args else None
+            err_node = node.args[1] if len(node.args) > 1 else None
+            for kw in node.keywords:
+                if kw.arg == "encoding":
+                    enc_node = kw.value
+                elif kw.arg == "errors":
+                    err_node = kw.value
+            if enc_node is not None and isinstance(enc_node, ast.Constant):
+                enc = enc_node.value.lower().replace("_", "-")
+            if err_node is not None:
+                errors_code = self.gen_expr(err_node, scope)[0]
+            if enc in ("ascii", "us-ascii"):
+                return (f"py_bytes_decode_ascii({obj_code}, "
+                        f"{errors_code})"), "str"
+            return (f"py_bytes_decode_utf8({obj_code}, {errors_code})"), \
+                "str"
+        if attr == "hex":
+            if not codes:
+                return f"py_bytes_hex({obj_code})", "str"
+            sep_code = codes[0]
+            if types[0] == "str":
+                sep_code = f"py_bytes_from_cstr({codes[0]}, 0)"
+            per = codes[1] if len(codes) > 1 else "1"
+            return f"py_bytes_hex_sep({obj_code}, {sep_code}, {per})", \
+                "str"
+        if attr in ("upper", "lower", "swapcase", "capitalize", "title"):
+            mode = {"upper": 0, "lower": 1, "swapcase": 2,
+                    "capitalize": 3, "title": 4}[attr]
+            return f"py_bytes_case({obj_code}, {mode}, {mutable})", obj_t
+        if attr == "expandtabs":
+            tabsize = codes[0] if codes else "8"
+            return (f"py_bytes_expandtabs({obj_code}, {tabsize}, "
+                    f"{mutable})"), obj_t
+        if attr in ("isdigit", "isalpha", "isalnum", "isspace",
+                    "islower", "isupper", "isascii", "istitle"):
+            mode = {"isdigit": 0, "isalpha": 1, "isalnum": 2,
+                    "isspace": 3, "islower": 4, "isupper": 5,
+                    "isascii": 6, "istitle": 7}[attr]
+            return f"py_bytes_is({obj_code}, {mode})", "bool"
+        if attr in ("strip", "lstrip", "rstrip"):
+            chars = codes[0] if codes and types[0] != "none" else "NULL"
+            left = 0 if attr == "rstrip" else 1
+            right = 0 if attr == "lstrip" else 1
+            return (f"py_bytes_strip({obj_code}, {chars}, {left}, "
+                    f"{right}, {mutable})"), obj_t
+        if attr in ("split", "rsplit"):
+            sep_code = "NULL"
+            maxsplit = "-1"
+            if codes:
+                if types[0] != "none":
+                    sep_code = codes[0]
+                if len(codes) > 1:
+                    maxsplit = codes[1]
+            for kw in node.keywords:
+                code, t = self.gen_expr(kw.value, scope)
+                if kw.arg == "sep" and t != "none":
+                    sep_code = code
+                elif kw.arg == "maxsplit":
+                    maxsplit = code
+            fn = "py_bytes_split" if attr == "split" else "py_bytes_rsplit"
+            return (f"{fn}({obj_code}, {sep_code}, {maxsplit}, "
+                    f"{mutable})"), make_list(obj_t)
+        if attr == "splitlines":
+            keepends = "0"
+            if codes:
+                keepends = self.truthy(codes[0], types[0])
+            for kw in node.keywords:
+                if kw.arg == "keepends":
+                    code, t = self.gen_expr(kw.value, scope)
+                    keepends = self.truthy(code, t)
+            return (f"py_bytes_splitlines({obj_code}, {keepends}, "
+                    f"{mutable})"), make_list(obj_t)
+        if attr == "join":
+            if is_tuple(types[0]):
+                # materialise tuple (already a List) directly
+                return (f"py_bytes_join({obj_code}, {codes[0]}, "
+                        f"{mutable})"), obj_t
+            return (f"py_bytes_join({obj_code}, {codes[0]}, "
+                    f"{mutable})"), obj_t
+        if attr in ("find", "rfind", "index", "rindex", "count"):
+            start = opt_int(1, "0")
+            end = opt_int(2, f"({obj_code})->len")
+            if attr == "count":
+                return (f"py_bytes_count({obj_code}, {sub_code(0)}, "
+                        f"{start}, {end})"), "int"
+            fn = "py_bytes_find_from" if attr in ("find", "index") \
+                else "py_bytes_rfind_from"
+            code = f"{fn}({obj_code}, {sub_code(0)}, {start}, {end})"
+            if attr in ("index", "rindex"):
+                tmp = self.temp("idx")
+                self.extra_decl(f"long long {tmp};")
+                code = (f"({tmp} = {code}, {tmp} < 0 ? "
+                        f"(py_die(\"ValueError: subsection not found\"), "
+                        f"-1) : {tmp})")
+            return code, "int"
+        if attr in ("startswith", "endswith"):
+            start = opt_int(1, "0")
+            end = opt_int(2, f"({obj_code})->len")
+            fn = "py_bytes_startswith" if attr == "startswith" \
+                else "py_bytes_endswith"
+            if is_tuple(types[0]):
+                tmp = self.temp("tuple")
+                self.extra_decl(f"List *{tmp};")
+                checks = []
+                for i, elem_t in enumerate(tuple_elem_types(types[0])):
+                    elem = f"(PyBytes *)py_list_get_p({tmp}, {i})"
+                    checks.append(f"{fn}({obj_code}, {elem}, "
+                                  f"{start}, {end})")
+                joined = " || ".join(checks) or "0"
+                return f"({tmp} = {codes[0]}, ({joined}))", "bool"
+            return f"{fn}({obj_code}, {codes[0]}, {start}, {end})", "bool"
+        if attr == "replace":
+            count = codes[2] if len(codes) > 2 else "-1"
+            return (f"py_bytes_replace({obj_code}, {codes[0]}, "
+                    f"{codes[1]}, {count}, {mutable})"), obj_t
+        if attr in ("center", "ljust", "rjust", "zfill"):
+            mode = {"ljust": 0, "rjust": 1, "center": 2, "zfill": 3}[attr]
+            if attr == "zfill":
+                fill = "'0'"
+            elif len(codes) > 1:
+                fill = f"({codes[1]})->data[0]"
+            else:
+                fill = "' '"
+            return (f"py_bytes_pad({obj_code}, {codes[0]}, {fill}, "
+                    f"{mode}, {mutable})"), obj_t
+        if attr in ("removeprefix", "removesuffix"):
+            fn = "py_bytes_removeprefix" if attr == "removeprefix" \
+                else "py_bytes_removesuffix"
+            return f"{fn}({obj_code}, {codes[0]}, {mutable})", obj_t
+        if attr in ("partition", "rpartition"):
+            from_right = 1 if attr == "rpartition" else 0
+            return (f"py_bytes_partition({obj_code}, {codes[0]}, "
+                    f"{from_right}, {mutable})"), \
+                make_tuple([obj_t, obj_t, obj_t])
+        if attr == "append":
+            return f"py_bytes_append_byte({obj_code}, {codes[0]})", "void"
+        if attr == "insert":
+            return (f"py_bytes_insert({obj_code}, {codes[0]}, "
+                    f"{codes[1]})"), "void"
+        if attr == "extend":
+            if is_list(types[0]):
+                value = f"py_bytes_from_list({codes[0]}, 0)"
+            else:
+                value = codes[0]
+            return f"py_bytes_extend_inplace({obj_code}, {value})", "void"
+        if attr == "remove":
+            tmp, idx = self.temp("ba"), self.temp("idx")
+            self.extra_decl(f"PyBytes *{tmp};")
+            self.extra_decl(f"long long {idx};")
+            return (f"({tmp} = {obj_code}, "
+                    f"{idx} = py_bytes_find_from({tmp}, "
+                    f"py_bytes_new((const unsigned char *)&({codes[0]}), "
+                    f"1, 0), 0, {tmp}->len), "
+                    f"{idx} < 0 ? (py_die(\"ValueError: bytearray.remove"
+                    f"(x): x not in bytearray\"), (void)0) : "
+                    f"(void)py_bytes_pop({tmp}, {idx}))"), "void"
+        if attr == "clear":
+            return f"(({obj_code})->len = 0)", "void"
+        if attr == "reverse":
+            tmp, i, j = self.temp("ba"), self.temp("i"), self.temp("j")
+            return (f"({{ PyBytes *{tmp} = {obj_code}; "
+                    f"for (long long {i} = 0, {j} = {tmp}->len - 1; "
+                    f"{i} < {j}; {i}++, {j}--) {{ "
+                    f"unsigned char _swap{tmp} = {tmp}->data[{i}]; "
+                    f"{tmp}->data[{i}] = {tmp}->data[{j}]; "
+                    f"{tmp}->data[{j}] = _swap{tmp}; }} }})"), "void"
+        if attr == "copy":
+            return f"py_bytes_copy({obj_code}, 1)", "bytearray"
+        if attr == "pop":
+            idx = codes[0] if codes else "-1"
+            return f"py_bytes_pop({obj_code}, {idx})", "int"
+        raise CompileError(f"unsupported {obj_t} method .{attr}()", node)
 
     def gen_set_method(self, obj_code, obj_t, attr, node, scope, codes, types):
         elem_t = set_elem_type(obj_t)
@@ -12104,7 +16910,7 @@ class CodeGenerator:
             else:
                 default = store(codes[1], types[1])
             return wrap(f"py_dict_getdef_{ks}{suffix}({obj_code}, "
-                        f"{codes[0]}, {default})"), value_t
+                        f"{key_arg(codes[0], key_t)}, {default})"), value_t
         if attr == "copy":
             return f"py_dict_copy({obj_code})", obj_t
         if attr == "update":
@@ -12117,8 +16923,10 @@ class CodeGenerator:
             self.extra_decl(f"Dict *{tmp_d};")
             self.extra_decl(f"List *{tmp_l};")
             self.extra_decl(f"long long {idx};")
-            key_field = {"str": "key", "float": "kf"}.get(key_t, "ki")
+            key_field = dict_key_field(key_t)
             key_code = f"{tmp_d}->data[{idx}].{key_field}"
+            if is_class(key_t):
+                key_code = f"({c_type(key_t)}){key_code}"
             value_code = f"{tmp_d}->data[{idx}].{suffix}"
             if attr == "keys":
                 body = (f"py_list_append_{list_suffix(key_t)}"
@@ -12150,24 +16958,24 @@ class CodeGenerator:
                 if len(codes) == 1:
                     # No default: missing key raises KeyError via get.
                     code = (f"({tmp_d} = {obj_code}, {tmp_k} = {codes[0]}, "
-                            f"{tmp_r} = {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {tmp_k})')}, "
-                            f"py_dict_del_{ks}({tmp_d}, {tmp_k}), {tmp_r})")
+                            f"{tmp_r} = {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {key_arg(tmp_k, key_t)})')}, "
+                            f"py_dict_del_{ks}({tmp_d}, {key_arg(tmp_k, key_t)}), {tmp_r})")
                     return code, value_t
             default = self.cast(codes[1], types[1], value_t)
             if attr == "pop":
                 code = (f"({tmp_d} = {obj_code}, {tmp_k} = {codes[0]}, "
-                        f"py_dict_contains_{ks}({tmp_d}, {tmp_k}) "
-                        f"? ({tmp_r} = {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {tmp_k})')}, "
-                        f"py_dict_del_{ks}({tmp_d}, {tmp_k}), {tmp_r}) "
+                        f"py_dict_contains_{ks}({tmp_d}, {key_arg(tmp_k, key_t)}) "
+                        f"? ({tmp_r} = {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {key_arg(tmp_k, key_t)})')}, "
+                        f"py_dict_del_{ks}({tmp_d}, {key_arg(tmp_k, key_t)}), {tmp_r}) "
                         f": {default})")
             else:
                 stored = f"(void *)({default})" if suffix == "p" else default
                 code = (f"({tmp_d} = {obj_code}, {tmp_k} = {codes[0]}, "
-                        f"py_dict_contains_{ks}({tmp_d}, {tmp_k}) "
-                        f"? {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {tmp_k})')} "
-                        f": (py_dict_set_{ks}{suffix}({tmp_d}, {tmp_k}, "
+                        f"py_dict_contains_{ks}({tmp_d}, {key_arg(tmp_k, key_t)}) "
+                        f"? {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {key_arg(tmp_k, key_t)})')} "
+                        f": (py_dict_set_{ks}{suffix}({tmp_d}, {key_arg(tmp_k, key_t)}, "
                         f"{stored}), "
-                        f"{wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {tmp_k})')}))")
+                        f"{wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {key_arg(tmp_k, key_t)})')}))")
             return code, value_t
         raise CompileError(f"unsupported dict method .{attr}()", node)
 

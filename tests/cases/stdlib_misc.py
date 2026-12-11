@@ -26,8 +26,7 @@ if False:
     sys.exit("message")
     sys.exit()
 
-# base64: str in, str out in pyaot; encode()/decode() keep this
-# identical under CPython (where the values are bytes)
+# base64: bytes in, bytes out, as in CPython
 print(base64.b64encode("hello".encode()).decode())
 print(b64encode("".encode()).decode() == "")
 print(b64encode("héllo wörld".encode()).decode())
@@ -45,6 +44,6 @@ try:
 except ValueError:
     print("caught padding")
 
-# str.encode()/decode() are the identity in pyaot (UTF-8 str)
+# str.encode() -> bytes (UTF-8), bytes.decode() -> str
 print("héllo".encode().decode())
 print("plain".encode("utf-8").decode())

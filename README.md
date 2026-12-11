@@ -51,11 +51,13 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
 ## Supported subset
 
 - **Types:** `int` (64-bit, overflow-checked), `float` (double),
-  `bool`, `str`, `list[V]` (homogeneous; `V` can be any pyaot type,
-  including nested containers and classes), `dict[K, V]` (`K` is
-  `int`/`float`/`bool`/`str`; `V` is any pyaot type, so
-  `dict[str, list[int]]` and dicts of dicts/classes work),
-  `set[V]` (`V` is `int`/`float`/`bool`/`str`), tuples (heterogeneous,
+  `bool`, `str`, `bytes`, `bytearray`, `list[V]` (homogeneous; `V`
+  can be any pyaot type, including nested containers and classes),
+  `dict[K, V]` (`K` is `int`/`float`/`bool`/`str`/`bytes`, or a
+  class without `__eq__` keyed by identity; `V` is any pyaot type,
+  so `dict[str, list[int]]` and dicts of dicts/classes work),
+  `set[V]` (`V` is `int`/`float`/`bool`/`str`/`bytes`, or an
+  identity-keyed class), tuples (heterogeneous,
   fixed length, nesting supported), user classes, `None`/`Optional[T]`
   (prints as `None`, `is None` checks), regex pattern/match objects,
   hash objects, type objects from `type()`, and file handles from
@@ -88,8 +90,29 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   or `%(name)s` with a homogeneous scalar dict), and methods: `upper lower title capitalize strip lstrip rstrip split
   join startswith endswith find rfind index count replace isdigit
   isalpha isalnum isspace islower isupper ljust rjust center zfill
-  encode decode` (utf-8 only; identity, since `str` holds UTF-8 bytes
-  and there is no `bytes` type).
+  encode` (utf-8/ascii, returns `bytes`; `decode` on `str` is an
+  error, as in CPython).
+- **Bytes/bytearray:** literals (incl. `\x00` escapes), indexing
+  (returns `int`), slicing, concatenation, repetition, comparisons,
+  `in` (int or subsequence), `len`, iteration over ints,
+  CPython-format repr/printing (`b'...'`, `bytearray(b'...')`),
+  constructors (`bytes()`, `bytes(n)`, `bytes(list[int])`,
+  `bytes(str, encoding)`, `bytes.fromhex`, `int.to_bytes`/
+  `int.from_bytes`), methods (`decode` utf-8/ascii with
+  strict/ignore/replace, `hex`, `upper`/`lower`/`title`/
+  `capitalize`/`swapcase`, `strip`/`split`/`rsplit`/`splitlines`,
+  `join`, `find`/`rfind`/`index`/`count`, `startswith`/`endswith`
+  incl. tuple prefixes, `replace`, `center`/`ljust`/`rjust`/`zfill`,
+  `removeprefix`/`removesuffix`, `partition`/`rpartition`,
+  `expandtabs`, `isdigit`/`isalpha`/...), and bytearray mutation
+  (`append`/`insert`/`extend`/`remove`/`pop`/`clear`/`reverse`,
+  item/slice assignment, `del`, in-place `+=` visible through
+  aliases). `bytes` is hashable and works as a dict key/set element
+  by content; `bytearray` is unhashable. Limits: `bytes %`
+  formatting and extended-slice bytearray assignment are compile
+  errors; decode `replace` emits one U+FFFD per invalid byte
+  (CPython groups some sequences); `re` patterns/subjects must be
+  `str` (no bytes regex); only utf-8/ascii codecs.
 - **Lists:** literals, `append extend insert pop remove index count
   sort` (incl. `reverse=`/`key=`), `reverse clear copy`, indexing/
   assignment, slicing, `len`, `in`, concatenation, repetition,
@@ -117,19 +140,75 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   `sum/any/all/min/max/list(...)`.
 - **Classes:** `__init__`, instance attributes, methods, passing/
   returning instances, class variables, single inheritance with
-  override + dynamic dispatch, `super()`, `__str__`/`__repr__`,
-  `__eq__` (used by `==`), `__bool__`/`__len__` (truthiness and
-  `len()`), `isinstance` (user classes, builtin types, and tuples of
-  them), `@staticmethod`, `@property` (getter only), `@dataclass` (generated `__init__`/`__repr__`/`__eq__`
-  from annotated fields, with defaults), `@lru_cache`/`@cache`
-  (accepted, no memoisation).
+  override + dynamic dispatch, `super()`, `__str__`/`__repr__`
+  (`str()` falls back to `__repr__`), `isinstance` (user classes,
+  builtin types incl. `bytes`/`bytearray`, and tuples of them),
+  `@staticmethod`, `@classmethod` (`cls` is the receiver class:
+  `cls.__name__`, `cls.class_var`, `cls.static/class_method()`, and
+  `cls(...)` construction dispatch to the receiver subclass),
+  `@property` with `.setter`/`.deleter` (incl. augmented assignment
+  through the property; assigning to a setter-less property is a
+  compile error), `@dataclass` (generated `__init__`/`__repr__`/
+  `__eq__` from annotated fields, with defaults), `@lru_cache`/
+  `@cache` (accepted, no memoisation), and operator/protocol
+  dunders: arithmetic incl. reflected and in-place forms
+  (`__add__`/`__radd__`/`__iadd__`/…/`__matmul__`) with
+  `NotImplemented` fallback to the reflected operation (and
+  reflected-first for subclasses overriding it), comparisons
+  (`__eq__`/`__ne__`/`__lt__`/`__le__`/`__gt__`/`__ge__`, also used
+  by `sorted`/`list.sort` via `__lt__` and by list
+  `in`/`index`/`count`/`remove` via `__eq__`), `__neg__`/`__pos__`/
+  `__invert__`/`__abs__`, `__bool__`/`__len__`, `__getitem__`/
+  `__setitem__`/`__delitem__`/`__contains__`, `__iter__`/`__next__`
+  (returning a list, an `iter(...)` iterator, or an iterator object;
+  integer-`__getitem__` sequence-protocol iteration until
+  `IndexError`), `__call__` (callable instances, incl. as
+  `map`/`filter`/`sorted` key), `__hash__`/`hash()`, and
+  `__int__`/`__float__`/`__index__`/`__trunc__` for `int()`/
+  `float()`. Limits: a dunder whose parameter has a known
+  incompatible type is treated as not applicable (the usual
+  isinstance-guard outcome); `NotImplemented` is only supported as
+  a dunder return value, not stored/compared as a value; dict/set
+  keys for instances are by identity, so a class defining both
+  `__eq__` and `__hash__` cannot be a dict/set key (compile error),
+  and `__eq__` without `__hash__` is unhashable; slice subscripts
+  on instances are a compile error (no slice type to pass).
 - **Functions:** positional/keyword arguments, default values
   (evaluated once at definition, mutable defaults shared like CPython),
   keyword-only parameters, `*args` (as `list[V]`), `**kwargs` (as
   `dict[str, V]`, homogeneous), `*list`/`**dict` call unpacking,
-  recursion/mutual recursion, `global`, lambda assigned to a name
-  (module or local, no captures) or passed to `sorted(key=...)` /
-  `map` / `filter`.
+  recursion/mutual recursion, `global`/`nonlocal`, nested functions
+  and closures (captured variables are shared cells, so `nonlocal`
+  mutation and late binding match CPython; closures can be returned,
+  stored, and passed as arguments where the type is inferable;
+  defaults reading enclosing locals are evaluated at definition
+  time), and lambda with captures (assigned, returned, stored, or
+  passed to `sorted(key=...)` / `map` / `filter`). Limits: one
+  closure type per variable/parameter/container (passing two
+  different closures to the same parameter is a type conflict);
+  nested class definitions, decorators on nested functions (other
+  than ignored `@lru_cache`/`@cache`), walrus/`del` on captured
+  variables, and lambda capturing a comprehension variable are
+  compile errors (use a default argument: `lambda x=x: ...`).
+- **`match`:** literal/value patterns (incl. dotted values),
+  singleton `None`/`True`/`False` (identity-checked, so `1` does not
+  match `case True`), capture, wildcard, `pattern as name`,
+  top-level and nested or-patterns, sequence patterns over
+  list/tuple with one star capture, mapping patterns with `**rest`,
+  class patterns (keyword form; positional form for same-module
+  classes with a literal `__match_args__` or `@dataclass` field
+  order, and for builtin `int`/`float`/`bool`/`str`/`list`/`dict`/
+  `set`/`tuple`/`bytes`/`bytearray` with at most one positional
+  subpattern), and guards. The subject is evaluated once; bindings
+  only take effect after the whole pattern matches, and a failed
+  guard moves to the next case. Limits: capture names need one
+  compatible static type across cases and other uses; sequence/
+  mapping/class patterns need a statically compatible subject type
+  (otherwise a compile error rather than a runtime non-match); a
+  star capture from a tuple is a `list`; nested or-pattern
+  alternatives must bind the same names from the same subject path
+  (otherwise use a top-level or-pattern); positional class patterns
+  for imported classes need keyword form.
 - **Imports:** multi-file programs: sibling modules and local packages
   (`import helper`, `import pkg.mod as m`, `from pkg import name`,
   `from . import sub`, `from .mod import func`, `from ..mod import x`,
@@ -179,8 +258,9 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   - `sys`: `platform`, `argv` (`list[str]`), `maxsize`, `byteorder`,
     `exit([code-or-message])`.
   - `base64`: `b64encode`/`b64decode` and the `urlsafe_` variants,
-    `str` in and `str` out (there is no `bytes` type; see below),
-    `b64decode(..., validate=True)` supported as a literal.
+    `bytes` in and `bytes` out as in CPython (`b64decode` also
+    accepts `str`), `b64decode(..., validate=True)` supported as a
+    literal.
   - `re`: `search`, `match`, `fullmatch`, `findall`, `finditer`
     (materialised list of match objects), `sub`, `subn`, `split`,
     `compile`, `escape`; pattern objects with the same methods plus
@@ -218,12 +298,12 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
     after a step limit instead of hanging forever.
   - `hashlib`: `md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512`,
     and `new(name[, data])`, implemented in the C prelude. Input is
-    `str` (its UTF-8 bytes; `"...".encode()` is the identity, so the
-    usual `hashlib.sha256(s.encode()).hexdigest()` works and matches
-    CPython). Hash objects support `.update(str)`, `.hexdigest()`,
-    `.digest()` (raw digest as `str`; embedded NUL bytes truncate
-    later string operations), `.copy()`, `.name`, `.digest_size`,
-    `.block_size`. `usedforsecurity=` is accepted and ignored.
+    `bytes`/`bytearray` (so `hashlib.sha256(s.encode()).hexdigest()`
+    works and matches CPython, incl. embedded NUL bytes). Hash
+    objects support `.update(bytes)`, `.hexdigest()` (str),
+    `.digest()` (raw digest as `bytes`), `.copy()`, `.name`,
+    `.digest_size`, `.block_size`. `usedforsecurity=` is accepted
+    and ignored.
   - `warnings`: `warn(message[, category])` prints
     `Category: message` to stderr; `filterwarnings`/`simplefilter`
     are accepted no-ops (no filter state is kept, `warn` always
@@ -232,11 +312,22 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
 - **Control flow:** `if`/`elif`/`else`, `while`, `for` over
   `range`/list/str/dict/set/tuple/`enumerate`/`zip`/dict views,
   `break`, `continue`, loop `else`, `pass`.
-- **Exceptions:** `try`/`except` (builtin exception names, tuples,
-  `as e` binds the message string), `else`, `finally`, `raise
+- **Exceptions:** `try`/`except` (builtin and user-defined
+  exception names, tuples), `else`, `finally`, `raise
   ValueError("msg")`, bare `raise` re-raise, `assert`. Runtime errors
   (`ZeroDivisionError`, `KeyError`, `IndexError`, …) are catchable.
-- **`with` / files:** `open(path[, mode])`, `read`, `readline`,
+  User exception classes (`class MyError(Exception): ...`, also
+  subclassing builtin exceptions like `ValueError` or other user
+  exceptions) can be raised as `raise MyError("msg")`, `raise
+  MyError`, or `raise instance`, caught by their own name, a user
+  base class, the builtin base, or `Exception`; `except MyError as
+  e` binds the instance (custom `__init__` fields, `super().__init__
+  (msg)`, `e.args`, `str(e)`/`repr(e)` work). Limits: `except
+  BuiltinError as e` binds the message string, not an object;
+  `e.args` is a `list[str]`, not a tuple; exception chaining
+  (`raise ... from e`) does not store the cause; no traceback.
+- **`with` / files:** `open(path[, mode])` (text and binary modes;
+  `"rb"`/`"wb"` give `bytes` read/write), `read`, `readline`,
   `readlines`, `write`, `close`; `with open(...) as f:` and
   `with obj as x:` for classes defining `__enter__`/`__exit__`.
   `input()` reads a line from stdin.
@@ -247,8 +338,9 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   yielded values; iterating/`sum`/`list(...)` over it works.
 - **Builtins:** `print` (`sep=`/`end=`), `len int float str bool repr
   abs min max round range isinstance list dict set frozenset tuple
-  sum any all sorted reversed enumerate zip map filter chr ord hex
-  oct bin open input type id`, plus `getattr`/`hasattr`/`setattr`
+  bytes bytearray sum any all sorted reversed enumerate zip map
+  filter chr ord hex oct bin open input type id hash iter next
+  callable`, plus `getattr`/`hasattr`/`setattr`
   with a literal attribute name on class instances (known fields and
   property getters; `getattr` default supported). `type(x)` returns
   a type object that prints as `<class 'int'>`, has `.__name__`, and
@@ -257,10 +349,8 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
 
 ## Not supported (clear compile error with line number)
 
-Nested functions/classes, closures (lambda captures), `nonlocal`,
-user decorators, `@classmethod`, property setters, metaclasses,
-descriptors, multiple inheritance, user exception classes, the
-`match` statement, `bytes`/`bytearray`, `complex`, heterogeneous /
+Nested class definitions, user decorators, metaclasses,
+descriptors, multiple inheritance, `complex`, heterogeneous /
 `Any`-typed containers, dicts with mixed value types, sets of
 non-scalar elements, tuple repetition, star imports, imports inside
 functions, and — importantly — **external packages** (`aiohttp`,
@@ -281,9 +371,9 @@ pyaot: error: tests/errors/import_unknown.py:line 1: cannot import 'requests': n
 ## Feature audit (Python 3.12 vs pyaot, current state)
 
 This is an honest gap list, not a completeness claim: of the
-59 audited feature areas below, 14 are supported,
-25 are partial (work with the stated limits), and
-20 are unsupported (clear compile error with line number,
+59 audited feature areas below, 15 are supported,
+31 are partial (work with the stated limits), and
+13 are unsupported (clear compile error with line number,
 never silent miscompilation). "Support every language feature" is
 **not** reached; the unsupported/partial rows are the remaining work.
 
@@ -293,15 +383,15 @@ never silent miscompilation). "Support every language feature" is
 | tuple/list unpacking incl. starred + nested targets | supported |  |
 | walrus operator `:=` | partial | operand types in `and`/`or` must still promote |
 | `if`/`while`/`for`/`break`/`continue`/loop `else` | supported |  |
-| `match` statement | unsupported |  |
-| `try`/`except`/`else`/`finally`/`raise`/`assert` | partial | builtin exceptions only; `as e` binds message str; no return/break/continue in try/finally |
-| user exception classes + chaining | unsupported | `raise ... from e` syntax accepted, cause not stored |
+| `match` statement | partial | literal/capture/wildcard/or/sequence/mapping/class patterns + guards; capture needs one static type; positional class patterns need same-module `__match_args__`/dataclass |
+| `try`/`except`/`else`/`finally`/`raise`/`assert` | partial | builtin + user exceptions; `as e` binds instance for user exceptions, message str for builtin; no return/break/continue in try/finally |
+| user exception classes + chaining | partial | subclass builtin/user exceptions, custom fields, `super().__init__`; `e.args` is list[str]; `raise ... from e` cause not stored; no traceback |
 | `with` / context-manager protocol | partial | `__exit__`/`close` skipped if body raises |
 | `del` (var/attr/key/index/slice) | partial | `del x` resets to default instead of NameError on later read |
 | `global` | supported |  |
-| `nonlocal` / nested functions / closures | unsupported |  |
-| lambda | partial | assigned to a name or sorted/map/filter key; no captures |
-| function values / user decorators | unsupported | only @staticmethod/@property/@dataclass/@lru_cache |
+| `nonlocal` / nested functions / closures | partial | shared capture cells, late binding, returned/passed closures; one closure type per variable/parameter; no nested classes |
+| lambda | partial | captures supported; assigned/returned/stored or sorted/map/filter key; no comprehension-variable capture |
+| function values / user decorators | partial | closure/callable-instance values passed/returned/stored; user decorators unsupported (only @staticmethod/@classmethod/@property/@dataclass/@lru_cache) |
 | comprehensions (list/dict/set) + genexp in aggregates | supported |  |
 | conditional expressions, chained comparisons, `in` | supported |  |
 | `and`/`or` operand-value semantics | partial | operand types must promote to one type |
@@ -313,24 +403,24 @@ never silent miscompilation). "Support every language feature" is
 | `int` | partial | 64-bit, overflow raises OverflowError; no bigint |
 | `float` / `bool` | supported |  |
 | `str` | partial | byte-oriented UTF-8; len/index/slice/regex are byte-based; NUL truncates |
-| `bytes` / `bytearray` | unsupported |  |
+| `bytes` / `bytearray` | partial | literals/index/slice/methods/encode-decode utf-8+ascii, dict/set keys, binary files, hashlib/base64; no bytes regex, no `bytes %` formatting |
 | `complex`, Ellipsis literal | unsupported |  |
 | `list` | partial | homogeneous element type |
-| `dict` | partial | scalar keys (int/float/bool/str), homogeneous values of any type |
-| `set` / `frozenset` | partial | scalar elements; insertion-order iteration |
+| `dict` | partial | scalar/bytes keys + identity class keys, homogeneous values of any type |
+| `set` / `frozenset` | partial | scalar/bytes elements + identity class elements; insertion-order iteration |
 | `tuple` | partial | fixed length, nested ok; no repetition |
 | `None` / `Optional[T]` | partial |  |
 | heterogeneous / `Any` tagged values | unsupported | mixed-type containers are compile errors |
 | classes: methods, fields, class vars, single inheritance, dispatch, `super()` | supported |  |
 | multiple inheritance | unsupported |  |
 | metaclasses / descriptors (`__get__`/`__set__`) | unsupported |  |
-| `@classmethod` | unsupported |  |
-| `@property` | partial | getter only, no setter/deleter |
+| `@classmethod` | partial | cls receiver dispatch for class vars, static/class methods, and construction |
+| `@property` | supported | getter/setter/deleter incl. augmented assignment |
 | `@dataclass` | partial | generated __init__/__repr__/__eq__ from annotated fields |
 | `__slots__` | partial | accepted as a class variable, not enforced |
 | `abc` / `@abstractmethod` | unsupported |  |
-| operator dunders | partial | __str__/__repr__/__eq__/__bool__/__len__ work; __add__/__getitem__/__contains__/__call__/__iter__ etc. do not |
-| iterator protocol (`__iter__`/`__next__`, `iter()`/`next()`) | unsupported |  |
+| operator dunders | partial | arithmetic/reflected/in-place + NotImplemented, comparisons, get/set/delitem, contains, call, hash, int/float; identity dict/set keys only |
+| iterator protocol (`__iter__`/`__next__`, `iter()`/`next()`) | partial | list/iterator/sequence-protocol iteration; `next(it[, default])` |
 | generators (`yield`/`yield from`) | partial | eager list; no next()/send()/infinite generators |
 | `async`/`await`/`asyncio.run` | partial | sequential execution, sleep is a no-op; no concurrency/cancellation |
 | async generators / `async for` / `async with` | unsupported |  |
@@ -392,22 +482,24 @@ documented as unsupported rather than faked.
   `next()` is not supported, and side effects happen at call time.
   `async` code runs sequentially; there is no event loop, task
   concurrency, or cancellation.
-- `with` exit/`close` runs after the body on the normal path only; if
+  `with` exit/`close` runs after the body on the normal path only; if
   the body raises, it is skipped. `return`/`break`/`continue` inside
-  `try`/`finally` is rejected. `except ... as e` binds a string (the
-  message), not an exception object.
-- `@lru_cache` is ignored (no memoisation). `@property` has no
-  setter. `del x` resets `x` to its default value instead of
+  `try`/`finally` is rejected. `except BuiltinError as e` binds a
+  string (the message), not an exception object (user-defined
+  exceptions bind the instance). `hash()` values differ from
+  CPython (FNV-1a for str/bytes, no hash randomisation).
+- `@lru_cache` is ignored (no memoisation). `del x` resets `x` to
+  its default value instead of
   making later reads raise `NameError`. `type(obj).__name__` has
   no module prefix (`Counter`, not `__main__.Counter`).
-- Shim differences: there is no `bytes` type — `str` holds UTF-8
-  bytes, `encode()`/`decode()` are the identity, and `base64` works
-  on `str`; embedded NUL bytes truncate strings (C strings).
+- Shim differences: `str` holds UTF-8 bytes and embedded NUL bytes
+  truncate strings (C strings); `bytes`/`bytearray` are exact.
+  `re` does not accept bytes patterns/subjects.
   `os.getenv(name)` / `os.environ.get(name)` return `""` instead of
   `None` when the variable is unset and no default is given (pass a
   default, or test `name in os.environ`). The `re` engine is
-  byte-oriented/ASCII (see the shim limits above); `hashlib`
-  takes/returns `str`, not `bytes`; `warnings` filters are no-ops
+  byte-oriented/ASCII (see the shim limits above); `warnings`
+  filters are no-ops
   and `warn` always prints to stderr. `os.path.expanduser`
   resolves `~`/`~/...` via `$HOME` but not `~user`. `uuid4()` returns
   a `str`, not a `UUID`. `json.loads` is stricter than CPython: the
@@ -438,9 +530,11 @@ dicts (`dict_general.py`), formatting (`formatting.py`: f-string
 specs, `str.format`, `%`-formatting), and language additions
 (`language_b1.py`: walrus/starred/del/slice assignment/nested
 tuples; `language_b3.py`: `__bool__`/`__len__`, `getattr`/`hasattr`/
-`setattr`, `type`/`id`, `isinstance` with builtin types). The suite
-currently runs 49 tests (examples + cases + error cases), all
-passing.
+`setattr`, `type`/`id`, `isinstance` with builtin types), and the
+closure/match/dunder/bytes batches (`closures.py`, `match_stmt.py`,
+`dunders.py`, `bytes_bytearray.py`, `property_setters.py`,
+`classmethod.py`, `user_exceptions.py`). The suite currently runs
+54 tests (examples + cases + error cases), all passing.
 
 ```sh
 python3 tests/run_tests.py        # add -v to see program output
