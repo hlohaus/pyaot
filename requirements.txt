@@ -1,0 +1,11 @@
+# pyaot itself has zero pip dependencies: the compiler is
+# stdlib-only Python (>= 3.10, tested on 3.12.3).
+# System requirements (not pip-installable):
+#   - a C11 compiler: cc/gcc/clang (tested: cc 13.3.0, -std=c11)
+#   - POSIX environment (tested on Linux x86-64)
+# For --ffi mode additionally:
+#   - Python dev headers + libpython matching the target
+#     interpreter (python3-config --embed must report -lpython)
+#   - whatever foreign packages the compiled program imports,
+#     installed for that interpreter at runtime
+#     (for g4f minimum: see requirements-g4f-min.txt)

@@ -1,0 +1,12 @@
+import aiohttp, requests
+print(aiohttp.__version__ == aiohttp.__version__)
+s = requests.Session()
+print(type(s).__name__)
+req = requests.Request("GET", "https://example.invalid/", params={"a": "1"})
+prep = req.prepare()
+print(prep.method, prep.url)
+timeout = aiohttp.ClientTimeout(total=5)
+print(timeout.total)
+form = aiohttp.FormData()
+form.add_field("a", "1")
+print(type(form).__name__)

@@ -19,6 +19,12 @@ def main(argv=None):
                              "without PATH write <output>.c, with '-' print to stdout "
                              "and do not build an executable")
     parser.add_argument("--cc", help="C compiler to use (default: cc, gcc, or clang)")
+    parser.add_argument("--ffi", action="store_true",
+                        help="foreign imports via embedded CPython: imports "
+                             "that are neither local modules nor stdlib "
+                             "shims become foreign imports and the binary "
+                             "links libpython (python3-config --embed). "
+                             "Without --ffi binaries are standalone.")
     parser.add_argument("-O", dest="opt", default="2", choices=["0", "1", "2", "3", "s"],
                         help="C optimization level (default: 2)")
     args = parser.parse_args(argv)
@@ -27,13 +33,13 @@ def main(argv=None):
     try:
         if args.emit_c == "-":
             with open(args.input, "r", encoding="utf-8") as f:
-                sys.stdout.write(compile_source(f.read(), filename=args.input))
+                sys.stdout.write(compile_source(f.read(), filename=args.input, ffi=args.ffi))
             return 0
         emit_c = None
         if args.emit_c is not None:
             emit_c = args.emit_c or (output + ".c")
         compile_file(args.input, output, emit_c=emit_c, cc=args.cc,
-                     opt="-O" + args.opt)
+                     opt="-O" + args.opt, ffi=args.ffi)
     except CompileError as e:
         print(f"pyaot: error: {args.input}:{e}", file=sys.stderr)
         return 1

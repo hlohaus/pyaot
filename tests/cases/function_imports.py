@@ -18,3 +18,10 @@ def encode():
     return b64encode(b"hi").decode()
 
 print(encode())
+
+class Loader:
+    def load(self):
+        import json
+        return json.dumps({"m": 2})
+
+print(Loader().load())

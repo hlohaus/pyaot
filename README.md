@@ -6,6 +6,33 @@ The compiler itself is written in Python using only the standard library
 (`ast`); there are no third-party dependencies. The compiled program does
 not need a Python interpreter.
 
+## Requirements
+
+- **Compiler:** Python >= 3.10 (uses `ast.Match*` node types;
+  tested on Python 3.12.3), standard library only — zero pip
+  dependencies (`requirements.txt` documents this). Check:
+  `python3 --version`.
+- **C compiler:** a C11 compiler (`cc`/`gcc`/`clang`); generated C
+  is built with `-std=c11 -Wall -Wextra -lm` (tested: cc 13.3.0).
+  Check: `cc --version`.
+- **Platform:** POSIX (Linux x86-64 tested); shims assume POSIX
+  (`os.name == "posix"`).
+- **`--ffi` mode additionally:** Python dev headers + libpython
+  matching the target interpreter (`python3-config --embed` must
+  report `-lpython`; override with `PYAOT_PYTHON_CONFIG`), plus
+  whatever foreign packages the compiled program imports, installed
+  for that interpreter at runtime. Check:
+  `python3-config --embed --ldflags`.
+- **Produced binaries:** standalone binaries need only libc/libm
+  (no Python interpreter); `--ffi` binaries need libpython and the
+  foreign packages above at runtime.
+- **g4f minimum requirements:** `requirements-g4f-min.txt` lists
+  g4f 9.2.2's minimum (`min` extra = base) dependencies —
+  `requests`, `aiohttp`, `brotli>=1.2.1`, `pycryptodome`,
+  `nest-asyncio2` — the foreign packages needed to run g4f with
+  only its minimum requirements present (no `[all]` extras).
+  `tests/ffi/ffi_g4f_min.py` smoke-tests each offline.
+
 ## Usage
 
 ```sh
@@ -20,8 +47,10 @@ python3 -m pyaot --help
 
 Options: `-o/--output` (default: input name without `.py`),
 `--emit-c [PATH]` (keep the generated C; `-` prints it and skips the
-build), `--cc` (choose the C compiler), `-O{0,1,2,3,s}` (default `-O2`).
-The C is compiled with `-std=c11 -Wall -Wextra -lm`.
+build), `--cc` (choose the C compiler), `-O{0,1,2,3,s}` (default `-O2`),
+and `--ffi` (foreign imports via embedded CPython, see below; off by
+default). The C is compiled with `-std=c11 -Wall -Wextra -lm`
+(plus `python3-config --embed` flags with `--ffi`).
 
 ## How it works
 
@@ -51,7 +80,7 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
 ## Supported subset
 
 - **Types:** `int` (64-bit, overflow-checked), `float` (double),
-  `bool`, `str`, `bytes`, `bytearray`, `list[V]` (homogeneous; `V`
+  `bool`, `str`, `bytes`, `bytearray`, `complex`, `list[V]` (homogeneous; `V`
   can be any pyaot type, including nested containers and classes),
   `dict[K, V]` (`K` is `int`/`float`/`bool`/`str`/`bytes`, or a
   class without `__eq__` keyed by identity; `V` is any pyaot type,
@@ -63,7 +92,7 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   hash objects, type objects from `type()`, and file handles from
   `open()`. Annotations are honoured, including
   `typing` forms (`Optional[X]`, `Union[...]`, `List[X]`, `Dict[K, V]`,
-  `X | None`, `Any` = inferred) and `from __future__ import annotations`
+  `X | None`; `Any` = inferred standalone, foreign under `--ffi`) and `from __future__ import annotations`
   (a no-op).
 - **Literals & variables:** int/float/bool/string literals, assignment,
   chained assignment (`a = b = 5`), multiple assignment, tuple/list
@@ -136,8 +165,17 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   concatenation, iteration (homogeneous), `==`/`!=`, printing
   (`(1, 'a')`, `(5,)`), passing/returning.
 - **Comprehensions:** list/dict/set comprehensions with multiple `for`
-  clauses and `if` filters; generator expressions inside
-  `sum/any/all/min/max/list(...)`.
+  clauses and `if` filters; generator expressions as iterators
+  (also inside `sum/any/all/min/max/list(...)`).
+- **Complex:** literals, `+ - * / **`, unary `-`/`+`, `==`/`!=`,
+  `abs`, `.real`/`.imag`, `.conjugate()`, `complex(...)` from
+  numbers/strings/bytes, CPython-format printing, list/dict/set
+  elements and dict keys, f-string format subset
+  (`[[sign][z][#][0][width][grouping][.prec][eEfFgG]]`), and a
+  `cmath` shim subset (`sqrt exp log log10 sin cos tan asin acos
+  atan sinh cosh tanh asinh acosh atanh phase polar rect isinf
+  isnan isfinite`, constants). Ordering comparisons and `%`
+  formatting are errors, as in CPython.
 - **Classes:** `__init__`, instance attributes, methods, passing/
   returning instances, class variables, single and multiple
   inheritance (C3 MRO, diamond inheritance, cooperative `super()`
@@ -147,7 +185,7 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   multiple bases; an inconsistent MRO is a compile error naming the
   bases, as CPython raises `TypeError`. Limits: bases must be
   classes defined in the program or builtin exceptions; no
-  metaclasses/descriptors; `__mro__`/`__bases__` are not provided),
+  `__mro__`/`__bases__` are not provided; descriptors/metaclasses/`__slots__` see below),
   override + dynamic dispatch, `super()`, `__str__`/`__repr__`
   (`str()` falls back to `__repr__`), `isinstance` (user classes,
   builtin types incl. `bytes`/`bytearray`, and tuples of them),
@@ -236,12 +274,16 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   (`import x` / `from x import name` inside a top-level function)
   initialize the module at call time; limits: the imported name
   must not be used outside the importing function(s) or shadow a
-  module-level name, and imports inside nested functions or class
-  bodies are compile errors. Star imports are not supported.
+  module-level name; imports inside methods and nested functions
+  also work (binding module-wide), imports directly in a class
+  body are compile errors for local modules. Star imports from local modules work (`__all__` literal honoured,
+  else public declared/re-exported names); star imports from
+  foreign/shim modules are compile errors.
   Built-in
   shims: `math` (common functions/constants), `typing` and
   `__future__` (annotations, no-ops), `dataclasses` (`@dataclass`),
-  `asyncio` (`run`/`sleep`, executed synchronously — see below), and
+  `asyncio` (`run`/`sleep`, executed synchronously — see below),
+  `cmath` (subset above), and
   the standard-library shims below. Both `import json` /
   `json.dumps(...)` and `from json import dumps` forms work for every
   shim, including `import os.path`, `from os import path`, and
@@ -465,11 +507,28 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   `readlines`, `write`, `close`; `with open(...) as f:` and
   `with obj as x:` for classes defining `__enter__`/`__exit__`.
   `input()` reads a line from stdin.
+- **Descriptors / metaclasses / `__slots__` (subset):** a class
+  variable holding a descriptor instance with statically known type
+  honours `__get__`/`__set__`/`__delete__` (data descriptors win over
+  fields) and `__set_name__` (owner passed as a type object whose
+  `__name__` works). `metaclass=Meta` (Meta may subclass `type`)
+  calls `__new__`, then bases' `__init_subclass__(cls, **class
+  keywords)`, then `__init__`, with `(name: str, bases: list[str],
+  namespace: dict[str, str])` — pyaot classes are not runtime
+  values, so hooks cannot modify the class and returns are ignored;
+  `__prepare__` and metaclass-conflict modelling are unsupported.
+  `__slots__` (string or tuple/list of string literals) is enforced
+  at compile time when every class in the hierarchy declares it.
 - **`async`/`yield` (synchronous subset):** `async def`/`await` execute
   sequentially in call order (`asyncio.run(coro)` runs it,
   `asyncio.sleep` is a no-op) — no concurrency. A function containing
-  `yield`/`yield from` is evaluated eagerly and returns a `list` of the
-  yielded values; iterating/`sum`/`list(...)` over it works.
+  `yield`/`yield from` returns an iterator over the eagerly evaluated
+  yielded values: `next()`, iteration, `sum`/`list(...)`,
+  `send(None)`, `send(value)` after start (value discarded — the body
+  already ran), `close()`, and `throw(BuiltinError(...))` work;
+  sending non-None to a just-started generator raises `TypeError`.
+  Infinite generators still never terminate and side effects happen
+  at call time (not truly lazy).
 - **Builtins:** `print` (`sep=`/`end=`/`file=`/`flush=`), `len int float str bool repr
   abs min max round range isinstance list dict set frozenset tuple
   bytes bytearray sum any all sorted reversed enumerate zip map
@@ -481,18 +540,120 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   compares equal to another `type(...)` of the same type; `id(x)` is
   the object address for heap values (identity comparisons work).
 
+## Foreign imports / FFI (`--ffi`, opt-in)
+
+Without `--ffi`, behaviour is exactly as described above: binaries
+are standalone, link no libpython, and imports that are neither
+local modules nor stdlib shims are compile errors.
+
+With `--ffi`, such imports become **foreign imports** backed by an
+embedded CPython interpreter (`Py_Initialize`, `PyImport_ImportModule`).
+The binary links libpython via flags discovered at compile time from
+`python3-config --embed --cflags --ldflags` (override the config
+script with `PYAOT_PYTHON_CONFIG`); if none is found or it does not
+report `-lpython`, compilation fails with a clear error. The
+compile-time interpreter's `sys.path` is embedded in the binary, so
+packages installed for that interpreter (e.g. a venv's `aiohttp` /
+`requests` when pyaot itself runs under that venv) are importable at
+runtime. Tradeoff: the binary now depends on that Python installation
+and libpython, and startup includes interpreter initialisation;
+standalone mode remains the default for dependency-free binaries.
+`--emit-c - --ffi` prints the FFI C source; link it manually with
+`cc -std=c11 out.c -lm $(python3-config --embed --cflags --ldflags)`.
+
+Foreign values are a distinct static type (`foreign`, a `PyObject*`
+handle). Supported operations: attribute access/assignment/deletion
+(incl. foreign modules, `import a.b.c`, `import a.b as x`,
+`from a import b`), calls with positional/keyword/`*args`/`**kwargs`
+arguments, subscript get/set/delete incl. slices, iteration
+(`for`, comprehensions, unpacking incl. starred), truthiness, `len`,
+`str`/`repr`/printing and f-string format specs (via `__format__`),
+arithmetic/bitwise/matmul and in-place operators, comparisons
+(incl. `in`, `is`/`is not`), unary `- + ~ not`, `with` on foreign
+context managers (`__exit__` runs on both paths, with exception
+type/value and suppression), `isinstance` against foreign classes
+(and builtin types for foreign objects), `type()`/`id()`/`hash()`/
+`callable()`/`iter()`/`next()`/`getattr`/`hasattr`/`setattr` with
+dynamic names, and aggregates (`sum`/`any`/`all`/`min`/`max`/
+`sorted`/`reversed`/`map`/`filter`, incl. foreign key functions).
+Foreign imports may also appear inside top-level functions, nested
+functions, and class bodies (they bind module-wide, not as class
+attributes). `Any` annotations and mixed-type list/dict/set literals
+become foreign values under `--ffi` (heterogeneous containers of
+CPython objects; operations dispatch in CPython), and bytes regex
+works via foreign `re`. Subclassing a foreign class and foreign decorators are clear compile
+errors (wrap by composition; call the decorator as a foreign
+function instead). Passing a pyaot class itself to foreign code is
+also a compile error (pyaot classes are not CPython types).
+
+Conversions both ways for `int`/`float`/`bool`/`str`/`bytes`/
+`bytearray`/`None` and `list`/`dict`/`tuple`/`set` of convertible
+elements (nested). Native values passed to foreign code are
+converted; foreign results assigned to an annotated variable
+(`x: int = foreign_call()`) or passed to a native-typed parameter
+are converted with a runtime type check (`int`/`float` accept
+numbers like CPython's `int()`/`float()`, `str`/`bytes` are strict,
+containers convert element-wise; `None` becomes the native
+null/empty sentinel and vice versa). A variable that ever holds a
+foreign value stays foreign; annotate to convert.
+
+Callbacks: pyaot functions, lambdas (inline or assigned), closures,
+bound methods, and callable instances passed to foreign code (also
+nested in list/tuple/set/dict literals, or assigned to foreign
+attributes/items) become real CPython callables via a C trampoline
+(`METH_VARARGS|METH_KEYWORDS`). Positional/keyword arguments,
+defaults, `*args`, and `**kwargs` are converted per the callback's
+inferred/annotated types (unannotated callback parameters and
+return become foreign); wrong arity/keywords raise `TypeError` in
+the foreign caller, and pyaot exceptions raised inside a callback
+are re-raised as the CPython builtin exception of the same name
+when one exists, else `RuntimeError` preserving `TypeName: message`.
+
+Foreign exceptions propagate into pyaot `try`/`except`: matching by
+foreign exception class (`except SomeForeignError`, incl. attribute
+form and tuples) uses `PyObject_IsInstance`, builtin names match by
+type name, and `as e` binds the foreign exception object (in
+`--ffi` mode also for builtin exception handlers). Type name and
+message are preserved; tracebacks and `__cause__`/`__context__`
+chaining are not. `raise foreign_exc` / `raise ForeignClass` works.
+
+Async: foreign coroutine objects are real CPython coroutines.
+`asyncio.run(foreign_coro)` runs them on the embedded interpreter's
+event loop (real concurrency inside CPython, incl. `asyncio.sleep`
+and foreign `async` libraries), and `await foreign_coro` inside
+sequential pyaot async drives the coroutine to completion via that
+loop (blocking; coroutines needing a loop shared with other pyaot
+code are not supported). Native pyaot `async` remains sequential.
+
+Limits: the GIL is held for the whole run (callbacks re-acquire it
+via `PyGILState`); reference counting is leak-mostly (references
+obtained from CPython are never `DECREF`ed by generated code, so
+long-running foreign-heavy programs grow memory, but do not crash
+from refcount errors); foreign values in native containers are
+identity-keyed in dicts/sets; `isinstance(native_instance,
+ForeignClass)` is `False` (pyaot instances are not CPython objects
+unless passed as callbacks). Compiling a program with `--ffi` does
+not by itself make a foreign library's *behaviour* available
+offline: network/file side effects are whatever the foreign code
+does at runtime.
+
+
 ## Not supported (clear compile error with line number)
 
 Nested class definitions, user decorators outside the inlined
 wrapper shape (see the audit row; `@staticmethod`/`@classmethod`/
 `@property`/`@dataclass`/`@abstractmethod`/`@lru_cache` are also
-supported), metaclasses, descriptors, `complex`, heterogeneous /
-`Any`-typed containers, dicts with mixed value types, sets of
-non-scalar elements, tuple repetition, star imports, imports inside
-nested functions or class bodies, and — importantly — **external
+supported), heterogeneous / `Any`-typed containers and dicts with
+mixed value types (standalone; foreign under `--ffi`), sets of
+non-scalar elements, tuple repetition, star imports from
+foreign/shim modules, local imports
+directly in class bodies (foreign imports there work under
+`--ffi`, binding module-wide not as class attributes), bigint, bytes regex (standalone; foreign `re` under
+`--ffi`), and — without `--ffi` — **external
 packages** (`aiohttp`, `requests`, …) and standard-library modules
 without a shim (`socket`, `subprocess`, `collections`, …): pyaot
-compiles only the program's own local modules plus the shims above,
+compiles only the program's own local modules plus the shims above
+(with `--ffi` those imports become foreign imports, see above),
 and only the listed shim functions (e.g. `json.load`, `os.urandom`,
 `uuid.uuid1`, `hashlib.sha3_512` are compile errors
 naming the supported set). See the feature audit below for the full
@@ -508,8 +669,9 @@ pyaot: error: tests/errors/import_unknown.py:line 1: cannot import 'requests': n
 
 This is an honest gap list, not a completeness claim: of the
 59 audited feature areas below, 15 are supported,
-34 are partial (work with the stated limits), and
-10 are unsupported (clear compile error with line number,
+39 are partial (work with the stated limits; some only
+with the opt-in `--ffi` layer), and
+5 are unsupported (clear compile error with line number,
 never silent miscompilation). "Support every language feature" is
 **not** reached; the unsupported/partial rows are the remaining work.
 
@@ -540,24 +702,24 @@ never silent miscompilation). "Support every language feature" is
 | `float` / `bool` | supported |  |
 | `str` | partial | byte-oriented UTF-8; len/index/slice/regex are byte-based; NUL truncates |
 | `bytes` / `bytearray` | partial | literals/index/slice/methods/encode-decode utf-8+ascii, dict/set keys, binary files, hashlib/base64; no bytes regex, no `bytes %` formatting |
-| `complex`, Ellipsis literal | unsupported |  |
+| `complex`, Ellipsis literal | partial | complex literals/arithmetic/abs/conjugate/real/imag/printing + cmath subset; Ellipsis literal unsupported |
 | `list` | partial | homogeneous element type |
 | `dict` | partial | scalar/bytes keys + identity class keys, homogeneous values of any type |
 | `set` / `frozenset` | partial | scalar/bytes elements + identity class elements; insertion-order iteration |
 | `tuple` | partial | fixed length, nested ok; no repetition |
 | `None` / `Optional[T]` | partial |  |
-| heterogeneous / `Any` tagged values | unsupported | mixed-type containers are compile errors |
+| heterogeneous / `Any` tagged values | partial | standalone mixed-type containers are compile errors; under `--ffi` Any/mixed containers are foreign CPython objects |
 | classes: methods, fields, class vars, single inheritance, dispatch, `super()` | supported |  |
 | multiple inheritance | partial | C3 MRO, diamond, cooperative zero/two-arg super() by actual MRO, super().attr, fields/class vars from all bases, issubclass, multi-base exceptions; inconsistent MRO is a compile error; no __mro__/__bases__ |
-| metaclasses / descriptors (`__get__`/`__set__`) | unsupported |  |
+| metaclasses / descriptors (`__get__`/`__set__`) | partial | descriptor protocol for class-var descriptor instances incl. __set_name__; metaclass __new__/__init__ + __init_subclass__ hooks with name/bases-list/namespace-name-dict, cannot modify class |
 | `@classmethod` | partial | cls receiver dispatch for class vars, static/class methods, and construction |
 | `@property` | supported | getter/setter/deleter incl. augmented assignment |
 | `@dataclass` | partial | generated __init__/__repr__/__eq__ from annotated fields |
-| `__slots__` | partial | accepted as a class variable, not enforced |
+| `__slots__` | partial | enforced at compile time when whole hierarchy declares slots |
 | `abc` / `@abstractmethod` | partial | ABC + @abstractmethod enforced at instantiation; no virtual subclassing (register raises TypeError) |
 | operator dunders | partial | arithmetic/reflected/in-place + NotImplemented, comparisons, get/set/delitem, contains, call, hash, int/float; identity dict/set keys only |
 | iterator protocol (`__iter__`/`__next__`, `iter()`/`next()`) | partial | list/iterator/sequence-protocol iteration; `next(it[, default])` |
-| generators (`yield`/`yield from`) | partial | eager list; no next()/send()/infinite generators |
+| generators (`yield`/`yield from`) | partial | iterator over eagerly evaluated yields: next/send/throw/close/yield-from/genexp; send values discarded, infinite generators never terminate |
 | `async`/`await`/`asyncio.run` | partial | sequential execution, sleep is a no-op; no concurrency/cancellation |
 | async generators / `async for` / `async with` | unsupported |  |
 | dynamic attributes (`__dict__`, computed setattr) | unsupported | fields are static; getattr/setattr need literal names |
@@ -565,24 +727,26 @@ never silent miscompilation). "Support every language feature" is
 | `type()` / `id()` | partial | type name has no module prefix; id is address/value based |
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics |
-| star imports, function-level imports | partial | function-level imports initialize at call time (name must not be used outside the importing function(s); no nested-function/class-body imports); star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil) | partial | only listed modules/functions; see shim section |
-| other stdlib + third-party packages | unsupported | runtime-bound, see below |
+| star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil) | partial | only listed modules/functions; see shim section |
+| other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | unsupported | runtime-bound, see below |
 | dynamic class creation `type(name, bases, dict)` | unsupported | runtime-bound, see below |
 | monkey-patching compiled code | unsupported | runtime-bound, see below |
-| C-extension imports | unsupported | runtime-bound, see below |
+| C-extension imports | partial | unsupported standalone; with `--ffi` via embedded CPython |
 | recursion / mutual recursion | supported |  |
 | builtins | partial | listed subset only |
 
 ### Runtime-bound features
 
 Some features cannot be added by extending the static compiler alone;
-they need a Python runtime / FFI layer that pyaot does not have:
-`eval`/`exec` of arbitrary code, dynamic class creation at runtime
-(`type(name, bases, dict)` with runtime-built members),
-monkey-patching already-compiled functions/classes, and importing
-C-extension or third-party packages. A runtime layer would need, at
+they need a Python runtime / FFI layer. The opt-in `--ffi` layer
+(embedded CPython, see above) covers importing C-extension and
+third-party packages and calling them, but not `eval`/`exec` of
+arbitrary code *as pyaot code*, dynamic class creation at runtime
+(`type(name, bases, dict)` with runtime-built members) as pyaot
+classes, or monkey-patching already-compiled pyaot
+functions/classes. A full runtime layer would need, at
 minimum: a tagged dynamic value type with reference counting or GC,
 runtime class objects with mutable method/field dictionaries and an
 MRO, a bytecode interpreter (or JIT) for dynamically supplied code
@@ -614,8 +778,10 @@ documented as unsupported rather than faked.
 - `reversed()` returns a list (or string), not an iterator;
   `enumerate`/`zip`/`map`/`filter` results are materialised lists.
   Set iteration order is insertion order, not hash order.
-- Generators are eager lists: infinite generators never terminate,
-  `next()` is not supported, and side effects happen at call time.
+- Generators are iterators over eagerly evaluated yields: infinite
+  generators never terminate, `send()` values cannot affect the
+  already-run body, generator return values / `StopIteration.value`
+  are not provided, and side effects happen at call time.
   `async` code runs sequentially; there is no event loop, task
   concurrency, or cancellation.
   `with` exit/`close` runs after the body on the normal path only; if
@@ -672,8 +838,15 @@ tuples; `language_b3.py`: `__bool__`/`__len__`, `getattr`/`hasattr`/
 `setattr`, `type`/`id`, `isinstance` with builtin types), and the
 closure/match/dunder/bytes batches (`closures.py`, `match_stmt.py`,
 `dunders.py`, `bytes_bytearray.py`, `property_setters.py`,
-`classmethod.py`, `user_exceptions.py`). The suite currently runs
-66 tests (examples + cases + error cases), all passing.
+`classmethod.py`, `user_exceptions.py`). `tests/ffi/` covers the
+`--ffi` layer (unshimmed stdlib: statistics/fractions/collections/
+itertools/decimal, callbacks, foreign exceptions/`with`, asyncio
+bridging, conversions, `Any`/mixed containers, nested/class-body
+foreign imports, and an offline aiohttp/requests smoke test
+that uses the gpt4free test venv interpreter when present and is
+skipped when those packages are not importable offline). The suite
+currently runs 79 tests (examples + cases + error cases + ffi
+cases), all passing.
 
 ```sh
 python3 tests/run_tests.py        # add -v to see program output
@@ -683,7 +856,8 @@ The test runner compiles every example and every program in
 `tests/cases/` (a subdirectory with a `main.py` is a multi-file
 program), runs the native binary, and diffs its output against
 CPython; programs in `tests/errors/` must be rejected with a line
-number in the error message.
+number in the error message; programs in `tests/ffi/` are built
+with `--ffi` and diffed the same way.
 
 ## Layout
 
@@ -698,4 +872,5 @@ pyaot/
   tests/run_tests.py   test runner (native vs CPython diff)
   tests/cases/         programs that must compile and match CPython
   tests/errors/        programs that must be rejected
+  tests/ffi/           --ffi programs that must compile and match CPython
 ```

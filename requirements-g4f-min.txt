@@ -1,0 +1,11 @@
+# g4f minimum requirements (the `min` extra = base dependencies),
+# from g4f 9.2.2 package metadata (Requires: aiohttp, brotli,
+# nest-asyncio2, pycryptodome, requests).
+# These are the foreign packages a --ffi binary needs at runtime
+# when the compiled program imports g4f with only its minimum
+# requirements present (no [all] extras).
+requests
+aiohttp
+brotli>=1.2.1
+pycryptodome
+nest-asyncio2
