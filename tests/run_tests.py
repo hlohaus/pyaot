@@ -3,20 +3,59 @@
 its output against CPython. Error cases must fail to compile with a
 message naming a line number.
 
-Usage: python3 tests/run_tests.py [-v]
+Usage: python3 tests/run_tests.py [-v] [-j N|--jobs N] [substring ...]
+
+Cases run concurrently (default workers = os.cpu_count(); -j1 is
+serial). Each case gets its own temp/build directory, results are
+collected and printed in stable sorted order. Optional substrings
+filter cases by "label/filename" (for targeted runs).
 """
+import concurrent.futures
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CASES = os.path.join(ROOT, "tests", "cases")
 ERRORS = os.path.join(ROOT, "tests", "errors")
 EXAMPLES = os.path.join(ROOT, "examples")
 FFI = os.path.join(ROOT, "tests", "ffi")
+FFI_ERRORS = os.path.join(ROOT, "tests", "ffi_errors")
 BUNDLE = os.path.join(ROOT, "tests", "bundle")
 VERBOSE = "-v" in sys.argv
+_local = threading.local()
+
+
+def _verbose(text):
+    if VERBOSE:
+        buf = getattr(_local, "buf", None)
+        if buf is not None:
+            buf.append(text)
+        else:
+            print(text, end="")
+
+
+def _parse_args(argv):
+    jobs = os.cpu_count() or 1
+    filters = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-j", "--jobs"):
+            i += 1
+            jobs = int(argv[i])
+        elif a.startswith("--jobs="):
+            jobs = int(a.split("=", 1)[1])
+        elif a.startswith("-j") and len(a) > 2:
+            jobs = int(a[2:])
+        elif a == "-v":
+            pass
+        else:
+            filters.append(a)
+        i += 1
+    return max(1, jobs), filters
 
 
 def run(cmd, **kw):
@@ -39,7 +78,7 @@ def check_program(path, tmp):
         return (f"output differs from CPython\n--- native ---\n{native.stdout}"
                 f"--- CPython ---\n{cpython.stdout}")
     if VERBOSE:
-        print(f"--- {name} output ---\n{native.stdout}", end="")
+        _verbose(f"--- {name} output ---\n{native.stdout}")
     return None
 
 
@@ -75,7 +114,7 @@ def check_ffi_program(path, tmp):
         return (f"output differs from CPython\n--- native ---\n{native.stdout}"
                 f"--- CPython ---\n{cpython.stdout}")
     if VERBOSE:
-        print(f"--- {name} output ---\n{native.stdout}", end="")
+        _verbose(f"--- {name} output ---\n{native.stdout}")
     return None
 
 
@@ -133,7 +172,7 @@ def check_bundle_program(path, tmp):
                         return ("unbundled --ffi binary unexpectedly "
                                 "ran isolated; bundle proof invalid")
     if VERBOSE:
-        print(f"--- {name} output ---\n{native.stdout}", end="")
+        _verbose(f"--- {name} output ---\n{native.stdout}")
     return None
 
 
@@ -148,11 +187,38 @@ def check_error(path, tmp):
     if "line " not in build.stderr:
         return f"error message lacks a line number:\n{build.stderr}"
     if VERBOSE:
-        print(f"    rejected as expected: {build.stderr.strip()}")
+        _verbose(f"    rejected as expected: {build.stderr.strip()}\n")
     return None
 
 
+def check_ffi_error(path, tmp):
+    """--ffi error case: must fail to compile with a line number."""
+    name = os.path.splitext(os.path.basename(path))[0]
+    binary = os.path.join(tmp, name)
+    build = run([sys.executable, "-m", "pyaot", "--ffi", path,
+                 "-o", binary], cwd=ROOT)
+    if build.returncode == 0:
+        return "compiled successfully but should have been rejected"
+    if "line " not in build.stderr:
+        return f"error message lacks a line number:\n{build.stderr}"
+    if VERBOSE:
+        _verbose(f"    rejected as expected: {build.stderr.strip()}\n")
+    return None
+
+
+def _run_case(task):
+    label, filename, path, check, root_tmp = task
+    _local.buf = []
+    tmp = tempfile.mkdtemp(prefix="case-", dir=root_tmp)
+    try:
+        problem = check(path, tmp)
+    except Exception as exc:  # timeout etc: report like a failure
+        problem = f"{type(exc).__name__}: {exc}"
+    return label, filename, problem, "".join(_local.buf)
+
+
 def main():
+    jobs, filters = _parse_args(sys.argv[1:])
     passed = failed = 0
     with tempfile.TemporaryDirectory(prefix="pyaot-tests-") as tmp:
         groups = [
@@ -160,13 +226,14 @@ def main():
             ("case", CASES, check_program),
             ("error", ERRORS, check_error),
             ("ffi", FFI, check_ffi_program),
+            ("ffi-error", FFI_ERRORS, check_ffi_error),
             ("bundle", BUNDLE, check_bundle_program),
         ]
+        tasks = []
         for label, directory, check in groups:
             for filename in sorted(os.listdir(directory)):
                 path = os.path.join(directory, filename)
                 if os.path.isdir(path):
-                    # Multi-file program: entry point is main.py inside.
                     main_py = os.path.join(path, "main.py")
                     if not os.path.isfile(main_py):
                         continue
@@ -174,15 +241,31 @@ def main():
                     filename = filename + "/main.py"
                 elif not filename.endswith(".py"):
                     continue
-                problem = check(path, tmp)
-                if problem is not None and problem.startswith("SKIP:"):
-                    print(f"SKIP {label}/{filename}: {problem[5:].strip()}")
-                elif problem is None:
-                    passed += 1
-                    print(f"PASS {label}/{filename}")
-                else:
-                    failed += 1
-                    print(f"FAIL {label}/{filename}: {problem}")
+                if filters and not any(
+                        f in f"{label}/{filename}" for f in filters):
+                    continue
+                tasks.append((label, filename, path, check, tmp))
+        if jobs == 1:
+            results = [_run_case(t) for t in tasks]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=jobs) as pool:
+                # map preserves submission order: deterministic output.
+                # Cases are subprocess-bound, so threads parallelize
+                # the cc/interpreter work without shared state; each
+                # case builds in its own temp directory.
+                results = list(pool.map(_run_case, tasks))
+        for label, filename, problem, verbose in results:
+            if verbose:
+                print(verbose, end="")
+            if problem is not None and problem.startswith("SKIP:"):
+                print(f"SKIP {label}/{filename}: {problem[5:].strip()}")
+            elif problem is None:
+                passed += 1
+                print(f"PASS {label}/{filename}")
+            else:
+                failed += 1
+                print(f"FAIL {label}/{filename}: {problem}")
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
 

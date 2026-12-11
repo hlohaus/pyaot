@@ -250,8 +250,7 @@ compiled with `-std=c11 -Wall -Wextra -lm`
   passed to `sorted(key=...)` / `map` / `filter`). Limits: one
   closure type per variable/parameter/container (passing two
   different closures to the same parameter is a type conflict);
-  nested class definitions, decorators on nested functions (other
-  than ignored `@lru_cache`/`@cache`), walrus/`del` on captured
+  walrus/`del` on captured
   variables, and lambda capturing a comprehension variable are
   compile errors (use a default argument: `lambda x=x: ...`).
 - **`match`:** literal/value patterns (incl. dotted values),
@@ -659,15 +658,67 @@ CPython with real semantics (optional globals/locals dicts; a native
 call, except `__builtins__`), and `type(name, bases, dict)` creates
 a real foreign class usable as a foreign callable/value. Standalone,
 `eval`/`exec`/`compile` and three-argument `type(...)` are clear
-compile errors (no Python runtime in the binary). Subclassing a foreign class and foreign decorators are clear compile
-errors (wrap by composition; call the decorator as a foreign
-function instead; classes defined via `exec`/`type(...)` in the
-embedded interpreter are foreign classes, not pyaot classes).
-Passing a pyaot class itself to foreign code is
-also a compile error (pyaot classes are not CPython types), and a
-native class/function value stored in an `Any`/mixed container
-cannot cross to foreign code (runtime `TypeError`; pass a function
-directly as a callback argument instead).
+compile errors (no Python runtime in the binary).
+
+**Subclassing foreign classes (`--ffi`).** `class Foo(ForeignBase)`
+creates a real CPython subclass: the metaclass is resolved like
+CPython (most-derived metaclass of the bases, `__mro_entries__`
+expansion for `typing.TypedDict`/`NamedTuple`/`Generic`/`Protocol`,
+explicit `metaclass=` checked for conflicts), `metaclass.__prepare__`
+supplies the namespace (so `enum.Enum` works), class-body statements
+execute in order into that namespace (methods as real Python
+functions wrapping pyaot callbacks, with `__name__`/`__qualname__`/
+`__doc__`/`__annotations__`/`__signature__`, class attributes,
+properties/staticmethods/classmethods in decorator order, nested
+foreign classes, name mangling), and `metaclass(name, bases, ns,
+**keywords)` finishes the class (so `__init_subclass__`,
+`__set_name__`, dataclass/TypedDict processing all run for real).
+`super().__init__(...)` and two-arg `super(Foo, self)` reach the
+foreign base; overridden methods are dispatched from foreign code
+back into pyaot (e.g. `requests` calling an `AuthBase.__call__`
+override, `unittest` running `TestCase` methods); instances are
+typed `foreign` in pyaot and `isinstance(x, ForeignBase)` is true
+on both sides. Builtin bases (`object`, `type`, builtin exceptions,
+`dict`/`list`/`str`/...), `abc.ABCMeta`, and typing special bases
+also become real foreign subclasses under `--ffi` (`abc.ABC` alone
+stays native); an optional-dependency fallback class colliding with
+a foreign import (`try: from pkg import Thing / except ImportError:
+class Thing: ...`) becomes a foreign class bound to the same name.
+Mixing a native pyaot base with a foreign base, or a native
+metaclass, is a clear compile error (pyaot classes are not CPython
+types). Standalone, subclassing a foreign class is a clear
+line-numbered error. Limits: instances have no distinct static
+subclass type (they are `foreign`); a native descriptor instance in
+a foreign class body is a compile error (make the descriptor class
+foreign, e.g. `class Desc(object)`); method `__annotations__` /
+`__signature__` annotation values are strings, while class-level
+`__annotations__` are evaluated where possible.
+
+**Foreign decorators (`--ffi`).** `@foreign_decorator` and
+`@foreign_factory(args)` on top-level functions, foreign-class
+methods, and foreign classes are applied by the embedded CPython to
+a real Python function wrapping the pyaot callable, in source
+order, stacked with `@property`/`@staticmethod`/`@classmethod`/
+`@cached_property`/`@abstractmethod`/`@dataclass` in position
+(so `@functools.lru_cache` over `@staticmethod` exposes
+`cache_info()` like CPython). The decorated name binds as a foreign
+value; recursion through it goes through the decorator.
+`functools.wraps` preserves name/doc for direct foreign decoration;
+for a user decorator wrapping a nested closure, attribute writes on
+the wrapper (e.g. `__doc__` via `wraps`) may not persist, because
+each conversion creates a fresh callback wrapper. On native
+classes: instance methods and property getters get the decorator
+applied to the bound method on first use, cached per instance
+(foreign code never sees the native instance); static methods are
+decorated once at definition; native class decorators (other than
+`@dataclass`), classmethods, and property setters/deleters with
+foreign decorators are clear compile errors. Nested-function
+decorators (standalone too) are applied as callables to the closure
+in the enclosing scope, except bare `@lru_cache`/`@cache`, which
+remain native-ignore (no memoisation) unless imported from
+`functools`. Passing a pyaot class itself to foreign code passes a
+placeholder class object (name/`__name__` only; it is not a real
+CPython type and cannot be instantiated/subclassed foreignly).
 
 Conversions both ways for `int`/`float`/`bool`/`str`/`bytes`/
 `bytearray`/`None` and `list`/`dict`/`tuple`/`set` of convertible
@@ -710,9 +761,15 @@ code are not supported). `async for` over foreign async iterables,
 `async with` via foreign `__aenter__`/`__aexit__`, and
 `yield from` a foreign generator/iterator (forwarding
 `send`/`throw`/`close`, returning its `StopIteration.value`) also
-work. Native pyaot `async` remains sequential, and passing a native
-generator/coroutine object itself to foreign code is not supported
-(foreign code cannot drive it).
+work. Native pyaot `async` remains sequential. Native
+generator/coroutine/async-generator objects passed to foreign code
+are wrapped (`pyaot_generator`/`pyaot_async_generator` C types with
+`send`/`throw`/`close`/`__anext__`/`asend`/`athrow`/`aclose`, and a
+real coroutine object for native coroutines); awaiting a native
+coroutine drives it synchronously, so it cannot run inside an
+already-running foreign event loop if it itself awaits foreign
+coroutines. Foreign values cannot convert back to native
+generator/coroutine types (keep them foreign).
 
 Limits: the GIL is held for the whole run (callbacks re-acquire it
 via `PyGILState`); reference counting is leak-mostly (references
@@ -819,12 +876,124 @@ silently using installed packages). The bundle is not a static
 binary and does not embed CPython itself.
 
 
+
+### Conditional definitions, optional dependencies, dynamic names
+
+Module-level `if`/`try`/`except`/`for`/`while`/`with` blocks may
+define classes, functions, and variables, including fallback
+branches defining the same name twice: a single definition is
+registered statically with a runtime defined-ness flag (reading it
+before its branch runs raises `NameError`/`ImportError` like
+CPython, incl. circular/partial initialization); duplicate
+definitions are renamed per branch and the public name becomes an
+`Any` alias selected by whichever branch executed (subclassing the
+alias, `isinstance(x, Alias)`, and annotations naming it are
+limited). Optional imports work standalone: an unavailable import
+inside `try/except ImportError` raises `ImportError` at runtime so
+the fallback branch runs; assigning to an imported name (the
+`except ImportError: name = None` pattern) rebinds it. `if
+TYPE_CHECKING:` blocks are stripped (the `else` branch is kept; a
+user variable literally named `TYPE_CHECKING` is treated as the
+typing constant). A `from pkg import name` where `pkg` defines only
+a module-level `__getattr__` (PEP 562 lazy loading) binds a dynamic
+`Any` obtained by calling that `__getattr__` at import time;
+attribute access `pkg.name` through module `__getattr__` is not
+modelled, and an `AttributeError` from `__getattr__` propagates
+instead of becoming `ImportError`. Unresolved annotations degrade
+to inferred/`Any` types (lowercase `any` is `Any`); typing/shim
+names used as values are real objects under `--ffi` and `Any`
+placeholders standalone. Shim calls with foreign/`Any` arguments
+delegate to the real stdlib under `--ffi` (e.g. `re.sub` on a
+foreign subject, non-ASCII regex patterns); standalone shim subsets
+are unchanged. `str.join` materialises any iterable via `list(...)`
+with a checked element conversion. `json.dumps` encodes
+`Any`/foreign values (nested foreign values are formatted from
+indent level 0); `json.loads` without an annotated target returns
+`Any`; `json.dump`/`json.load` work on native/foreign files.
+`return super().__init__(...)` in `__init__` is allowed with a
+runtime `None` check. `fn(*args)`, `fn(**kwargs)`, and combined
+forwarding to fixed-parameter functions work when the source is a
+variable, with runtime arity/key/duplicate checks (messages
+approximate CPython's). Unknown container elements are stored as
+`Any`. Only the standard streams cross the FFI as native files;
+other files must stay foreign. Dynamic/undefined module names
+become `Any` module variables with defined-ness flags, so reads
+raise `NameError` at runtime; several statically-unresolvable
+operations (dynamic `raise`, `sorted` of `Any`, dict `update(**kw)`,
+augmented item assignment on `Any`, dynamic format strings) dispatch
+dynamically and raise at runtime like CPython where the value does
+not support them. Approximations to be aware of: missing call
+arguments may be filled with `None` and extra/unexpected arguments
+ignored when static signature resolution is dynamic; some
+`open()`/encode/decode/shim keyword arguments are accepted but not
+fully honoured; `os.stat` `*_ns` attributes return seconds, not
+nanoseconds; async-generator `.close()` is accepted (lowered to
+generator close) although CPython async generators only have
+`aclose()`; standalone `await` of an `Any` does not drive a
+coroutine. These keep large dynamic codebases compiling; they are
+documented here rather than claimed as exact semantics.
+
+### Compiling g4f and its dependencies
+
+Pure-Python files are the compilation target. C-extension modules
+(157 `.so` files in the g4f[slim] venv) have no `.py` source to
+compile; under `--ffi`/`--bundle` they run via the embedded
+CPython/bundled packages instead — that is the boundary.
+Recount (2026-12-11, g4f 9.2.2 in the g4f[slim] venv; method:
+each file compiled as an entry point with `--emit-c -`, i.e.
+front-end + C codegen without `cc`, 4 workers, per-file timeout;
+`tools/recount.py` caches results by file+compiler hash so
+re-recounts are incremental): standalone **31/246** (was 18/246;
+202 failures are imports of non-shim packages, by design), `--ffi`
+sampled every 6th file **38/41** (was 19/246 full-count before this
+tranche; a full `--ffi` recount is impractical because each entry
+point re-infers its whole dependency graph, ~14 s for large-graph
+files even after the inference-iteration cap below).
+Representative entries `g4f/__init__.py`, `g4f/api/__init__.py`,
+`g4f/Provider/AgentTools.py`, `g4f/requests/curl_cffi.py`,
+`g4f/api/stubs.py`, `g4f/config.py`, and `g4f/debug.py` all
+generate C under `--ffi` (13-19 s each for the large-graph ones).
+Dependency `.py` files: 5,058 excluding g4f (5,304 total in
+site-packages); sampled every 250th: standalone 1/21, `--ffi`
+3/21, blockers mostly function-level-import restrictions and
+native/foreign base mixing in library code. Compiling *all* g4f +
+deps files is not reached; the remaining walls are compile time
+per entry point and the dynamic approximations documented above.
+No g4f speedup is claimed: g4f's real cost is network-bound
+provider calls, and no end-to-end g4f api/gui/provider entry has
+yet been compiled and run offline against CPython.
+
+### Performance: caching, dead-code elimination, measurements
+
+The `cc` step is cached by content hash: the key is the exact
+generated C plus optimisation/FFI flags and compiler identity, so
+invalidation is exact; warm builds skip `cc` (the dominant cost,
+compiling the runtime prelude) and copy the cached binary from
+`~/.cache/pyaot` (`PYAOT_CACHE_DIR` overrides; `--no-cache` or
+`PYAOT_NO_CACHE=1` disables). Generated C is linked with
+`-ffunction-sections -fdata-sections -Wl,--gc-sections` (falling
+back to a plain link if the linker rejects it), so unreferenced
+runtime-prelude and user functions are dead-code-eliminated by the
+linker. Module loading/analysis is a single pass over the import
+graph; the test runner parallelises across cases (below).
+Constant expressions are folded by the C compiler at `-O2`;
+strength reduction and bigint-check elision beyond that are not
+implemented (the 64-bit fast path already avoids bigint work until
+overflow). Measured on this machine (4 CPUs) for a hello-style
+program with an unused function: cold compile 1.82 s, warm
+(cached) compile 0.09 s; binary 22 KB before `--gc-sections`,
+17 KB after. Test suite (102 tests, 4 workers): serial cold-cache 7m32s,
+parallel cold-cache 5m48s (this VM is CPU-quota-limited to about
+1.5 cores, so parallel speedup is ~1.3x here), parallel warm-cache
+20s, serial warm-cache 29s. Recount: standalone g4f 246 files in
+27s; `--ffi` sampled recount 325s cold for 41 files, 0.16s from the
+incremental cache on re-run. Inference iterations are capped adaptively for large module
+graphs (`PYAOT_INFER_ITERS` overrides), cutting a large g4f entry
+point from ~32s to ~14s of codegen.
+
 ## Not supported (clear compile error with line number)
 
-Nested class definitions, user decorators outside the inlined
-wrapper shape (see the audit row; `@staticmethod`/`@classmethod`/
-`@property`/`@dataclass`/`@abstractmethod`/`@lru_cache` are also
-supported), sets of
+Sets of
 non-scalar elements, tuple repetition, star imports from
 foreign/shim modules, local imports
 directly in class bodies (foreign imports there work under
@@ -867,9 +1036,9 @@ never silent miscompilation). "Support every language feature" is
 | `with` / context-manager protocol | partial | `__exit__`/`close` run on normal, exception, return, and break/continue paths, with suppression; exc_type/exc are name/message strings, no traceback |
 | `del` (var/attr/key/index/slice) | partial | `del x` resets to default instead of NameError on later read |
 | `global` | supported |  |
-| `nonlocal` / nested functions / closures | partial | shared capture cells, late binding, returned/passed closures; one closure type per variable/parameter; no nested classes |
+| `nonlocal` / nested functions / closures | partial | shared capture cells, late binding, returned/passed closures; one closure type per variable/parameter; nested native classes lifted to module level (Any class variable; definition order/side effects and per-call class identity differ), nested foreign classes under `--ffi` |
 | lambda | partial | captures supported; assigned/returned/stored or sorted/map/filter key; no comprehension-variable capture |
-| function values / user decorators | partial | closure/callable-instance values passed/returned/stored; user decorators inlined when they have the wrapper shape `def dec(fn): def wrapper(...): ...; return wrapper` (also factory form with constant arguments, stacked, on methods with explicit signatures; wrapper parameters must match or forward *args/**kwargs unchanged; the wrapped function must be called directly, not used as a value) |
+| function values / user decorators | partial | closure/callable-instance values; wrapper-shape user decorators inlined, other user/foreign decorators applied as callables under `--ffi` (functions, foreign-class methods/classes, native instance/static methods and property getters with stated limits), nested-function decorators applied to the closure; bare `@lru_cache` ignored, `functools.lru_cache` real under `--ffi` |
 | comprehensions (list/dict/set) + genexp + async comprehensions | supported | genexp lazy with late-binding captures; walrus in genexp and genexp in default/decorator/key positions are compile errors |
 | conditional expressions, chained comparisons, `in` | supported |  |
 | `and`/`or` operand-value semantics | partial | operand types must promote to one type |
@@ -891,12 +1060,12 @@ never silent miscompilation). "Support every language feature" is
 | heterogeneous / `Any` tagged values | partial | standalone tagged-union runtime value: `Any` annotations, mixed list/dict/set literals, runtime dispatch for arithmetic/comparison/truthiness/len/indexing/slicing/iteration/calls/isinstance, checked conversions to typed values; unannotated reassignment to an incompatible scalar type is still a compile error; `range` through `Any` materialises a list; under `--ffi` Any/mixed containers are foreign CPython objects |
 | classes: methods, fields, class vars, single inheritance, dispatch, `super()` | supported |  |
 | multiple inheritance | partial | C3 MRO, diamond, cooperative zero/two-arg super() by actual MRO, super().attr, fields/class vars from all bases, issubclass, multi-base exceptions; inconsistent MRO is a compile error; no __mro__/__bases__ |
-| metaclasses / descriptors (`__get__`/`__set__`) | partial | descriptor protocol for class-var descriptor instances incl. __set_name__; metaclass __new__/__init__ + __init_subclass__ hooks with name/bases-list/namespace-name-dict, cannot modify class |
+| metaclasses / descriptors (`__get__`/`__set__`) | partial | native descriptor protocol + metaclass hooks; under `--ffi` real foreign metaclasses via `__prepare__`/`__mro_entries__`/class keywords, foreign subclassing incl. `enum.Enum`/`TypedDict`/`Protocol`/`Generic`, `__init_subclass__`/`__set_name__` for real |
 | `@classmethod` | partial | cls receiver dispatch for class vars, static/class methods, and construction |
 | `@property` | supported | getter/setter/deleter incl. augmented assignment |
 | `@dataclass` | partial | generated __init__/__repr__/__eq__ from annotated fields |
 | `__slots__` | partial | enforced at compile time when whole hierarchy declares slots; slots-only classes reject dynamic attributes at runtime like CPython |
-| `abc` / `@abstractmethod` | partial | ABC + @abstractmethod enforced at instantiation; no virtual subclassing (register raises TypeError) |
+| `abc` / `@abstractmethod` | partial | ABC + @abstractmethod enforced at instantiation; `abc.ABCMeta` as base/metaclass becomes a real foreign class under `--ffi`; no native virtual subclassing |
 | operator dunders | partial | arithmetic/reflected/in-place + NotImplemented, comparisons, get/set/delitem, contains, call, hash, int/float; identity dict/set keys only |
 | iterator protocol (`__iter__`/`__next__`, `iter()`/`next()`) | partial | list/generator/iterator/sequence-protocol iteration; `next(it[, default])`; `range` is a reusable range value, `enumerate`/`zip` are lazy iterators |
 | generators (`yield`/`yield from`) | partial | truly lazy via POSIX ucontext stacks: send/throw/close/StopIteration.value/yield-from delegation/genexp; 512 KiB stack per live generator, no GC finalisation, static yield/send/return types |
@@ -909,7 +1078,7 @@ never silent miscompilation). "Support every language feature" is
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
 | stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil) | partial | only listed modules/functions; see shim section |
-| other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports via embedded CPython (see FFI section) |
+| other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
 | dynamic class creation `type(name, bases, dict)` | partial | under `--ffi` creates a real foreign class usable as a foreign value; native lambda/function members in the namespace cannot cross (runtime `TypeError`); standalone clear compile error |
 | monkey-patching compiled code | partial | foreign class/object attributes under `--ffi`; native instance attributes shadow methods for getattr/Any dispatch; `setattr(NativeClass, name, value)` is visible to instance getattr/Any method dispatch via a class dynamic table, but a literal known-method call `obj.method()` and `Class.attr()` for class-variable assignment do not see every patch (see dynamic-attributes row) |
@@ -925,9 +1094,9 @@ value type now covers `Any`/heterogeneous containers and dynamic
 attributes (see the audit rows), and the opt-in `--ffi` layer
 (embedded CPython, see above) covers importing C-extension and
 third-party packages, `eval`/`exec`/`compile`, and dynamic class
-creation as foreign classes. Still not covered: subclassing a
-foreign class from pyaot code, foreign decorators applied to pyaot
-functions/classes, `eval`/`exec` *as pyaot code* standalone, dynamic
+creation as foreign classes, subclassing foreign classes, and
+foreign decorators (see the FFI section). Still not covered:
+`eval`/`exec` *as pyaot code* standalone, dynamic
 class creation as pyaot classes, and monkey-patching that every
 statically dispatched call site can see. A full runtime layer would
 need, at minimum: reference counting or GC for the tagged values,
@@ -980,7 +1149,9 @@ exact limits rather than faked.
   `int`/`float`/`complex` (so equal numeric values hash equal);
   `str`/`bytes` hashing is FNV-1a and differs from CPython (no
   hash randomisation).
-- `@lru_cache` is ignored (no memoisation). `del x` resets `x` to
+- Bare `@lru_cache`/`@cache` (not imported from `functools`) is
+  ignored (no memoisation); `functools.lru_cache` under `--ffi` is
+  applied for real, including on nested functions and methods. `del x` resets `x` to
   its default value instead of
   making later reads raise `NameError`. `type(obj).__name__` has
   no module prefix (`Counter`, not `__main__.Counter`).
@@ -1045,14 +1216,20 @@ requests+pycryptodome slim subset, and g4f itself, each bundled
 with the test venv interpreter and run isolated (fresh `HOME`,
 no `PYTHONPATH`) against CPython output, plus an unbundled
 counter-proof for the min set. The suite
-currently runs 89 tests (examples + cases + error cases + ffi
-cases + bundle cases), all passing.
+currently runs 102 tests (examples + cases + error cases + ffi
+cases + ffi error cases + bundle cases), all passing.
 
 ```sh
-python3 tests/run_tests.py        # add -v to see program output
+python3 tests/run_tests.py        # parallel, workers = cpu_count
+python3 tests/run_tests.py -j1    # serial
+python3 tests/run_tests.py -j4 closures   # substring filter
 ```
 
-The test runner compiles every example and every program in
+The test runner runs cases concurrently (default workers =
+`os.cpu_count()`, `-j N`/`--jobs N`, `-j1` serial; each case in its
+own temp directory, FFI/bundle cases included, results printed in
+stable order; an optional substring argument filters cases). It
+compiles every example and every program in
 `tests/cases/` (a subdirectory with a `main.py` is a multi-file
 program), runs the native binary, and diffs its output against
 CPython; programs in `tests/errors/` must be rejected with a line
@@ -1073,10 +1250,12 @@ pyaot/
                        pathlib/datetime/io/string/abc/argparse/inspect/
                        threading/shutil shims
   examples/            sample programs
-  tests/run_tests.py   test runner (native vs CPython diff)
+  tests/run_tests.py   parallel test runner (native vs CPython diff)
+  tools/recount.py     incremental parallel compile recount
   tests/cases/         programs that must compile and match CPython
   tests/errors/        programs that must be rejected
   tests/ffi/           --ffi programs that must compile and match CPython
+  tests/ffi_errors/    --ffi programs that must be rejected
   tests/bundle/        --bundle programs, run isolated
   requirements-g4f-min.txt   g4f 9.2.2 minimum requirements
   requirements-g4f-slim.txt  g4f 9.2.2 slim extra (exact metadata)

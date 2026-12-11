@@ -42,6 +42,7 @@ def main(argv=None):
                              "dependencies) instead of only those "
                              "providing the program's foreign imports; "
                              "implies --bundle and --ffi")
+    parser.add_argument("--no-cache", action="store_true", help="disable the content-hash cc cache (~/.cache/pyaot, PYAOT_CACHE_DIR)")
     parser.add_argument("-O", dest="opt", default="2", choices=["0", "1", "2", "3", "s"],
                         help="C optimization level (default: 2)")
     args = parser.parse_args(argv)
@@ -64,7 +65,7 @@ def main(argv=None):
             emit_c = args.emit_c or (output + ".c")
         compile_file(args.input, output, emit_c=emit_c, cc=args.cc,
                      opt="-O" + args.opt, ffi=args.ffi, bundle=bundle,
-                     bundle_requirements=args.bundle_requirements)
+                     bundle_requirements=args.bundle_requirements, use_cache=not args.no_cache)
     except CompileError as e:
         print(f"pyaot: error: {args.input}:{e}", file=sys.stderr)
         return 1
