@@ -35,7 +35,8 @@ C_TYPE = {
 C_ZERO = {"int": "0", "float": "0.0", "bool": "0", "str": '""', "notimpl": "0"}
 ANNOTATIONS = {"int": "int", "float": "float", "bool": "bool", "str": "str", "list": "list:unknown", "dict": "dict(str;unknown)", "set": "set:unknown", "tuple": "tuple()", "None": "none", "bytes": "bytes", "bytearray": "bytearray"}
 BUILTINS = {"print", "len", "int", "float", "str", "bool", "abs", "min",
-            "max", "range", "round", "isinstance", "dict", "list", "repr",
+            "max", "range", "round", "isinstance", "issubclass", "dict",
+            "list", "repr",
             "set", "frozenset", "tuple", "sum", "any", "all", "sorted",
             "reversed", "enumerate", "zip", "map", "filter", "chr", "ord",
             "hex", "oct", "bin", "open", "input", "type", "getattr",
@@ -621,7 +622,8 @@ class ClassInfo:
     module: object
     name: str
     node: ast.ClassDef
-    base_key: str | None = None
+    base_keys: list = field(default_factory=list)    # direct base class keys
+    mro: list = field(default_factory=list)          # C3 MRO keys, self first
     fields: dict = field(default_factory=dict)       # own instance fields
     class_vars: dict = field(default_factory=dict)   # name -> type
     methods: dict = field(default_factory=dict)      # name -> Function
@@ -648,6 +650,9 @@ class Module:
     imports: dict = field(default_factory=dict)      # alias -> module name/"math"
     from_imports: dict = field(default_factory=dict) # alias -> (module, orig)
     package: str | None = None                       # containing package name
+    pending_from_imports: list = field(default_factory=list)  # (stmt, mod_name)
+    declared_names: set = field(default_factory=set)  # top-level names in tree
+    function_imports: dict = field(default_factory=dict)  # bind -> fn name
 
     @property
     def prefix(self):
@@ -673,6 +678,7 @@ C_RUNTIME = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <math.h>
 #include <setjmp.h>
 #include <time.h>
@@ -7012,6 +7018,7 @@ def _fn_locals(node):
     or lambda node.  Comprehension targets are comprehension-local,
     but a walrus inside a comprehension binds here (PEP 572)."""
     locals_ = set(_fn_params(node))
+    import_names = set()
     globals_ = set()
     nonlocals_ = set()
     body = node.body if isinstance(node.body, list) else [node.body]
@@ -7052,7 +7059,7 @@ def _fn_locals(node):
             locals_.add(n.name)
         if isinstance(n, (ast.Import, ast.ImportFrom)):
             for alias in n.names:
-                locals_.add((alias.asname or alias.name).split(".")[0])
+                import_names.add((alias.asname or alias.name).split(".")[0])
         for child in ast.iter_child_nodes(n):
             visit(child, in_comp)
 
@@ -7060,6 +7067,7 @@ def _fn_locals(node):
         visit(stmt)
     locals_ -= globals_
     locals_ -= nonlocals_
+    locals_ -= import_names - set(_fn_params(node))
     return locals_, globals_, nonlocals_
 
 
@@ -7775,6 +7783,7 @@ class Compiler:
             if filename != "<input>" else None
         self.entry_dir = entry_dir
         self.entry = self._load_module("__main__", source, filename)
+        self._collect_all()
         self.re_var_groups = {}   # var/attr name -> {ngroups} for patterns
         self.re_match_groups = {} # var/attr name -> {ngroups} for matches
         self._scan_re_info()
@@ -7786,14 +7795,37 @@ class Compiler:
         except SyntaxError as e:
             raise CompileError(f"syntax error: {e.msg} (line {e.lineno})") from e
 
+    def _declared_names(self, tree):
+        names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+                names.add(stmt.name)
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = stmt.targets if isinstance(stmt, ast.Assign) \
+                    else [stmt.target]
+                for t in targets:
+                    names.update(target_names(t))
+            elif isinstance(stmt, ast.For):
+                names.update(target_names(stmt.target))
+        return names
+
     def _load_module(self, name, source, path):
-        if name in self._loading:
-            cycle = " -> ".join(self._loading + [name])
-            raise CompileError(f"circular import detected: {cycle}")
+        """Parse and register a module, then discover its imports.
+
+        Circular imports are allowed: a module already being loaded is
+        returned as-is (partially initialized at runtime, like CPython).
+        Collection of classes/functions/vars for the whole graph happens
+        in _collect_all() after discovery, so compile-time resolution
+        sees every declaration regardless of import order; runtime
+        defined-ness is tracked separately (see CodeGenerator)."""
         if name in self.modules:
             return self.modules[name]
-        module = Module(name=name, path=path, tree=_lower_closures(_rename_except_vars(
-            _lower_match(self._parse(source, path or name)))))
+        # Closure lowering is deferred to _collect_all, after user
+        # decorators are inlined (lowering would destroy their shape).
+        module = Module(name=name, path=path, tree=_rename_except_vars(
+            _lower_match(self._parse(source, path or name))))
+        module.declared_names = self._declared_names(module.tree)
         if path and path != "<input>":
             directory = os.path.dirname(os.path.abspath(path))
             if name != "__main__" and "." in name:
@@ -7813,14 +7845,425 @@ class Compiler:
         self.modules[name] = module
         self._loading.append(name)
         try:
-            self._collect_imports(module)
-            self._collect_classes(module)
-            self._collect_functions(module)
-            self._collect_module_vars(module)
+            self._discover_imports(module)
         finally:
             self._loading.pop()
         self.module_order.append(module)
         return module
+
+    def _collect_all(self):
+        # Imports in nested functions/classes are not supported;
+        # imports in top-level functions are (see _discover_imports).
+        for module in self.module_order:
+            for stmt in module.tree.body:
+                if isinstance(stmt, ast.ClassDef):
+                    for sub in ast.walk(stmt):
+                        if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                            raise CompileError(
+                                "imports inside a class body are not "
+                                "supported; import at module top level "
+                                "or in a function", sub)
+                elif isinstance(stmt, (ast.FunctionDef,
+                                       ast.AsyncFunctionDef)):
+                    for sub in ast.walk(stmt):
+                        if sub is not stmt and isinstance(
+                                sub, (ast.FunctionDef,
+                                      ast.AsyncFunctionDef, ast.ClassDef,
+                                      ast.Lambda)):
+                            for inner in ast.walk(sub):
+                                if isinstance(inner, (ast.Import,
+                                                      ast.ImportFrom)):
+                                    raise CompileError(
+                                        "imports inside nested "
+                                        "functions/classes are not "
+                                        "supported; import at module "
+                                        "top level or in a top-level "
+                                        "function", inner)
+            # A function-level import name must not be used outside
+            # its function (it binds through the module namespace).
+            top_binds = set()
+            for stmt in module.tree.body:
+                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    for alias in stmt.names:
+                        top_binds.add(
+                            (alias.asname or alias.name).split(".")[0])
+            for bind, owners in module.function_imports.items():
+                owner = sorted(owners)[0]
+                if bind in top_binds:
+                    continue  # also imported at top level: fine
+                if bind in module.declared_names:
+                    raise CompileError(
+                        f"function-level import {bind!r} in {owner}() "
+                        "shadows a module-level name; not supported "
+                        "in pyaot", module.tree)
+                for stmt in module.tree.body:
+                    if isinstance(stmt, (ast.FunctionDef,
+                                         ast.AsyncFunctionDef)) and \
+                            stmt.name in owners:
+                        # also: not assigned as a local in the owner
+                        for sub in ast.walk(stmt):
+                            if isinstance(sub, ast.Name) and \
+                                    sub.id == bind and \
+                                    isinstance(sub.ctx, ast.Store):
+                                raise CompileError(
+                                    f"{bind!r} is both imported and "
+                                    f"assigned in {stmt.name}(); not "
+                                    "supported in pyaot", sub)
+                        continue
+                    for sub in ast.walk(stmt):
+                        if isinstance(sub, ast.Name) and sub.id == bind \
+                                and isinstance(sub.ctx, ast.Load):
+                            raise CompileError(
+                                f"function-level import {bind!r} (in "
+                                f"{owner}()) is also used outside that "
+                                "function; import it at module top "
+                                "level instead", sub)
+        # Resolve from-imports; re-export chains may need several passes.
+        pending = [m for m in self.module_order if m.pending_from_imports]
+        for _ in range(len(pending) + 2):
+            progressed = False
+            for module in pending:
+                if module.pending_from_imports and \
+                        self._resolve_from_imports(module, final=False):
+                    progressed = True
+            if not any(m.pending_from_imports for m in pending):
+                break
+            if not progressed:
+                break
+        for module in pending:
+            if module.pending_from_imports:
+                self._resolve_from_imports(module, final=True)
+        for module in self.module_order:
+            self._apply_user_decorators(module)
+        for module in self.module_order:
+            module.tree = _lower_closures(module.tree)
+        for module in self.module_order:
+            self._collect_class_shells(module)
+        for module in self.module_order:
+            self._resolve_bases(module)
+        self._compute_mros()
+        for module in self.module_order:
+            self._collect_class_bodies(module)
+        for module in self.module_order:
+            self._collect_functions(module)
+        for module in self.module_order:
+            self._collect_module_vars(module)
+
+
+    # ---------- user decorators (AST transform) ----------
+    def _decorator_def(self, module, name):
+        """Top-level function node for a decorator name, or None."""
+        for stmt in module.tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                    and stmt.name == name:
+                return stmt, module
+        if name in module.from_imports:
+            target, orig = module.from_imports[name]
+            dep = self.modules.get(target)
+            if dep is not None:
+                for stmt in dep.tree.body:
+                    if isinstance(stmt, (ast.FunctionDef,
+                                         ast.AsyncFunctionDef)) \
+                            and stmt.name == orig:
+                        return stmt, dep
+        return None, None
+
+    @staticmethod
+    def _wrapper_of(fn_node):
+        """(fn_param, wrapper_node) if fn_node is a plain decorator:
+        def dec(fn): def wrapper(...): ...; return wrapper"""
+        params = [a.arg for a in fn_node.args.posonlyargs] + \
+            [a.arg for a in fn_node.args.args]
+        if len(params) != 1 or fn_node.args.vararg or fn_node.args.kwarg \
+                or fn_node.args.kwonlyargs:
+            return None
+        body = [s for s in fn_node.body
+                if not (isinstance(s, ast.Expr)
+                        and isinstance(s.value, ast.Constant)
+                        and isinstance(s.value.value, str))]
+        if len(body) != 2:
+            return None
+        inner, ret = body
+        if not isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return None
+        if not (isinstance(ret, ast.Return)
+                and isinstance(ret.value, ast.Name)
+                and ret.value.id == inner.name):
+            return None
+        return params[0], inner
+
+    def _apply_user_decorators(self, module):
+        """Inline user decorators of the wrapper shape (plain and
+        factory with constant arguments) by AST transform: the
+        original function is renamed and a wrapper with the original
+        name/signature calls it.  Other decorator shapes keep the
+        existing clear compile error."""
+        import copy as _copy
+
+        def transform(stmt, in_class, class_stmt=None):
+            # Apply bottom-up; returns list of statements replacing stmt.
+            result = [stmt]
+            while stmt.decorator_list:
+                dec = stmt.decorator_list[-1]
+                dec_name = dec.id if isinstance(dec, ast.Name) else \
+                    dec.func.id if isinstance(dec, ast.Call) and \
+                    isinstance(dec.func, ast.Name) else None
+                if dec_name is None or dec_name in (
+                        "staticmethod", "classmethod", "property",
+                        "abstractmethod", "lru_cache", "cache",
+                        "cached_property"):
+                    break
+                found, dep_module = self._decorator_def(module, dec_name)
+                if found is not None:
+                    self._used_decorators = getattr(
+                        self, "_used_decorators", set())
+                    self._used_decorators.add(
+                        (id(dep_module), found.name))
+                if found is None and class_stmt is not None:
+                    for item in class_stmt.body:
+                        if isinstance(item, (ast.FunctionDef,
+                                             ast.AsyncFunctionDef)) and \
+                                item.name == dec_name:
+                            found = item
+                            self._used_decorators = getattr(
+                                self, "_used_decorators", set())
+                            self._used_decorators.add(
+                                (id(class_stmt), item.name))
+                            break
+                if found is None:
+                    break
+                subst = {}
+                if isinstance(dec, ast.Call):
+                    # Factory: dec(args) returns the decorator.
+                    if dec.keywords:
+                        raise CompileError(
+                            "decorator factory keyword arguments are "
+                            "not supported in pyaot", dec)
+                    fparams = [a.arg for a in found.args.posonlyargs] + \
+                        [a.arg for a in found.args.args]
+                    if len(dec.args) != len(fparams):
+                        raise CompileError(
+                            f"decorator factory {dec_name!r} takes "
+                            f"{len(fparams)} arguments", dec)
+                    for param, arg in zip(fparams, dec.args):
+                        if not isinstance(arg, ast.Constant):
+                            raise CompileError(
+                                "decorator factory arguments must be "
+                                "constants in pyaot (they are "
+                                "substituted into the wrapper)", arg)
+                        subst[param] = arg
+                    inner_found = None
+                    body = [s for s in found.body
+                            if not (isinstance(s, ast.Expr)
+                                    and isinstance(s.value, ast.Constant)
+                                    and isinstance(s.value.value, str))]
+                    if len(body) == 2 and isinstance(
+                            body[0], (ast.FunctionDef,
+                                      ast.AsyncFunctionDef)) and \
+                            isinstance(body[1], ast.Return) and \
+                            isinstance(body[1].value, ast.Name) and \
+                            body[1].value.id == body[0].name:
+                        inner_found = body[0]
+                    if inner_found is None:
+                        raise CompileError(
+                            f"decorator factory {dec_name!r} must "
+                            "define and return an inner decorator "
+                            "function", dec)
+                    found = inner_found
+                wrapper_info = self._wrapper_of(found)
+                if wrapper_info is None:
+                    raise CompileError(
+                        f"decorator {dec_name!r} is not supported: "
+                        "pyaot inlines decorators of the shape "
+                        "def dec(fn): def wrapper(...): ...; "
+                        "return wrapper (optionally via a factory "
+                        "with constant arguments)", dec)
+                fn_param, wrapper = wrapper_info
+                stmt.decorator_list.pop()
+                self._decorator_counter = getattr(
+                    self, "_decorator_counter", 0) + 1
+                orig_name = (f"__pyaot_undecorated_{stmt.name}_"
+                             f"{self._decorator_counter}")
+                # Build wrapper with the decorated signature.
+                wargs = wrapper.args
+                wparams = [a.arg for a in wargs.posonlyargs] + \
+                    [a.arg for a in wargs.args]
+                forwarding = wargs.vararg is not None
+                body = _copy.deepcopy(wrapper.body)
+                # Substitute factory constants.
+                if subst:
+                    class Subst(ast.NodeTransformer):
+                        def visit_Name(self, n):
+                            if isinstance(n.ctx, ast.Load) and \
+                                    n.id in subst:
+                                return _copy.deepcopy(subst[n.id])
+                            return n
+                    body = [Subst().visit(s) for s in body]
+                # Replace fn(...) calls with calls to the original.
+                target_params = [a.arg for a in stmt.args.posonlyargs] + \
+                    [a.arg for a in stmt.args.args]
+                kwonly = [a.arg for a in stmt.args.kwonlyargs]
+
+                def orig_call(call):
+                    args = []
+                    for a in call.args:
+                        if isinstance(a, ast.Starred):
+                            if forwarding and isinstance(
+                                    a.value, ast.Name) and \
+                                    a.value.id == wargs.vararg.arg:
+                                args += [ast.Name(id=p, ctx=ast.Load())
+                                         for p in target_params]
+                            else:
+                                raise CompileError(
+                                    "decorator wrapper must forward "
+                                    "*args unchanged", call)
+                        else:
+                            args.append(a)
+                    keywords = []
+                    for kw in call.keywords:
+                        if kw.arg is None:
+                            if forwarding and wargs.kwarg and \
+                                    isinstance(kw.value, ast.Name) and \
+                                    kw.value.id == wargs.kwarg.arg:
+                                keywords += [
+                                    ast.keyword(
+                                        arg=p,
+                                        value=ast.Name(id=p,
+                                                       ctx=ast.Load()))
+                                    for p in kwonly]
+                            else:
+                                raise CompileError(
+                                    "decorator wrapper must forward "
+                                    "**kwargs unchanged", call)
+                        else:
+                            keywords.append(kw)
+                    if in_class:
+                        if not args:
+                            raise CompileError(
+                                "decorator wrapper for a method must "
+                                "pass self to the wrapped function",
+                                call)
+                        func = ast.Attribute(
+                            value=args[0], attr=orig_name,
+                            ctx=ast.Load())
+                        return ast.Call(func=func, args=args[1:],
+                                        keywords=keywords)
+                    return ast.Call(
+                        func=ast.Name(id=orig_name, ctx=ast.Load()),
+                        args=args, keywords=keywords)
+
+                class ReplaceFn(ast.NodeTransformer):
+                    def visit_Call(self, n):
+                        if isinstance(n.func, ast.Name) and \
+                                n.func.id == fn_param:
+                            n.args = [self.visit(a) for a in n.args]
+                            n.keywords = [self.visit(k)
+                                          for k in n.keywords]
+                            return orig_call(n)
+                        self.generic_visit(n)
+                        return n
+
+                    def visit_Name(self, n):
+                        if isinstance(n.ctx, ast.Load) and \
+                                n.id == fn_param:
+                            raise CompileError(
+                                "decorated function used as a value "
+                                "in the wrapper is not supported; "
+                                "call it directly", n)
+                        return n
+                body = [ReplaceFn().visit(s) for s in body]
+                if forwarding:
+                    if in_class:
+                        raise CompileError(
+                            "*args/**kwargs decorator wrappers on "
+                            "methods are not supported; give the "
+                            "wrapper the method's explicit signature",
+                            dec)
+                    new_args = _copy.deepcopy(stmt.args)
+                else:
+                    if wparams != target_params:
+                        raise CompileError(
+                            "decorator wrapper parameters must match "
+                            "the decorated function (or use "
+                            "*args/**kwargs forwarding)", dec)
+                    new_args = _copy.deepcopy(stmt.args)
+                wrapper_stmt = ast.FunctionDef(
+                    name=stmt.name, args=new_args, body=body,
+                    decorator_list=list(stmt.decorator_list),
+                    returns=stmt.returns)
+                stmt.decorator_list = []
+                ast.copy_location(wrapper_stmt, stmt)
+                for s in body:
+                    ast.fix_missing_locations(s)
+                # Rename original, insert wrapper after it.  Remaining
+                # decorators apply to the wrapper (stacked).
+                stmt.name = orig_name
+                result[-1] = stmt
+                result.append(wrapper_stmt)
+                stmt = wrapper_stmt
+            return result
+
+        new_body = []
+        for stmt in module.tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                    and stmt.decorator_list:
+                new_body += transform(stmt, in_class=False)
+            elif isinstance(stmt, ast.ClassDef):
+                new_class_body = []
+                for item in stmt.body:
+                    if isinstance(item, (ast.FunctionDef,
+                                         ast.AsyncFunctionDef)) and \
+                            item.decorator_list and not any(
+                                isinstance(d, ast.Attribute)
+                                for d in item.decorator_list):
+                        # keep @property.setter etc. untouched
+                        names = [d.id if isinstance(d, ast.Name) else
+                                 d.func.id if isinstance(d, ast.Call)
+                                 and isinstance(d.func, ast.Name) else None
+                                 for d in item.decorator_list]
+                        if any(n in ("staticmethod", "classmethod",
+                                     "property", "abstractmethod")
+                               for n in names):
+                            new_class_body.append(item)
+                        else:
+                            new_class_body += transform(
+                                item, in_class=True, class_stmt=stmt)
+                    else:
+                        new_class_body.append(item)
+                stmt.body = new_class_body
+                new_body.append(stmt)
+            else:
+                new_body.append(stmt)
+        module.tree.body = new_body
+        # Remove decorator definitions only used as decorators: their
+        # bodies use fn-as-value, which the compiler cannot compile.
+        used = getattr(self, "_used_decorators", set())
+
+        def name_loaded_elsewhere(name, skip_stmt):
+            for stmt in module.tree.body:
+                if stmt is skip_stmt:
+                    continue
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, ast.Name) and sub.id == name \
+                            and isinstance(sub.ctx, ast.Load):
+                        return True
+            return False
+
+        pruned = []
+        for stmt in module.tree.body:
+            if isinstance(stmt, (ast.FunctionDef,
+                                 ast.AsyncFunctionDef)) and \
+                    (id(module), stmt.name) in used and \
+                    not name_loaded_elsewhere(stmt.name, stmt):
+                continue
+            if isinstance(stmt, ast.ClassDef):
+                stmt.body = [
+                    item for item in stmt.body
+                    if not (isinstance(item, (ast.FunctionDef,
+                                              ast.AsyncFunctionDef))
+                            and (id(stmt), item.name) in used)]
+            pruned.append(stmt)
+        module.tree.body = pruned
 
     def _find_module_file(self, mod_name, importer):
         parts = mod_name.split(".")
@@ -7853,7 +8296,11 @@ class Compiler:
         return None
 
     def _import_module(self, mod_name, node, importer):
-        """Load a local module (sibling or package) or a shim; return name."""
+        """Load a local module (sibling or package) or a shim; return name.
+
+        A module that is already loaded (including one still being
+        discovered further up a circular import chain) is returned
+        as-is, mirroring CPython's partially-initialized modules."""
         if mod_name in SHIM_SOURCES:
             if mod_name in self.modules:
                 return mod_name
@@ -7866,15 +8313,8 @@ class Compiler:
         if mod_name in SHIM_MODULES:
             return mod_name
         if mod_name in self.modules:
-            if mod_name in self._loading:
-                cycle = " -> ".join(self._loading + [mod_name])
-                raise CompileError(f"circular import detected: {cycle}", node)
             return mod_name
         candidate = self._find_module_file(mod_name, importer)
-        if candidate and self.filename != "<input>" and \
-                os.path.abspath(candidate) == os.path.abspath(self.filename):
-            raise CompileError(
-                f"circular import detected: {mod_name} is the entry module", node)
         if not candidate:
             raise CompileError(
                 f"cannot import {mod_name!r}: no local module file found "
@@ -7884,11 +8324,30 @@ class Compiler:
                 "by pyaot)", node)
         with open(candidate, "r", encoding="utf-8") as f:
             source = f.read()
+        # Importing the entry file under its module name loads a second
+        # copy, exactly like CPython (__main__ vs the named module).
         self._load_module(mod_name, source, candidate)
         return mod_name
 
-    def _collect_imports(self, module):
+    def _discover_imports(self, module):
+        """Load every module this one imports (top level and inside
+        top-level functions) and record import bindings; from-import
+        names resolve in _collect_all.  Function-level imports bind
+        through the module namespace (checked in _collect_all: the
+        name must not be used outside the importing function), but
+        the module initialization itself runs at the import
+        statement, i.e. at call time."""
+        stmts = list(module.tree.body)
         for stmt in module.tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                        for alias in sub.names:
+                            bind = (alias.asname or alias.name).split(".")[0]
+                            module.function_imports.setdefault(
+                                bind, set()).add(stmt.name)
+                        stmts.append(sub)
+        for stmt in stmts:
             if isinstance(stmt, ast.Import):
                 for alias in stmt.names:
                     target = self._import_module(alias.name, stmt, module)
@@ -7900,8 +8359,8 @@ class Compiler:
                         target = self._import_module(bind, stmt, module)
                     else:
                         bind = alias.name
-                    if bind in module.imports or bind in module.from_imports:
-                        if module.imports.get(bind) == target:
+                    if bind in module.imports:
+                        if module.imports[bind] == target:
                             continue
                         raise CompileError(f"duplicate import name {bind!r}", stmt)
                     module.imports[bind] = target
@@ -7922,75 +8381,100 @@ class Compiler:
                         raise CompileError("unsupported import form", stmt)
                     mod_name = stmt.module
                 target = self._import_module(mod_name, stmt, module)
+                module.pending_from_imports.append((stmt, target))
+                # `from pkg import sub` may import a submodule: load it
+                # now if pkg does not itself declare the name.
+                dep = self.modules.get(target)
                 for alias in stmt.names:
                     if alias.name == "*":
-                        raise CompileError("star imports are not supported", stmt)
-                    bind = alias.asname or alias.name
-                    if bind in module.imports or bind in module.from_imports:
-                        raise CompileError(f"duplicate import name {bind!r}", stmt)
-                    if target in ("typing", "__future__", "asyncio", "dataclasses"):
-                        pass  # shim: names are annotations/no-ops
-                    elif target == "math":
-                        if alias.name not in MATH_FUNCS and alias.name not in MATH_CONSTS:
-                            raise CompileError(
-                                f"math.{alias.name} is not in the pyaot math shim "
-                                f"(supported: {', '.join(sorted(MATH_FUNCS))} and "
-                                f"{', '.join(sorted(MATH_CONSTS))})", stmt)
-                    elif target in SHIM_MODULES:
-                        if alias.name in SHIM_SUBMODULES.get(target, {}):
-                            module.imports[bind] = \
-                                SHIM_SUBMODULES[target][alias.name]
-                            continue
-                        supported = SHIM_FUNCS.get(target, set()) | \
-                            set(SHIM_CONSTS.get(target, {}))
-                        if target == "re":
-                            supported = supported | {"error", "Pattern",
-                                                     "Match"}
-                        if target == "os":
-                            supported = supported | {"environ", "path"}
-                        if alias.name not in supported:
-                            raise CompileError(
-                                f"{target}.{alias.name} is not in the pyaot "
-                                f"{target} shim (supported: "
-                                f"{', '.join(sorted(supported))})", stmt)
-                    elif alias.name in self.modules[target].from_imports:
-                        # re-exported name: from pkg import name where
-                        # pkg/__init__ did from .mod import name
-                        module.from_imports[bind] = \
-                            self.modules[target].from_imports[alias.name]
                         continue
-                    elif alias.name in self.modules[target].imports:
-                        module.imports[bind] = \
-                            self.modules[target].imports[alias.name]
+                    if dep is not None and alias.name in dep.declared_names:
                         continue
-                    else:
-                        dep = self.modules[target]
-                        if alias.name not in dep.functions \
-                                and alias.name not in dep.classes \
-                                and alias.name not in dep.module_vars:
-                            # maybe a submodule: from pkg import sub
-                            sub_name = f"{target}.{alias.name}"
-                            if sub_name in SHIM_SOURCES:
-                                self._import_module(sub_name, stmt, module)
-                                module.imports[bind] = sub_name
-                                continue
-                            if self._find_module_file(sub_name, module):
-                                self._import_module(sub_name, stmt, module)
-                                module.imports[bind] = sub_name
-                                continue
-                            raise CompileError(
-                                f"cannot import {alias.name!r} from {target!r}: "
-                                "no such function, class, or variable", stmt)
-                    module.from_imports[bind] = (target, alias.name)
-        # Imports nested in functions/classes are not supported.
-        for stmt in module.tree.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                for sub in ast.walk(stmt):
-                    if isinstance(sub, (ast.Import, ast.ImportFrom)):
-                        raise CompileError(
-                            "imports are only supported at module top level", sub)
+                    sub_name = f"{target}.{alias.name}"
+                    if sub_name in SHIM_SOURCES or \
+                            self._find_module_file(sub_name, module):
+                        self._import_module(sub_name, stmt, module)
 
-    # ---------- classes ----------
+    def _resolve_from_imports(self, module, final):
+        """Bind from-import names. Returns True if anything resolved.
+
+        With final=False, names that depend on another module's
+        not-yet-resolved re-exports are deferred to a later pass."""
+        remaining = []
+        progressed = False
+        for stmt, target in module.pending_from_imports:
+            deferred = False
+            for alias in stmt.names:
+                if alias.name == "*":
+                    raise CompileError("star imports are not supported", stmt)
+                bind = alias.asname or alias.name
+                if bind in module.imports or bind in module.from_imports:
+                    # Same binding repeated (e.g. deferred pass retry)
+                    # is fine; a different one is a duplicate.
+                    if module.from_imports.get(bind) == (target, alias.name):
+                        continue
+                    raise CompileError(f"duplicate import name {bind!r}", stmt)
+                if target in ("typing", "__future__", "asyncio", "dataclasses"):
+                    pass  # shim: names are annotations/no-ops
+                elif target == "math":
+                    if alias.name not in MATH_FUNCS and alias.name not in MATH_CONSTS:
+                        raise CompileError(
+                            f"math.{alias.name} is not in the pyaot math shim "
+                            f"(supported: {', '.join(sorted(MATH_FUNCS))} and "
+                            f"{', '.join(sorted(MATH_CONSTS))})", stmt)
+                elif target in SHIM_MODULES:
+                    if alias.name in SHIM_SUBMODULES.get(target, {}):
+                        module.imports[bind] = \
+                            SHIM_SUBMODULES[target][alias.name]
+                        progressed = True
+                        continue
+                    supported = SHIM_FUNCS.get(target, set()) | \
+                        set(SHIM_CONSTS.get(target, {}))
+                    if target == "re":
+                        supported = supported | {"error", "Pattern",
+                                                 "Match"}
+                    if target == "os":
+                        supported = supported | {"environ", "path"}
+                    if alias.name not in supported:
+                        raise CompileError(
+                            f"{target}.{alias.name} is not in the pyaot "
+                            f"{target} shim (supported: "
+                            f"{', '.join(sorted(supported))})", stmt)
+                elif alias.name in self.modules[target].from_imports:
+                    # re-exported name: from pkg import name where
+                    # pkg/__init__ did from .mod import name
+                    module.from_imports[bind] = \
+                        self.modules[target].from_imports[alias.name]
+                    progressed = True
+                    continue
+                elif alias.name in self.modules[target].imports:
+                    module.imports[bind] = \
+                        self.modules[target].imports[alias.name]
+                    progressed = True
+                    continue
+                elif alias.name in self.modules[target].declared_names:
+                    pass  # function/class/var declared in target
+                elif f"{target}.{alias.name}" in self.modules or \
+                        f"{target}.{alias.name}" in SHIM_SOURCES:
+                    sub_name = f"{target}.{alias.name}"
+                    self._import_module(sub_name, stmt, module)
+                    module.imports[bind] = sub_name
+                    progressed = True
+                    continue
+                elif self.modules[target].pending_from_imports and not final:
+                    deferred = True
+                    continue
+                else:
+                    raise CompileError(
+                        f"cannot import {alias.name!r} from {target!r}: "
+                        "no such function, class, or variable", stmt)
+                module.from_imports[bind] = (target, alias.name)
+                progressed = True
+            if deferred:
+                remaining.append((stmt, target))
+        module.pending_from_imports = remaining
+        return progressed
+
     def resolve_class_name(self, module, name):
         """Class key for a bare name in module, or None."""
         if name in module.classes:
@@ -8001,8 +8485,9 @@ class Compiler:
                 return f"{self.modules[target].prefix}.{orig}"
         return None
 
-    def _collect_classes(self, module):
-        # First pass: shells, so bases/annotations can reference any class.
+    def _collect_class_shells(self, module):
+        # Shells first (all modules), so bases/annotations can
+        # reference any class in the program, circular imports included.
         for stmt in module.tree.body:
             if not isinstance(stmt, ast.ClassDef):
                 continue
@@ -8026,8 +8511,6 @@ class Compiler:
             if stmt.keywords:
                 raise CompileError(
                     "class keywords (e.g. metaclass=) are not supported", stmt)
-            if len(stmt.bases) > 1:
-                raise CompileError("multiple inheritance is not supported", stmt)
             key = f"{module.prefix}.{stmt.name}"
             info = ClassInfo(key=key, module=module, name=stmt.name, node=stmt)
             info.is_dataclass = is_dataclass
@@ -8035,13 +8518,15 @@ class Compiler:
             self._next_tid += 1
             module.classes[stmt.name] = info
             self.classes[key] = info
-        # Second pass: bases, class variables, methods.
+    def _resolve_bases(self, module):
+        # Resolve direct base class keys for every class in module.
         for info in list(module.classes.values()):
             stmt = info.node
-            if stmt.bases:
-                base = stmt.bases[0]
+            for base in stmt.bases:
                 base_key = None
                 if isinstance(base, ast.Name):
+                    if base.id == "object":
+                        continue
                     base_key = self.resolve_class_name(module, base.id)
                 elif isinstance(base, ast.Attribute):
                     chain = resolve_module_attr(base, module, self.modules)
@@ -8052,20 +8537,25 @@ class Compiler:
                 if base_key is None and isinstance(base, ast.Name) \
                         and base.id in EXCEPTIONS:
                     info.is_exception = True
-                    info.exc_base = base.id
-                elif base_key is None:
+                    if info.exc_base is None:
+                        info.exc_base = base.id
+                    continue
+                if base_key is None:
                     raise CompileError(
                         "base class must be a class defined in this program "
-                        "or a builtin exception (single inheritance only)",
+                        "or a builtin exception", base)
+                if base_key == info.key:
+                    raise CompileError(
+                        f"inheritance cycle involving {info.name!r}", stmt)
+                if base_key in info.base_keys:
+                    raise CompileError(
+                        f"duplicate base class {self.classes[base_key].name!r}",
                         base)
-                info.base_key = base_key
-            # Inheritance cycle check.
-            seen, cur = set(), info
-            while cur is not None:
-                if cur.key in seen:
-                    raise CompileError(f"inheritance cycle involving {info.name!r}", stmt)
-                seen.add(cur.key)
-                cur = self.classes.get(cur.base_key) if cur.base_key else None
+                info.base_keys.append(base_key)
+    def _collect_class_bodies(self, module):
+        # Class variables and methods (bases/MRO already resolved).
+        for info in list(module.classes.values()):
+            stmt = info.node
             for item in stmt.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     fn = self._make_function(
@@ -8115,18 +8605,54 @@ class Compiler:
                             f"@property {fn.name!r} in class "
                             f"{info.name!r} or its bases", fn.node)
 
+    def _compute_mros(self):
+        """C3 linearization for every class; inconsistent MRO and
+        inheritance cycles are compile errors (CPython: TypeError)."""
+        state = {}  # key -> 1 visiting, 2 done
+
+        def linearize(info):
+            if state.get(info.key) == 2:
+                return info.mro
+            if state.get(info.key) == 1:
+                raise CompileError(
+                    f"inheritance cycle involving {info.name!r}", info.node)
+            state[info.key] = 1
+            seqs = [list(linearize(self.classes[b])) for b in info.base_keys]
+            seqs.append(list(info.base_keys))
+            merged = []
+            while True:
+                seqs = [s for s in seqs if s]
+                if not seqs:
+                    break
+                for seq in seqs:
+                    head = seq[0]
+                    if not any(head in other[1:] for other in seqs):
+                        merged.append(head)
+                        for other in seqs:
+                            if other and other[0] == head:
+                                other.pop(0)
+                        break
+                else:
+                    raise CompileError(
+                        "TypeError: Cannot create a consistent method "
+                        f"resolution order (MRO) for bases "
+                        f"{', '.join(self.classes[b].name for b in info.base_keys)} "
+                        f"of class {info.name!r}", info.node)
+            info.mro = [info.key] + merged
+            state[info.key] = 2
+            return info.mro
+
+        for info in self.classes.values():
+            linearize(info)
+
     def _synthesize_exception(self, info, module):
-        # Inherit exception-ness from a user exception base.
-        cur = self.classes.get(info.base_key) if info.base_key else None
-        seen = set()
-        while cur is not None and cur.key not in seen:
-            seen.add(cur.key)
+        # Inherit exception-ness from any user exception base (MRO order).
+        for cur in self.class_hierarchy(info.key)[1:]:
             if cur.is_exception:
                 info.is_exception = True
                 if info.exc_base is None:
                     info.exc_base = cur.exc_base
                 break
-            cur = self.classes.get(cur.base_key) if cur.base_key else None
         if not info.is_exception:
             return
         if "args" not in info.fields and not any(
@@ -8249,12 +8775,28 @@ class Compiler:
             info.methods["__eq__"] = fn
 
     def class_hierarchy(self, key):
-        """[class, base, grandbase, ...] ClassInfo list."""
-        out, cur = [], self.classes.get(key)
-        while cur is not None:
-            out.append(cur)
-            cur = self.classes.get(cur.base_key) if cur.base_key else None
-        return out
+        """ClassInfo list in C3 MRO order, the class itself first."""
+        info = self.classes.get(key)
+        if info is None:
+            return []
+        if not info.mro:
+            return [info]
+        return [self.classes[k] for k in info.mro]
+
+    def next_in_mro(self, after_key, start_key):
+        """Class keys after after_key in start_key's MRO (for super())."""
+        mro = self.classes[start_key].mro
+        if after_key not in mro:
+            return []
+        return mro[mro.index(after_key) + 1:]
+
+    def find_method_after(self, after_key, start_key, name):
+        """First (defining, method) for name after after_key in MRO."""
+        for key in self.next_in_mro(after_key, start_key):
+            info = self.classes[key]
+            if name in info.methods:
+                return info, info.methods[name]
+        return None, None
 
     def is_subclass(self, sub_key, super_key):
         return any(info.key == super_key for info in self.class_hierarchy(sub_key))
@@ -8338,6 +8880,26 @@ class Compiler:
                 return info, info.methods[name]
         return None, None
 
+    def field_type(self, key, attr):
+        """Field type for key, falling back to subclasses (mixin
+        methods accessing fields defined by a sibling base)."""
+        fields = self.all_fields(key)
+        if attr in fields:
+            return fields[attr]
+        result = None
+        for info in self.classes.values():
+            if info.key != key and self.is_subclass(info.key, key):
+                sub_fields = self.all_fields(info.key)
+                if attr in sub_fields:
+                    if result is None:
+                        result = sub_fields[attr]
+                    else:
+                        merged = self.promote_type(result,
+                                                   sub_fields[attr])
+                        if merged is not None:
+                            result = merged
+        return result
+
     def all_fields(self, key):
         """Merged instance fields, base first (own fields shadow by name)."""
         fields = {}
@@ -8350,10 +8912,100 @@ class Compiler:
                     fields[fname] = ftype
         return fields
 
+    def resolve_class_expr(self, module, node):
+        """Class key for a class expression (Name or module.Class)."""
+        if isinstance(node, ast.Name):
+            return self.resolve_class_name(module, node.id)
+        if isinstance(node, ast.Attribute):
+            chain = resolve_module_attr(node, module, self.modules)
+            if chain is not None and chain[1] in self.modules[chain[0]].classes:
+                return f"{self.modules[chain[0]].prefix}.{chain[1]}"
+        return None
+
+    def super_info(self, scope, node):
+        """Resolve a super(...) call.
+
+        Returns (after_key, start_key, self_node, class_arg):
+        method lookup starts after after_key in the MRO of the
+        instance's actual class (start_key is its static type).
+        self_node is None for zero-argument super() (self is the
+        enclosing method's first parameter). class_arg is True for
+        super(B, SomeClass)."""
+        fn = scope.function
+        if node.keywords or len(node.args) not in (0, 2):
+            raise CompileError(
+                "super() takes zero or two arguments in pyaot", node)
+        if not node.args:
+            if fn is None or fn.owner_class is None or not fn.params:
+                raise CompileError(
+                    "zero-argument super() is only supported inside a "
+                    "method", node)
+            return fn.owner_class, fn.owner_class, None, False
+        after_key = self.resolve_class_expr(scope.module, node.args[0])
+        if after_key is None:
+            raise CompileError(
+                "super() first argument must be a class defined in "
+                "this program", node.args[0])
+        arg = node.args[1]
+        # super(B, SomeClass) vs super(B, instance): a bare class name
+        # that is not shadowed by a variable is the class form.
+        shadowed = isinstance(arg, ast.Name) and (
+            (fn is not None and (arg.id in fn.all_params
+                                 or arg.id in fn.locals))
+            or arg.id in scope.module.module_vars)
+        if not shadowed:
+            cls_key = self.resolve_class_expr(scope.module, arg)
+            if cls_key is not None:
+                return after_key, cls_key, arg, True
+        arg_t = self.expr_type(arg, scope)
+        if not is_class(arg_t):
+            # cls parameter of a classmethod: typeobj naming the class
+            if isinstance(arg, ast.Name):
+                cls_key = self.cls_owner_key(scope, arg.id)
+                if cls_key:
+                    return after_key, cls_key, arg, True
+            raise CompileError(
+                "super() second argument must be an instance or class",
+                arg)
+        return after_key, class_key(arg_t), arg, False
+
+    @staticmethod
+    def is_super_call(node):
+        return isinstance(node, ast.Call) and \
+            isinstance(node.func, ast.Name) and node.func.id == "super"
+
+    def super_method(self, scope, node, attr):
+        """(after, start, self_node, class_arg, defining, method) for
+        super(...).attr, following the MRO; method is a reference
+        implementation used for signature checking (the actual
+        implementation is chosen at runtime by instance class)."""
+        after, start, self_node, class_arg = self.super_info(scope, node)
+        defining, method = self.find_method_after(after, start, attr)
+        if method is None:
+            # The static type may not reach a definition, but a
+            # subclass instance can (cooperative MI): use any
+            # candidate implementation as the signature reference.
+            for info in sorted(self.classes.values(), key=lambda i: i.tid):
+                if self.is_subclass(info.key, start):
+                    defining, method = self.find_method_after(
+                        after, info.key, attr)
+                    if method is not None:
+                        break
+        return after, start, self_node, class_arg, defining, method
+
     def find_class_var(self, key, name):
         for info in self.class_hierarchy(key):
             if name in info.class_vars:
                 return info
+        return None
+
+    def find_class_var_after(self, after_key, start_key, name):
+        seen_after = False
+        for info in self.class_hierarchy(start_key):
+            if seen_after and name in info.class_vars:
+                return info
+            if info.key == after_key:
+                seen_after = True
         return None
 
     def promote_type(self, a, b):
@@ -8690,12 +9342,13 @@ class Compiler:
             # method they override (so unannotated handle_* overrides
             # of a shim base class get the base signature).
             for info in self.classes.values():
-                if not info.base_key:
+                if not info.base_keys:
                     continue
                 for name, method in info.methods.items():
                     if name == "__init__":
                         continue  # constructors often differ in signature
-                    _d, base_method = self.find_method(info.base_key, name)
+                    _d, base_method = self.find_method_after(
+                        info.key, info.key, name)
                     if base_method is None or base_method is method:
                         continue
                     annotated = {a.arg for a in
@@ -8778,8 +9431,6 @@ class Compiler:
                                           what="class variable")
             return
         if isinstance(node, (ast.Import, ast.ImportFrom)):
-            if scope.function is not None:
-                raise CompileError("imports are only supported at module top level", node)
             return
         if isinstance(node, ast.Assign):
             self.infer_assign(node.targets, node.value, scope, node)
@@ -9655,6 +10306,19 @@ class Compiler:
 
     def attribute_type(self, node, scope):
         obj, attr = node.value, node.attr
+        if self.is_super_call(obj):
+            after, start, _sn, _ca, _d, method = \
+                self.super_method(scope, obj, attr)
+            if method is not None and method.is_property:
+                return method.return_type
+            owner = self.find_class_var_after(after, start, attr)
+            if owner is not None:
+                return owner.class_vars[attr]
+            fields = self.all_fields(start)
+            if attr in fields:
+                return fields[attr]
+            raise CompileError(
+                f"'super' object has no attribute {attr!r}", node)
         shim = shim_attr_chain(node, scope.module)
         if shim is not None and shim[0] != "math":
             mod, name = shim
@@ -9758,6 +10422,9 @@ class Compiler:
             fields = self.all_fields(key)
             if attr in fields:
                 return fields[attr]
+            sub_t = self.field_type(key, attr)
+            if sub_t is not None:
+                return sub_t
             owner = self.find_class_var(key, attr)
             if owner is not None:
                 return owner.class_vars[attr]
@@ -11065,27 +11732,19 @@ class Compiler:
         shim = resolve_shim_chain(func, scope.module)
         if shim is not None and shim[0] not in ("math", "asyncio"):
             return self._shim_call_type(shim[0], shim[1], node, scope)
-        # super().method(...)
+        # super().method(...) / super(B, self).method(...)
         if isinstance(obj, ast.Call) and isinstance(obj.func, ast.Name) \
                 and obj.func.id == "super":
-            if obj.args or obj.keywords:
-                raise CompileError("only zero-argument super() is supported", obj)
-            fn = scope.function
-            if fn is None or fn.owner_class is None:
-                raise CompileError("super() is only supported inside a method", node)
-            base_key = self.classes[fn.owner_class].base_key
-            if base_key is None:
-                if self.classes[fn.owner_class].is_exception \
-                        and attr == "__init__":
+            after, start, _sn, _ca, _d, method = \
+                self.super_method(scope, obj, attr)
+            if method is None:
+                if self.classes[after].is_exception and attr == "__init__":
                     for a in node.args:
                         self.expr_type(a, scope)
                     return "void"
                 raise CompileError(
-                    f"class {self.classes[fn.owner_class].name!r} has no base class "
-                    "for super()", node)
-            _, method = self.find_method(base_key, attr)
-            if method is None:
-                raise CompileError(f"base class has no method {attr!r}", node)
+                    f"super() object has no method {attr!r} after "
+                    f"{self.classes[after].name!r} in the MRO", node)
             self._check_call_args(method, node, scope,
                                   skip_self=not method.is_static)
             return method.return_type
@@ -11966,6 +12625,8 @@ class Compiler:
             return "void"
         if kwargs and name != "sorted":
             raise CompileError(f"keyword arguments to {name}() are not supported", node)
+        if name == "issubclass":
+            return "bool"
         if name == "isinstance":
             if len(args) != 2:
                 raise CompileError("isinstance() takes exactly two arguments", node)
@@ -11976,6 +12637,11 @@ class Compiler:
                 if isinstance(cls_node, ast.Name) and cls_node.id in (
                         "int", "float", "bool", "str", "list", "dict",
                         "set", "tuple", "object", "bytes", "bytearray"):
+                    continue
+                if isinstance(cls_node, ast.Name) and \
+                        cls_node.id in EXCEPTIONS and \
+                        not self.resolve_class_name(scope.module,
+                                                    cls_node.id):
                     continue
                 key = None
                 if isinstance(cls_node, ast.Name):
@@ -12437,6 +13103,37 @@ class CodeGenerator:
                                      and _m.is_classmethod)):
                         self.dispatches.add((info.key, name))
                         break
+        # Field layout for multiple inheritance: each class struct
+        # holds its flattened MRO fields, but a base method may run on
+        # a derived instance whose field offsets differ. Field access
+        # therefore goes through a per-class offset table indexed by
+        # _tid and a global slot per field name. Storage type per name
+        # is the promoted type across all classes declaring it
+        # (void * when incompatible), so offsets are type-consistent.
+        self.field_slots = {}
+        self.field_storage = {}
+        for info in sorted(compiler.classes.values(), key=lambda i: i.tid):
+            for fname, ftype in compiler.all_fields(info.key).items():
+                if fname not in self.field_slots:
+                    self.field_slots[fname] = len(self.field_slots)
+                    self.field_storage[fname] = ftype
+                else:
+                    merged = compiler.promote_type(
+                        self.field_storage[fname], ftype)
+                    self.field_storage[fname] = merged \
+                        if merged is not None else "void *"
+        self.super_dispatches = {}  # (after_key, attr, ref c_name) -> ref method
+        self.super_var_dispatches = {}  # (after_key, attr) -> type
+        self._collect_super_dispatches()
+
+    def field_ref(self, obj_code, attr, ftype):
+        slot = self.field_slots[attr]
+        return (f"(*({c_type(ftype)} *)py_field_ptr((void *)({obj_code}), "
+                f"{slot}))")
+
+    def field_storage_type(self, fname):
+        t = self.field_storage.get(fname, "int")
+        return "void *" if t == "void *" else c_type(t if t != "unknown" else "int")
 
     def temp(self, prefix="t"):
         self.temp_id += 1
@@ -12500,7 +13197,8 @@ class CodeGenerator:
             target, orig = module.from_imports[name]
             if target not in SHIM_MODULES \
                     and orig in c.modules[target].module_vars:
-                return f"g_{c.modules[target].prefix}_{orig}"
+                # Snapshot taken at import time (CPython binding).
+                return f"g_{module.prefix}_{name}"
         raise CompileError(f"undefined name {name!r}", node)
 
     def declared_type(self, scope, name, node):
@@ -12533,14 +13231,58 @@ class CodeGenerator:
             self.lines.append(f"struct {info.struct_name} {{")
             self.lines.append("    int _tid;")
             for fname, ftype in c.all_fields(info.key).items():
-                if ftype == "unknown":
-                    ftype = "int"
-                self.lines.append(f"    {c_type(ftype)} f_{fname};")
+                self.lines.append(
+                    f"    {self.field_storage_type(fname)} f_{fname};")
             self.lines.append("};")
         if infos:
             self.lines.append("")
-        # Globals: module variables and class variables.
+            nslots = max(1, len(self.field_slots))
+            max_tid = max(i.tid for i in infos)
+            self.lines.append(
+                f"static const int py_field_offsets[{max_tid + 1}]"
+                f"[{nslots}] = {{")
+            by_tid = {i.tid: i for i in infos}
+            for tid in range(max_tid + 1):
+                info = by_tid.get(tid)
+                cells = []
+                for fname, slot in sorted(self.field_slots.items(),
+                                          key=lambda kv: kv[1]):
+                    if info is not None and fname in c.all_fields(info.key):
+                        cells.append(
+                            f"(int)offsetof(struct {info.struct_name}, "
+                            f"f_{fname})")
+                    else:
+                        cells.append("0")
+                self.lines.append("    {" + ", ".join(cells or ["0"]) + "},")
+            self.lines.append("};")
+            self.lines.append(
+                "static PYAOT_UNUSED void *py_field_ptr(void *obj, int slot) {")
+            self.lines.append(
+                "    return (char *)obj + "
+                "py_field_offsets[*(int *)obj][slot];")
+            self.lines.append("}")
+            self.lines.append("")
+        # Globals: module variables and class variables, plus
+        # circular-import state: per-module init state (0 unstarted,
+        # 1 initializing/partial, 2 done) and per-name defined flags
+        # so partial-initialization reads raise like CPython.
         for module in c.module_order:
+            self.lines.append(
+                f"static int g_init_state_{module.prefix} = 0;")
+            for name in list(module.module_vars) + list(module.functions) \
+                    + list(module.classes):
+                self.lines.append(
+                    f"static int g_def_{module.prefix}_{name} = 0;")
+            for bind, (target, orig) in module.from_imports.items():
+                if target in c.modules and \
+                        orig in c.modules[target].module_vars:
+                    t = c.modules[target].module_vars[orig]
+                    if t == "unknown":
+                        t = "int"
+                    init = '""' if t == "str" else c_zero(t)
+                    self.lines.append(
+                        f"static {c_type(t)} g_{module.prefix}_{bind} "
+                        f"= {init};")
             for name, t in module.module_vars.items():
                 if t == "unknown":
                     raise CompileError(
@@ -12567,6 +13309,17 @@ class CodeGenerator:
             self.lines.append(self.constructor_signature(info) + ";")
         for key, name in sorted(self.dispatches):
             self.lines.append(self.dispatch_signature(key, name) + ";")
+        for (after, attr, _cn), method in sorted(
+                self.super_dispatches.items()):
+            self.lines.append(
+                self.super_dispatch_signature(after, attr, method) + ";")
+        for (after, attr), t in sorted(self.super_var_dispatches.items()):
+            self.lines.append(
+                self.super_var_signature(after, attr, t) + ";")
+        for info in infos:
+            for attr in sorted(self._visible_class_vars(info.key)):
+                self.lines.append(
+                    self.classvar_signature(info, attr) + ";")
         for fn in c.all_functions():
             self.lines.append(self.signature(fn) + ";")
         for module in c.module_order:
@@ -12578,6 +13331,15 @@ class CodeGenerator:
         for key, name in sorted(self.dispatches):
             self.gen_dispatch(key, name)
             self.lines.append("")
+        for (after, attr, _cn), method in sorted(
+                self.super_dispatches.items()):
+            self.gen_super_dispatch(after, attr, method)
+        for (after, attr), t in sorted(self.super_var_dispatches.items()):
+            self.gen_super_var_dispatch(after, attr, t)
+        for info in infos:
+            for attr in sorted(self._visible_class_vars(info.key)):
+                self.gen_classvar_dispatch(info, attr)
+            self.lines.append("")
         for fn in c.all_functions():
             self.gen_function(fn)
             self.lines.append("")
@@ -12586,8 +13348,7 @@ class CodeGenerator:
             self.lines.append("")
         self.lines.append("int main(int argc, char **argv) {")
         self.emit(1, "py_argc = argc; py_argv = argv;")
-        for module in c.module_order:
-            self.emit(1, f"init_{module.prefix}();")
+        self.emit(1, f"init_{c.entry.prefix}();")
         self.emit(1, "return 0;")
         self.lines.append("}")
         return "\n".join(self.lines) + "\n"
@@ -12725,6 +13486,163 @@ class CodeGenerator:
             self.emit(1, f"{call};")
         self.lines.append("}")
 
+    def _collect_super_dispatches(self):
+        """Scan method bodies for super(...).attr(...) calls and
+        register a runtime dispatch per (after-class, attr, signature).
+        Cooperative MI needs the actual instance class's MRO, so the
+        implementation cannot always be chosen statically."""
+        c = self.c
+        scopes = [(Scope(fn.module, fn), fn.node)
+                  for fn in c.all_functions()]
+        scopes += [(Scope(m), m.tree) for m in c.module_order]
+        for scope, root in scopes:
+            for node in ast.walk(root):
+                if isinstance(node, ast.Attribute) and \
+                        isinstance(node.value, ast.Call) and \
+                        isinstance(node.value.func, ast.Name) and \
+                        node.value.func.id == "super":
+                    try:
+                        after, start, _sn, _ca, _d, method = \
+                            c.super_method(scope, node.value, node.attr)
+                    except CompileError:
+                        continue
+                    if method is not None and method.is_property:
+                        key = (after, node.attr, method.c_name)
+                        self.super_dispatches[key] = method
+                    else:
+                        owner = c.find_class_var_after(
+                            after, start, node.attr)
+                        if owner is not None:
+                            self.super_var_dispatches[
+                                (after, node.attr)] = \
+                                owner.class_vars[node.attr]
+                    continue
+                if not isinstance(node, ast.Call) \
+                        or not isinstance(node.func, ast.Attribute):
+                    continue
+                obj = node.func.value
+                if not (isinstance(obj, ast.Call)
+                        and isinstance(obj.func, ast.Name)
+                        and obj.func.id == "super"):
+                    continue
+                try:
+                    after, _start, _sn, _ca, _d, method = \
+                        c.super_method(scope, obj, node.func.attr)
+                except CompileError:
+                    continue  # reported during inference/codegen
+                if method is None:
+                    continue
+                key = (after, node.func.attr, method.c_name)
+                self.super_dispatches[key] = method
+
+    def super_dispatch_name(self, after, attr, method):
+        info = self.c.classes[after]
+        return (f"superdispatch_{info.module.prefix}_{info.name}_"
+                f"{attr}_{method.c_name}")
+
+    def super_dispatch_signature(self, after, attr, method):
+        params = ["void *v_self", "char *v_cls"]
+        params += [f"{c_type(method.param_types[p])} v_{p}"
+                   for p in method.all_params[1:]]
+        return (f"static PYAOT_UNUSED {c_type(method.return_type)} "
+                f"{self.super_dispatch_name(after, attr, method)}"
+                f"({', '.join(params)})")
+
+    def gen_super_dispatch(self, after, attr, method):
+        c = self.c
+        self.lines.append(
+            self.super_dispatch_signature(after, attr, method) + " {")
+        self.emit(1, "(void)v_cls;")
+        self.emit(1, "switch (v_self ? *(int *)v_self : 0) {")
+        for sub in sorted(c.classes.values(), key=lambda i: i.tid):
+            if after not in sub.mro:
+                continue
+            defining, impl = c.find_method_after(after, sub.key, attr)
+            if impl is None:
+                continue
+            if impl.is_classmethod:
+                self_arg = [c_escape(sub.name)]
+            elif impl.is_static:
+                self_arg = []
+            else:
+                self_arg = [f"(struct {defining.struct_name} *)v_self"]
+            args = self.dispatch_args(method, impl, self_arg)
+            call = f"{impl.c_name}({args})"
+            if method.return_type != "void":
+                call = "return " + self.cast(call, impl.return_type,
+                                              method.return_type)
+                self.emit(1, f"case {sub.tid}: {call};")
+            else:
+                self.emit(1, f"case {sub.tid}: {call}; return;")
+        self.emit(1, "default: break;")
+        self.emit(1, "}")
+        msg = (f"AttributeError: 'super' object has no attribute "
+               f"{attr!r}")
+        self.emit(1, f"py_die({c_escape(msg)});")
+        if method.return_type != "void":
+            self.emit(1, f"return {c_zero(method.return_type)};")
+        self.lines.append("}")
+
+    def super_var_signature(self, after, attr, t):
+        info = self.c.classes[after]
+        return (f"static PYAOT_UNUSED {c_type(t)} "
+                f"supervar_{info.module.prefix}_{info.name}_{attr}"
+                f"(void *v_self)")
+
+    def gen_super_var_dispatch(self, after, attr, t):
+        c = self.c
+        self.lines.append(self.super_var_signature(after, attr, t) + " {")
+        self.emit(1, "switch (v_self ? *(int *)v_self : 0) {")
+        for sub in sorted(c.classes.values(), key=lambda i: i.tid):
+            if after not in sub.mro:
+                continue
+            owner = c.find_class_var_after(after, sub.key, attr)
+            if owner is None:
+                continue
+            code = f"g_{owner.module.prefix}_{owner.name}_{attr}"
+            self.emit(1, f"case {sub.tid}: return "
+                         f"{self.cast(code, owner.class_vars[attr], t)};")
+        self.emit(1, "default: break;")
+        self.emit(1, "}")
+        msg = f"AttributeError: 'super' object has no attribute {attr!r}"
+        self.emit(1, f"py_die({c_escape(msg)});")
+        self.emit(1, f"return {c_zero(t)};")
+        self.lines.append("}")
+
+    def _visible_class_vars(self, key):
+        names = {}
+        for info in self.c.class_hierarchy(key):
+            for attr, t in info.class_vars.items():
+                names.setdefault(attr, t)
+        return names
+
+    def classvar_signature(self, info, attr):
+        t = self._visible_class_vars(info.key)[attr]
+        return (f"static PYAOT_UNUSED {c_type(t)} "
+                f"classvar_{info.module.prefix}_{info.name}_{attr}"
+                f"(void *v_self)")
+
+    def gen_classvar_dispatch(self, info, attr):
+        c = self.c
+        t = self._visible_class_vars(info.key)[attr]
+        self.lines.append(self.classvar_signature(info, attr) + " {")
+        self.emit(1, "switch (v_self ? *(int *)v_self : 0) {")
+        for sub in sorted(c.classes.values(), key=lambda i: i.tid):
+            if not c.is_subclass(sub.key, info.key):
+                continue
+            owner = c.find_class_var(sub.key, attr)
+            if owner is None:
+                continue
+            code = f"g_{owner.module.prefix}_{owner.name}_{attr}"
+            self.emit(1, f"case {sub.tid}: return "
+                         f"{self.cast(code, owner.class_vars[attr], t)};")
+        self.emit(1, "default: break;")
+        self.emit(1, "}")
+        owner = c.find_class_var(info.key, attr)
+        code = f"g_{owner.module.prefix}_{owner.name}_{attr}"
+        self.emit(1, f"return {self.cast(code, owner.class_vars[attr], t)};")
+        self.lines.append("}")
+
     def gen_function(self, fn):
         scope = Scope(fn.module, fn)
         body_lines = self._capture_body(lambda: self.gen_stmts(fn.node.body, scope, 1))
@@ -12778,6 +13696,20 @@ class CodeGenerator:
         body = list(module.tree.body)
         body_lines = self._capture_body(lambda: self.gen_stmts(body, scope, 1))
         self.lines.append(f"static void init_{module.prefix}(void) {{")
+        # Re-entrant like CPython: importing a partially initialized
+        # module returns it as-is; a failed init resets state so a
+        # later import retries (CPython removes it from sys.modules).
+        self.emit(1, f"if (g_init_state_{module.prefix} != 0) return;")
+        self.emit(1, f"g_init_state_{module.prefix} = 1;")
+        self.emit(1, "{")
+        self.emit(2, "jmp_buf _init_buf;")
+        self.emit(2, "jmp_buf *_init_prev = py_handler;")
+        self.emit(2, "py_handler = &_init_buf;")
+        self.emit(2, "if (setjmp(_init_buf) != 0) {")
+        self.emit(3, "py_handler = _init_prev;")
+        self.emit(3, f"g_init_state_{module.prefix} = 0;")
+        self.emit(3, "py_die_obj(py_exc_msg, py_exc_obj);")
+        self.emit(2, "}")
         for name, t in module.module_vars.items():
             if is_list(t):
                 self.emit(1, f"if (!g_{module.prefix}_{name}) "
@@ -12792,8 +13724,18 @@ class CodeGenerator:
             if m:
                 self.emit(1, f"(void){m.group(1)};")
         self._extra_decls = []
-        self.lines.extend(body_lines)
+        for line in body_lines:
+            self.lines.append("    " + line if line else line)
+        self.emit(2, "py_handler = _init_prev;")
+        self.emit(1, "}")
+        self.emit(1, f"g_init_state_{module.prefix} = 2;")
         self.lines.append("}")
+
+    def defined_check(self, module, name, error):
+        """C expression fragment: die with error if module.name is
+        not yet defined (partial initialization)."""
+        return (f"(g_def_{module.prefix}_{name} ? 0 : "
+                f"(py_die({c_escape(error)}), 0))")
 
     # ---------- statements ----------
     def gen_stmts(self, stmts, scope, indent):
@@ -12905,6 +13847,13 @@ class CodeGenerator:
                         indent,
                         f"{self.c_name(scope, target.id, target)} = "
                         f"{c_zero(t)};")
+                    if target.id in scope.module.module_vars and (
+                            scope.function is None
+                            or target.id in
+                            scope.function.declared_globals):
+                        self.emit(
+                            indent,
+                            f"g_def_{scope.module.prefix}_{target.id} = 0;")
                 elif isinstance(target, ast.Attribute):
                     obj_code, obj_t = self.gen_expr(target.value, scope)
                     if is_class(obj_t) and self.c.find_method(
@@ -13053,9 +14002,27 @@ class CodeGenerator:
             else:
                 self.emit(indent,
                           f'if (!{self.truthy(code, t)}) py_die("AssertionError");')
-        elif isinstance(node, (ast.Pass, ast.Global, ast.Import, ast.ImportFrom)):
+        elif isinstance(node, (ast.Pass, ast.Global)):
             self.emit(indent, ";")
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            self.gen_import(node, scope, indent)
         elif isinstance(node, ast.ClassDef):
+            # Bases are evaluated at definition time: with circular
+            # imports a not-yet-defined base raises like CPython.
+            for base in node.bases:
+                bkey = self.c.resolve_class_expr(scope.module, base)
+                if bkey is not None:
+                    binfo = self.c.classes[bkey]
+                    if isinstance(base, ast.Attribute):
+                        msg = (f"AttributeError: partially initialized "
+                               f"module {binfo.module.name!r} has no "
+                               f"attribute {binfo.name!r} (most likely "
+                               f"due to a circular import)")
+                    else:
+                        msg = f"NameError: name {base.id!r} is not defined"
+                    self.emit(indent,
+                              f"if (!g_def_{binfo.module.prefix}_{binfo.name}) "
+                              f"py_die({c_escape(msg)});")
             # Execute class-variable assignments in module order.
             info = scope.module.classes[node.name]
             for method in info.methods.values():
@@ -13073,17 +14040,76 @@ class CodeGenerator:
                         self.emit(indent,
                                   f"g_{scope.module.prefix}_{info.name}_{target.id} "
                                   f"= {self.cast(code, t, vt)};")
-            self.emit(indent, ";")
+            self.emit(indent,
+                      f"g_def_{scope.module.prefix}_{info.name} = 1;")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if scope.function is not None:
                 raise CompileError("nested function definitions are not supported", node)
             fn = scope.module.functions.get(node.name)
             if fn is not None:
                 self.gen_defaults(fn, scope, indent)
+                self.emit(indent,
+                          f"g_def_{scope.module.prefix}_{node.name} = 1;")
             self.emit(indent, ";")
         else:
             raise CompileError(
                 f"unsupported construct: {type(node).__name__} statement", node)
+
+    def gen_import(self, node, scope, indent):
+        """Execute an import statement: initialize target modules in
+        statement order (re-entrant for circular imports), check
+        from-imported names are defined yet (ImportError if the
+        target is only partially initialized, like CPython), and
+        snapshot from-imported variables."""
+        c = self.c
+        module = scope.module
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                # import a.b.c initializes a, then a.b, then a.b.c
+                parts = alias.name.split(".")
+                for i in range(1, len(parts) + 1):
+                    name = ".".join(parts[:i])
+                    if name in c.modules:
+                        self.emit(indent,
+                                  f"init_{c.modules[name].prefix}();")
+            return
+        # ImportFrom: recompute the target module name.
+        if node.level:
+            parts = module.package.split(".")
+            base = ".".join(parts[:len(parts) - (node.level - 1)])
+            mod_name = f"{base}.{node.module}" if node.module else base
+        else:
+            mod_name = node.module
+        if mod_name in c.modules:
+            self.emit(indent, f"init_{c.modules[mod_name].prefix}();")
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            bind = alias.asname or alias.name
+            if bind in module.imports:
+                sub = module.imports[bind]
+                if sub in c.modules:
+                    self.emit(indent, f"init_{c.modules[sub].prefix}();")
+                continue
+            if bind not in module.from_imports:
+                continue  # shim annotation/no-op name
+            target, orig = module.from_imports[bind]
+            if target not in c.modules:
+                continue
+            dep = c.modules[target]
+            if orig in dep.module_vars or orig in dep.functions \
+                    or orig in dep.classes:
+                msg = (f"ImportError: cannot import name {orig!r} from "
+                       f"partially initialized module {target!r} "
+                       f"(most likely due to a circular import)")
+                self.emit(indent,
+                          f"if (!g_def_{dep.prefix}_{orig}) "
+                          f"py_die({c_escape(msg)});")
+            if orig in dep.module_vars:
+                t = dep.module_vars[orig]
+                self.emit(indent,
+                          f"g_{module.prefix}_{bind} = "
+                          f"{self.cast(f'g_{dep.prefix}_{orig}', t, t)};")
 
     def gen_with(self, node, scope, indent):
         # Sequential enter/body/exit. If the body raises, __exit__/close
@@ -13176,6 +14202,11 @@ class CodeGenerator:
                 else:
                     self.emit(indent + 3,
                               f"{var_c} = py_strdup(py_exc_str());")
+                if scope.function is None and handler.name in \
+                        scope.module.module_vars:
+                    self.emit(
+                        indent + 3,
+                        f"g_def_{scope.module.prefix}_{handler.name} = 1;")
             self.gen_block(handler.body, scope, indent + 3)
             self.emit(indent + 2, "}")
         if node.handlers:
@@ -13205,7 +14236,7 @@ class CodeGenerator:
         for param in method.all_params[1:]:
             field = f"__pyaot_default_{param}"
             if field in fields:
-                overrides[param] = f"(({obj_code})->f_{field})"
+                overrides[param] = self.field_ref(obj_code, field, fields[field])
         return overrides
 
     def closure_call_code(self, obj_code, obj_type, method, node, scope):
@@ -13315,7 +14346,13 @@ class CodeGenerator:
             if not isinstance(target, ast.Name):
                 raise CompileError("iteration target must be a name", node)
             var_c = self.c_name(scope, target.id, target)
-            return f"{var_c} = {value_codes[0]};"
+            stmt = f"{var_c} = {value_codes[0]};"
+            if target.id in scope.module.module_vars and \
+                    target.id not in scope.renames and (
+                        scope.function is None
+                        or target.id in scope.function.declared_globals):
+                stmt += f" g_def_{scope.module.prefix}_{target.id} = 1;"
+            return stmt
         stmts = []
         for elt, t, code in zip(target.elts, types, value_codes):
             stmts.append(self._bind_target_str(elt, [t], [code], scope, node))
@@ -13330,7 +14367,13 @@ class CodeGenerator:
             start = self.gen_expr(it.args[1], scope)[0] if len(it.args) == 2 else "0"
             first = target.elts[0]
             first_c = self.c_name(scope, first.id, first)
-            inner2 = f"{first_c} = {counter}++; " + inner
+            inner2 = f"{first_c} = {counter}++; "
+            if first.id in scope.module.module_vars and \
+                    first.id not in scope.renames and (
+                        scope.function is None
+                        or first.id in scope.function.declared_globals):
+                inner2 += f"g_def_{scope.module.prefix}_{first.id} = 1; "
+            inner2 += inner
             body = self.loop_str(it.args[0], target.elts[1], types[1:],
                                  scope, inner2, node)
             return f"{{ long long {counter} = {start}; {body} }}"
@@ -13695,6 +14738,9 @@ class CodeGenerator:
                 fn = scope.module.functions.get(targets[0].id)
             if fn is not None:
                 self.gen_defaults(fn, scope, indent)
+                if scope.function is None:
+                    self.emit(indent,
+                              f"g_def_{scope.module.prefix}_{fn.name} = 1;")
             self.emit(indent, ";")
             return
         if len(targets) == 1 and isinstance(targets[0], (ast.Tuple, ast.List)) \
@@ -13824,7 +14870,10 @@ class CodeGenerator:
             key = class_key(t)
             fields = self.c.all_fields(key)
             if attr in fields:
-                return f"({code})->f_{attr}", fields[attr]
+                return self.field_ref(code, attr, fields[attr]), fields[attr]
+            sub_t = self.c.field_type(key, attr)
+            if sub_t is not None:
+                return self.field_ref(code, attr, sub_t), sub_t
             owner = self.c.find_class_var(key, attr)
             if owner is not None:
                 return (f"g_{owner.module.prefix}_{owner.name}_{attr}",
@@ -13854,6 +14903,12 @@ class CodeGenerator:
             target_t = self.declared_type(scope, target.id, target)
             self.emit(indent, f"{self.c_name(scope, target.id, target)} "
                               f"= {self.cast(code, t, target_t)};")
+            if target.id in scope.module.module_vars and \
+                    target.id not in scope.renames and (
+                        scope.function is None
+                        or target.id in scope.function.declared_globals):
+                self.emit(indent,
+                          f"g_def_{scope.module.prefix}_{target.id} = 1;")
         elif isinstance(target, ast.Attribute):
             # property setter?
             if not (isinstance(target.value, ast.Name) and (
@@ -13881,6 +14936,19 @@ class CodeGenerator:
                         return
             lvalue, target_t = self.attribute_lvalue(target, scope)
             self.emit(indent, f"{lvalue} = {self.cast(code, t, target_t)};")
+            chain = resolve_module_attr(target, scope.module, self.c.modules)
+            if chain is not None and chain[1] in \
+                    self.c.modules[chain[0]].module_vars:
+                dep = self.c.modules[chain[0]]
+                self.emit(indent, f"g_def_{dep.prefix}_{chain[1]} = 1;")
+            elif isinstance(target.value, ast.Name) and \
+                    target.value.id in scope.module.imports:
+                dep_name = scope.module.imports[target.value.id]
+                if dep_name in self.c.modules and target.attr in \
+                        self.c.modules[dep_name].module_vars:
+                    dep = self.c.modules[dep_name]
+                    self.emit(indent,
+                              f"g_def_{dep.prefix}_{target.attr} = 1;")
         elif isinstance(target, ast.Subscript):
             base, bt = self.gen_expr(target.value, scope)
             if isinstance(target.slice, ast.Slice):
@@ -14018,13 +15086,13 @@ class CodeGenerator:
                     return
             lvalue, lt = self.attribute_lvalue(node.target, scope)
             # Attribute lvalue may contain a call; evaluate object once.
-            if "(" in lvalue.split("->")[0]:
+            if "py_field_ptr(" in lvalue and "(" in lvalue.split("py_field_ptr(")[1].split(",")[0]:
                 obj_code, obj_t = self.gen_expr(node.target.value, scope)
                 tmp = self.temp("obj")
                 self.extra_decl(f"{c_type(obj_t)} {tmp};")
                 self.emit(indent, "{")
                 self.emit(indent + 1, f"{tmp} = {obj_code};")
-                lvalue2 = f"{tmp}->f_{node.target.attr}"
+                lvalue2 = self.field_ref(tmp, node.target.attr, lt)
                 new = self.aug_code(lvalue2, lt, node.op, rhs, rt, node)
                 self.emit(indent + 1, f"{lvalue2} = {self.cast(new, self.c.aug_type(lt, node.op, rt, node), lt)};")
                 self.emit(indent, "}")
@@ -14955,8 +16023,16 @@ class CodeGenerator:
             target_t = self.declared_type(scope, node.target.id,
                                           node.target)
             name = self.c_name(scope, node.target.id, node.target)
+            flag = ""
+            if node.target.id in scope.module.module_vars and \
+                    node.target.id not in scope.renames and (
+                        scope.function is None
+                        or node.target.id in
+                        scope.function.declared_globals):
+                flag = (f"g_def_{scope.module.prefix}_"
+                        f"{node.target.id} = 1; ")
             return (f"({{ {name} = {self.cast(code, t, target_t)}; "
-                    f"{name}; }})"), target_t
+                    f"{flag}{name}; }})"), target_t
         if isinstance(node, ast.Name):
             module = scope.module
             if node.id in ("__name__", "__file__") and \
@@ -14992,7 +16068,54 @@ class CodeGenerator:
                     and node.id not in module.from_imports:
                 return c_escape(node.id), "typeobj"
             t = self.declared_type(scope, node.id, node)
-            return self.c_name(scope, node.id, node), t
+            code = self.c_name(scope, node.id, node)
+            if not shadowed and node.id in module.module_vars \
+                    and node.id not in scope.renames:
+                check = self.defined_check(
+                    module, node.id,
+                    f"NameError: name {node.id!r} is not defined")
+                code = f"({check}, {code})"
+            return code, t
+        if isinstance(node, ast.Attribute) and \
+                isinstance(node.value, ast.Call) and \
+                isinstance(node.value.func, ast.Name) and \
+                node.value.func.id == "super":
+            fn = scope.function
+            after, start, self_node, class_arg, _d, method = \
+                c.super_method(scope, node.value, node.attr)
+            if self_node is None:
+                self_code = f"v_{fn.params[0]}"
+                cls_code = c_escape(c.classes[fn.owner_class].name) \
+                    if not fn.is_classmethod else f"v_{fn.params[0]}"
+                if fn.is_classmethod:
+                    self_code = "NULL"
+            elif class_arg:
+                if isinstance(self_node, ast.Name) and \
+                        c.cls_owner_key(scope, self_node.id):
+                    cls_code = f"v_{self_node.id}"
+                else:
+                    cls_code = c_escape(c.classes[start].name)
+                self_code = "NULL"
+            else:
+                self_code, _st = self.gen_expr(self_node, scope)
+                cls_code = c_escape(c.classes[start].name)
+            if method is not None and method.is_property:
+                name = self.super_dispatch_name(after, node.attr, method)
+                return (f"{name}((void *)({self_code}), {cls_code})",
+                        method.return_type)
+            owner = c.find_class_var_after(after, start, node.attr)
+            if owner is not None:
+                info = c.classes[after]
+                return (f"supervar_{info.module.prefix}_{info.name}_"
+                        f"{node.attr}((void *)({self_code}))",
+                        owner.class_vars[node.attr])
+            fields = c.all_fields(start)
+            if node.attr in fields and self_code != "NULL":
+                return (self.field_ref(self_code, node.attr,
+                                       fields[node.attr]),
+                        fields[node.attr])
+            raise CompileError(
+                f"'super' object has no attribute {node.attr!r}", node)
         if isinstance(node, ast.Attribute):
             # math.pi / os.sep / sys.argv etc. are reads, not lvalues
             if isinstance(node.value, ast.Name) \
@@ -15085,6 +16208,15 @@ class CodeGenerator:
                     if method is not None and method.is_property:
                         return (self.method_call_code(obj_code, obj_t, node.attr, None),
                                 method.return_type)
+                    if node.attr not in c.all_fields(class_key(obj_t)):
+                        owner = c.find_class_var(class_key(obj_t),
+                                                 node.attr)
+                        if owner is not None:
+                            info = c.classes[class_key(obj_t)]
+                            return (f"classvar_{info.module.prefix}_"
+                                    f"{info.name}_{node.attr}"
+                                    f"((void *)({obj_code}))",
+                                    owner.class_vars[node.attr])
                     if node.attr not in c.all_fields(class_key(obj_t)) \
                             and c.find_class_var(
                                 class_key(obj_t), node.attr) is None:
@@ -15099,6 +16231,24 @@ class CodeGenerator:
             if t == "unknown":
                 raise CompileError(
                     f"cannot infer the type of attribute {node.attr!r}", node)
+            chain = resolve_module_attr(node, scope.module, c.modules)
+            dep = None
+            if chain is not None and chain[1] in \
+                    c.modules[chain[0]].module_vars:
+                dep = c.modules[chain[0]]
+            elif isinstance(node.value, ast.Name) and \
+                    node.value.id in scope.module.imports:
+                dep_name = scope.module.imports[node.value.id]
+                if dep_name in c.modules and node.attr in \
+                        c.modules[dep_name].module_vars:
+                    dep = c.modules[dep_name]
+            if dep is not None:
+                check = self.defined_check(
+                    dep, node.attr,
+                    f"AttributeError: partially initialized module "
+                    f"{dep.name!r} has no attribute {node.attr!r} "
+                    f"(most likely due to a circular import)")
+                lvalue = f"({check}, {lvalue})"
             return lvalue, t
         if isinstance(node, ast.BinOp):
             lc, lt = self.gen_expr(node.left, scope)
@@ -15465,6 +16615,49 @@ class CodeGenerator:
             fn = scope.function.lambdas[name]
             call_args = self.build_call_codes(fn, node, scope)
             return f"{fn.c_name}({', '.join(call_args)})", fn.return_type
+        if name == "issubclass":
+            def cls_key_of(n):
+                if isinstance(n, ast.Name):
+                    return c.resolve_class_name(module, n.id)
+                chain = resolve_module_attr(n, module, c.modules)
+                if chain is not None:
+                    return f"{c.modules[chain[0]].prefix}.{chain[1]}"
+                return None
+            sub_key = cls_key_of(node.args[0])
+            if sub_key is None or sub_key not in c.classes:
+                raise CompileError(
+                    "issubclass() first argument must be a class "
+                    "defined in this program", node)
+            sup_nodes = node.args[1].elts \
+                if isinstance(node.args[1], ast.Tuple) else [node.args[1]]
+            result = 0
+            for sup_node in sup_nodes:
+                if isinstance(sup_node, ast.Name) and \
+                        sup_node.id == "object":
+                    result = 1
+                    continue
+                if isinstance(sup_node, ast.Name) and sup_node.id in (
+                        "int", "float", "bool", "str", "list", "dict",
+                        "set", "tuple", "bytes", "bytearray") and \
+                        not c.resolve_class_name(module, sup_node.id):
+                    continue
+                if isinstance(sup_node, ast.Name) and \
+                        sup_node.id in EXCEPTIONS and \
+                        not c.resolve_class_name(module, sup_node.id):
+                    info = c.classes[sub_key]
+                    if info.is_exception and info.exc_base and \
+                            sup_node.id in c.builtin_exc_ancestors(
+                                info.exc_base):
+                        result = 1
+                    continue
+                sup_key = cls_key_of(sup_node)
+                if sup_key is None or sup_key not in c.classes:
+                    raise CompileError(
+                        "issubclass() second argument must be a class "
+                        "defined in this program", node)
+                if c.is_subclass(sub_key, sup_key):
+                    result = 1
+            return str(result), "bool"
         if name == "isinstance":
             obj_code, obj_t = self.gen_expr(node.args[0], scope)
             cls_nodes = node.args[1].elts \
@@ -15489,6 +16682,23 @@ class CodeGenerator:
                         or (bn == "set" and is_set(obj_t))
                         or (bn == "tuple" and is_tuple(obj_t)))
                     checks.append("1" if match else "0")
+                    continue
+                if isinstance(cls_node, ast.Name) and \
+                        cls_node.id in EXCEPTIONS and \
+                        not c.resolve_class_name(module, cls_node.id):
+                    if not is_class(obj_t):
+                        checks.append("0")
+                        continue
+                    if tmp is None:
+                        tmp = self.temp("obj")
+                        self.extra_decl(f"{c_type(obj_t)} {tmp};")
+                    tids = [str(info.tid) for info in c.classes.values()
+                            if info.is_exception and info.exc_base and
+                            cls_node.id in c.builtin_exc_ancestors(
+                                info.exc_base)]
+                    checks.append("(" + " || ".join(
+                        f"{tmp}->_tid == {tid}" for tid in tids) + ")"
+                        if tids else "0")
                     continue
                 if isinstance(cls_node, ast.Name):
                     key = c.resolve_class_name(module, cls_node.id)
@@ -15659,12 +16869,12 @@ class CodeGenerator:
                     raise CompileError(
                         f"setattr() of unknown field {attr!r} (dynamic "
                         "attributes are not supported)", node)
-                return (f"(({obj_code})->f_{attr} = "
+                return (f"({self.field_ref(obj_code, attr, fields[attr])} = "
                         f"{self.cast(value_code, value_t, fields[attr])}, "
                         f"(void)0)"), "void"
             # getattr
             if attr in fields:
-                return f"(({obj_code})->f_{attr})", fields[attr]
+                return self.field_ref(obj_code, attr, fields[attr]), fields[attr]
             _, method = c.find_method(class_key(obj_t), attr)
             if method is not None and method.is_property:
                 return (self.method_call_code(obj_code, obj_t, attr, None),
@@ -15681,10 +16891,16 @@ class CodeGenerator:
             return (self.closure_call_code(obj_code, var_t, method,
                                            node, scope),
                     method.return_type)
-        if name in module.functions:
+        if name in module.functions and not (
+                scope.function is not None and (
+                    name in scope.function.all_params
+                    or name in scope.function.locals)):
             fn = module.functions[name]
             call_args = self.build_call_codes(fn, node, scope)
-            return f"{fn.c_name}({', '.join(call_args)})", fn.return_type
+            check = self.defined_check(
+                module, name, f"NameError: name {name!r} is not defined")
+            return (f"({check}, {fn.c_name}({', '.join(call_args)}))",
+                    fn.return_type)
         cls_key = c.cls_owner_key(scope, name)
         if cls_key:
             code, t = self.constructor_call(cls_key, node, scope)
@@ -15710,7 +16926,11 @@ class CodeGenerator:
                 if orig in dep.functions:
                     fn = dep.functions[orig]
                     call_args = self.build_call_codes(fn, node, scope)
-                    return f"{fn.c_name}({', '.join(call_args)})", fn.return_type
+                    check = self.defined_check(
+                        dep, orig,
+                        f"NameError: name {name!r} is not defined")
+                    return (f"({check}, {fn.c_name}"
+                            f"({', '.join(call_args)}))", fn.return_type)
                 raise CompileError(f"imported {name!r} is not callable here", node)
         if name in ("sum", "any", "all", "sorted", "reversed", "map", "filter") \
                 or (name in ("min", "max") and len(node.args) == 1):
@@ -16081,8 +17301,11 @@ class CodeGenerator:
             call_args = []
         else:
             call_args = self.build_call_codes(init, node, scope, skip_self=True)
-        return (f"new_{info.module.prefix}_{info.name}({', '.join(call_args)})",
-                "class:" + key)
+        check = self.defined_check(
+            info.module, info.name,
+            f"NameError: name {info.name!r} is not defined")
+        return (f"({check}, new_{info.module.prefix}_{info.name}"
+                f"({', '.join(call_args)}))", "class:" + key)
 
     def math_call(self, name, codes, node):
         return_t, c_fn = MATH_FUNCS[name]
@@ -16830,35 +18053,59 @@ class CodeGenerator:
         shim = resolve_shim_chain(func, scope.module)
         if shim is not None and shim[0] not in ("math", "asyncio"):
             return self.shim_call(shim[0], shim[1], node, scope)
-        # super().method(...)
+        # super().method(...) / super(B, self).method(...): resolved
+        # by the instance's actual MRO at runtime (cooperative MI).
         if isinstance(obj, ast.Call) and isinstance(obj.func, ast.Name) \
                 and obj.func.id == "super":
             fn = scope.function
-            base_key = c.classes[fn.owner_class].base_key
-            if base_key is None and c.classes[fn.owner_class].is_exception \
-                    and attr == "__init__":
+            after, start, self_node, class_arg, _d, method = \
+                c.super_method(scope, obj, attr)
+            if self_node is None:
                 self_code = f"v_{fn.params[0]}"
-                if node.args:
-                    code, t = self.gen_expr(node.args[0], scope)
-                    msg = self.to_str(code, t, node.args[0])
-                    tmp = self.temp("args")
-                    self.extra_decl(f"List *{tmp};")
-                    return (f"({{ {tmp} = py_list_new(); "
-                            f"py_list_append_s({tmp}, {msg}); "
-                            f"{self_code}->f_args = {tmp}; "
-                            f"((void)0); }})"), "void"
-                return (f"({self_code}->f_args = py_list_new(), "
-                        f"((void)0))"), "void"
-            defining, method = c.find_method(base_key, attr)
+                cls_code = c_escape(c.classes[fn.owner_class].name) \
+                    if not fn.is_classmethod else f"v_{fn.params[0]}"
+                if fn.is_classmethod:
+                    self_code = "NULL"
+            elif class_arg:
+                # super(B, SomeClass) / super(B, cls)
+                if isinstance(self_node, ast.Name) and \
+                        c.cls_owner_key(scope, self_node.id):
+                    cls_code = f"v_{self_node.id}"
+                else:
+                    cls_code = c_escape(c.classes[start].name)
+                self_code = "NULL"
+            else:
+                self_code, _st = self.gen_expr(self_node, scope)
+                cls_code = c_escape(c.classes[start].name)
             if method is None:
-                raise CompileError(f"base class has no method {attr!r}", node)
-            self_code = f"v_{fn.params[0]}"
-            if method.is_static:
-                call_args = self.build_call_codes(method, node, scope)
-                return f"{method.c_name}({', '.join(call_args)})", method.return_type
-            call_args = [f"(struct {defining.struct_name} *)({self_code})"] + \
+                if c.classes[after].is_exception and attr == "__init__":
+                    # Builtin exception __init__: set args on self.
+                    if self_code == "NULL":
+                        raise CompileError(
+                            "super().__init__() needs an instance", node)
+                    if node.args:
+                        code, t = self.gen_expr(node.args[0], scope)
+                        msg = self.to_str(code, t, node.args[0])
+                        tmp = self.temp("args")
+                        self.extra_decl(f"List *{tmp};")
+                        return (f"({{ {tmp} = py_list_new(); "
+                                f"py_list_append_s({tmp}, {msg}); "
+                                f"{self.field_ref(self_code, 'args', make_list('str'))} = {tmp}; "
+                                f"((void)0); }})"), "void"
+                    return (f"({self.field_ref(self_code, 'args', make_list('str'))} = py_list_new(), "
+                            f"((void)0))"), "void"
+                raise CompileError(
+                    f"super() object has no method {attr!r} after "
+                    f"{c.classes[after].name!r} in the MRO", node)
+            if method.is_static and not class_arg and self_node is not None:
+                pass  # self still evaluated for side effects below
+            call_args = [f"(void *)({self_code})", cls_code] + \
                 self.build_call_codes(method, node, scope, skip_self=True)
-            return f"{method.c_name}({', '.join(call_args)})", method.return_type
+            # Register dispatch in case the pre-scan missed this call
+            # (e.g. synthesized code); generate() already ran its scan
+            # before functions, so only pre-scanned keys are emitted.
+            name = self.super_dispatch_name(after, attr, method)
+            return f"{name}({', '.join(call_args)})", method.return_type
         if isinstance(obj, ast.Name) and obj.id in ("bytes", "bytearray") \
                 and attr == "fromhex":
             code, _t = self.gen_expr(node.args[0], scope)
@@ -16910,7 +18157,13 @@ class CodeGenerator:
             if attr in dep.functions:
                 fn = dep.functions[attr]
                 call_args = self.build_call_codes(fn, node, scope)
-                return f"{fn.c_name}({', '.join(call_args)})", fn.return_type
+                check = self.defined_check(
+                    dep, attr,
+                    f"AttributeError: partially initialized module "
+                    f"{mod_name!r} has no attribute {attr!r} (most "
+                    f"likely due to a circular import)")
+                return (f"({check}, {fn.c_name}"
+                        f"({', '.join(call_args)}))", fn.return_type)
             if attr in dep.classes:
                 return self.constructor_call(f"{dep.prefix}.{attr}", node, scope)
             raise CompileError(f"module {mod_name!r} has no function/class {attr!r}", node)
@@ -17126,7 +18379,7 @@ class CodeGenerator:
                         c.find_method(class_key(field_t), "__call__")[1] is not None:
                     _d, call_m = c.find_method(class_key(field_t),
                                                "__call__")
-                    field_code = f"(({obj_code})->f_{attr})"
+                    field_code = self.field_ref(obj_code, attr, field_t)
                     return (self.closure_call_code(
                         field_code, field_t, call_m, node, scope),
                         call_m.return_type)
@@ -17368,7 +18621,7 @@ class CodeGenerator:
                         raise CompileError(
                             f"class has no field {attr!r}", node)
                     t = self.c.all_fields(class_key(t))[attr]
-                    code = f"({code})->f_{attr}"
+                    code = self.field_ref(code, attr, t)
             elif rest.startswith("["):
                 close = rest.find("]")
                 if close < 0:

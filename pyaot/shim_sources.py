@@ -3808,6 +3808,124 @@ _INSPECT = '# inspect subset (embedded pyaot shim).\n# Compiled programs have no
 
 _THREADING = '# threading subset (embedded pyaot shim).\n# Compiled programs are single-threaded. Lock/RLock/Event/\n# Semaphore implement their single-threaded semantics exactly.\n# Thread.start() raises RuntimeError instead of faking\n# concurrency; Event.wait() with no timeout on an unset event\n# raises RuntimeError instead of deadlocking forever.\nimport os\n\n\nclass Lock:\n    def __init__(self):\n        self._locked = False\n\n    def acquire(self, blocking: bool = True, timeout: float = -1):\n        if self._locked:\n            if blocking:\n                raise RuntimeError(\n                    "pyaot: deadlock acquiring Lock in a "\n                    "single-threaded program")\n            return False\n        self._locked = True\n        return True\n\n    def release(self):\n        if not self._locked:\n            raise RuntimeError("release unlocked lock")\n        self._locked = False\n\n    def locked(self):\n        return self._locked\n\n    def __enter__(self):\n        return self.acquire()\n\n    def __exit__(self, exc_type: str, exc_val: str, exc_tb: str):\n        self.release()\n        return False\n\n\nclass RLock:\n    def __init__(self):\n        self._count = 0\n\n    def acquire(self, blocking: bool = True, timeout: float = -1):\n        self._count += 1\n        return True\n\n    def release(self):\n        if self._count == 0:\n            raise RuntimeError("cannot release un-acquired lock")\n        self._count -= 1\n\n    def locked(self):\n        return self._count > 0\n\n    def _is_owned(self):\n        return self._count > 0\n\n    def __enter__(self):\n        return self.acquire()\n\n    def __exit__(self, exc_type: str, exc_val: str, exc_tb: str):\n        self.release()\n        return False\n\n\nclass Event:\n    def __init__(self):\n        self._flag = False\n\n    def set(self):\n        self._flag = True\n\n    def clear(self):\n        self._flag = False\n\n    def is_set(self):\n        return self._flag\n\n    def isSet(self):\n        return self._flag\n\n    def wait(self, timeout: float = -1):\n        if self._flag:\n            return True\n        if timeout < 0:\n            raise RuntimeError(\n                "pyaot: Event.wait() would deadlock in a "\n                "single-threaded program")\n        return False\n\n\nclass Semaphore:\n    def __init__(self, value: int = 1):\n        if value < 0:\n            raise ValueError("semaphore initial value must be >= 0")\n        self._value = value\n\n    def acquire(self, blocking: bool = True, timeout: float = -1):\n        if self._value == 0:\n            if blocking and timeout < 0:\n                raise RuntimeError(\n                    "pyaot: deadlock acquiring Semaphore in a "\n                    "single-threaded program")\n            return False\n        self._value -= 1\n        return True\n\n    def release(self, n: int = 1):\n        self._value += n\n\n    def __enter__(self):\n        return self.acquire()\n\n    def __exit__(self, exc_type: str, exc_val: str, exc_tb: str):\n        self.release()\n        return False\n\n\nclass BoundedSemaphore(Semaphore):\n    def __init__(self, value: int = 1):\n        super().__init__(value)\n        self._initial = value\n\n    def release(self, n: int = 1):\n        if self._value + n > self._initial:\n            raise ValueError(\n                "Semaphore released too many times")\n        self._value += n\n\n\nclass Thread:\n    def __init__(self, group=None, target=None, name: str = None,\n                 args: tuple = (), kwargs: dict = None,\n                 daemon: bool = False):\n        self.name = name if name is not None else "Thread-1"\n        self.daemon = daemon\n        self.ident: int = None\n        self._started = False\n\n    def start(self):\n        raise RuntimeError(\n            "pyaot: threading.Thread.start() is not supported "\n            "(compiled programs are single-threaded; "\n            "concurrency is not faked)")\n\n    def run(self):\n        pass\n\n    def join(self, timeout: float = -1):\n        if not self._started:\n            raise RuntimeError("cannot join thread before it is started")\n\n    def is_alive(self):\n        return False\n\n    def isAlive(self):\n        return False\n\n    def setDaemon(self, daemonic: bool):\n        self.daemon = daemonic\n\n    def isDaemon(self):\n        return self.daemon\n\n    def getName(self):\n        return self.name\n\n    def setName(self, name: str):\n        self.name = name\n\n    def __repr__(self):\n        return ("<Thread(" + self.name + ", initial)>")\n\n\nclass Timer(Thread):\n    def __init__(self, interval: float, function=None,\n                 args: tuple = (), kwargs: dict = None):\n        super().__init__(name="Timer")\n        self.interval = interval\n\n    def cancel(self):\n        pass\n\n\n_main_thread = Thread(name="MainThread")\n\n\ndef current_thread():\n    return _main_thread\n\n\ndef main_thread():\n    return _main_thread\n\n\ndef active_count():\n    return 1\n\n\ndef enumerate():\n    return [_main_thread]\n\n\ndef get_ident():\n    return os.getpid()\n\n\ndef get_native_id():\n    return os.getpid()\n\n\ndef stack_size(size: int = 0):\n    if size != 0:\n        raise ValueError(\n            "pyaot: threading.stack_size() cannot be set "\n            "(single-threaded)")\n    return 0\n'
 
+
+_SHUTIL = r'''# shutil subset (embedded pyaot shim).
+# Limits: paths are str (no Path objects); copy2 preserves mtime/atime
+# but not xattrs/ACLs; copytree has no ignore/symlinks/copy_function
+# arguments; rmtree has no onerror/onexc; move across filesystems
+# copies then removes. get_terminal_size/disk_usage/copyfileobj are
+# not provided.
+import os
+
+
+class Error(Exception):
+    pass
+
+
+class SameFileError(Error):
+    pass
+
+
+def which(cmd: str, mode: int = 1, path: str = "") -> str:
+    # CPython returns None when not found; pyaot str has no None, so
+    # the empty string means "not found" (documented deviation).
+    if "/" in cmd:
+        if os.access(cmd, mode) and not os.path.isdir(cmd):
+            return cmd
+        return ""
+    search = path if path else os.getenv("PATH", "")
+    for directory in search.split(":"):
+        if directory == "":
+            directory = "."
+        candidate = os.path.join(directory, cmd)
+        if os.access(candidate, mode) and not os.path.isdir(candidate):
+            return candidate
+    return ""
+
+
+def copyfile(src: str, dst: str) -> str:
+    if os.path.abspath(src) == os.path.abspath(dst):
+        raise SameFileError(src + " and " + dst + " are the same file")
+    with open(src, "rb") as fsrc:
+        data = fsrc.read()
+    with open(dst, "wb") as fdst:
+        fdst.write(data)
+    return dst
+
+
+def copymode(src: str, dst: str) -> None:
+    st = os.stat(src)
+    os.chmod(dst, st[0] & 0o7777)
+
+
+def copystat(src: str, dst: str) -> None:
+    st = os.stat(src)
+    os.chmod(dst, st[0] & 0o7777)
+    os.utime(dst, (os.path.getatime(src), os.path.getmtime(src)))
+
+
+def copy(src: str, dst: str) -> str:
+    if os.path.isdir(dst):
+        dst = os.path.join(dst, os.path.basename(src))
+    copyfile(src, dst)
+    copymode(src, dst)
+    return dst
+
+
+def copy2(src: str, dst: str) -> str:
+    if os.path.isdir(dst):
+        dst = os.path.join(dst, os.path.basename(src))
+    copyfile(src, dst)
+    copystat(src, dst)
+    return dst
+
+
+def copytree(src: str, dst: str, dirs_exist_ok: bool = False) -> str:
+    if os.path.exists(dst) and not dirs_exist_ok:
+        raise FileExistsError(dst)
+    os.makedirs(dst, exist_ok=True)
+    for name in os.listdir(src):
+        s = os.path.join(src, name)
+        d = os.path.join(dst, name)
+        if os.path.isdir(s) and not os.path.islink(s):
+            copytree(s, d, dirs_exist_ok=True)
+        else:
+            copy2(s, d)
+    copystat(src, dst)
+    return dst
+
+
+def rmtree(path: str, ignore_errors: bool = False) -> None:
+    if not os.path.exists(path):
+        if ignore_errors:
+            return
+        raise FileNotFoundError(path)
+    if os.path.isdir(path) and not os.path.islink(path):
+        for name in os.listdir(path):
+            rmtree(os.path.join(path, name), ignore_errors)
+        os.rmdir(path)
+    else:
+        os.remove(path)
+
+
+def move(src: str, dst: str) -> str:
+    if os.path.isdir(dst):
+        dst = os.path.join(dst, os.path.basename(
+            os.path.normpath(src)))
+    try:
+        os.rename(src, dst)
+        return dst
+    except OSError:
+        pass
+    if os.path.isdir(src) and not os.path.islink(src):
+        copytree(src, dst)
+        rmtree(src)
+    else:
+        copy2(src, dst)
+        os.remove(src)
+    return dst
+'''
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -3825,4 +3943,5 @@ SHIM_SOURCES = {
     "argparse": _ARGPARSE,
     "inspect": _INSPECT,
     "threading": _THREADING,
+    "shutil": _SHUTIL,
 }

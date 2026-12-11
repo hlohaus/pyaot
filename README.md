@@ -139,7 +139,15 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   clauses and `if` filters; generator expressions inside
   `sum/any/all/min/max/list(...)`.
 - **Classes:** `__init__`, instance attributes, methods, passing/
-  returning instances, class variables, single inheritance with
+  returning instances, class variables, single and multiple
+  inheritance (C3 MRO, diamond inheritance, cooperative `super()`
+  in zero-arg and two-arg form following the instance's actual MRO,
+  `super().attr` for properties/class variables/fields, fields and
+  class variables from all bases, `issubclass`, exceptions with
+  multiple bases; an inconsistent MRO is a compile error naming the
+  bases, as CPython raises `TypeError`. Limits: bases must be
+  classes defined in the program or builtin exceptions; no
+  metaclasses/descriptors; `__mro__`/`__bases__` are not provided),
   override + dynamic dispatch, `super()`, `__str__`/`__repr__`
   (`str()` falls back to `__repr__`), `isinstance` (user classes,
   builtin types incl. `bytes`/`bytearray`, and tuples of them),
@@ -213,8 +221,24 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   (`import helper`, `import pkg.mod as m`, `from pkg import name`,
   `from . import sub`, `from .mod import func`, `from ..mod import x`,
   re-exports through `__init__.py`). Modules compile into one C file
-  with mangled names; module-level code runs once in dependency order.
-  Circular imports are a compile error naming the cycle. Built-in
+  with mangled names; module-level code runs once, in import order.
+  Circular imports follow CPython partial-initialization semantics:
+  a module imported while it is still initializing is visible with
+  the names defined so far, deferred use inside functions works,
+  class bases and default values evaluated at definition time see
+  the partial state, `from a import name` of a not-yet-defined name
+  raises `ImportError` ("cannot import name ... from partially
+  initialized module ..."), and reading a not-yet-defined module
+  attribute raises `AttributeError` with the same wording.
+  `from a import value` binds a snapshot, as in CPython. Importing
+  the entry file under its module name loads a second copy, like
+  `__main__` vs the named module. Function-level imports
+  (`import x` / `from x import name` inside a top-level function)
+  initialize the module at call time; limits: the imported name
+  must not be used outside the importing function(s) or shadow a
+  module-level name, and imports inside nested functions or class
+  bodies are compile errors. Star imports are not supported.
+  Built-in
   shims: `math` (common functions/constants), `typing` and
   `__future__` (annotations, no-ops), `dataclasses` (`@dataclass`),
   `asyncio` (`run`/`sleep`, executed synchronously — see below), and
@@ -412,6 +436,13 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
     `Thread.start()` raises `RuntimeError` — concurrency is not
     faked; `Event.wait()` with no timeout on an unset event raises
     instead of deadlocking.
+  - `shutil`: `which` (returns `""` instead of `None` when not
+    found), `copyfile`, `copymode`, `copystat`, `copy`, `copy2`,
+    `copytree(dirs_exist_ok=)`, `rmtree(ignore_errors=)`, `move`,
+    `Error`/`SameFileError`. Limits: `str` paths only; `copy2`
+    preserves mode and times, not xattrs/ACLs; no
+    `ignore`/`onerror` callbacks, `get_terminal_size`,
+    `disk_usage`, or `copyfileobj`.
 - **Control flow:** `if`/`elif`/`else`, `while`, `for` over
   `range`/list/str/dict/set/tuple/`enumerate`/`zip`/dict views,
   `break`, `continue`, loop `else`, `pass`.
@@ -452,15 +483,15 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
 
 ## Not supported (clear compile error with line number)
 
-Nested class definitions, user decorators (except the listed
-`@staticmethod`/`@classmethod`/`@property`/`@dataclass`/
-`@abstractmethod`/`@lru_cache`), metaclasses,
-descriptors, multiple inheritance, `complex`, heterogeneous /
+Nested class definitions, user decorators outside the inlined
+wrapper shape (see the audit row; `@staticmethod`/`@classmethod`/
+`@property`/`@dataclass`/`@abstractmethod`/`@lru_cache` are also
+supported), metaclasses, descriptors, `complex`, heterogeneous /
 `Any`-typed containers, dicts with mixed value types, sets of
 non-scalar elements, tuple repetition, star imports, imports inside
-functions, and — importantly — **external packages** (`aiohttp`,
-`requests`, …) and standard-library modules without a shim
-(`shutil`, `socket`, `subprocess`, `collections`, …): pyaot
+nested functions or class bodies, and — importantly — **external
+packages** (`aiohttp`, `requests`, …) and standard-library modules
+without a shim (`socket`, `subprocess`, `collections`, …): pyaot
 compiles only the program's own local modules plus the shims above,
 and only the listed shim functions (e.g. `json.load`, `os.urandom`,
 `uuid.uuid1`, `hashlib.sha3_512` are compile errors
@@ -477,8 +508,8 @@ pyaot: error: tests/errors/import_unknown.py:line 1: cannot import 'requests': n
 
 This is an honest gap list, not a completeness claim: of the
 59 audited feature areas below, 15 are supported,
-31 are partial (work with the stated limits), and
-13 are unsupported (clear compile error with line number,
+34 are partial (work with the stated limits), and
+10 are unsupported (clear compile error with line number,
 never silent miscompilation). "Support every language feature" is
 **not** reached; the unsupported/partial rows are the remaining work.
 
@@ -496,7 +527,7 @@ never silent miscompilation). "Support every language feature" is
 | `global` | supported |  |
 | `nonlocal` / nested functions / closures | partial | shared capture cells, late binding, returned/passed closures; one closure type per variable/parameter; no nested classes |
 | lambda | partial | captures supported; assigned/returned/stored or sorted/map/filter key; no comprehension-variable capture |
-| function values / user decorators | partial | closure/callable-instance values passed/returned/stored; user decorators unsupported (only @staticmethod/@classmethod/@property/@dataclass/@lru_cache) |
+| function values / user decorators | partial | closure/callable-instance values passed/returned/stored; user decorators inlined when they have the wrapper shape `def dec(fn): def wrapper(...): ...; return wrapper` (also factory form with constant arguments, stacked, on methods with explicit signatures; wrapper parameters must match or forward *args/**kwargs unchanged; the wrapped function must be called directly, not used as a value) |
 | comprehensions (list/dict/set) + genexp in aggregates | supported |  |
 | conditional expressions, chained comparisons, `in` | supported |  |
 | `and`/`or` operand-value semantics | partial | operand types must promote to one type |
@@ -517,13 +548,13 @@ never silent miscompilation). "Support every language feature" is
 | `None` / `Optional[T]` | partial |  |
 | heterogeneous / `Any` tagged values | unsupported | mixed-type containers are compile errors |
 | classes: methods, fields, class vars, single inheritance, dispatch, `super()` | supported |  |
-| multiple inheritance | unsupported |  |
+| multiple inheritance | partial | C3 MRO, diamond, cooperative zero/two-arg super() by actual MRO, super().attr, fields/class vars from all bases, issubclass, multi-base exceptions; inconsistent MRO is a compile error; no __mro__/__bases__ |
 | metaclasses / descriptors (`__get__`/`__set__`) | unsupported |  |
 | `@classmethod` | partial | cls receiver dispatch for class vars, static/class methods, and construction |
 | `@property` | supported | getter/setter/deleter incl. augmented assignment |
 | `@dataclass` | partial | generated __init__/__repr__/__eq__ from annotated fields |
 | `__slots__` | partial | accepted as a class variable, not enforced |
-| `abc` / `@abstractmethod` | unsupported |  |
+| `abc` / `@abstractmethod` | partial | ABC + @abstractmethod enforced at instantiation; no virtual subclassing (register raises TypeError) |
 | operator dunders | partial | arithmetic/reflected/in-place + NotImplemented, comparisons, get/set/delitem, contains, call, hash, int/float; identity dict/set keys only |
 | iterator protocol (`__iter__`/`__next__`, `iter()`/`next()`) | partial | list/iterator/sequence-protocol iteration; `next(it[, default])` |
 | generators (`yield`/`yield from`) | partial | eager list; no next()/send()/infinite generators |
@@ -532,10 +563,10 @@ never silent miscompilation). "Support every language feature" is
 | dynamic attributes (`__dict__`, computed setattr) | unsupported | fields are static; getattr/setattr need literal names |
 | `getattr`/`hasattr`/`setattr` | partial | literal attribute name, class instances |
 | `type()` / `id()` | partial | type name has no module prefix; id is address/value based |
-| `isinstance` | supported | user classes, builtin types, tuples |
-| local imports / packages / relative imports | supported |  |
-| star imports, function-level imports | unsupported |  |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading) | partial | only listed modules/functions; see shim section |
+| `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
+| local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics |
+| star imports, function-level imports | partial | function-level imports initialize at call time (name must not be used outside the importing function(s); no nested-function/class-body imports); star imports unsupported |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | unsupported | runtime-bound, see below |
 | `eval`/`exec`/`compile` of arbitrary code | unsupported | runtime-bound, see below |
 | dynamic class creation `type(name, bases, dict)` | unsupported | runtime-bound, see below |
@@ -642,7 +673,7 @@ tuples; `language_b3.py`: `__bool__`/`__len__`, `getattr`/`hasattr`/
 closure/match/dunder/bytes batches (`closures.py`, `match_stmt.py`,
 `dunders.py`, `bytes_bytearray.py`, `property_setters.py`,
 `classmethod.py`, `user_exceptions.py`). The suite currently runs
-60 tests (examples + cases + error cases), all passing.
+66 tests (examples + cases + error cases), all passing.
 
 ```sh
 python3 tests/run_tests.py        # add -v to see program output
@@ -662,7 +693,7 @@ pyaot/
   pyaot/compiler.py    parser front-end, type inference, C codegen, cc driver
   pyaot/shim_sources.py embedded Python sources for html/logging/urllib/
                        pathlib/datetime/io/string/abc/argparse/inspect/
-                       threading shims
+                       threading/shutil shims
   examples/            sample programs
   tests/run_tests.py   test runner (native vs CPython diff)
   tests/cases/         programs that must compile and match CPython
