@@ -25,13 +25,37 @@ def main(argv=None):
                              "shims become foreign imports and the binary "
                              "links libpython (python3-config --embed). "
                              "Without --ffi binaries are standalone.")
+    parser.add_argument("--bundle", action="store_true",
+                        help="embed the foreign packages into the "
+                             "executable (implies --ffi): the "
+                             "distributions providing the program's "
+                             "foreign imports, plus transitive "
+                             "dependencies, are zipped and appended "
+                             "to the binary and extracted to a "
+                             "hash-keyed cache at startup, so the "
+                             "binary runs where the packages are not "
+                             "installed (matching libpython still "
+                             "required)")
+    parser.add_argument("--bundle-requirements", metavar="FILE",
+                        help="bundle the distributions named in this "
+                             "requirements file (plus transitive "
+                             "dependencies) instead of only those "
+                             "providing the program's foreign imports; "
+                             "implies --bundle and --ffi")
     parser.add_argument("-O", dest="opt", default="2", choices=["0", "1", "2", "3", "s"],
                         help="C optimization level (default: 2)")
     args = parser.parse_args(argv)
 
     output = args.output or os.path.splitext(os.path.basename(args.input))[0]
+    bundle = args.bundle or bool(args.bundle_requirements)
     try:
         if args.emit_c == "-":
+            if bundle:
+                print("pyaot: error: --bundle cannot be used with "
+                      "--emit-c - (the package archive is appended "
+                      "to the built executable, not the C source)",
+                      file=sys.stderr)
+                return 1
             with open(args.input, "r", encoding="utf-8") as f:
                 sys.stdout.write(compile_source(f.read(), filename=args.input, ffi=args.ffi))
             return 0
@@ -39,7 +63,8 @@ def main(argv=None):
         if args.emit_c is not None:
             emit_c = args.emit_c or (output + ".c")
         compile_file(args.input, output, emit_c=emit_c, cc=args.cc,
-                     opt="-O" + args.opt, ffi=args.ffi)
+                     opt="-O" + args.opt, ffi=args.ffi, bundle=bundle,
+                     bundle_requirements=args.bundle_requirements)
     except CompileError as e:
         print(f"pyaot: error: {args.input}:{e}", file=sys.stderr)
         return 1

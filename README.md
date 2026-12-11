@@ -25,13 +25,20 @@ not need a Python interpreter.
   `python3-config --embed --ldflags`.
 - **Produced binaries:** standalone binaries need only libc/libm
   (no Python interpreter); `--ffi` binaries need libpython and the
-  foreign packages above at runtime.
+  foreign packages above at runtime; `--bundle` binaries carry
+  the foreign packages inside the executable and need only a
+  matching libpython + standard library, libc, and a writable
+  bundle cache directory (see "Bundling foreign packages" below).
 - **g4f minimum requirements:** `requirements-g4f-min.txt` lists
   g4f 9.2.2's minimum (`min` extra = base) dependencies —
   `requests`, `aiohttp`, `brotli>=1.2.1`, `pycryptodome`,
   `nest-asyncio2` — the foreign packages needed to run g4f with
   only its minimum requirements present (no `[all]` extras).
-  `tests/ffi/ffi_g4f_min.py` smoke-tests each offline.
+  `tests/ffi/ffi_g4f_min.py` smoke-tests each offline, and
+  `tests/bundle/` verifies they bundle into an executable that
+  runs isolated. `requirements-g4f-slim.txt` lists the `slim`
+  extra exactly (base + API/GUI/search stack; not a subset of
+  `min`).
 
 ## Usage
 
@@ -49,7 +56,10 @@ Options: `-o/--output` (default: input name without `.py`),
 `--emit-c [PATH]` (keep the generated C; `-` prints it and skips the
 build), `--cc` (choose the C compiler), `-O{0,1,2,3,s}` (default `-O2`),
 and `--ffi` (foreign imports via embedded CPython, see below; off by
-default). The C is compiled with `-std=c11 -Wall -Wextra -lm`
+default), `--bundle` (embed the foreign packages into the
+executable; implies `--ffi`), and `--bundle-requirements FILE`
+(bundle the distributions named in a requirements file). The C is
+compiled with `-std=c11 -Wall -Wextra -lm`
 (plus `python3-config --embed` flags with `--ffi`).
 
 ## How it works
@@ -716,6 +726,98 @@ not by itself make a foreign library's *behaviour* available
 offline: network/file side effects are whatever the foreign code
 does at runtime.
 
+### Bundling foreign packages into the executable (`--bundle`)
+
+`--bundle` (implies `--ffi`) embeds the foreign packages into the
+binary so it runs where they are **not installed**:
+
+```sh
+# bundle whatever the program's foreign imports need (+ transitive deps)
+venv/bin/python -m pyaot --bundle prog.py -o prog
+# or name the set explicitly, e.g. g4f's minimum requirements
+venv/bin/python -m pyaot --bundle \
+    --bundle-requirements requirements-g4f-min.txt prog.py -o prog
+```
+
+How it works: the distributions are resolved from the **build
+interpreter's** site-packages — transitive dependencies discovered
+from package metadata (PEP 508 markers honoured), installed
+versions must satisfy the specifiers, nothing is downloaded — and
+their files (as recorded in each distribution's `RECORD`, incl.
+`.dist-info` and native extension `.so` files; `__pycache__`/
+`.pyc` skipped) are zipped and appended to the executable with a
+footer (magic + archive length + SHA-256). At startup the archive
+is integrity-checked and extracted **once** to a hash-keyed cache
+directory (`$PYAOT_BUNDLE_CACHE`, else
+`$XDG_CACHE_HOME/pyaot/bundles/<sha256>`, else
+`~/.cache/pyaot/bundles/<sha256>`, else a per-user temp dir;
+extraction is atomic via temp dir + rename, a complete cache entry
+is reused), and that directory is prepended to the embedded
+interpreter's `sys.path`. Extraction to real files is what makes
+native extensions (brotli, `Crypto`, aiohttp's accelerators) load
+soundly. A bundled binary does **not** embed the build machine's
+`sys.path`: only the standard-library paths of the matching
+CPython are baked in, and the embedded interpreter runs isolated
+(`PYTHONPATH`, user site, and `site` are ignored), so installed
+packages cannot leak in — the bundle is the only source of foreign
+packages. Console scripts and files recorded outside
+site-packages are skipped (reported at build time; e.g.
+charset-normalizer's and idna's `bin/` entry points); package data
+files inside site-packages are included. Entry points declared in
+`.dist-info` are present for `importlib.metadata`, but no console
+scripts are created. `--bundle` cannot be combined with
+`--emit-c -` (the archive belongs to the built executable).
+
+Verified with g4f's minimum requirements
+(`requirements-g4f-min.txt`: requests, aiohttp, brotli>=1.2.1,
+pycryptodome, nest-asyncio2 — 17 distributions with transitive
+deps: urllib3, certifi, charset-normalizer, idna,
+aiohappyeyeballs, aiosignal, attrs, frozenlist, multidict,
+propcache, typing_extensions, yarl): a program using all five
+(brotli and AES roundtrips, requests preparation, aiohttp
+`ClientTimeout`/`FormData`, `nest_asyncio2.apply`) bundled and run
+isolated (fresh `HOME`, no `PYTHONPATH`, cwd elsewhere) produces
+output identical to CPython, while the same program built `--ffi`
+without bundling fails there with `ModuleNotFoundError`
+(`tests/bundle/bundle_g4f_min.py` checks both). Auto-bundling a
+program that imports `g4f.errors` likewise carries g4f 9.2.2
+itself plus its minimum-requirements deps and runs isolated
+(`tests/bundle/bundle_g4f_errors.py`). Per-package status for the
+minimum set: **all five bundle and run isolated**, including the
+native extensions in brotli, pycryptodome (54 `.so` files), and
+aiohttp/multidict/frozenlist/yarl/propcache/charset-normalizer.
+
+`requirements-g4f-slim.txt` records g4f 9.2.2's `slim` extra
+exactly as in its metadata. Note `slim` is **not** a subset of
+`min`: it is the base set plus the API/GUI/search stack (fastapi,
+flask, werkzeug, pillow, curl_cffi, cryptography, …; 22
+distributions before transitive deps), omitting only the heaviest
+`all` extras. Those packages are not installed in the test venv,
+so a full slim bundle needs a build interpreter that has them;
+the requests+pycryptodome subset of slim is bundle-tested
+isolated (`tests/bundle/bundle_slim_subset.py`, auto-bundled).
+
+Measured size/startup (this machine, median of 15 runs; the
+min/slim programs are the offline smoke programs above, so
+startup is dominated by importing aiohttp/requests/Crypto, not by
+bundling; first bundled run includes one-time extraction):
+
+| mode | program | binary size | startup (median) | runtime remainder |
+|---|---|---|---|---|
+| standalone | hello-world | 16,440 B | ~1 ms | libc/libm only |
+| `--ffi` unbundled | g4f-min smoke | 652,784 B | ~378 ms | matching libpython + stdlib + the foreign packages installed for that interpreter |
+| `--ffi --bundle` (requests+pycryptodome subset of slim) | slim-subset smoke | 4,836,515 B | ~194 ms warm cache | matching libpython + stdlib + writable bundle cache dir |
+| `--ffi --bundle` g4f-min (17 dists, 8.8 MB archive) | g4f-min smoke | 9,460,213 B | ~363 ms warm cache, ~1,060 ms first run (extraction) | matching libpython + stdlib + writable bundle cache dir |
+
+Runtime remainder for bundled binaries: a **matching libpython**
+(same CPython minor version/architecture as the build interpreter
+— the bundled `.so` files and the linked libpython both require
+it) with its standard library, libc, and a writable cache
+directory (or `PYAOT_BUNDLE_CACHE` pointing at one; if the cache
+cannot be written, startup fails with a traceback rather than
+silently using installed packages). The bundle is not a static
+binary and does not embed CPython itself.
+
 
 ## Not supported (clear compile error with line number)
 
@@ -937,9 +1039,14 @@ bridging, conversions, `Any`/mixed containers, nested/class-body
 foreign imports, big ints crossing the boundary both ways
 (`ffi_bigint.py`), and an offline aiohttp/requests smoke test
 that uses the gpt4free test venv interpreter when present and is
-skipped when those packages are not importable offline). The suite
-currently runs 82 tests (examples + cases + error cases + ffi
-cases), all passing.
+skipped when those packages are not importable offline).
+`tests/bundle/` covers `--bundle`: the g4f-min set, the
+requests+pycryptodome slim subset, and g4f itself, each bundled
+with the test venv interpreter and run isolated (fresh `HOME`,
+no `PYTHONPATH`) against CPython output, plus an unbundled
+counter-proof for the min set. The suite
+currently runs 89 tests (examples + cases + error cases + ffi
+cases + bundle cases), all passing.
 
 ```sh
 python3 tests/run_tests.py        # add -v to see program output
@@ -950,7 +1057,9 @@ The test runner compiles every example and every program in
 program), runs the native binary, and diffs its output against
 CPython; programs in `tests/errors/` must be rejected with a line
 number in the error message; programs in `tests/ffi/` are built
-with `--ffi` and diffed the same way.
+with `--ffi` and diffed the same way; programs in `tests/bundle/`
+are built with `--bundle` under the gpt4free test venv and run
+isolated.
 
 ## Layout
 
@@ -958,6 +1067,8 @@ with `--ffi` and diffed the same way.
 pyaot/
   pyaot/__main__.py    CLI (python3 -m pyaot ...)
   pyaot/compiler.py    parser front-end, type inference, C codegen, cc driver
+  pyaot/bundle.py      --bundle: resolve/zip foreign distributions
+                       into the executable
   pyaot/shim_sources.py embedded Python sources for html/logging/urllib/
                        pathlib/datetime/io/string/abc/argparse/inspect/
                        threading/shutil shims
@@ -966,4 +1077,7 @@ pyaot/
   tests/cases/         programs that must compile and match CPython
   tests/errors/        programs that must be rejected
   tests/ffi/           --ffi programs that must compile and match CPython
+  tests/bundle/        --bundle programs, run isolated
+  requirements-g4f-min.txt   g4f 9.2.2 minimum requirements
+  requirements-g4f-slim.txt  g4f 9.2.2 slim extra (exact metadata)
 ```

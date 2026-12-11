@@ -15,6 +15,7 @@ CASES = os.path.join(ROOT, "tests", "cases")
 ERRORS = os.path.join(ROOT, "tests", "errors")
 EXAMPLES = os.path.join(ROOT, "examples")
 FFI = os.path.join(ROOT, "tests", "ffi")
+BUNDLE = os.path.join(ROOT, "tests", "bundle")
 VERBOSE = "-v" in sys.argv
 
 
@@ -78,6 +79,64 @@ def check_ffi_program(path, tmp):
     return None
 
 
+def check_bundle_program(path, tmp):
+    """--bundle case: build with the gpt4free test venv interpreter
+    (where the g4f-min packages are installed), then run the binary
+    isolated -- fresh HOME (empty bundle cache), no PYTHONPATH,
+    cwd elsewhere -- and diff against CPython under the venv.
+    bundle_g4f_min.py additionally builds the same program --ffi
+    *without* bundling under the system interpreter (when it lacks
+    the packages) and checks that isolated run fails, proving the
+    bundle is what makes the bundled binary work."""
+    venv = os.path.expanduser("~/workspace/gpt4free-test/.venv/bin/python")
+    if not os.path.isfile(venv):
+        return "SKIP: gpt4free test venv not present"
+    name = os.path.splitext(os.path.basename(path))[0]
+    binary = os.path.join(tmp, name)
+    cmd = [venv, "-m", "pyaot", "--bundle"]
+    if name == "bundle_g4f_min":
+        cmd += ["--bundle-requirements",
+                os.path.join(ROOT, "requirements-g4f-min.txt")]
+    cmd += [path, "-o", binary]
+    build = run(cmd, cwd=ROOT)
+    if build.returncode != 0:
+        return f"bundle compile failed:\n{build.stdout}{build.stderr}"
+    home = os.path.join(tmp, name + "-home")
+    os.makedirs(home, exist_ok=True)
+    env = {"HOME": home, "PATH": "/usr/bin:/bin",
+           "PYTHONPATH": "/nonexistent"}
+    native = run([binary], cwd=tmp, env=env)
+    cpython = run([venv, path], cwd=ROOT)
+    if native.returncode != 0:
+        return (f"bundled binary exited {native.returncode} isolated:\n"
+                f"{native.stderr}")
+    if native.stdout != cpython.stdout:
+        return (f"isolated output differs from CPython\n"
+                f"--- native ---\n{native.stdout}"
+                f"--- CPython ---\n{cpython.stdout}")
+    if name == "bundle_g4f_min":
+        import shutil
+        system_py = shutil.which("python3")
+        if system_py and os.path.realpath(system_py) != \
+                os.path.realpath(venv):
+            probe = run([system_py, "-c", "import aiohttp"])
+            if probe.returncode != 0:
+                plain = os.path.join(tmp, name + "-unbundled")
+                build2 = run([system_py, "-m", "pyaot", "--ffi",
+                              path, "-o", plain], cwd=ROOT)
+                if build2.returncode == 0:
+                    home2 = os.path.join(tmp, name + "-home2")
+                    os.makedirs(home2, exist_ok=True)
+                    env2 = dict(env, HOME=home2)
+                    run2 = run([plain], cwd=tmp, env=env2)
+                    if run2.returncode == 0:
+                        return ("unbundled --ffi binary unexpectedly "
+                                "ran isolated; bundle proof invalid")
+    if VERBOSE:
+        print(f"--- {name} output ---\n{native.stdout}", end="")
+    return None
+
+
 def check_error(path, tmp):
     name = os.path.splitext(os.path.basename(path))[0]
     if name == "main":
@@ -101,6 +160,7 @@ def main():
             ("case", CASES, check_program),
             ("error", ERRORS, check_error),
             ("ffi", FFI, check_ffi_program),
+            ("bundle", BUNDLE, check_bundle_program),
         ]
         for label, directory, check in groups:
             for filename in sorted(os.listdir(directory)):

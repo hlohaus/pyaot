@@ -12384,12 +12384,25 @@ static PYAOT_UNUSED PyObject *pyffi_check(PyObject *o) {
 static PYAOT_UNUSED void pyffi_install_any_hooks(void);
 static PyObject *pyffi_from_any(PyAny *a);
 static PyAny *pyffi_to_any(PyObject *o);
+static PYAOT_UNUSED void pyffi_bundle_bootstrap(void);
 static PYAOT_UNUSED void pyffi_init(int argc, char **argv,
-                                    const char *const *paths, int npaths) {
+                                    const char *const *paths, int npaths,
+                                    int bundle) {
     if (pyffi_ready) return;
     PyConfig config;
     PyConfig_InitPythonConfig(&config);
     config.parse_argv = 0;
+    if (bundle) {
+        /* Bundled binary: ignore PYTHONPATH/user site and do not
+           import site, so the build machine's (or any installed)
+           site-packages cannot leak in; the extracted bundle is
+           put on sys.path by pyffi_bundle_bootstrap below.  The
+           standard library still comes from the matching CPython
+           installation (module_search_paths, set by the caller). */
+        config.isolated = 1;
+        config.site_import = 0;
+        config.user_site_directory = 0;
+    }
     PyStatus status = PyConfig_SetBytesArgv(&config, argc, argv);
     if (PyStatus_Exception(status)) {
         fprintf(stderr, "pyaot ffi: cannot set argv\n");
@@ -12413,6 +12426,82 @@ static PYAOT_UNUSED void pyffi_init(int argc, char **argv,
     }
     pyffi_ready = 1;
     pyffi_install_any_hooks();
+    if (bundle) pyffi_bundle_bootstrap();
+}
+/* ---- FFI bundling (--bundle): the foreign packages are a zip
+   archive appended to this executable, followed by a footer
+   (magic "PYAOTBND1", uint64 zip length, SHA-256 of the zip).
+   On startup the archive is extracted once to a hash-keyed cache
+   directory (PYAOT_BUNDLE_CACHE, else $XDG_CACHE_HOME/pyaot/
+   bundles, else ~/.cache/pyaot/bundles, else a per-user temp dir)
+   and that directory is prepended to sys.path, so native
+   extension modules (.so) load from real files.  Extraction is
+   atomic (temp dir + rename) and integrity-checked against the
+   footer hash; a complete cache entry is reused as-is. ---- */
+static const char *pyffi_bundle_py =
+"import hashlib, io, os, struct, sys, tempfile, zipfile\n"
+"def _pyaot_bundle():\n"
+"    exe = os.path.realpath('/proc/self/exe')\n"
+"    with open(exe, 'rb') as f:\n"
+"        f.seek(0, 2); size = f.tell()\n"
+"        foot = 9 + 8 + 32\n"
+"        if size < foot: raise RuntimeError('pyaot bundle: no footer')\n"
+"        f.seek(size - foot); tail = f.read(foot)\n"
+"        magic, zlen, digest = struct.unpack('<9sQ32s', tail)\n"
+"        if magic != b'PYAOTBND1': raise RuntimeError('pyaot bundle: bad magic')\n"
+"        f.seek(size - foot - zlen); blob = f.read(zlen)\n"
+"    if hashlib.sha256(blob).digest() != digest:\n"
+"        raise RuntimeError('pyaot bundle: archive hash mismatch')\n"
+"    key = digest.hex()\n"
+"    base = os.environ.get('PYAOT_BUNDLE_CACHE')\n"
+"    if not base:\n"
+"        xdg = os.environ.get('XDG_CACHE_HOME')\n"
+"        home = os.path.expanduser('~')\n"
+"        if xdg: base = os.path.join(xdg, 'pyaot', 'bundles')\n"
+"        elif home and home != '~': base = os.path.join(home, '.cache', 'pyaot', 'bundles')\n"
+"        else: base = os.path.join(tempfile.gettempdir(), 'pyaot-bundles-%d' % os.getuid())\n"
+"    dest = os.path.join(base, key)\n"
+"    marker = os.path.join(dest, '.pyaot-complete')\n"
+"    try:\n"
+"        with open(marker) as f: done = f.read().strip() == key\n"
+"    except OSError:\n"
+"        done = False\n"
+"    if not done:\n"
+"        os.makedirs(base, exist_ok=True)\n"
+"        tmp = tempfile.mkdtemp(prefix='.extract-', dir=base)\n"
+"        try:\n"
+"            with zipfile.ZipFile(io.BytesIO(blob)) as zf:\n"
+"                for name in zf.namelist():\n"
+"                    parts = name.replace('\\\\', '/').split('/')\n"
+"                    if name.startswith('/') or '..' in parts:\n"
+"                        raise RuntimeError('pyaot bundle: unsafe path ' + name)\n"
+"                zf.extractall(tmp)\n"
+"            with open(os.path.join(tmp, '.pyaot-complete'), 'w') as f:\n"
+"                f.write(key)\n"
+"            try:\n"
+"                os.rename(tmp, dest)\n"
+"            except OSError:\n"
+"                # Lost a race with a concurrent first run (or a\n"
+"                # stale partial entry): use dest if complete,\n"
+"                # else fall back to the extracted temp dir.\n"
+"                try:\n"
+"                    with open(marker) as f: done = f.read().strip() == key\n"
+"                except OSError:\n"
+"                    done = False\n"
+"                if not done:\n"
+"                    dest = tmp\n"
+"        except BaseException:\n"
+"            import shutil; shutil.rmtree(tmp, ignore_errors=True)\n"
+"            raise\n"
+"    if dest not in sys.path:\n"
+"        sys.path.insert(0, dest)\n"
+"_pyaot_bundle()\n";
+static PYAOT_UNUSED void pyffi_bundle_bootstrap(void) {
+    if (PyRun_SimpleString(pyffi_bundle_py) != 0) {
+        fprintf(stderr, "pyaot bundle: failed to extract bundled "
+                        "packages (see traceback above)\\n");
+        exit(1);
+    }
 }
 static PYAOT_UNUSED PyObject *pyffi_import(const char *name) {
     return pyffi_check(PyImport_ImportModule(name));
@@ -15158,11 +15247,15 @@ def _rename_except_vars(tree):
 class Compiler:
     """A whole program: the entry module plus imported local modules."""
 
-    def __init__(self, source, filename="<input>", ffi=False):
+    def __init__(self, source, filename="<input>", ffi=False,
+                 bundle=False):
         self.filename = filename
         # --ffi: imports that are neither local modules nor shims
         # become foreign imports backed by an embedded CPython.
-        self.ffi = ffi
+        # --bundle implies --ffi and embeds the foreign packages
+        # into the executable (see pyaot/bundle.py).
+        self.bundle = bundle
+        self.ffi = ffi or bundle
         self.foreign_modules = set()  # dotted names imported via FFI
         self.modules = {}        # module name -> Module ("__main__" = entry)
         self.module_order = []   # Module objects, dependencies first
@@ -23704,12 +23797,24 @@ class CodeGenerator:
                          "py_hook_method_call;")
             self.emit(1, "py_any_construct_hook = py_hook_construct;")
         if c.ffi:
-            paths = [p for p in sys.path if p and os.path.isdir(p)]
+            if c.bundle:
+                # Only the standard library of the matching CPython:
+                # foreign packages come from the embedded bundle,
+                # never from the build machine's site-packages.
+                import sysconfig
+                paths = []
+                for cand in (sysconfig.get_path("stdlib"),
+                             os.path.join(sysconfig.get_path("stdlib"),
+                                          "lib-dynload")):
+                    if cand and os.path.isdir(cand) and cand not in paths:
+                        paths.append(cand)
+            else:
+                paths = [p for p in sys.path if p and os.path.isdir(p)]
             path_list = ", ".join(c_escape(p) for p in paths) or "NULL"
             self.emit(1, "static const char *const _pyffi_paths[] = {"
                       + path_list + "};")
             self.emit(1, f"pyffi_init(argc, argv, _pyffi_paths, "
-                      f"{len(paths)});")
+                      f"{len(paths)}, {1 if c.bundle else 0});")
         self.emit(1, f"init_{c.entry.prefix}();")
         self.emit(1, "return 0;")
         self.lines.append("}")
@@ -32741,9 +32846,12 @@ class CodeGenerator:
 
 
 def compile_source(source: str, filename: str = "<input>",
-                   ffi: bool = False) -> str:
-    """Compile Python-subset source to C11 source code."""
-    compiler = Compiler(source, filename, ffi=ffi)
+                   ffi: bool = False, bundle: bool = False) -> str:
+    """Compile Python-subset source to C11 source code.  With
+    bundle=True the C expects a package archive appended to the
+    executable (see compile_file / pyaot.bundle); the C alone is
+    not a runnable bundled binary."""
+    compiler = Compiler(source, filename, ffi=ffi, bundle=bundle)
     compiler.collect()
     compiler.infer()
     return CodeGenerator(compiler).generate()
@@ -32795,12 +32903,47 @@ def python_config_flags():
 
 
 def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
-                 ffi=False):
+                 ffi=False, bundle=False, bundle_requirements=None):
     """Compile a .py file to a native executable. Returns the C source path
-    if emit_c was given, else None."""
+    if emit_c was given, else None.
+
+    bundle=True (implies ffi) embeds the foreign packages into the
+    executable: those named by bundle_requirements (a requirements
+    file) plus transitive dependencies, or -- without a file --
+    the distributions providing the program's foreign imports.
+    The archive is appended to the binary; see pyaot.bundle."""
     with open(input_path, "r", encoding="utf-8") as f:
         source = f.read()
-    c_source = compile_source(source, filename=input_path, ffi=ffi)
+    compiler = Compiler(source, filename=input_path, ffi=ffi,
+                        bundle=bundle)
+    compiler.collect()
+    compiler.infer()
+    c_source = CodeGenerator(compiler).generate()
+    ffi = ffi or bundle
+    bundle_zip = bundle_info = None
+    if bundle:
+        try:
+            from . import bundle as _bundle
+        except ImportError:  # compiler.py imported as top-level module
+            import bundle as _bundle
+        try:
+            if bundle_requirements:
+                reqs = _bundle.parse_requirements_file(
+                    bundle_requirements)
+                dists = _bundle.resolve_distributions(reqs)
+            else:
+                dists = _bundle.distributions_for_modules(
+                    compiler.foreign_modules)
+            bundle_zip, bundle_info = _bundle.build_bundle(dists)
+        except _bundle.BundleError as e:
+            raise CompileError(str(e))
+        if not dists:
+            raise CompileError(
+                "--bundle: no foreign packages to bundle (the "
+                "program imports no foreign modules"
+                + ("" if bundle_requirements else
+                   "; pass --bundle-requirements FILE to name some")
+                + ")")
     ffi_cflags, ffi_ldflags = python_config_flags() if ffi else ([], [])
     c_compiler = find_c_compiler(cc)
     if emit_c:
@@ -32827,4 +32970,14 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
     finally:
         if cleanup:
             os.unlink(c_path)
+    if bundle_zip is not None:
+        _bundle.append_bundle(output_path, bundle_zip)
+        names = ", ".join(f"{n} {v}" for n, v in
+                          sorted(bundle_info["distributions"].items()))
+        print(f"bundled {len(bundle_info['distributions'])} "
+              f"distributions ({bundle_info['files']} files, "
+              f"{bundle_info['zip_bytes'] / 1e6:.1f} MB archive) "
+              f"into {output_path}: {names}", file=sys.stderr)
+        for skipped in bundle_info["skipped"]:
+            print(f"bundle: skipped {skipped}", file=sys.stderr)
     return c_path if emit_c else None

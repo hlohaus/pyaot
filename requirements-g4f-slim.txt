@@ -1,0 +1,30 @@
+# g4f slim requirements (the `slim` extra), from g4f 9.2.2
+# package metadata.  Note: `slim` is NOT a subset of `min` --
+# it drops nothing from base but adds the API/GUI/search stack
+# (fastapi, flask, werkzeug, pillow, ...) while omitting the
+# heaviest `all` extras (numpy, lxml, wasmtime, pythonmonkey,
+# platformdirs, setuptools).  Most of these are not installed in
+# the gpt4free test venv (which has only the minimum set), so
+# bundling this file requires an interpreter that has them.
+requests
+pycryptodome
+curl_cffi>=0.6.2
+aiohttp
+certifi
+nest-asyncio2
+werkzeug
+pillow
+fastapi
+uvicorn
+websockets
+flask[async]
+brotli
+beautifulsoup4
+aiohttp_socks
+cryptography
+python-multipart
+markitdown[all]
+a2wsgi
+python-dotenv
+ddgs
+pystray
