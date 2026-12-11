@@ -79,7 +79,9 @@ default). The C is compiled with `-std=c11 -Wall -Wextra -lm`
 
 ## Supported subset
 
-- **Types:** `int` (64-bit, overflow-checked), `float` (double),
+- **Types:** `int` (arbitrary precision; values that fit use a
+  64-bit fast path, overflow promotes to bigint instead of
+  raising), `float` (double),
   `bool`, `str`, `bytes`, `bytearray`, `complex`, `list[V]` (homogeneous; `V`
   can be any pyaot type, including nested containers and classes),
   `dict[K, V]` (`K` is `int`/`float`/`bool`/`str`/`bytes`, or a
@@ -92,7 +94,7 @@ default). The C is compiled with `-std=c11 -Wall -Wextra -lm`
   hash objects, type objects from `type()`, and file handles from
   `open()`. Annotations are honoured, including
   `typing` forms (`Optional[X]`, `Union[...]`, `List[X]`, `Dict[K, V]`,
-  `X | None`; `Any` = inferred standalone, foreign under `--ffi`) and `from __future__ import annotations`
+  `X | None`; `Any` = tagged dynamic value standalone, foreign under `--ffi`) and `from __future__ import annotations`
   (a no-op).
 - **Literals & variables:** int/float/bool/string literals, assignment,
   chained assignment (`a = b = 5`), multiple assignment, tuple/list
@@ -140,8 +142,8 @@ default). The C is compiled with `-std=c11 -Wall -Wextra -lm`
   by content; `bytearray` is unhashable. Limits: `bytes %`
   formatting and extended-slice bytearray assignment are compile
   errors; decode `replace` emits one U+FFFD per invalid byte
-  (CPython groups some sequences); `re` patterns/subjects must be
-  `str` (no bytes regex); only utf-8/ascii codecs.
+  (CPython groups some sequences); only utf-8/ascii codecs.
+  `re` accepts bytes patterns/subjects (see the `re` shim below).
 - **Lists:** literals, `append extend insert pop remove index count
   sort` (incl. `reverse=`/`key=`), `reverse clear copy`, indexing/
   assignment, slicing, `len`, `in`, concatenation, repetition,
@@ -165,8 +167,12 @@ default). The C is compiled with `-std=c11 -Wall -Wextra -lm`
   concatenation, iteration (homogeneous), `==`/`!=`, printing
   (`(1, 'a')`, `(5,)`), passing/returning.
 - **Comprehensions:** list/dict/set comprehensions with multiple `for`
-  clauses and `if` filters; generator expressions as iterators
-  (also inside `sum/any/all/min/max/list(...)`).
+  clauses and `if` filters; generator expressions are lazy
+  generators (outermost iterable evaluated immediately, captured
+  variables — including comprehension variables — bind late, as in
+  CPython; also inside `sum/any/all/min/max/list(...)`). Async
+  comprehensions (`[x async for x in agen()]`) work inside
+  `async def`.
 - **Complex:** literals, `+ - * / **`, unary `-`/`+`, `==`/`!=`,
   `abs`, `.real`/`.imag`, `.conjugate()`, `complex(...)` from
   numbers/strings/bytes, CPython-format printing, list/dict/set
@@ -206,7 +212,9 @@ default). The C is compiled with `-std=c11 -Wall -Wextra -lm`
   `in`/`index`/`count`/`remove` via `__eq__`), `__neg__`/`__pos__`/
   `__invert__`/`__abs__`, `__bool__`/`__len__`, `__getitem__`/
   `__setitem__`/`__delitem__`/`__contains__`, `__iter__`/`__next__`
-  (returning a list, an `iter(...)` iterator, or an iterator object;
+  (returning a list, a generator, an `iter(...)` iterator, or an
+  iterator object; `__aiter__`/`__anext__` and
+  `__aenter__`/`__aexit__` for async iteration/context managers;
   integer-`__getitem__` sequence-protocol iteration until
   `IndexError`), `__call__` (callable instances, incl. as
   `map`/`filter`/`sorted` key), `__hash__`/`hash()`, and
@@ -340,13 +348,20 @@ default). The C is compiled with `-std=c11 -Wall -Wextra -lm`
     literal.
   - `re`: `search`, `match`, `fullmatch`, `findall`, `finditer`
     (materialised list of match objects), `sub`, `subn`, `split`,
-    `compile`, `escape`; pattern objects with the same methods plus
+    `compile`, `escape`, for both `str` and `bytes` patterns and
+    subjects (bytes groups/replacements, `bytearray` subjects, NUL
+    and high bytes in pattern and subject; mixing a `str` pattern
+    with a `bytes` subject or vice versa raises the CPython
+    `TypeError` at runtime); pattern objects with the same methods plus
     `.pattern`/`.flags`/`.groups`/`.groupindex`; match objects with
     `.group(n|name|...)`, `.groups()`, `.groupdict()`,
     `.start/.end/.span`, `.expand`, `m[n]`, `.re`/`.string`/`.pos`/
     `.endpos`/`.lastindex`/`.lastgroup`. Flags `IGNORECASE`,
-    `MULTILINE`, `DOTALL`, `VERBOSE`, `ASCII`, `UNICODE` (and
-    `I/M/S/X/A/U`), also via `from re import ...`. The engine is a
+    `LOCALE` (bytes patterns only), `MULTILINE`, `DOTALL`,
+    `VERBOSE`, `ASCII`, `UNICODE` (and `I/L/M/S/X/A/U`), also via
+    `from re import ...`. `UNICODE` with a bytes pattern and
+    `LOCALE` with a `str` pattern raise `ValueError`, as in
+    CPython; `\u`/`\U`/`\N` escapes are errors in bytes patterns. The engine is a
     backtracking matcher in the C prelude supporting literals, `.`,
     character classes (ranges, negation, `\d\D\w\W\s\S` in/out),
     anchors `^ $ \A \Z \z \b \B`, alternation, capturing /
@@ -519,23 +534,70 @@ default). The C is compiled with `-std=c11 -Wall -Wextra -lm`
   `__prepare__` and metaclass-conflict modelling are unsupported.
   `__slots__` (string or tuple/list of string literals) is enforced
   at compile time when every class in the hierarchy declares it.
-- **`async`/`yield` (synchronous subset):** `async def`/`await` execute
-  sequentially in call order (`asyncio.run(coro)` runs it,
-  `asyncio.sleep` is a no-op) — no concurrency. A function containing
-  `yield`/`yield from` returns an iterator over the eagerly evaluated
-  yielded values: `next()`, iteration, `sum`/`list(...)`,
-  `send(None)`, `send(value)` after start (value discarded — the body
-  already ran), `close()`, and `throw(BuiltinError(...))` work;
-  sending non-None to a just-started generator raises `TypeError`.
-  Infinite generators still never terminate and side effects happen
-  at call time (not truly lazy).
+- **Generators (truly lazy):** a function containing `yield` /
+  `yield from` returns a generator object; the body runs only when
+  resumed (`next()`/`send()`/iteration), so side effects happen on
+  consumption, not at call time, and infinite generators work with
+  bounded consumption. `send(v)` delivers `v` as the `yield`
+  expression's value (sending non-None to a just-started generator
+  raises `TypeError`), `throw(...)` raises at the yield point
+  (catchable inside, `finally`/`with` exits run), `close()` raises
+  `GeneratorExit` there (a no-op on unstarted/finished generators;
+  yielding again raises `RuntimeError`), and `return v` is available
+  as `StopIteration.value` via `except StopIteration as e`.
+  `yield from` delegates `send`/`throw`/`close` and yields the
+  subgenerator's return value; delegating to a plain iterator,
+  `range`/`enumerate`/`zip`, a user-class iterator (its
+  `send`/`throw`/`close` methods when defined), or — under `--ffi`
+  — a foreign generator/iterator also works. Generator methods,
+  nested generator closures, and `__iter__` as a generator method
+  work; iteration in `for`/comprehensions/`sum`/`list(...)` etc.
+  consumes lazily. Implementation: each generator/coroutine body
+  runs on its own heap stack via POSIX `ucontext` (`swapcontext` at
+  each `yield`), which is why `yield` works inside
+  `try`/`finally`/`with`/loops/expressions without a state-machine
+  transform. This needs a POSIX target with `ucontext` (glibc,
+  musl, macOS, BSDs; not Windows, not ISO C11) and 512 KiB of stack
+  per live generator, so very deep recursion inside a generator
+  overflows sooner than on the main stack, and each `yield from`
+  level adds a stack. There is no GC finalisation: an abandoned
+  suspended generator's `finally` blocks do not run (call
+  `close()`). Yield/send/return types are static: the send type is
+  inferred from `Generator[Y, S, R]` annotations, typed assignments
+  (`x: int = yield ...`), and `send(...)` call sites; widening a
+  generator to `Iterator[Y]` loses `send`/`throw`. `next()` /
+  `send(None)` into a typed send reads the zero/`NULL` sentinel for
+  that type (so a second `next()` after exhaustion reports
+  `StopIteration.value` as `0`/`NULL`, not `None`, when the return
+  type is `int`/a pointer type). Walrus inside a generator
+  expression and genexps in default-argument/decorator/key-lambda
+  positions are compile errors. `repr(gen)` is `<generator>`
+  (CPython includes a name and address).
+- **`async` (sequential subset):** `async def` without `yield`
+  returns a lazy coroutine object (body runs on `await` /
+  `asyncio.run(...)`; re-awaiting raises `RuntimeError`);
+  `async def` with `yield` is an async generator with
+  `__anext__`/`asend`/`athrow`/`aclose`. `async for` works over
+  async generators, user classes with `__aiter__`/`__anext__`, and
+  — under `--ffi` — foreign async iterables; `async with` works via
+  native and foreign `__aenter__`/`__aexit__` (exception type/value
+  passed, suppression honoured; `__exit__`/`__aexit__` receive the
+  exception type name and message as strings, `None` when no
+  exception, and no traceback object). `asyncio.run(coro)` drives a
+  native coroutine; `asyncio.sleep(...)` is an awaitable no-op.
+  Native async is still sequential: awaiting drives the coroutine
+  to its next yield/completion in the current thread — there is no
+  native event loop, task concurrency, or cancellation. Foreign
+  coroutines under `--ffi` run on the embedded CPython loop as
+  before.
 - **Builtins:** `print` (`sep=`/`end=`/`file=`/`flush=`), `len int float str bool repr
   abs min max round range isinstance list dict set frozenset tuple
   bytes bytearray sum any all sorted reversed enumerate zip map
   filter chr ord hex oct bin open input type id hash iter next
-  callable`, plus `getattr`/`hasattr`/`setattr`
-  with a literal attribute name on class instances (known fields and
-  property getters; `getattr` default supported). `type(x)` returns
+  callable`, plus `getattr`/`hasattr`/`setattr`/`delattr`/`vars`
+  with literal or computed attribute names (class instances, `Any`
+  values, and foreign objects under `--ffi`; `getattr` default
+  supported). `type(x)` returns
   a type object that prints as `<class 'int'>`, has `.__name__`, and
   compares equal to another `type(...)` of the same type; `id(x)` is
   the object address for heap values (identity comparisons work).
@@ -581,10 +643,21 @@ functions, and class bodies (they bind module-wide, not as class
 attributes). `Any` annotations and mixed-type list/dict/set literals
 become foreign values under `--ffi` (heterogeneous containers of
 CPython objects; operations dispatch in CPython), and bytes regex
-works via foreign `re`. Subclassing a foreign class and foreign decorators are clear compile
+works via foreign `re`. `eval`/`exec`/`compile` run in the embedded
+CPython with real semantics (optional globals/locals dicts; a native
+`dict[str, V]` globals/locals argument is written back after the
+call, except `__builtins__`), and `type(name, bases, dict)` creates
+a real foreign class usable as a foreign callable/value. Standalone,
+`eval`/`exec`/`compile` and three-argument `type(...)` are clear
+compile errors (no Python runtime in the binary). Subclassing a foreign class and foreign decorators are clear compile
 errors (wrap by composition; call the decorator as a foreign
-function instead). Passing a pyaot class itself to foreign code is
-also a compile error (pyaot classes are not CPython types).
+function instead; classes defined via `exec`/`type(...)` in the
+embedded interpreter are foreign classes, not pyaot classes).
+Passing a pyaot class itself to foreign code is
+also a compile error (pyaot classes are not CPython types), and a
+native class/function value stored in an `Any`/mixed container
+cannot cross to foreign code (runtime `TypeError`; pass a function
+directly as a callback argument instead).
 
 Conversions both ways for `int`/`float`/`bool`/`str`/`bytes`/
 `bytearray`/`None` and `list`/`dict`/`tuple`/`set` of convertible
@@ -623,7 +696,13 @@ event loop (real concurrency inside CPython, incl. `asyncio.sleep`
 and foreign `async` libraries), and `await foreign_coro` inside
 sequential pyaot async drives the coroutine to completion via that
 loop (blocking; coroutines needing a loop shared with other pyaot
-code are not supported). Native pyaot `async` remains sequential.
+code are not supported). `async for` over foreign async iterables,
+`async with` via foreign `__aenter__`/`__aexit__`, and
+`yield from` a foreign generator/iterator (forwarding
+`send`/`throw`/`close`, returning its `StopIteration.value`) also
+work. Native pyaot `async` remains sequential, and passing a native
+generator/coroutine object itself to foreign code is not supported
+(foreign code cannot drive it).
 
 Limits: the GIL is held for the whole run (callbacks re-acquire it
 via `PyGILState`); reference counting is leak-mostly (references
@@ -643,13 +722,11 @@ does at runtime.
 Nested class definitions, user decorators outside the inlined
 wrapper shape (see the audit row; `@staticmethod`/`@classmethod`/
 `@property`/`@dataclass`/`@abstractmethod`/`@lru_cache` are also
-supported), heterogeneous / `Any`-typed containers and dicts with
-mixed value types (standalone; foreign under `--ffi`), sets of
+supported), sets of
 non-scalar elements, tuple repetition, star imports from
 foreign/shim modules, local imports
 directly in class bodies (foreign imports there work under
-`--ffi`, binding module-wide not as class attributes), bigint, bytes regex (standalone; foreign `re` under
-`--ffi`), and — without `--ffi` — **external
+`--ffi`, binding module-wide not as class attributes), and — without `--ffi` — **external
 packages** (`aiohttp`, `requests`, …) and standard-library modules
 without a shim (`socket`, `subprocess`, `collections`, …): pyaot
 compiles only the program's own local modules plus the shims above
@@ -669,9 +746,10 @@ pyaot: error: tests/errors/import_unknown.py:line 1: cannot import 'requests': n
 
 This is an honest gap list, not a completeness claim: of the
 59 audited feature areas below, 15 are supported,
-39 are partial (work with the stated limits; some only
+44 are partial (work with the stated limits; some only
 with the opt-in `--ffi` layer), and
-5 are unsupported (clear compile error with line number,
+0 are wholly unsupported (unsupported constructs inside a partial
+area are clear compile errors with line number,
 never silent miscompilation). "Support every language feature" is
 **not** reached; the unsupported/partial rows are the remaining work.
 
@@ -682,15 +760,15 @@ never silent miscompilation). "Support every language feature" is
 | walrus operator `:=` | partial | operand types in `and`/`or` must still promote |
 | `if`/`while`/`for`/`break`/`continue`/loop `else` | supported |  |
 | `match` statement | partial | literal/capture/wildcard/or/sequence/mapping/class patterns + guards; capture needs one static type; positional class patterns need same-module `__match_args__`/dataclass |
-| `try`/`except`/`else`/`finally`/`raise`/`assert` | partial | builtin + user exceptions; `as e` binds instance for user exceptions, message str for builtin; no return/break/continue in try/finally |
+| `try`/`except`/`else`/`finally`/`raise`/`assert` | partial | builtin + user exceptions; `as e` binds instance for user exceptions, message str for builtin (StopIteration binds an object with `.value`/`.args`); return/break/continue run finally/with exits |
 | user exception classes + chaining | partial | subclass builtin/user exceptions, custom fields, `super().__init__`; `e.args` is list[str]; `raise ... from e` cause not stored; no traceback |
-| `with` / context-manager protocol | partial | `__exit__`/`close` skipped if body raises |
+| `with` / context-manager protocol | partial | `__exit__`/`close` run on normal, exception, return, and break/continue paths, with suppression; exc_type/exc are name/message strings, no traceback |
 | `del` (var/attr/key/index/slice) | partial | `del x` resets to default instead of NameError on later read |
 | `global` | supported |  |
 | `nonlocal` / nested functions / closures | partial | shared capture cells, late binding, returned/passed closures; one closure type per variable/parameter; no nested classes |
 | lambda | partial | captures supported; assigned/returned/stored or sorted/map/filter key; no comprehension-variable capture |
 | function values / user decorators | partial | closure/callable-instance values passed/returned/stored; user decorators inlined when they have the wrapper shape `def dec(fn): def wrapper(...): ...; return wrapper` (also factory form with constant arguments, stacked, on methods with explicit signatures; wrapper parameters must match or forward *args/**kwargs unchanged; the wrapped function must be called directly, not used as a value) |
-| comprehensions (list/dict/set) + genexp in aggregates | supported |  |
+| comprehensions (list/dict/set) + genexp + async comprehensions | supported | genexp lazy with late-binding captures; walrus in genexp and genexp in default/decorator/key positions are compile errors |
 | conditional expressions, chained comparisons, `in` | supported |  |
 | `and`/`or` operand-value semantics | partial | operand types must promote to one type |
 | slices + slice assignment | supported |  |
@@ -698,41 +776,41 @@ never silent miscompilation). "Support every language feature" is
 | `str.format` / `format_map` | partial | literal format string only |
 | `%`-formatting | partial | `%(name)s` needs homogeneous scalar dict |
 | starred literals / dict unpacking `{**d}` | supported |  |
-| `int` | partial | 64-bit, overflow raises OverflowError; no bigint |
+| `int` | partial | arbitrary precision (64-bit fast path, overflow promotes); `int ** int` with negative exponent is a runtime error instead of float; shift/pow results capped at 500M bits (OverflowError); `bit_length`/`bit_count`/`to_bytes`/`from_bytes`/`real`/`imag`/`numerator`/`denominator` supported, other int methods are compile errors |
 | `float` / `bool` | supported |  |
 | `str` | partial | byte-oriented UTF-8; len/index/slice/regex are byte-based; NUL truncates |
-| `bytes` / `bytearray` | partial | literals/index/slice/methods/encode-decode utf-8+ascii, dict/set keys, binary files, hashlib/base64; no bytes regex, no `bytes %` formatting |
+| `bytes` / `bytearray` | partial | literals/index/slice/methods/encode-decode utf-8+ascii, dict/set keys, binary files, hashlib/base64, bytes regex (ASCII classes); no `bytes %` formatting |
 | `complex`, Ellipsis literal | partial | complex literals/arithmetic/abs/conjugate/real/imag/printing + cmath subset; Ellipsis literal unsupported |
-| `list` | partial | homogeneous element type |
-| `dict` | partial | scalar/bytes keys + identity class keys, homogeneous values of any type |
+| `list` | partial | homogeneous element type, or `list[Any]`/mixed literals as tagged values |
+| `dict` | partial | scalar/bytes keys + identity class keys, homogeneous values of any type, or `dict[str, Any]`/mixed values as tagged values |
 | `set` / `frozenset` | partial | scalar/bytes elements + identity class elements; insertion-order iteration |
 | `tuple` | partial | fixed length, nested ok; no repetition |
 | `None` / `Optional[T]` | partial |  |
-| heterogeneous / `Any` tagged values | partial | standalone mixed-type containers are compile errors; under `--ffi` Any/mixed containers are foreign CPython objects |
+| heterogeneous / `Any` tagged values | partial | standalone tagged-union runtime value: `Any` annotations, mixed list/dict/set literals, runtime dispatch for arithmetic/comparison/truthiness/len/indexing/slicing/iteration/calls/isinstance, checked conversions to typed values; unannotated reassignment to an incompatible scalar type is still a compile error; `range` through `Any` materialises a list; under `--ffi` Any/mixed containers are foreign CPython objects |
 | classes: methods, fields, class vars, single inheritance, dispatch, `super()` | supported |  |
 | multiple inheritance | partial | C3 MRO, diamond, cooperative zero/two-arg super() by actual MRO, super().attr, fields/class vars from all bases, issubclass, multi-base exceptions; inconsistent MRO is a compile error; no __mro__/__bases__ |
 | metaclasses / descriptors (`__get__`/`__set__`) | partial | descriptor protocol for class-var descriptor instances incl. __set_name__; metaclass __new__/__init__ + __init_subclass__ hooks with name/bases-list/namespace-name-dict, cannot modify class |
 | `@classmethod` | partial | cls receiver dispatch for class vars, static/class methods, and construction |
 | `@property` | supported | getter/setter/deleter incl. augmented assignment |
 | `@dataclass` | partial | generated __init__/__repr__/__eq__ from annotated fields |
-| `__slots__` | partial | enforced at compile time when whole hierarchy declares slots |
+| `__slots__` | partial | enforced at compile time when whole hierarchy declares slots; slots-only classes reject dynamic attributes at runtime like CPython |
 | `abc` / `@abstractmethod` | partial | ABC + @abstractmethod enforced at instantiation; no virtual subclassing (register raises TypeError) |
 | operator dunders | partial | arithmetic/reflected/in-place + NotImplemented, comparisons, get/set/delitem, contains, call, hash, int/float; identity dict/set keys only |
-| iterator protocol (`__iter__`/`__next__`, `iter()`/`next()`) | partial | list/iterator/sequence-protocol iteration; `next(it[, default])` |
-| generators (`yield`/`yield from`) | partial | iterator over eagerly evaluated yields: next/send/throw/close/yield-from/genexp; send values discarded, infinite generators never terminate |
-| `async`/`await`/`asyncio.run` | partial | sequential execution, sleep is a no-op; no concurrency/cancellation |
-| async generators / `async for` / `async with` | unsupported |  |
-| dynamic attributes (`__dict__`, computed setattr) | unsupported | fields are static; getattr/setattr need literal names |
-| `getattr`/`hasattr`/`setattr` | partial | literal attribute name, class instances |
+| iterator protocol (`__iter__`/`__next__`, `iter()`/`next()`) | partial | list/generator/iterator/sequence-protocol iteration; `next(it[, default])`; `range` is a reusable range value, `enumerate`/`zip` are lazy iterators |
+| generators (`yield`/`yield from`) | partial | truly lazy via POSIX ucontext stacks: send/throw/close/StopIteration.value/yield-from delegation/genexp; 512 KiB stack per live generator, no GC finalisation, static yield/send/return types |
+| `async`/`await`/`asyncio.run` | partial | lazy coroutines, sequential execution, sleep is a no-op awaitable; no native concurrency/cancellation (foreign coroutines use the embedded loop) |
+| async generators / `async for` / `async with` | partial | `__anext__`/`asend`/`athrow`/`aclose`, user `__aiter__`/`__anext__`, native + foreign `__aenter__`/`__aexit__`; sequential, no concurrency |
+| dynamic attributes (`__dict__`, computed setattr) | partial | per-instance dynamic attributes via computed-name `getattr`/`setattr`/`hasattr`/`delattr`, `vars(obj)`, `obj.__dict__` (live dynamic dict with field values merged at access; writes to field names through it do not update field slots, merged field entries can go stale), `__getattr__`/`__setattr__`/`__delattr__`, property/data-descriptor precedence, slots-only classes reject dynamic attributes; `__getattribute__` is a clear compile error; a literal known-method call `obj.method()` uses static dispatch and does not see an instance attribute shadowing that method (getattr/Any dispatch does) |
+| `getattr`/`hasattr`/`setattr`/`delattr` | partial | literal or computed names on class instances, `Any` values, and foreign objects under `--ffi` |
 | `type()` / `id()` | partial | type name has no module prefix; id is address/value based |
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
 | stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports via embedded CPython (see FFI section) |
-| `eval`/`exec`/`compile` of arbitrary code | unsupported | runtime-bound, see below |
-| dynamic class creation `type(name, bases, dict)` | unsupported | runtime-bound, see below |
-| monkey-patching compiled code | unsupported | runtime-bound, see below |
+| `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
+| dynamic class creation `type(name, bases, dict)` | partial | under `--ffi` creates a real foreign class usable as a foreign value; native lambda/function members in the namespace cannot cross (runtime `TypeError`); standalone clear compile error |
+| monkey-patching compiled code | partial | foreign class/object attributes under `--ffi`; native instance attributes shadow methods for getattr/Any dispatch; `setattr(NativeClass, name, value)` is visible to instance getattr/Any method dispatch via a class dynamic table, but a literal known-method call `obj.method()` and `Class.attr()` for class-variable assignment do not see every patch (see dynamic-attributes row) |
 | C-extension imports | partial | unsupported standalone; with `--ffi` via embedded CPython |
 | recursion / mutual recursion | supported |  |
 | builtins | partial | listed subset only |
@@ -740,27 +818,33 @@ never silent miscompilation). "Support every language feature" is
 ### Runtime-bound features
 
 Some features cannot be added by extending the static compiler alone;
-they need a Python runtime / FFI layer. The opt-in `--ffi` layer
+they need a Python runtime / FFI layer. A standalone tagged dynamic
+value type now covers `Any`/heterogeneous containers and dynamic
+attributes (see the audit rows), and the opt-in `--ffi` layer
 (embedded CPython, see above) covers importing C-extension and
-third-party packages and calling them, but not `eval`/`exec` of
-arbitrary code *as pyaot code*, dynamic class creation at runtime
-(`type(name, bases, dict)` with runtime-built members) as pyaot
-classes, or monkey-patching already-compiled pyaot
-functions/classes. A full runtime layer would need, at
-minimum: a tagged dynamic value type with reference counting or GC,
+third-party packages, `eval`/`exec`/`compile`, and dynamic class
+creation as foreign classes. Still not covered: subclassing a
+foreign class from pyaot code, foreign decorators applied to pyaot
+functions/classes, `eval`/`exec` *as pyaot code* standalone, dynamic
+class creation as pyaot classes, and monkey-patching that every
+statically dispatched call site can see. A full runtime layer would
+need, at minimum: reference counting or GC for the tagged values,
 runtime class objects with mutable method/field dictionaries and an
-MRO, a bytecode interpreter (or JIT) for dynamically supplied code
-that shares the same object model as compiled code, an import system
-that can load shared libraries against a CPython-compatible C API
-(or a translation of that API), and exception objects carrying type,
-args, traceback, and chaining. Until such a layer exists these are
-documented as unsupported rather than faked.
+MRO shared with compiled code, a bytecode interpreter (or JIT) for
+dynamically supplied code that shares the same object model, an
+import system that can load shared libraries against a
+CPython-compatible C API (or a translation of that API), and
+exception objects carrying type, args, traceback, and chaining.
+Until such a layer exists the gaps above are documented with their
+exact limits rather than faked.
 
 ## Known semantic differences from CPython
 
-- Integers are 64-bit; overflow of `+`/`-`/`*`/unary `-`/`**`
-  raises `OverflowError` instead of growing to bigint (it does not
-  silently wrap).
+- `int` is arbitrary precision; overflow of `+`/`-`/`*`/unary
+  `-`/`**` promotes to bigint. Shift/`**` results are capped at
+  500M bits (`OverflowError` beyond that, where CPython would try
+  to allocate), and a bigint exponent with base outside
+  `{-1, 0, 1}` is `OverflowError`.
 - `int ** int` with a negative exponent is a runtime error.
 - Mixed `int`/`float` in containers, `min`/`max`, `and`/`or` promotes
   to `float` (`[1.5, 2]` prints `[1.5, 2.0]`).
@@ -776,27 +860,30 @@ documented as unsupported rather than faked.
   no dynamic attribute addition. Printing an instance requires
   `__str__`; a list of instances prints via `__repr__` or `__str__`.
 - `reversed()` returns a list (or string), not an iterator;
-  `enumerate`/`zip`/`map`/`filter` results are materialised lists.
+  `map`/`filter` results are materialised lists (`enumerate`/`zip`
+  are lazy iterators, `range` a reusable range value).
   Set iteration order is insertion order, not hash order.
-- Generators are iterators over eagerly evaluated yields: infinite
-  generators never terminate, `send()` values cannot affect the
-  already-run body, generator return values / `StopIteration.value`
-  are not provided, and side effects happen at call time.
-  `async` code runs sequentially; there is no event loop, task
-  concurrency, or cancellation.
-  `with` exit/`close` runs after the body on the normal path only; if
-  the body raises, it is skipped. `return`/`break`/`continue` inside
-  `try`/`finally` is rejected. `except BuiltinError as e` binds a
+- Generators/coroutines each own a 512 KiB POSIX `ucontext` stack
+  (not Windows/ISO C11); abandoned suspended generators are not
+  finalised, so their `finally` blocks do not run without an
+  explicit `close()`. Yield/send/return types are static (see the
+  generator bullet above for the `None` sentinel and `Iterator[Y]`
+  widening limits), and `repr()` of a generator/coroutine is
+  `<generator>`/`<coroutine>` without CPython's name/address.
+  `async` code runs sequentially; there is no native event loop,
+  task concurrency, or cancellation.
+  `except BuiltinError as e` binds a
   string (the message), not an exception object (user-defined
-  exceptions bind the instance). `hash()` values differ from
-  CPython (FNV-1a for str/bytes, no hash randomisation).
+  exceptions bind the instance). `hash()` matches CPython for
+  `int`/`float`/`complex` (so equal numeric values hash equal);
+  `str`/`bytes` hashing is FNV-1a and differs from CPython (no
+  hash randomisation).
 - `@lru_cache` is ignored (no memoisation). `del x` resets `x` to
   its default value instead of
   making later reads raise `NameError`. `type(obj).__name__` has
   no module prefix (`Counter`, not `__main__.Counter`).
 - Shim differences: `str` holds UTF-8 bytes and embedded NUL bytes
   truncate strings (C strings); `bytes`/`bytearray` are exact.
-  `re` does not accept bytes patterns/subjects.
   `os.getenv(name)` / `os.environ.get(name)` return `""` instead of
   `None` when the variable is unset and no default is given (pass a
   default, or test `name in os.environ`). The `re` engine is
@@ -838,14 +925,20 @@ tuples; `language_b3.py`: `__bool__`/`__len__`, `getattr`/`hasattr`/
 `setattr`, `type`/`id`, `isinstance` with builtin types), and the
 closure/match/dunder/bytes batches (`closures.py`, `match_stmt.py`,
 `dunders.py`, `bytes_bytearray.py`, `property_setters.py`,
-`classmethod.py`, `user_exceptions.py`). `tests/ffi/` covers the
+`classmethod.py`, `user_exceptions.py`), arbitrary-precision ints
+(`bigint.py`: factorial(50), `2**200`, floor-div/mod signs, shifts,
+bitwise on negatives, bases, CPython-compatible hash, dict keys,
+exact int/float comparisons, `to_bytes`/`from_bytes`, big
+`json`/`random`/`math` values) and bytes regex
+(`bytes_regex.py`). `tests/ffi/` covers the
 `--ffi` layer (unshimmed stdlib: statistics/fractions/collections/
 itertools/decimal, callbacks, foreign exceptions/`with`, asyncio
 bridging, conversions, `Any`/mixed containers, nested/class-body
-foreign imports, and an offline aiohttp/requests smoke test
+foreign imports, big ints crossing the boundary both ways
+(`ffi_bigint.py`), and an offline aiohttp/requests smoke test
 that uses the gpt4free test venv interpreter when present and is
 skipped when those packages are not importable offline). The suite
-currently runs 79 tests (examples + cases + error cases + ffi
+currently runs 82 tests (examples + cases + error cases + ffi
 cases), all passing.
 
 ```sh
