@@ -1,0 +1,3828 @@
+"""Embedded standard-library shim sources for pyaot.
+
+These modules are written in the pyaot-supported Python subset and are
+compiled into the program like local modules when imported. They are
+not importable by CPython as part of pyaot itself; the strings below
+are source code for the *compiled* program.
+"""
+
+_HTML_ENTITIES = r'''
+html5 = {
+    'AElig': 'Æ',
+    'AElig;': 'Æ',
+    'AMP': '&',
+    'AMP;': '&',
+    'Aacute': 'Á',
+    'Aacute;': 'Á',
+    'Abreve;': 'Ă',
+    'Acirc': 'Â',
+    'Acirc;': 'Â',
+    'Acy;': 'А',
+    'Afr;': '𝔄',
+    'Agrave': 'À',
+    'Agrave;': 'À',
+    'Alpha;': 'Α',
+    'Amacr;': 'Ā',
+    'And;': '⩓',
+    'Aogon;': 'Ą',
+    'Aopf;': '𝔸',
+    'ApplyFunction;': '\u2061',
+    'Aring': 'Å',
+    'Aring;': 'Å',
+    'Ascr;': '𝒜',
+    'Assign;': '≔',
+    'Atilde': 'Ã',
+    'Atilde;': 'Ã',
+    'Auml': 'Ä',
+    'Auml;': 'Ä',
+    'Backslash;': '∖',
+    'Barv;': '⫧',
+    'Barwed;': '⌆',
+    'Bcy;': 'Б',
+    'Because;': '∵',
+    'Bernoullis;': 'ℬ',
+    'Beta;': 'Β',
+    'Bfr;': '𝔅',
+    'Bopf;': '𝔹',
+    'Breve;': '˘',
+    'Bscr;': 'ℬ',
+    'Bumpeq;': '≎',
+    'CHcy;': 'Ч',
+    'COPY': '©',
+    'COPY;': '©',
+    'Cacute;': 'Ć',
+    'Cap;': '⋒',
+    'CapitalDifferentialD;': 'ⅅ',
+    'Cayleys;': 'ℭ',
+    'Ccaron;': 'Č',
+    'Ccedil': 'Ç',
+    'Ccedil;': 'Ç',
+    'Ccirc;': 'Ĉ',
+    'Cconint;': '∰',
+    'Cdot;': 'Ċ',
+    'Cedilla;': '¸',
+    'CenterDot;': '·',
+    'Cfr;': 'ℭ',
+    'Chi;': 'Χ',
+    'CircleDot;': '⊙',
+    'CircleMinus;': '⊖',
+    'CirclePlus;': '⊕',
+    'CircleTimes;': '⊗',
+    'ClockwiseContourIntegral;': '∲',
+    'CloseCurlyDoubleQuote;': '”',
+    'CloseCurlyQuote;': '’',
+    'Colon;': '∷',
+    'Colone;': '⩴',
+    'Congruent;': '≡',
+    'Conint;': '∯',
+    'ContourIntegral;': '∮',
+    'Copf;': 'ℂ',
+    'Coproduct;': '∐',
+    'CounterClockwiseContourIntegral;': '∳',
+    'Cross;': '⨯',
+    'Cscr;': '𝒞',
+    'Cup;': '⋓',
+    'CupCap;': '≍',
+    'DD;': 'ⅅ',
+    'DDotrahd;': '⤑',
+    'DJcy;': 'Ђ',
+    'DScy;': 'Ѕ',
+    'DZcy;': 'Џ',
+    'Dagger;': '‡',
+    'Darr;': '↡',
+    'Dashv;': '⫤',
+    'Dcaron;': 'Ď',
+    'Dcy;': 'Д',
+    'Del;': '∇',
+    'Delta;': 'Δ',
+    'Dfr;': '𝔇',
+    'DiacriticalAcute;': '´',
+    'DiacriticalDot;': '˙',
+    'DiacriticalDoubleAcute;': '˝',
+    'DiacriticalGrave;': '`',
+    'DiacriticalTilde;': '˜',
+    'Diamond;': '⋄',
+    'DifferentialD;': 'ⅆ',
+    'Dopf;': '𝔻',
+    'Dot;': '¨',
+    'DotDot;': '⃜',
+    'DotEqual;': '≐',
+    'DoubleContourIntegral;': '∯',
+    'DoubleDot;': '¨',
+    'DoubleDownArrow;': '⇓',
+    'DoubleLeftArrow;': '⇐',
+    'DoubleLeftRightArrow;': '⇔',
+    'DoubleLeftTee;': '⫤',
+    'DoubleLongLeftArrow;': '⟸',
+    'DoubleLongLeftRightArrow;': '⟺',
+    'DoubleLongRightArrow;': '⟹',
+    'DoubleRightArrow;': '⇒',
+    'DoubleRightTee;': '⊨',
+    'DoubleUpArrow;': '⇑',
+    'DoubleUpDownArrow;': '⇕',
+    'DoubleVerticalBar;': '∥',
+    'DownArrow;': '↓',
+    'DownArrowBar;': '⤓',
+    'DownArrowUpArrow;': '⇵',
+    'DownBreve;': '̑',
+    'DownLeftRightVector;': '⥐',
+    'DownLeftTeeVector;': '⥞',
+    'DownLeftVector;': '↽',
+    'DownLeftVectorBar;': '⥖',
+    'DownRightTeeVector;': '⥟',
+    'DownRightVector;': '⇁',
+    'DownRightVectorBar;': '⥗',
+    'DownTee;': '⊤',
+    'DownTeeArrow;': '↧',
+    'Downarrow;': '⇓',
+    'Dscr;': '𝒟',
+    'Dstrok;': 'Đ',
+    'ENG;': 'Ŋ',
+    'ETH': 'Ð',
+    'ETH;': 'Ð',
+    'Eacute': 'É',
+    'Eacute;': 'É',
+    'Ecaron;': 'Ě',
+    'Ecirc': 'Ê',
+    'Ecirc;': 'Ê',
+    'Ecy;': 'Э',
+    'Edot;': 'Ė',
+    'Efr;': '𝔈',
+    'Egrave': 'È',
+    'Egrave;': 'È',
+    'Element;': '∈',
+    'Emacr;': 'Ē',
+    'EmptySmallSquare;': '◻',
+    'EmptyVerySmallSquare;': '▫',
+    'Eogon;': 'Ę',
+    'Eopf;': '𝔼',
+    'Epsilon;': 'Ε',
+    'Equal;': '⩵',
+    'EqualTilde;': '≂',
+    'Equilibrium;': '⇌',
+    'Escr;': 'ℰ',
+    'Esim;': '⩳',
+    'Eta;': 'Η',
+    'Euml': 'Ë',
+    'Euml;': 'Ë',
+    'Exists;': '∃',
+    'ExponentialE;': 'ⅇ',
+    'Fcy;': 'Ф',
+    'Ffr;': '𝔉',
+    'FilledSmallSquare;': '◼',
+    'FilledVerySmallSquare;': '▪',
+    'Fopf;': '𝔽',
+    'ForAll;': '∀',
+    'Fouriertrf;': 'ℱ',
+    'Fscr;': 'ℱ',
+    'GJcy;': 'Ѓ',
+    'GT': '>',
+    'GT;': '>',
+    'Gamma;': 'Γ',
+    'Gammad;': 'Ϝ',
+    'Gbreve;': 'Ğ',
+    'Gcedil;': 'Ģ',
+    'Gcirc;': 'Ĝ',
+    'Gcy;': 'Г',
+    'Gdot;': 'Ġ',
+    'Gfr;': '𝔊',
+    'Gg;': '⋙',
+    'Gopf;': '𝔾',
+    'GreaterEqual;': '≥',
+    'GreaterEqualLess;': '⋛',
+    'GreaterFullEqual;': '≧',
+    'GreaterGreater;': '⪢',
+    'GreaterLess;': '≷',
+    'GreaterSlantEqual;': '⩾',
+    'GreaterTilde;': '≳',
+    'Gscr;': '𝒢',
+    'Gt;': '≫',
+    'HARDcy;': 'Ъ',
+    'Hacek;': 'ˇ',
+    'Hat;': '^',
+    'Hcirc;': 'Ĥ',
+    'Hfr;': 'ℌ',
+    'HilbertSpace;': 'ℋ',
+    'Hopf;': 'ℍ',
+    'HorizontalLine;': '─',
+    'Hscr;': 'ℋ',
+    'Hstrok;': 'Ħ',
+    'HumpDownHump;': '≎',
+    'HumpEqual;': '≏',
+    'IEcy;': 'Е',
+    'IJlig;': 'Ĳ',
+    'IOcy;': 'Ё',
+    'Iacute': 'Í',
+    'Iacute;': 'Í',
+    'Icirc': 'Î',
+    'Icirc;': 'Î',
+    'Icy;': 'И',
+    'Idot;': 'İ',
+    'Ifr;': 'ℑ',
+    'Igrave': 'Ì',
+    'Igrave;': 'Ì',
+    'Im;': 'ℑ',
+    'Imacr;': 'Ī',
+    'ImaginaryI;': 'ⅈ',
+    'Implies;': '⇒',
+    'Int;': '∬',
+    'Integral;': '∫',
+    'Intersection;': '⋂',
+    'InvisibleComma;': '\u2063',
+    'InvisibleTimes;': '\u2062',
+    'Iogon;': 'Į',
+    'Iopf;': '𝕀',
+    'Iota;': 'Ι',
+    'Iscr;': 'ℐ',
+    'Itilde;': 'Ĩ',
+    'Iukcy;': 'І',
+    'Iuml': 'Ï',
+    'Iuml;': 'Ï',
+    'Jcirc;': 'Ĵ',
+    'Jcy;': 'Й',
+    'Jfr;': '𝔍',
+    'Jopf;': '𝕁',
+    'Jscr;': '𝒥',
+    'Jsercy;': 'Ј',
+    'Jukcy;': 'Є',
+    'KHcy;': 'Х',
+    'KJcy;': 'Ќ',
+    'Kappa;': 'Κ',
+    'Kcedil;': 'Ķ',
+    'Kcy;': 'К',
+    'Kfr;': '𝔎',
+    'Kopf;': '𝕂',
+    'Kscr;': '𝒦',
+    'LJcy;': 'Љ',
+    'LT': '<',
+    'LT;': '<',
+    'Lacute;': 'Ĺ',
+    'Lambda;': 'Λ',
+    'Lang;': '⟪',
+    'Laplacetrf;': 'ℒ',
+    'Larr;': '↞',
+    'Lcaron;': 'Ľ',
+    'Lcedil;': 'Ļ',
+    'Lcy;': 'Л',
+    'LeftAngleBracket;': '⟨',
+    'LeftArrow;': '←',
+    'LeftArrowBar;': '⇤',
+    'LeftArrowRightArrow;': '⇆',
+    'LeftCeiling;': '⌈',
+    'LeftDoubleBracket;': '⟦',
+    'LeftDownTeeVector;': '⥡',
+    'LeftDownVector;': '⇃',
+    'LeftDownVectorBar;': '⥙',
+    'LeftFloor;': '⌊',
+    'LeftRightArrow;': '↔',
+    'LeftRightVector;': '⥎',
+    'LeftTee;': '⊣',
+    'LeftTeeArrow;': '↤',
+    'LeftTeeVector;': '⥚',
+    'LeftTriangle;': '⊲',
+    'LeftTriangleBar;': '⧏',
+    'LeftTriangleEqual;': '⊴',
+    'LeftUpDownVector;': '⥑',
+    'LeftUpTeeVector;': '⥠',
+    'LeftUpVector;': '↿',
+    'LeftUpVectorBar;': '⥘',
+    'LeftVector;': '↼',
+    'LeftVectorBar;': '⥒',
+    'Leftarrow;': '⇐',
+    'Leftrightarrow;': '⇔',
+    'LessEqualGreater;': '⋚',
+    'LessFullEqual;': '≦',
+    'LessGreater;': '≶',
+    'LessLess;': '⪡',
+    'LessSlantEqual;': '⩽',
+    'LessTilde;': '≲',
+    'Lfr;': '𝔏',
+    'Ll;': '⋘',
+    'Lleftarrow;': '⇚',
+    'Lmidot;': 'Ŀ',
+    'LongLeftArrow;': '⟵',
+    'LongLeftRightArrow;': '⟷',
+    'LongRightArrow;': '⟶',
+    'Longleftarrow;': '⟸',
+    'Longleftrightarrow;': '⟺',
+    'Longrightarrow;': '⟹',
+    'Lopf;': '𝕃',
+    'LowerLeftArrow;': '↙',
+    'LowerRightArrow;': '↘',
+    'Lscr;': 'ℒ',
+    'Lsh;': '↰',
+    'Lstrok;': 'Ł',
+    'Lt;': '≪',
+    'Map;': '⤅',
+    'Mcy;': 'М',
+    'MediumSpace;': '\u205f',
+    'Mellintrf;': 'ℳ',
+    'Mfr;': '𝔐',
+    'MinusPlus;': '∓',
+    'Mopf;': '𝕄',
+    'Mscr;': 'ℳ',
+    'Mu;': 'Μ',
+    'NJcy;': 'Њ',
+    'Nacute;': 'Ń',
+    'Ncaron;': 'Ň',
+    'Ncedil;': 'Ņ',
+    'Ncy;': 'Н',
+    'NegativeMediumSpace;': '\u200b',
+    'NegativeThickSpace;': '\u200b',
+    'NegativeThinSpace;': '\u200b',
+    'NegativeVeryThinSpace;': '\u200b',
+    'NestedGreaterGreater;': '≫',
+    'NestedLessLess;': '≪',
+    'NewLine;': '\n',
+    'Nfr;': '𝔑',
+    'NoBreak;': '\u2060',
+    'NonBreakingSpace;': '\xa0',
+    'Nopf;': 'ℕ',
+    'Not;': '⫬',
+    'NotCongruent;': '≢',
+    'NotCupCap;': '≭',
+    'NotDoubleVerticalBar;': '∦',
+    'NotElement;': '∉',
+    'NotEqual;': '≠',
+    'NotEqualTilde;': '≂̸',
+    'NotExists;': '∄',
+    'NotGreater;': '≯',
+    'NotGreaterEqual;': '≱',
+    'NotGreaterFullEqual;': '≧̸',
+    'NotGreaterGreater;': '≫̸',
+    'NotGreaterLess;': '≹',
+    'NotGreaterSlantEqual;': '⩾̸',
+    'NotGreaterTilde;': '≵',
+    'NotHumpDownHump;': '≎̸',
+    'NotHumpEqual;': '≏̸',
+    'NotLeftTriangle;': '⋪',
+    'NotLeftTriangleBar;': '⧏̸',
+    'NotLeftTriangleEqual;': '⋬',
+    'NotLess;': '≮',
+    'NotLessEqual;': '≰',
+    'NotLessGreater;': '≸',
+    'NotLessLess;': '≪̸',
+    'NotLessSlantEqual;': '⩽̸',
+    'NotLessTilde;': '≴',
+    'NotNestedGreaterGreater;': '⪢̸',
+    'NotNestedLessLess;': '⪡̸',
+    'NotPrecedes;': '⊀',
+    'NotPrecedesEqual;': '⪯̸',
+    'NotPrecedesSlantEqual;': '⋠',
+    'NotReverseElement;': '∌',
+    'NotRightTriangle;': '⋫',
+    'NotRightTriangleBar;': '⧐̸',
+    'NotRightTriangleEqual;': '⋭',
+    'NotSquareSubset;': '⊏̸',
+    'NotSquareSubsetEqual;': '⋢',
+    'NotSquareSuperset;': '⊐̸',
+    'NotSquareSupersetEqual;': '⋣',
+    'NotSubset;': '⊂⃒',
+    'NotSubsetEqual;': '⊈',
+    'NotSucceeds;': '⊁',
+    'NotSucceedsEqual;': '⪰̸',
+    'NotSucceedsSlantEqual;': '⋡',
+    'NotSucceedsTilde;': '≿̸',
+    'NotSuperset;': '⊃⃒',
+    'NotSupersetEqual;': '⊉',
+    'NotTilde;': '≁',
+    'NotTildeEqual;': '≄',
+    'NotTildeFullEqual;': '≇',
+    'NotTildeTilde;': '≉',
+    'NotVerticalBar;': '∤',
+    'Nscr;': '𝒩',
+    'Ntilde': 'Ñ',
+    'Ntilde;': 'Ñ',
+    'Nu;': 'Ν',
+    'OElig;': 'Œ',
+    'Oacute': 'Ó',
+    'Oacute;': 'Ó',
+    'Ocirc': 'Ô',
+    'Ocirc;': 'Ô',
+    'Ocy;': 'О',
+    'Odblac;': 'Ő',
+    'Ofr;': '𝔒',
+    'Ograve': 'Ò',
+    'Ograve;': 'Ò',
+    'Omacr;': 'Ō',
+    'Omega;': 'Ω',
+    'Omicron;': 'Ο',
+    'Oopf;': '𝕆',
+    'OpenCurlyDoubleQuote;': '“',
+    'OpenCurlyQuote;': '‘',
+    'Or;': '⩔',
+    'Oscr;': '𝒪',
+    'Oslash': 'Ø',
+    'Oslash;': 'Ø',
+    'Otilde': 'Õ',
+    'Otilde;': 'Õ',
+    'Otimes;': '⨷',
+    'Ouml': 'Ö',
+    'Ouml;': 'Ö',
+    'OverBar;': '‾',
+    'OverBrace;': '⏞',
+    'OverBracket;': '⎴',
+    'OverParenthesis;': '⏜',
+    'PartialD;': '∂',
+    'Pcy;': 'П',
+    'Pfr;': '𝔓',
+    'Phi;': 'Φ',
+    'Pi;': 'Π',
+    'PlusMinus;': '±',
+    'Poincareplane;': 'ℌ',
+    'Popf;': 'ℙ',
+    'Pr;': '⪻',
+    'Precedes;': '≺',
+    'PrecedesEqual;': '⪯',
+    'PrecedesSlantEqual;': '≼',
+    'PrecedesTilde;': '≾',
+    'Prime;': '″',
+    'Product;': '∏',
+    'Proportion;': '∷',
+    'Proportional;': '∝',
+    'Pscr;': '𝒫',
+    'Psi;': 'Ψ',
+    'QUOT': '"',
+    'QUOT;': '"',
+    'Qfr;': '𝔔',
+    'Qopf;': 'ℚ',
+    'Qscr;': '𝒬',
+    'RBarr;': '⤐',
+    'REG': '®',
+    'REG;': '®',
+    'Racute;': 'Ŕ',
+    'Rang;': '⟫',
+    'Rarr;': '↠',
+    'Rarrtl;': '⤖',
+    'Rcaron;': 'Ř',
+    'Rcedil;': 'Ŗ',
+    'Rcy;': 'Р',
+    'Re;': 'ℜ',
+    'ReverseElement;': '∋',
+    'ReverseEquilibrium;': '⇋',
+    'ReverseUpEquilibrium;': '⥯',
+    'Rfr;': 'ℜ',
+    'Rho;': 'Ρ',
+    'RightAngleBracket;': '⟩',
+    'RightArrow;': '→',
+    'RightArrowBar;': '⇥',
+    'RightArrowLeftArrow;': '⇄',
+    'RightCeiling;': '⌉',
+    'RightDoubleBracket;': '⟧',
+    'RightDownTeeVector;': '⥝',
+    'RightDownVector;': '⇂',
+    'RightDownVectorBar;': '⥕',
+    'RightFloor;': '⌋',
+    'RightTee;': '⊢',
+    'RightTeeArrow;': '↦',
+    'RightTeeVector;': '⥛',
+    'RightTriangle;': '⊳',
+    'RightTriangleBar;': '⧐',
+    'RightTriangleEqual;': '⊵',
+    'RightUpDownVector;': '⥏',
+    'RightUpTeeVector;': '⥜',
+    'RightUpVector;': '↾',
+    'RightUpVectorBar;': '⥔',
+    'RightVector;': '⇀',
+    'RightVectorBar;': '⥓',
+    'Rightarrow;': '⇒',
+    'Ropf;': 'ℝ',
+    'RoundImplies;': '⥰',
+    'Rrightarrow;': '⇛',
+    'Rscr;': 'ℛ',
+    'Rsh;': '↱',
+    'RuleDelayed;': '⧴',
+    'SHCHcy;': 'Щ',
+    'SHcy;': 'Ш',
+    'SOFTcy;': 'Ь',
+    'Sacute;': 'Ś',
+    'Sc;': '⪼',
+    'Scaron;': 'Š',
+    'Scedil;': 'Ş',
+    'Scirc;': 'Ŝ',
+    'Scy;': 'С',
+    'Sfr;': '𝔖',
+    'ShortDownArrow;': '↓',
+    'ShortLeftArrow;': '←',
+    'ShortRightArrow;': '→',
+    'ShortUpArrow;': '↑',
+    'Sigma;': 'Σ',
+    'SmallCircle;': '∘',
+    'Sopf;': '𝕊',
+    'Sqrt;': '√',
+    'Square;': '□',
+    'SquareIntersection;': '⊓',
+    'SquareSubset;': '⊏',
+    'SquareSubsetEqual;': '⊑',
+    'SquareSuperset;': '⊐',
+    'SquareSupersetEqual;': '⊒',
+    'SquareUnion;': '⊔',
+    'Sscr;': '𝒮',
+    'Star;': '⋆',
+    'Sub;': '⋐',
+    'Subset;': '⋐',
+    'SubsetEqual;': '⊆',
+    'Succeeds;': '≻',
+    'SucceedsEqual;': '⪰',
+    'SucceedsSlantEqual;': '≽',
+    'SucceedsTilde;': '≿',
+    'SuchThat;': '∋',
+    'Sum;': '∑',
+    'Sup;': '⋑',
+    'Superset;': '⊃',
+    'SupersetEqual;': '⊇',
+    'Supset;': '⋑',
+    'THORN': 'Þ',
+    'THORN;': 'Þ',
+    'TRADE;': '™',
+    'TSHcy;': 'Ћ',
+    'TScy;': 'Ц',
+    'Tab;': '\t',
+    'Tau;': 'Τ',
+    'Tcaron;': 'Ť',
+    'Tcedil;': 'Ţ',
+    'Tcy;': 'Т',
+    'Tfr;': '𝔗',
+    'Therefore;': '∴',
+    'Theta;': 'Θ',
+    'ThickSpace;': '\u205f\u200a',
+    'ThinSpace;': '\u2009',
+    'Tilde;': '∼',
+    'TildeEqual;': '≃',
+    'TildeFullEqual;': '≅',
+    'TildeTilde;': '≈',
+    'Topf;': '𝕋',
+    'TripleDot;': '⃛',
+    'Tscr;': '𝒯',
+    'Tstrok;': 'Ŧ',
+    'Uacute': 'Ú',
+    'Uacute;': 'Ú',
+    'Uarr;': '↟',
+    'Uarrocir;': '⥉',
+    'Ubrcy;': 'Ў',
+    'Ubreve;': 'Ŭ',
+    'Ucirc': 'Û',
+    'Ucirc;': 'Û',
+    'Ucy;': 'У',
+    'Udblac;': 'Ű',
+    'Ufr;': '𝔘',
+    'Ugrave': 'Ù',
+    'Ugrave;': 'Ù',
+    'Umacr;': 'Ū',
+    'UnderBar;': '_',
+    'UnderBrace;': '⏟',
+    'UnderBracket;': '⎵',
+    'UnderParenthesis;': '⏝',
+    'Union;': '⋃',
+    'UnionPlus;': '⊎',
+    'Uogon;': 'Ų',
+    'Uopf;': '𝕌',
+    'UpArrow;': '↑',
+    'UpArrowBar;': '⤒',
+    'UpArrowDownArrow;': '⇅',
+    'UpDownArrow;': '↕',
+    'UpEquilibrium;': '⥮',
+    'UpTee;': '⊥',
+    'UpTeeArrow;': '↥',
+    'Uparrow;': '⇑',
+    'Updownarrow;': '⇕',
+    'UpperLeftArrow;': '↖',
+    'UpperRightArrow;': '↗',
+    'Upsi;': 'ϒ',
+    'Upsilon;': 'Υ',
+    'Uring;': 'Ů',
+    'Uscr;': '𝒰',
+    'Utilde;': 'Ũ',
+    'Uuml': 'Ü',
+    'Uuml;': 'Ü',
+    'VDash;': '⊫',
+    'Vbar;': '⫫',
+    'Vcy;': 'В',
+    'Vdash;': '⊩',
+    'Vdashl;': '⫦',
+    'Vee;': '⋁',
+    'Verbar;': '‖',
+    'Vert;': '‖',
+    'VerticalBar;': '∣',
+    'VerticalLine;': '|',
+    'VerticalSeparator;': '❘',
+    'VerticalTilde;': '≀',
+    'VeryThinSpace;': '\u200a',
+    'Vfr;': '𝔙',
+    'Vopf;': '𝕍',
+    'Vscr;': '𝒱',
+    'Vvdash;': '⊪',
+    'Wcirc;': 'Ŵ',
+    'Wedge;': '⋀',
+    'Wfr;': '𝔚',
+    'Wopf;': '𝕎',
+    'Wscr;': '𝒲',
+    'Xfr;': '𝔛',
+    'Xi;': 'Ξ',
+    'Xopf;': '𝕏',
+    'Xscr;': '𝒳',
+    'YAcy;': 'Я',
+    'YIcy;': 'Ї',
+    'YUcy;': 'Ю',
+    'Yacute': 'Ý',
+    'Yacute;': 'Ý',
+    'Ycirc;': 'Ŷ',
+    'Ycy;': 'Ы',
+    'Yfr;': '𝔜',
+    'Yopf;': '𝕐',
+    'Yscr;': '𝒴',
+    'Yuml;': 'Ÿ',
+    'ZHcy;': 'Ж',
+    'Zacute;': 'Ź',
+    'Zcaron;': 'Ž',
+    'Zcy;': 'З',
+    'Zdot;': 'Ż',
+    'ZeroWidthSpace;': '\u200b',
+    'Zeta;': 'Ζ',
+    'Zfr;': 'ℨ',
+    'Zopf;': 'ℤ',
+    'Zscr;': '𝒵',
+    'aacute': 'á',
+    'aacute;': 'á',
+    'abreve;': 'ă',
+    'ac;': '∾',
+    'acE;': '∾̳',
+    'acd;': '∿',
+    'acirc': 'â',
+    'acirc;': 'â',
+    'acute': '´',
+    'acute;': '´',
+    'acy;': 'а',
+    'aelig': 'æ',
+    'aelig;': 'æ',
+    'af;': '\u2061',
+    'afr;': '𝔞',
+    'agrave': 'à',
+    'agrave;': 'à',
+    'alefsym;': 'ℵ',
+    'aleph;': 'ℵ',
+    'alpha;': 'α',
+    'amacr;': 'ā',
+    'amalg;': '⨿',
+    'amp': '&',
+    'amp;': '&',
+    'and;': '∧',
+    'andand;': '⩕',
+    'andd;': '⩜',
+    'andslope;': '⩘',
+    'andv;': '⩚',
+    'ang;': '∠',
+    'ange;': '⦤',
+    'angle;': '∠',
+    'angmsd;': '∡',
+    'angmsdaa;': '⦨',
+    'angmsdab;': '⦩',
+    'angmsdac;': '⦪',
+    'angmsdad;': '⦫',
+    'angmsdae;': '⦬',
+    'angmsdaf;': '⦭',
+    'angmsdag;': '⦮',
+    'angmsdah;': '⦯',
+    'angrt;': '∟',
+    'angrtvb;': '⊾',
+    'angrtvbd;': '⦝',
+    'angsph;': '∢',
+    'angst;': 'Å',
+    'angzarr;': '⍼',
+    'aogon;': 'ą',
+    'aopf;': '𝕒',
+    'ap;': '≈',
+    'apE;': '⩰',
+    'apacir;': '⩯',
+    'ape;': '≊',
+    'apid;': '≋',
+    'apos;': "'",
+    'approx;': '≈',
+    'approxeq;': '≊',
+    'aring': 'å',
+    'aring;': 'å',
+    'ascr;': '𝒶',
+    'ast;': '*',
+    'asymp;': '≈',
+    'asympeq;': '≍',
+    'atilde': 'ã',
+    'atilde;': 'ã',
+    'auml': 'ä',
+    'auml;': 'ä',
+    'awconint;': '∳',
+    'awint;': '⨑',
+    'bNot;': '⫭',
+    'backcong;': '≌',
+    'backepsilon;': '϶',
+    'backprime;': '‵',
+    'backsim;': '∽',
+    'backsimeq;': '⋍',
+    'barvee;': '⊽',
+    'barwed;': '⌅',
+    'barwedge;': '⌅',
+    'bbrk;': '⎵',
+    'bbrktbrk;': '⎶',
+    'bcong;': '≌',
+    'bcy;': 'б',
+    'bdquo;': '„',
+    'becaus;': '∵',
+    'because;': '∵',
+    'bemptyv;': '⦰',
+    'bepsi;': '϶',
+    'bernou;': 'ℬ',
+    'beta;': 'β',
+    'beth;': 'ℶ',
+    'between;': '≬',
+    'bfr;': '𝔟',
+    'bigcap;': '⋂',
+    'bigcirc;': '◯',
+    'bigcup;': '⋃',
+    'bigodot;': '⨀',
+    'bigoplus;': '⨁',
+    'bigotimes;': '⨂',
+    'bigsqcup;': '⨆',
+    'bigstar;': '★',
+    'bigtriangledown;': '▽',
+    'bigtriangleup;': '△',
+    'biguplus;': '⨄',
+    'bigvee;': '⋁',
+    'bigwedge;': '⋀',
+    'bkarow;': '⤍',
+    'blacklozenge;': '⧫',
+    'blacksquare;': '▪',
+    'blacktriangle;': '▴',
+    'blacktriangledown;': '▾',
+    'blacktriangleleft;': '◂',
+    'blacktriangleright;': '▸',
+    'blank;': '␣',
+    'blk12;': '▒',
+    'blk14;': '░',
+    'blk34;': '▓',
+    'block;': '█',
+    'bne;': '=⃥',
+    'bnequiv;': '≡⃥',
+    'bnot;': '⌐',
+    'bopf;': '𝕓',
+    'bot;': '⊥',
+    'bottom;': '⊥',
+    'bowtie;': '⋈',
+    'boxDL;': '╗',
+    'boxDR;': '╔',
+    'boxDl;': '╖',
+    'boxDr;': '╓',
+    'boxH;': '═',
+    'boxHD;': '╦',
+    'boxHU;': '╩',
+    'boxHd;': '╤',
+    'boxHu;': '╧',
+    'boxUL;': '╝',
+    'boxUR;': '╚',
+    'boxUl;': '╜',
+    'boxUr;': '╙',
+    'boxV;': '║',
+    'boxVH;': '╬',
+    'boxVL;': '╣',
+    'boxVR;': '╠',
+    'boxVh;': '╫',
+    'boxVl;': '╢',
+    'boxVr;': '╟',
+    'boxbox;': '⧉',
+    'boxdL;': '╕',
+    'boxdR;': '╒',
+    'boxdl;': '┐',
+    'boxdr;': '┌',
+    'boxh;': '─',
+    'boxhD;': '╥',
+    'boxhU;': '╨',
+    'boxhd;': '┬',
+    'boxhu;': '┴',
+    'boxminus;': '⊟',
+    'boxplus;': '⊞',
+    'boxtimes;': '⊠',
+    'boxuL;': '╛',
+    'boxuR;': '╘',
+    'boxul;': '┘',
+    'boxur;': '└',
+    'boxv;': '│',
+    'boxvH;': '╪',
+    'boxvL;': '╡',
+    'boxvR;': '╞',
+    'boxvh;': '┼',
+    'boxvl;': '┤',
+    'boxvr;': '├',
+    'bprime;': '‵',
+    'breve;': '˘',
+    'brvbar': '¦',
+    'brvbar;': '¦',
+    'bscr;': '𝒷',
+    'bsemi;': '⁏',
+    'bsim;': '∽',
+    'bsime;': '⋍',
+    'bsol;': '\\',
+    'bsolb;': '⧅',
+    'bsolhsub;': '⟈',
+    'bull;': '•',
+    'bullet;': '•',
+    'bump;': '≎',
+    'bumpE;': '⪮',
+    'bumpe;': '≏',
+    'bumpeq;': '≏',
+    'cacute;': 'ć',
+    'cap;': '∩',
+    'capand;': '⩄',
+    'capbrcup;': '⩉',
+    'capcap;': '⩋',
+    'capcup;': '⩇',
+    'capdot;': '⩀',
+    'caps;': '∩︀',
+    'caret;': '⁁',
+    'caron;': 'ˇ',
+    'ccaps;': '⩍',
+    'ccaron;': 'č',
+    'ccedil': 'ç',
+    'ccedil;': 'ç',
+    'ccirc;': 'ĉ',
+    'ccups;': '⩌',
+    'ccupssm;': '⩐',
+    'cdot;': 'ċ',
+    'cedil': '¸',
+    'cedil;': '¸',
+    'cemptyv;': '⦲',
+    'cent': '¢',
+    'cent;': '¢',
+    'centerdot;': '·',
+    'cfr;': '𝔠',
+    'chcy;': 'ч',
+    'check;': '✓',
+    'checkmark;': '✓',
+    'chi;': 'χ',
+    'cir;': '○',
+    'cirE;': '⧃',
+    'circ;': 'ˆ',
+    'circeq;': '≗',
+    'circlearrowleft;': '↺',
+    'circlearrowright;': '↻',
+    'circledR;': '®',
+    'circledS;': 'Ⓢ',
+    'circledast;': '⊛',
+    'circledcirc;': '⊚',
+    'circleddash;': '⊝',
+    'cire;': '≗',
+    'cirfnint;': '⨐',
+    'cirmid;': '⫯',
+    'cirscir;': '⧂',
+    'clubs;': '♣',
+    'clubsuit;': '♣',
+    'colon;': ':',
+    'colone;': '≔',
+    'coloneq;': '≔',
+    'comma;': ',',
+    'commat;': '@',
+    'comp;': '∁',
+    'compfn;': '∘',
+    'complement;': '∁',
+    'complexes;': 'ℂ',
+    'cong;': '≅',
+    'congdot;': '⩭',
+    'conint;': '∮',
+    'copf;': '𝕔',
+    'coprod;': '∐',
+    'copy': '©',
+    'copy;': '©',
+    'copysr;': '℗',
+    'crarr;': '↵',
+    'cross;': '✗',
+    'cscr;': '𝒸',
+    'csub;': '⫏',
+    'csube;': '⫑',
+    'csup;': '⫐',
+    'csupe;': '⫒',
+    'ctdot;': '⋯',
+    'cudarrl;': '⤸',
+    'cudarrr;': '⤵',
+    'cuepr;': '⋞',
+    'cuesc;': '⋟',
+    'cularr;': '↶',
+    'cularrp;': '⤽',
+    'cup;': '∪',
+    'cupbrcap;': '⩈',
+    'cupcap;': '⩆',
+    'cupcup;': '⩊',
+    'cupdot;': '⊍',
+    'cupor;': '⩅',
+    'cups;': '∪︀',
+    'curarr;': '↷',
+    'curarrm;': '⤼',
+    'curlyeqprec;': '⋞',
+    'curlyeqsucc;': '⋟',
+    'curlyvee;': '⋎',
+    'curlywedge;': '⋏',
+    'curren': '¤',
+    'curren;': '¤',
+    'curvearrowleft;': '↶',
+    'curvearrowright;': '↷',
+    'cuvee;': '⋎',
+    'cuwed;': '⋏',
+    'cwconint;': '∲',
+    'cwint;': '∱',
+    'cylcty;': '⌭',
+    'dArr;': '⇓',
+    'dHar;': '⥥',
+    'dagger;': '†',
+    'daleth;': 'ℸ',
+    'darr;': '↓',
+    'dash;': '‐',
+    'dashv;': '⊣',
+    'dbkarow;': '⤏',
+    'dblac;': '˝',
+    'dcaron;': 'ď',
+    'dcy;': 'д',
+    'dd;': 'ⅆ',
+    'ddagger;': '‡',
+    'ddarr;': '⇊',
+    'ddotseq;': '⩷',
+    'deg': '°',
+    'deg;': '°',
+    'delta;': 'δ',
+    'demptyv;': '⦱',
+    'dfisht;': '⥿',
+    'dfr;': '𝔡',
+    'dharl;': '⇃',
+    'dharr;': '⇂',
+    'diam;': '⋄',
+    'diamond;': '⋄',
+    'diamondsuit;': '♦',
+    'diams;': '♦',
+    'die;': '¨',
+    'digamma;': 'ϝ',
+    'disin;': '⋲',
+    'div;': '÷',
+    'divide': '÷',
+    'divide;': '÷',
+    'divideontimes;': '⋇',
+    'divonx;': '⋇',
+    'djcy;': 'ђ',
+    'dlcorn;': '⌞',
+    'dlcrop;': '⌍',
+    'dollar;': '$',
+    'dopf;': '𝕕',
+    'dot;': '˙',
+    'doteq;': '≐',
+    'doteqdot;': '≑',
+    'dotminus;': '∸',
+    'dotplus;': '∔',
+    'dotsquare;': '⊡',
+    'doublebarwedge;': '⌆',
+    'downarrow;': '↓',
+    'downdownarrows;': '⇊',
+    'downharpoonleft;': '⇃',
+    'downharpoonright;': '⇂',
+    'drbkarow;': '⤐',
+    'drcorn;': '⌟',
+    'drcrop;': '⌌',
+    'dscr;': '𝒹',
+    'dscy;': 'ѕ',
+    'dsol;': '⧶',
+    'dstrok;': 'đ',
+    'dtdot;': '⋱',
+    'dtri;': '▿',
+    'dtrif;': '▾',
+    'duarr;': '⇵',
+    'duhar;': '⥯',
+    'dwangle;': '⦦',
+    'dzcy;': 'џ',
+    'dzigrarr;': '⟿',
+    'eDDot;': '⩷',
+    'eDot;': '≑',
+    'eacute': 'é',
+    'eacute;': 'é',
+    'easter;': '⩮',
+    'ecaron;': 'ě',
+    'ecir;': '≖',
+    'ecirc': 'ê',
+    'ecirc;': 'ê',
+    'ecolon;': '≕',
+    'ecy;': 'э',
+    'edot;': 'ė',
+    'ee;': 'ⅇ',
+    'efDot;': '≒',
+    'efr;': '𝔢',
+    'eg;': '⪚',
+    'egrave': 'è',
+    'egrave;': 'è',
+    'egs;': '⪖',
+    'egsdot;': '⪘',
+    'el;': '⪙',
+    'elinters;': '⏧',
+    'ell;': 'ℓ',
+    'els;': '⪕',
+    'elsdot;': '⪗',
+    'emacr;': 'ē',
+    'empty;': '∅',
+    'emptyset;': '∅',
+    'emptyv;': '∅',
+    'emsp13;': '\u2004',
+    'emsp14;': '\u2005',
+    'emsp;': '\u2003',
+    'eng;': 'ŋ',
+    'ensp;': '\u2002',
+    'eogon;': 'ę',
+    'eopf;': '𝕖',
+    'epar;': '⋕',
+    'eparsl;': '⧣',
+    'eplus;': '⩱',
+    'epsi;': 'ε',
+    'epsilon;': 'ε',
+    'epsiv;': 'ϵ',
+    'eqcirc;': '≖',
+    'eqcolon;': '≕',
+    'eqsim;': '≂',
+    'eqslantgtr;': '⪖',
+    'eqslantless;': '⪕',
+    'equals;': '=',
+    'equest;': '≟',
+    'equiv;': '≡',
+    'equivDD;': '⩸',
+    'eqvparsl;': '⧥',
+    'erDot;': '≓',
+    'erarr;': '⥱',
+    'escr;': 'ℯ',
+    'esdot;': '≐',
+    'esim;': '≂',
+    'eta;': 'η',
+    'eth': 'ð',
+    'eth;': 'ð',
+    'euml': 'ë',
+    'euml;': 'ë',
+    'euro;': '€',
+    'excl;': '!',
+    'exist;': '∃',
+    'expectation;': 'ℰ',
+    'exponentiale;': 'ⅇ',
+    'fallingdotseq;': '≒',
+    'fcy;': 'ф',
+    'female;': '♀',
+    'ffilig;': 'ﬃ',
+    'fflig;': 'ﬀ',
+    'ffllig;': 'ﬄ',
+    'ffr;': '𝔣',
+    'filig;': 'ﬁ',
+    'fjlig;': 'fj',
+    'flat;': '♭',
+    'fllig;': 'ﬂ',
+    'fltns;': '▱',
+    'fnof;': 'ƒ',
+    'fopf;': '𝕗',
+    'forall;': '∀',
+    'fork;': '⋔',
+    'forkv;': '⫙',
+    'fpartint;': '⨍',
+    'frac12': '½',
+    'frac12;': '½',
+    'frac13;': '⅓',
+    'frac14': '¼',
+    'frac14;': '¼',
+    'frac15;': '⅕',
+    'frac16;': '⅙',
+    'frac18;': '⅛',
+    'frac23;': '⅔',
+    'frac25;': '⅖',
+    'frac34': '¾',
+    'frac34;': '¾',
+    'frac35;': '⅗',
+    'frac38;': '⅜',
+    'frac45;': '⅘',
+    'frac56;': '⅚',
+    'frac58;': '⅝',
+    'frac78;': '⅞',
+    'frasl;': '⁄',
+    'frown;': '⌢',
+    'fscr;': '𝒻',
+    'gE;': '≧',
+    'gEl;': '⪌',
+    'gacute;': 'ǵ',
+    'gamma;': 'γ',
+    'gammad;': 'ϝ',
+    'gap;': '⪆',
+    'gbreve;': 'ğ',
+    'gcirc;': 'ĝ',
+    'gcy;': 'г',
+    'gdot;': 'ġ',
+    'ge;': '≥',
+    'gel;': '⋛',
+    'geq;': '≥',
+    'geqq;': '≧',
+    'geqslant;': '⩾',
+    'ges;': '⩾',
+    'gescc;': '⪩',
+    'gesdot;': '⪀',
+    'gesdoto;': '⪂',
+    'gesdotol;': '⪄',
+    'gesl;': '⋛︀',
+    'gesles;': '⪔',
+    'gfr;': '𝔤',
+    'gg;': '≫',
+    'ggg;': '⋙',
+    'gimel;': 'ℷ',
+    'gjcy;': 'ѓ',
+    'gl;': '≷',
+    'glE;': '⪒',
+    'gla;': '⪥',
+    'glj;': '⪤',
+    'gnE;': '≩',
+    'gnap;': '⪊',
+    'gnapprox;': '⪊',
+    'gne;': '⪈',
+    'gneq;': '⪈',
+    'gneqq;': '≩',
+    'gnsim;': '⋧',
+    'gopf;': '𝕘',
+    'grave;': '`',
+    'gscr;': 'ℊ',
+    'gsim;': '≳',
+    'gsime;': '⪎',
+    'gsiml;': '⪐',
+    'gt': '>',
+    'gt;': '>',
+    'gtcc;': '⪧',
+    'gtcir;': '⩺',
+    'gtdot;': '⋗',
+    'gtlPar;': '⦕',
+    'gtquest;': '⩼',
+    'gtrapprox;': '⪆',
+    'gtrarr;': '⥸',
+    'gtrdot;': '⋗',
+    'gtreqless;': '⋛',
+    'gtreqqless;': '⪌',
+    'gtrless;': '≷',
+    'gtrsim;': '≳',
+    'gvertneqq;': '≩︀',
+    'gvnE;': '≩︀',
+    'hArr;': '⇔',
+    'hairsp;': '\u200a',
+    'half;': '½',
+    'hamilt;': 'ℋ',
+    'hardcy;': 'ъ',
+    'harr;': '↔',
+    'harrcir;': '⥈',
+    'harrw;': '↭',
+    'hbar;': 'ℏ',
+    'hcirc;': 'ĥ',
+    'hearts;': '♥',
+    'heartsuit;': '♥',
+    'hellip;': '…',
+    'hercon;': '⊹',
+    'hfr;': '𝔥',
+    'hksearow;': '⤥',
+    'hkswarow;': '⤦',
+    'hoarr;': '⇿',
+    'homtht;': '∻',
+    'hookleftarrow;': '↩',
+    'hookrightarrow;': '↪',
+    'hopf;': '𝕙',
+    'horbar;': '―',
+    'hscr;': '𝒽',
+    'hslash;': 'ℏ',
+    'hstrok;': 'ħ',
+    'hybull;': '⁃',
+    'hyphen;': '‐',
+    'iacute': 'í',
+    'iacute;': 'í',
+    'ic;': '\u2063',
+    'icirc': 'î',
+    'icirc;': 'î',
+    'icy;': 'и',
+    'iecy;': 'е',
+    'iexcl': '¡',
+    'iexcl;': '¡',
+    'iff;': '⇔',
+    'ifr;': '𝔦',
+    'igrave': 'ì',
+    'igrave;': 'ì',
+    'ii;': 'ⅈ',
+    'iiiint;': '⨌',
+    'iiint;': '∭',
+    'iinfin;': '⧜',
+    'iiota;': '℩',
+    'ijlig;': 'ĳ',
+    'imacr;': 'ī',
+    'image;': 'ℑ',
+    'imagline;': 'ℐ',
+    'imagpart;': 'ℑ',
+    'imath;': 'ı',
+    'imof;': '⊷',
+    'imped;': 'Ƶ',
+    'in;': '∈',
+    'incare;': '℅',
+    'infin;': '∞',
+    'infintie;': '⧝',
+    'inodot;': 'ı',
+    'int;': '∫',
+    'intcal;': '⊺',
+    'integers;': 'ℤ',
+    'intercal;': '⊺',
+    'intlarhk;': '⨗',
+    'intprod;': '⨼',
+    'iocy;': 'ё',
+    'iogon;': 'į',
+    'iopf;': '𝕚',
+    'iota;': 'ι',
+    'iprod;': '⨼',
+    'iquest': '¿',
+    'iquest;': '¿',
+    'iscr;': '𝒾',
+    'isin;': '∈',
+    'isinE;': '⋹',
+    'isindot;': '⋵',
+    'isins;': '⋴',
+    'isinsv;': '⋳',
+    'isinv;': '∈',
+    'it;': '\u2062',
+    'itilde;': 'ĩ',
+    'iukcy;': 'і',
+    'iuml': 'ï',
+    'iuml;': 'ï',
+    'jcirc;': 'ĵ',
+    'jcy;': 'й',
+    'jfr;': '𝔧',
+    'jmath;': 'ȷ',
+    'jopf;': '𝕛',
+    'jscr;': '𝒿',
+    'jsercy;': 'ј',
+    'jukcy;': 'є',
+    'kappa;': 'κ',
+    'kappav;': 'ϰ',
+    'kcedil;': 'ķ',
+    'kcy;': 'к',
+    'kfr;': '𝔨',
+    'kgreen;': 'ĸ',
+    'khcy;': 'х',
+    'kjcy;': 'ќ',
+    'kopf;': '𝕜',
+    'kscr;': '𝓀',
+    'lAarr;': '⇚',
+    'lArr;': '⇐',
+    'lAtail;': '⤛',
+    'lBarr;': '⤎',
+    'lE;': '≦',
+    'lEg;': '⪋',
+    'lHar;': '⥢',
+    'lacute;': 'ĺ',
+    'laemptyv;': '⦴',
+    'lagran;': 'ℒ',
+    'lambda;': 'λ',
+    'lang;': '⟨',
+    'langd;': '⦑',
+    'langle;': '⟨',
+    'lap;': '⪅',
+    'laquo': '«',
+    'laquo;': '«',
+    'larr;': '←',
+    'larrb;': '⇤',
+    'larrbfs;': '⤟',
+    'larrfs;': '⤝',
+    'larrhk;': '↩',
+    'larrlp;': '↫',
+    'larrpl;': '⤹',
+    'larrsim;': '⥳',
+    'larrtl;': '↢',
+    'lat;': '⪫',
+    'latail;': '⤙',
+    'late;': '⪭',
+    'lates;': '⪭︀',
+    'lbarr;': '⤌',
+    'lbbrk;': '❲',
+    'lbrace;': '{',
+    'lbrack;': '[',
+    'lbrke;': '⦋',
+    'lbrksld;': '⦏',
+    'lbrkslu;': '⦍',
+    'lcaron;': 'ľ',
+    'lcedil;': 'ļ',
+    'lceil;': '⌈',
+    'lcub;': '{',
+    'lcy;': 'л',
+    'ldca;': '⤶',
+    'ldquo;': '“',
+    'ldquor;': '„',
+    'ldrdhar;': '⥧',
+    'ldrushar;': '⥋',
+    'ldsh;': '↲',
+    'le;': '≤',
+    'leftarrow;': '←',
+    'leftarrowtail;': '↢',
+    'leftharpoondown;': '↽',
+    'leftharpoonup;': '↼',
+    'leftleftarrows;': '⇇',
+    'leftrightarrow;': '↔',
+    'leftrightarrows;': '⇆',
+    'leftrightharpoons;': '⇋',
+    'leftrightsquigarrow;': '↭',
+    'leftthreetimes;': '⋋',
+    'leg;': '⋚',
+    'leq;': '≤',
+    'leqq;': '≦',
+    'leqslant;': '⩽',
+    'les;': '⩽',
+    'lescc;': '⪨',
+    'lesdot;': '⩿',
+    'lesdoto;': '⪁',
+    'lesdotor;': '⪃',
+    'lesg;': '⋚︀',
+    'lesges;': '⪓',
+    'lessapprox;': '⪅',
+    'lessdot;': '⋖',
+    'lesseqgtr;': '⋚',
+    'lesseqqgtr;': '⪋',
+    'lessgtr;': '≶',
+    'lesssim;': '≲',
+    'lfisht;': '⥼',
+    'lfloor;': '⌊',
+    'lfr;': '𝔩',
+    'lg;': '≶',
+    'lgE;': '⪑',
+    'lhard;': '↽',
+    'lharu;': '↼',
+    'lharul;': '⥪',
+    'lhblk;': '▄',
+    'ljcy;': 'љ',
+    'll;': '≪',
+    'llarr;': '⇇',
+    'llcorner;': '⌞',
+    'llhard;': '⥫',
+    'lltri;': '◺',
+    'lmidot;': 'ŀ',
+    'lmoust;': '⎰',
+    'lmoustache;': '⎰',
+    'lnE;': '≨',
+    'lnap;': '⪉',
+    'lnapprox;': '⪉',
+    'lne;': '⪇',
+    'lneq;': '⪇',
+    'lneqq;': '≨',
+    'lnsim;': '⋦',
+    'loang;': '⟬',
+    'loarr;': '⇽',
+    'lobrk;': '⟦',
+    'longleftarrow;': '⟵',
+    'longleftrightarrow;': '⟷',
+    'longmapsto;': '⟼',
+    'longrightarrow;': '⟶',
+    'looparrowleft;': '↫',
+    'looparrowright;': '↬',
+    'lopar;': '⦅',
+    'lopf;': '𝕝',
+    'loplus;': '⨭',
+    'lotimes;': '⨴',
+    'lowast;': '∗',
+    'lowbar;': '_',
+    'loz;': '◊',
+    'lozenge;': '◊',
+    'lozf;': '⧫',
+    'lpar;': '(',
+    'lparlt;': '⦓',
+    'lrarr;': '⇆',
+    'lrcorner;': '⌟',
+    'lrhar;': '⇋',
+    'lrhard;': '⥭',
+    'lrm;': '\u200e',
+    'lrtri;': '⊿',
+    'lsaquo;': '‹',
+    'lscr;': '𝓁',
+    'lsh;': '↰',
+    'lsim;': '≲',
+    'lsime;': '⪍',
+    'lsimg;': '⪏',
+    'lsqb;': '[',
+    'lsquo;': '‘',
+    'lsquor;': '‚',
+    'lstrok;': 'ł',
+    'lt': '<',
+    'lt;': '<',
+    'ltcc;': '⪦',
+    'ltcir;': '⩹',
+    'ltdot;': '⋖',
+    'lthree;': '⋋',
+    'ltimes;': '⋉',
+    'ltlarr;': '⥶',
+    'ltquest;': '⩻',
+    'ltrPar;': '⦖',
+    'ltri;': '◃',
+    'ltrie;': '⊴',
+    'ltrif;': '◂',
+    'lurdshar;': '⥊',
+    'luruhar;': '⥦',
+    'lvertneqq;': '≨︀',
+    'lvnE;': '≨︀',
+    'mDDot;': '∺',
+    'macr': '¯',
+    'macr;': '¯',
+    'male;': '♂',
+    'malt;': '✠',
+    'maltese;': '✠',
+    'map;': '↦',
+    'mapsto;': '↦',
+    'mapstodown;': '↧',
+    'mapstoleft;': '↤',
+    'mapstoup;': '↥',
+    'marker;': '▮',
+    'mcomma;': '⨩',
+    'mcy;': 'м',
+    'mdash;': '—',
+    'measuredangle;': '∡',
+    'mfr;': '𝔪',
+    'mho;': '℧',
+    'micro': 'µ',
+    'micro;': 'µ',
+    'mid;': '∣',
+    'midast;': '*',
+    'midcir;': '⫰',
+    'middot': '·',
+    'middot;': '·',
+    'minus;': '−',
+    'minusb;': '⊟',
+    'minusd;': '∸',
+    'minusdu;': '⨪',
+    'mlcp;': '⫛',
+    'mldr;': '…',
+    'mnplus;': '∓',
+    'models;': '⊧',
+    'mopf;': '𝕞',
+    'mp;': '∓',
+    'mscr;': '𝓂',
+    'mstpos;': '∾',
+    'mu;': 'μ',
+    'multimap;': '⊸',
+    'mumap;': '⊸',
+    'nGg;': '⋙̸',
+    'nGt;': '≫⃒',
+    'nGtv;': '≫̸',
+    'nLeftarrow;': '⇍',
+    'nLeftrightarrow;': '⇎',
+    'nLl;': '⋘̸',
+    'nLt;': '≪⃒',
+    'nLtv;': '≪̸',
+    'nRightarrow;': '⇏',
+    'nVDash;': '⊯',
+    'nVdash;': '⊮',
+    'nabla;': '∇',
+    'nacute;': 'ń',
+    'nang;': '∠⃒',
+    'nap;': '≉',
+    'napE;': '⩰̸',
+    'napid;': '≋̸',
+    'napos;': 'ŉ',
+    'napprox;': '≉',
+    'natur;': '♮',
+    'natural;': '♮',
+    'naturals;': 'ℕ',
+    'nbsp': '\xa0',
+    'nbsp;': '\xa0',
+    'nbump;': '≎̸',
+    'nbumpe;': '≏̸',
+    'ncap;': '⩃',
+    'ncaron;': 'ň',
+    'ncedil;': 'ņ',
+    'ncong;': '≇',
+    'ncongdot;': '⩭̸',
+    'ncup;': '⩂',
+    'ncy;': 'н',
+    'ndash;': '–',
+    'ne;': '≠',
+    'neArr;': '⇗',
+    'nearhk;': '⤤',
+    'nearr;': '↗',
+    'nearrow;': '↗',
+    'nedot;': '≐̸',
+    'nequiv;': '≢',
+    'nesear;': '⤨',
+    'nesim;': '≂̸',
+    'nexist;': '∄',
+    'nexists;': '∄',
+    'nfr;': '𝔫',
+    'ngE;': '≧̸',
+    'nge;': '≱',
+    'ngeq;': '≱',
+    'ngeqq;': '≧̸',
+    'ngeqslant;': '⩾̸',
+    'nges;': '⩾̸',
+    'ngsim;': '≵',
+    'ngt;': '≯',
+    'ngtr;': '≯',
+    'nhArr;': '⇎',
+    'nharr;': '↮',
+    'nhpar;': '⫲',
+    'ni;': '∋',
+    'nis;': '⋼',
+    'nisd;': '⋺',
+    'niv;': '∋',
+    'njcy;': 'њ',
+    'nlArr;': '⇍',
+    'nlE;': '≦̸',
+    'nlarr;': '↚',
+    'nldr;': '‥',
+    'nle;': '≰',
+    'nleftarrow;': '↚',
+    'nleftrightarrow;': '↮',
+    'nleq;': '≰',
+    'nleqq;': '≦̸',
+    'nleqslant;': '⩽̸',
+    'nles;': '⩽̸',
+    'nless;': '≮',
+    'nlsim;': '≴',
+    'nlt;': '≮',
+    'nltri;': '⋪',
+    'nltrie;': '⋬',
+    'nmid;': '∤',
+    'nopf;': '𝕟',
+    'not': '¬',
+    'not;': '¬',
+    'notin;': '∉',
+    'notinE;': '⋹̸',
+    'notindot;': '⋵̸',
+    'notinva;': '∉',
+    'notinvb;': '⋷',
+    'notinvc;': '⋶',
+    'notni;': '∌',
+    'notniva;': '∌',
+    'notnivb;': '⋾',
+    'notnivc;': '⋽',
+    'npar;': '∦',
+    'nparallel;': '∦',
+    'nparsl;': '⫽⃥',
+    'npart;': '∂̸',
+    'npolint;': '⨔',
+    'npr;': '⊀',
+    'nprcue;': '⋠',
+    'npre;': '⪯̸',
+    'nprec;': '⊀',
+    'npreceq;': '⪯̸',
+    'nrArr;': '⇏',
+    'nrarr;': '↛',
+    'nrarrc;': '⤳̸',
+    'nrarrw;': '↝̸',
+    'nrightarrow;': '↛',
+    'nrtri;': '⋫',
+    'nrtrie;': '⋭',
+    'nsc;': '⊁',
+    'nsccue;': '⋡',
+    'nsce;': '⪰̸',
+    'nscr;': '𝓃',
+    'nshortmid;': '∤',
+    'nshortparallel;': '∦',
+    'nsim;': '≁',
+    'nsime;': '≄',
+    'nsimeq;': '≄',
+    'nsmid;': '∤',
+    'nspar;': '∦',
+    'nsqsube;': '⋢',
+    'nsqsupe;': '⋣',
+    'nsub;': '⊄',
+    'nsubE;': '⫅̸',
+    'nsube;': '⊈',
+    'nsubset;': '⊂⃒',
+    'nsubseteq;': '⊈',
+    'nsubseteqq;': '⫅̸',
+    'nsucc;': '⊁',
+    'nsucceq;': '⪰̸',
+    'nsup;': '⊅',
+    'nsupE;': '⫆̸',
+    'nsupe;': '⊉',
+    'nsupset;': '⊃⃒',
+    'nsupseteq;': '⊉',
+    'nsupseteqq;': '⫆̸',
+    'ntgl;': '≹',
+    'ntilde': 'ñ',
+    'ntilde;': 'ñ',
+    'ntlg;': '≸',
+    'ntriangleleft;': '⋪',
+    'ntrianglelefteq;': '⋬',
+    'ntriangleright;': '⋫',
+    'ntrianglerighteq;': '⋭',
+    'nu;': 'ν',
+    'num;': '#',
+    'numero;': '№',
+    'numsp;': '\u2007',
+    'nvDash;': '⊭',
+    'nvHarr;': '⤄',
+    'nvap;': '≍⃒',
+    'nvdash;': '⊬',
+    'nvge;': '≥⃒',
+    'nvgt;': '>⃒',
+    'nvinfin;': '⧞',
+    'nvlArr;': '⤂',
+    'nvle;': '≤⃒',
+    'nvlt;': '<⃒',
+    'nvltrie;': '⊴⃒',
+    'nvrArr;': '⤃',
+    'nvrtrie;': '⊵⃒',
+    'nvsim;': '∼⃒',
+    'nwArr;': '⇖',
+    'nwarhk;': '⤣',
+    'nwarr;': '↖',
+    'nwarrow;': '↖',
+    'nwnear;': '⤧',
+    'oS;': 'Ⓢ',
+    'oacute': 'ó',
+    'oacute;': 'ó',
+    'oast;': '⊛',
+    'ocir;': '⊚',
+    'ocirc': 'ô',
+    'ocirc;': 'ô',
+    'ocy;': 'о',
+    'odash;': '⊝',
+    'odblac;': 'ő',
+    'odiv;': '⨸',
+    'odot;': '⊙',
+    'odsold;': '⦼',
+    'oelig;': 'œ',
+    'ofcir;': '⦿',
+    'ofr;': '𝔬',
+    'ogon;': '˛',
+    'ograve': 'ò',
+    'ograve;': 'ò',
+    'ogt;': '⧁',
+    'ohbar;': '⦵',
+    'ohm;': 'Ω',
+    'oint;': '∮',
+    'olarr;': '↺',
+    'olcir;': '⦾',
+    'olcross;': '⦻',
+    'oline;': '‾',
+    'olt;': '⧀',
+    'omacr;': 'ō',
+    'omega;': 'ω',
+    'omicron;': 'ο',
+    'omid;': '⦶',
+    'ominus;': '⊖',
+    'oopf;': '𝕠',
+    'opar;': '⦷',
+    'operp;': '⦹',
+    'oplus;': '⊕',
+    'or;': '∨',
+    'orarr;': '↻',
+    'ord;': '⩝',
+    'order;': 'ℴ',
+    'orderof;': 'ℴ',
+    'ordf': 'ª',
+    'ordf;': 'ª',
+    'ordm': 'º',
+    'ordm;': 'º',
+    'origof;': '⊶',
+    'oror;': '⩖',
+    'orslope;': '⩗',
+    'orv;': '⩛',
+    'oscr;': 'ℴ',
+    'oslash': 'ø',
+    'oslash;': 'ø',
+    'osol;': '⊘',
+    'otilde': 'õ',
+    'otilde;': 'õ',
+    'otimes;': '⊗',
+    'otimesas;': '⨶',
+    'ouml': 'ö',
+    'ouml;': 'ö',
+    'ovbar;': '⌽',
+    'par;': '∥',
+    'para': '¶',
+    'para;': '¶',
+    'parallel;': '∥',
+    'parsim;': '⫳',
+    'parsl;': '⫽',
+    'part;': '∂',
+    'pcy;': 'п',
+    'percnt;': '%',
+    'period;': '.',
+    'permil;': '‰',
+    'perp;': '⊥',
+    'pertenk;': '‱',
+    'pfr;': '𝔭',
+    'phi;': 'φ',
+    'phiv;': 'ϕ',
+    'phmmat;': 'ℳ',
+    'phone;': '☎',
+    'pi;': 'π',
+    'pitchfork;': '⋔',
+    'piv;': 'ϖ',
+    'planck;': 'ℏ',
+    'planckh;': 'ℎ',
+    'plankv;': 'ℏ',
+    'plus;': '+',
+    'plusacir;': '⨣',
+    'plusb;': '⊞',
+    'pluscir;': '⨢',
+    'plusdo;': '∔',
+    'plusdu;': '⨥',
+    'pluse;': '⩲',
+    'plusmn': '±',
+    'plusmn;': '±',
+    'plussim;': '⨦',
+    'plustwo;': '⨧',
+    'pm;': '±',
+    'pointint;': '⨕',
+    'popf;': '𝕡',
+    'pound': '£',
+    'pound;': '£',
+    'pr;': '≺',
+    'prE;': '⪳',
+    'prap;': '⪷',
+    'prcue;': '≼',
+    'pre;': '⪯',
+    'prec;': '≺',
+    'precapprox;': '⪷',
+    'preccurlyeq;': '≼',
+    'preceq;': '⪯',
+    'precnapprox;': '⪹',
+    'precneqq;': '⪵',
+    'precnsim;': '⋨',
+    'precsim;': '≾',
+    'prime;': '′',
+    'primes;': 'ℙ',
+    'prnE;': '⪵',
+    'prnap;': '⪹',
+    'prnsim;': '⋨',
+    'prod;': '∏',
+    'profalar;': '⌮',
+    'profline;': '⌒',
+    'profsurf;': '⌓',
+    'prop;': '∝',
+    'propto;': '∝',
+    'prsim;': '≾',
+    'prurel;': '⊰',
+    'pscr;': '𝓅',
+    'psi;': 'ψ',
+    'puncsp;': '\u2008',
+    'qfr;': '𝔮',
+    'qint;': '⨌',
+    'qopf;': '𝕢',
+    'qprime;': '⁗',
+    'qscr;': '𝓆',
+    'quaternions;': 'ℍ',
+    'quatint;': '⨖',
+    'quest;': '?',
+    'questeq;': '≟',
+    'quot': '"',
+    'quot;': '"',
+    'rAarr;': '⇛',
+    'rArr;': '⇒',
+    'rAtail;': '⤜',
+    'rBarr;': '⤏',
+    'rHar;': '⥤',
+    'race;': '∽̱',
+    'racute;': 'ŕ',
+    'radic;': '√',
+    'raemptyv;': '⦳',
+    'rang;': '⟩',
+    'rangd;': '⦒',
+    'range;': '⦥',
+    'rangle;': '⟩',
+    'raquo': '»',
+    'raquo;': '»',
+    'rarr;': '→',
+    'rarrap;': '⥵',
+    'rarrb;': '⇥',
+    'rarrbfs;': '⤠',
+    'rarrc;': '⤳',
+    'rarrfs;': '⤞',
+    'rarrhk;': '↪',
+    'rarrlp;': '↬',
+    'rarrpl;': '⥅',
+    'rarrsim;': '⥴',
+    'rarrtl;': '↣',
+    'rarrw;': '↝',
+    'ratail;': '⤚',
+    'ratio;': '∶',
+    'rationals;': 'ℚ',
+    'rbarr;': '⤍',
+    'rbbrk;': '❳',
+    'rbrace;': '}',
+    'rbrack;': ']',
+    'rbrke;': '⦌',
+    'rbrksld;': '⦎',
+    'rbrkslu;': '⦐',
+    'rcaron;': 'ř',
+    'rcedil;': 'ŗ',
+    'rceil;': '⌉',
+    'rcub;': '}',
+    'rcy;': 'р',
+    'rdca;': '⤷',
+    'rdldhar;': '⥩',
+    'rdquo;': '”',
+    'rdquor;': '”',
+    'rdsh;': '↳',
+    'real;': 'ℜ',
+    'realine;': 'ℛ',
+    'realpart;': 'ℜ',
+    'reals;': 'ℝ',
+    'rect;': '▭',
+    'reg': '®',
+    'reg;': '®',
+    'rfisht;': '⥽',
+    'rfloor;': '⌋',
+    'rfr;': '𝔯',
+    'rhard;': '⇁',
+    'rharu;': '⇀',
+    'rharul;': '⥬',
+    'rho;': 'ρ',
+    'rhov;': 'ϱ',
+    'rightarrow;': '→',
+    'rightarrowtail;': '↣',
+    'rightharpoondown;': '⇁',
+    'rightharpoonup;': '⇀',
+    'rightleftarrows;': '⇄',
+    'rightleftharpoons;': '⇌',
+    'rightrightarrows;': '⇉',
+    'rightsquigarrow;': '↝',
+    'rightthreetimes;': '⋌',
+    'ring;': '˚',
+    'risingdotseq;': '≓',
+    'rlarr;': '⇄',
+    'rlhar;': '⇌',
+    'rlm;': '\u200f',
+    'rmoust;': '⎱',
+    'rmoustache;': '⎱',
+    'rnmid;': '⫮',
+    'roang;': '⟭',
+    'roarr;': '⇾',
+    'robrk;': '⟧',
+    'ropar;': '⦆',
+    'ropf;': '𝕣',
+    'roplus;': '⨮',
+    'rotimes;': '⨵',
+    'rpar;': ')',
+    'rpargt;': '⦔',
+    'rppolint;': '⨒',
+    'rrarr;': '⇉',
+    'rsaquo;': '›',
+    'rscr;': '𝓇',
+    'rsh;': '↱',
+    'rsqb;': ']',
+    'rsquo;': '’',
+    'rsquor;': '’',
+    'rthree;': '⋌',
+    'rtimes;': '⋊',
+    'rtri;': '▹',
+    'rtrie;': '⊵',
+    'rtrif;': '▸',
+    'rtriltri;': '⧎',
+    'ruluhar;': '⥨',
+    'rx;': '℞',
+    'sacute;': 'ś',
+    'sbquo;': '‚',
+    'sc;': '≻',
+    'scE;': '⪴',
+    'scap;': '⪸',
+    'scaron;': 'š',
+    'sccue;': '≽',
+    'sce;': '⪰',
+    'scedil;': 'ş',
+    'scirc;': 'ŝ',
+    'scnE;': '⪶',
+    'scnap;': '⪺',
+    'scnsim;': '⋩',
+    'scpolint;': '⨓',
+    'scsim;': '≿',
+    'scy;': 'с',
+    'sdot;': '⋅',
+    'sdotb;': '⊡',
+    'sdote;': '⩦',
+    'seArr;': '⇘',
+    'searhk;': '⤥',
+    'searr;': '↘',
+    'searrow;': '↘',
+    'sect': '§',
+    'sect;': '§',
+    'semi;': ';',
+    'seswar;': '⤩',
+    'setminus;': '∖',
+    'setmn;': '∖',
+    'sext;': '✶',
+    'sfr;': '𝔰',
+    'sfrown;': '⌢',
+    'sharp;': '♯',
+    'shchcy;': 'щ',
+    'shcy;': 'ш',
+    'shortmid;': '∣',
+    'shortparallel;': '∥',
+    'shy': '\xad',
+    'shy;': '\xad',
+    'sigma;': 'σ',
+    'sigmaf;': 'ς',
+    'sigmav;': 'ς',
+    'sim;': '∼',
+    'simdot;': '⩪',
+    'sime;': '≃',
+    'simeq;': '≃',
+    'simg;': '⪞',
+    'simgE;': '⪠',
+    'siml;': '⪝',
+    'simlE;': '⪟',
+    'simne;': '≆',
+    'simplus;': '⨤',
+    'simrarr;': '⥲',
+    'slarr;': '←',
+    'smallsetminus;': '∖',
+    'smashp;': '⨳',
+    'smeparsl;': '⧤',
+    'smid;': '∣',
+    'smile;': '⌣',
+    'smt;': '⪪',
+    'smte;': '⪬',
+    'smtes;': '⪬︀',
+    'softcy;': 'ь',
+    'sol;': '/',
+    'solb;': '⧄',
+    'solbar;': '⌿',
+    'sopf;': '𝕤',
+    'spades;': '♠',
+    'spadesuit;': '♠',
+    'spar;': '∥',
+    'sqcap;': '⊓',
+    'sqcaps;': '⊓︀',
+    'sqcup;': '⊔',
+    'sqcups;': '⊔︀',
+    'sqsub;': '⊏',
+    'sqsube;': '⊑',
+    'sqsubset;': '⊏',
+    'sqsubseteq;': '⊑',
+    'sqsup;': '⊐',
+    'sqsupe;': '⊒',
+    'sqsupset;': '⊐',
+    'sqsupseteq;': '⊒',
+    'squ;': '□',
+    'square;': '□',
+    'squarf;': '▪',
+    'squf;': '▪',
+    'srarr;': '→',
+    'sscr;': '𝓈',
+    'ssetmn;': '∖',
+    'ssmile;': '⌣',
+    'sstarf;': '⋆',
+    'star;': '☆',
+    'starf;': '★',
+    'straightepsilon;': 'ϵ',
+    'straightphi;': 'ϕ',
+    'strns;': '¯',
+    'sub;': '⊂',
+    'subE;': '⫅',
+    'subdot;': '⪽',
+    'sube;': '⊆',
+    'subedot;': '⫃',
+    'submult;': '⫁',
+    'subnE;': '⫋',
+    'subne;': '⊊',
+    'subplus;': '⪿',
+    'subrarr;': '⥹',
+    'subset;': '⊂',
+    'subseteq;': '⊆',
+    'subseteqq;': '⫅',
+    'subsetneq;': '⊊',
+    'subsetneqq;': '⫋',
+    'subsim;': '⫇',
+    'subsub;': '⫕',
+    'subsup;': '⫓',
+    'succ;': '≻',
+    'succapprox;': '⪸',
+    'succcurlyeq;': '≽',
+    'succeq;': '⪰',
+    'succnapprox;': '⪺',
+    'succneqq;': '⪶',
+    'succnsim;': '⋩',
+    'succsim;': '≿',
+    'sum;': '∑',
+    'sung;': '♪',
+    'sup1': '¹',
+    'sup1;': '¹',
+    'sup2': '²',
+    'sup2;': '²',
+    'sup3': '³',
+    'sup3;': '³',
+    'sup;': '⊃',
+    'supE;': '⫆',
+    'supdot;': '⪾',
+    'supdsub;': '⫘',
+    'supe;': '⊇',
+    'supedot;': '⫄',
+    'suphsol;': '⟉',
+    'suphsub;': '⫗',
+    'suplarr;': '⥻',
+    'supmult;': '⫂',
+    'supnE;': '⫌',
+    'supne;': '⊋',
+    'supplus;': '⫀',
+    'supset;': '⊃',
+    'supseteq;': '⊇',
+    'supseteqq;': '⫆',
+    'supsetneq;': '⊋',
+    'supsetneqq;': '⫌',
+    'supsim;': '⫈',
+    'supsub;': '⫔',
+    'supsup;': '⫖',
+    'swArr;': '⇙',
+    'swarhk;': '⤦',
+    'swarr;': '↙',
+    'swarrow;': '↙',
+    'swnwar;': '⤪',
+    'szlig': 'ß',
+    'szlig;': 'ß',
+    'target;': '⌖',
+    'tau;': 'τ',
+    'tbrk;': '⎴',
+    'tcaron;': 'ť',
+    'tcedil;': 'ţ',
+    'tcy;': 'т',
+    'tdot;': '⃛',
+    'telrec;': '⌕',
+    'tfr;': '𝔱',
+    'there4;': '∴',
+    'therefore;': '∴',
+    'theta;': 'θ',
+    'thetasym;': 'ϑ',
+    'thetav;': 'ϑ',
+    'thickapprox;': '≈',
+    'thicksim;': '∼',
+    'thinsp;': '\u2009',
+    'thkap;': '≈',
+    'thksim;': '∼',
+    'thorn': 'þ',
+    'thorn;': 'þ',
+    'tilde;': '˜',
+    'times': '×',
+    'times;': '×',
+    'timesb;': '⊠',
+    'timesbar;': '⨱',
+    'timesd;': '⨰',
+    'tint;': '∭',
+    'toea;': '⤨',
+    'top;': '⊤',
+    'topbot;': '⌶',
+    'topcir;': '⫱',
+    'topf;': '𝕥',
+    'topfork;': '⫚',
+    'tosa;': '⤩',
+    'tprime;': '‴',
+    'trade;': '™',
+    'triangle;': '▵',
+    'triangledown;': '▿',
+    'triangleleft;': '◃',
+    'trianglelefteq;': '⊴',
+    'triangleq;': '≜',
+    'triangleright;': '▹',
+    'trianglerighteq;': '⊵',
+    'tridot;': '◬',
+    'trie;': '≜',
+    'triminus;': '⨺',
+    'triplus;': '⨹',
+    'trisb;': '⧍',
+    'tritime;': '⨻',
+    'trpezium;': '⏢',
+    'tscr;': '𝓉',
+    'tscy;': 'ц',
+    'tshcy;': 'ћ',
+    'tstrok;': 'ŧ',
+    'twixt;': '≬',
+    'twoheadleftarrow;': '↞',
+    'twoheadrightarrow;': '↠',
+    'uArr;': '⇑',
+    'uHar;': '⥣',
+    'uacute': 'ú',
+    'uacute;': 'ú',
+    'uarr;': '↑',
+    'ubrcy;': 'ў',
+    'ubreve;': 'ŭ',
+    'ucirc': 'û',
+    'ucirc;': 'û',
+    'ucy;': 'у',
+    'udarr;': '⇅',
+    'udblac;': 'ű',
+    'udhar;': '⥮',
+    'ufisht;': '⥾',
+    'ufr;': '𝔲',
+    'ugrave': 'ù',
+    'ugrave;': 'ù',
+    'uharl;': '↿',
+    'uharr;': '↾',
+    'uhblk;': '▀',
+    'ulcorn;': '⌜',
+    'ulcorner;': '⌜',
+    'ulcrop;': '⌏',
+    'ultri;': '◸',
+    'umacr;': 'ū',
+    'uml': '¨',
+    'uml;': '¨',
+    'uogon;': 'ų',
+    'uopf;': '𝕦',
+    'uparrow;': '↑',
+    'updownarrow;': '↕',
+    'upharpoonleft;': '↿',
+    'upharpoonright;': '↾',
+    'uplus;': '⊎',
+    'upsi;': 'υ',
+    'upsih;': 'ϒ',
+    'upsilon;': 'υ',
+    'upuparrows;': '⇈',
+    'urcorn;': '⌝',
+    'urcorner;': '⌝',
+    'urcrop;': '⌎',
+    'uring;': 'ů',
+    'urtri;': '◹',
+    'uscr;': '𝓊',
+    'utdot;': '⋰',
+    'utilde;': 'ũ',
+    'utri;': '▵',
+    'utrif;': '▴',
+    'uuarr;': '⇈',
+    'uuml': 'ü',
+    'uuml;': 'ü',
+    'uwangle;': '⦧',
+    'vArr;': '⇕',
+    'vBar;': '⫨',
+    'vBarv;': '⫩',
+    'vDash;': '⊨',
+    'vangrt;': '⦜',
+    'varepsilon;': 'ϵ',
+    'varkappa;': 'ϰ',
+    'varnothing;': '∅',
+    'varphi;': 'ϕ',
+    'varpi;': 'ϖ',
+    'varpropto;': '∝',
+    'varr;': '↕',
+    'varrho;': 'ϱ',
+    'varsigma;': 'ς',
+    'varsubsetneq;': '⊊︀',
+    'varsubsetneqq;': '⫋︀',
+    'varsupsetneq;': '⊋︀',
+    'varsupsetneqq;': '⫌︀',
+    'vartheta;': 'ϑ',
+    'vartriangleleft;': '⊲',
+    'vartriangleright;': '⊳',
+    'vcy;': 'в',
+    'vdash;': '⊢',
+    'vee;': '∨',
+    'veebar;': '⊻',
+    'veeeq;': '≚',
+    'vellip;': '⋮',
+    'verbar;': '|',
+    'vert;': '|',
+    'vfr;': '𝔳',
+    'vltri;': '⊲',
+    'vnsub;': '⊂⃒',
+    'vnsup;': '⊃⃒',
+    'vopf;': '𝕧',
+    'vprop;': '∝',
+    'vrtri;': '⊳',
+    'vscr;': '𝓋',
+    'vsubnE;': '⫋︀',
+    'vsubne;': '⊊︀',
+    'vsupnE;': '⫌︀',
+    'vsupne;': '⊋︀',
+    'vzigzag;': '⦚',
+    'wcirc;': 'ŵ',
+    'wedbar;': '⩟',
+    'wedge;': '∧',
+    'wedgeq;': '≙',
+    'weierp;': '℘',
+    'wfr;': '𝔴',
+    'wopf;': '𝕨',
+    'wp;': '℘',
+    'wr;': '≀',
+    'wreath;': '≀',
+    'wscr;': '𝓌',
+    'xcap;': '⋂',
+    'xcirc;': '◯',
+    'xcup;': '⋃',
+    'xdtri;': '▽',
+    'xfr;': '𝔵',
+    'xhArr;': '⟺',
+    'xharr;': '⟷',
+    'xi;': 'ξ',
+    'xlArr;': '⟸',
+    'xlarr;': '⟵',
+    'xmap;': '⟼',
+    'xnis;': '⋻',
+    'xodot;': '⨀',
+    'xopf;': '𝕩',
+    'xoplus;': '⨁',
+    'xotime;': '⨂',
+    'xrArr;': '⟹',
+    'xrarr;': '⟶',
+    'xscr;': '𝓍',
+    'xsqcup;': '⨆',
+    'xuplus;': '⨄',
+    'xutri;': '△',
+    'xvee;': '⋁',
+    'xwedge;': '⋀',
+    'yacute': 'ý',
+    'yacute;': 'ý',
+    'yacy;': 'я',
+    'ycirc;': 'ŷ',
+    'ycy;': 'ы',
+    'yen': '¥',
+    'yen;': '¥',
+    'yfr;': '𝔶',
+    'yicy;': 'ї',
+    'yopf;': '𝕪',
+    'yscr;': '𝓎',
+    'yucy;': 'ю',
+    'yuml': 'ÿ',
+    'yuml;': 'ÿ',
+    'zacute;': 'ź',
+    'zcaron;': 'ž',
+    'zcy;': 'з',
+    'zdot;': 'ż',
+    'zeetrf;': 'ℨ',
+    'zeta;': 'ζ',
+    'zfr;': '𝔷',
+    'zhcy;': 'ж',
+    'zigrarr;': '⇝',
+    'zopf;': '𝕫',
+    'zscr;': '𝓏',
+    'zwj;': '\u200d',
+    'zwnj;': '\u200c',
+}
+name2codepoint = {
+    'AElig': 198,
+    'Aacute': 193,
+    'Acirc': 194,
+    'Agrave': 192,
+    'Alpha': 913,
+    'Aring': 197,
+    'Atilde': 195,
+    'Auml': 196,
+    'Beta': 914,
+    'Ccedil': 199,
+    'Chi': 935,
+    'Dagger': 8225,
+    'Delta': 916,
+    'ETH': 208,
+    'Eacute': 201,
+    'Ecirc': 202,
+    'Egrave': 200,
+    'Epsilon': 917,
+    'Eta': 919,
+    'Euml': 203,
+    'Gamma': 915,
+    'Iacute': 205,
+    'Icirc': 206,
+    'Igrave': 204,
+    'Iota': 921,
+    'Iuml': 207,
+    'Kappa': 922,
+    'Lambda': 923,
+    'Mu': 924,
+    'Ntilde': 209,
+    'Nu': 925,
+    'OElig': 338,
+    'Oacute': 211,
+    'Ocirc': 212,
+    'Ograve': 210,
+    'Omega': 937,
+    'Omicron': 927,
+    'Oslash': 216,
+    'Otilde': 213,
+    'Ouml': 214,
+    'Phi': 934,
+    'Pi': 928,
+    'Prime': 8243,
+    'Psi': 936,
+    'Rho': 929,
+    'Scaron': 352,
+    'Sigma': 931,
+    'THORN': 222,
+    'Tau': 932,
+    'Theta': 920,
+    'Uacute': 218,
+    'Ucirc': 219,
+    'Ugrave': 217,
+    'Upsilon': 933,
+    'Uuml': 220,
+    'Xi': 926,
+    'Yacute': 221,
+    'Yuml': 376,
+    'Zeta': 918,
+    'aacute': 225,
+    'acirc': 226,
+    'acute': 180,
+    'aelig': 230,
+    'agrave': 224,
+    'alefsym': 8501,
+    'alpha': 945,
+    'amp': 38,
+    'and': 8743,
+    'ang': 8736,
+    'aring': 229,
+    'asymp': 8776,
+    'atilde': 227,
+    'auml': 228,
+    'bdquo': 8222,
+    'beta': 946,
+    'brvbar': 166,
+    'bull': 8226,
+    'cap': 8745,
+    'ccedil': 231,
+    'cedil': 184,
+    'cent': 162,
+    'chi': 967,
+    'circ': 710,
+    'clubs': 9827,
+    'cong': 8773,
+    'copy': 169,
+    'crarr': 8629,
+    'cup': 8746,
+    'curren': 164,
+    'dArr': 8659,
+    'dagger': 8224,
+    'darr': 8595,
+    'deg': 176,
+    'delta': 948,
+    'diams': 9830,
+    'divide': 247,
+    'eacute': 233,
+    'ecirc': 234,
+    'egrave': 232,
+    'empty': 8709,
+    'emsp': 8195,
+    'ensp': 8194,
+    'epsilon': 949,
+    'equiv': 8801,
+    'eta': 951,
+    'eth': 240,
+    'euml': 235,
+    'euro': 8364,
+    'exist': 8707,
+    'fnof': 402,
+    'forall': 8704,
+    'frac12': 189,
+    'frac14': 188,
+    'frac34': 190,
+    'frasl': 8260,
+    'gamma': 947,
+    'ge': 8805,
+    'gt': 62,
+    'hArr': 8660,
+    'harr': 8596,
+    'hearts': 9829,
+    'hellip': 8230,
+    'iacute': 237,
+    'icirc': 238,
+    'iexcl': 161,
+    'igrave': 236,
+    'image': 8465,
+    'infin': 8734,
+    'int': 8747,
+    'iota': 953,
+    'iquest': 191,
+    'isin': 8712,
+    'iuml': 239,
+    'kappa': 954,
+    'lArr': 8656,
+    'lambda': 955,
+    'lang': 9001,
+    'laquo': 171,
+    'larr': 8592,
+    'lceil': 8968,
+    'ldquo': 8220,
+    'le': 8804,
+    'lfloor': 8970,
+    'lowast': 8727,
+    'loz': 9674,
+    'lrm': 8206,
+    'lsaquo': 8249,
+    'lsquo': 8216,
+    'lt': 60,
+    'macr': 175,
+    'mdash': 8212,
+    'micro': 181,
+    'middot': 183,
+    'minus': 8722,
+    'mu': 956,
+    'nabla': 8711,
+    'nbsp': 160,
+    'ndash': 8211,
+    'ne': 8800,
+    'ni': 8715,
+    'not': 172,
+    'notin': 8713,
+    'nsub': 8836,
+    'ntilde': 241,
+    'nu': 957,
+    'oacute': 243,
+    'ocirc': 244,
+    'oelig': 339,
+    'ograve': 242,
+    'oline': 8254,
+    'omega': 969,
+    'omicron': 959,
+    'oplus': 8853,
+    'or': 8744,
+    'ordf': 170,
+    'ordm': 186,
+    'oslash': 248,
+    'otilde': 245,
+    'otimes': 8855,
+    'ouml': 246,
+    'para': 182,
+    'part': 8706,
+    'permil': 8240,
+    'perp': 8869,
+    'phi': 966,
+    'pi': 960,
+    'piv': 982,
+    'plusmn': 177,
+    'pound': 163,
+    'prime': 8242,
+    'prod': 8719,
+    'prop': 8733,
+    'psi': 968,
+    'quot': 34,
+    'rArr': 8658,
+    'radic': 8730,
+    'rang': 9002,
+    'raquo': 187,
+    'rarr': 8594,
+    'rceil': 8969,
+    'rdquo': 8221,
+    'real': 8476,
+    'reg': 174,
+    'rfloor': 8971,
+    'rho': 961,
+    'rlm': 8207,
+    'rsaquo': 8250,
+    'rsquo': 8217,
+    'sbquo': 8218,
+    'scaron': 353,
+    'sdot': 8901,
+    'sect': 167,
+    'shy': 173,
+    'sigma': 963,
+    'sigmaf': 962,
+    'sim': 8764,
+    'spades': 9824,
+    'sub': 8834,
+    'sube': 8838,
+    'sum': 8721,
+    'sup': 8835,
+    'sup1': 185,
+    'sup2': 178,
+    'sup3': 179,
+    'supe': 8839,
+    'szlig': 223,
+    'tau': 964,
+    'there4': 8756,
+    'theta': 952,
+    'thetasym': 977,
+    'thinsp': 8201,
+    'thorn': 254,
+    'tilde': 732,
+    'times': 215,
+    'trade': 8482,
+    'uArr': 8657,
+    'uacute': 250,
+    'uarr': 8593,
+    'ucirc': 251,
+    'ugrave': 249,
+    'uml': 168,
+    'upsih': 978,
+    'upsilon': 965,
+    'uuml': 252,
+    'weierp': 8472,
+    'xi': 958,
+    'yacute': 253,
+    'yen': 165,
+    'yuml': 255,
+    'zeta': 950,
+    'zwj': 8205,
+    'zwnj': 8204,
+}
+codepoint2name = {
+    34: 'quot',
+    38: 'amp',
+    60: 'lt',
+    62: 'gt',
+    160: 'nbsp',
+    161: 'iexcl',
+    162: 'cent',
+    163: 'pound',
+    164: 'curren',
+    165: 'yen',
+    166: 'brvbar',
+    167: 'sect',
+    168: 'uml',
+    169: 'copy',
+    170: 'ordf',
+    171: 'laquo',
+    172: 'not',
+    173: 'shy',
+    174: 'reg',
+    175: 'macr',
+    176: 'deg',
+    177: 'plusmn',
+    178: 'sup2',
+    179: 'sup3',
+    180: 'acute',
+    181: 'micro',
+    182: 'para',
+    183: 'middot',
+    184: 'cedil',
+    185: 'sup1',
+    186: 'ordm',
+    187: 'raquo',
+    188: 'frac14',
+    189: 'frac12',
+    190: 'frac34',
+    191: 'iquest',
+    192: 'Agrave',
+    193: 'Aacute',
+    194: 'Acirc',
+    195: 'Atilde',
+    196: 'Auml',
+    197: 'Aring',
+    198: 'AElig',
+    199: 'Ccedil',
+    200: 'Egrave',
+    201: 'Eacute',
+    202: 'Ecirc',
+    203: 'Euml',
+    204: 'Igrave',
+    205: 'Iacute',
+    206: 'Icirc',
+    207: 'Iuml',
+    208: 'ETH',
+    209: 'Ntilde',
+    210: 'Ograve',
+    211: 'Oacute',
+    212: 'Ocirc',
+    213: 'Otilde',
+    214: 'Ouml',
+    215: 'times',
+    216: 'Oslash',
+    217: 'Ugrave',
+    218: 'Uacute',
+    219: 'Ucirc',
+    220: 'Uuml',
+    221: 'Yacute',
+    222: 'THORN',
+    223: 'szlig',
+    224: 'agrave',
+    225: 'aacute',
+    226: 'acirc',
+    227: 'atilde',
+    228: 'auml',
+    229: 'aring',
+    230: 'aelig',
+    231: 'ccedil',
+    232: 'egrave',
+    233: 'eacute',
+    234: 'ecirc',
+    235: 'euml',
+    236: 'igrave',
+    237: 'iacute',
+    238: 'icirc',
+    239: 'iuml',
+    240: 'eth',
+    241: 'ntilde',
+    242: 'ograve',
+    243: 'oacute',
+    244: 'ocirc',
+    245: 'otilde',
+    246: 'ouml',
+    247: 'divide',
+    248: 'oslash',
+    249: 'ugrave',
+    250: 'uacute',
+    251: 'ucirc',
+    252: 'uuml',
+    253: 'yacute',
+    254: 'thorn',
+    255: 'yuml',
+    338: 'OElig',
+    339: 'oelig',
+    352: 'Scaron',
+    353: 'scaron',
+    376: 'Yuml',
+    402: 'fnof',
+    710: 'circ',
+    732: 'tilde',
+    913: 'Alpha',
+    914: 'Beta',
+    915: 'Gamma',
+    916: 'Delta',
+    917: 'Epsilon',
+    918: 'Zeta',
+    919: 'Eta',
+    920: 'Theta',
+    921: 'Iota',
+    922: 'Kappa',
+    923: 'Lambda',
+    924: 'Mu',
+    925: 'Nu',
+    926: 'Xi',
+    927: 'Omicron',
+    928: 'Pi',
+    929: 'Rho',
+    931: 'Sigma',
+    932: 'Tau',
+    933: 'Upsilon',
+    934: 'Phi',
+    935: 'Chi',
+    936: 'Psi',
+    937: 'Omega',
+    945: 'alpha',
+    946: 'beta',
+    947: 'gamma',
+    948: 'delta',
+    949: 'epsilon',
+    950: 'zeta',
+    951: 'eta',
+    952: 'theta',
+    953: 'iota',
+    954: 'kappa',
+    955: 'lambda',
+    956: 'mu',
+    957: 'nu',
+    958: 'xi',
+    959: 'omicron',
+    960: 'pi',
+    961: 'rho',
+    962: 'sigmaf',
+    963: 'sigma',
+    964: 'tau',
+    965: 'upsilon',
+    966: 'phi',
+    967: 'chi',
+    968: 'psi',
+    969: 'omega',
+    977: 'thetasym',
+    978: 'upsih',
+    982: 'piv',
+    8194: 'ensp',
+    8195: 'emsp',
+    8201: 'thinsp',
+    8204: 'zwnj',
+    8205: 'zwj',
+    8206: 'lrm',
+    8207: 'rlm',
+    8211: 'ndash',
+    8212: 'mdash',
+    8216: 'lsquo',
+    8217: 'rsquo',
+    8218: 'sbquo',
+    8220: 'ldquo',
+    8221: 'rdquo',
+    8222: 'bdquo',
+    8224: 'dagger',
+    8225: 'Dagger',
+    8226: 'bull',
+    8230: 'hellip',
+    8240: 'permil',
+    8242: 'prime',
+    8243: 'Prime',
+    8249: 'lsaquo',
+    8250: 'rsaquo',
+    8254: 'oline',
+    8260: 'frasl',
+    8364: 'euro',
+    8465: 'image',
+    8472: 'weierp',
+    8476: 'real',
+    8482: 'trade',
+    8501: 'alefsym',
+    8592: 'larr',
+    8593: 'uarr',
+    8594: 'rarr',
+    8595: 'darr',
+    8596: 'harr',
+    8629: 'crarr',
+    8656: 'lArr',
+    8657: 'uArr',
+    8658: 'rArr',
+    8659: 'dArr',
+    8660: 'hArr',
+    8704: 'forall',
+    8706: 'part',
+    8707: 'exist',
+    8709: 'empty',
+    8711: 'nabla',
+    8712: 'isin',
+    8713: 'notin',
+    8715: 'ni',
+    8719: 'prod',
+    8721: 'sum',
+    8722: 'minus',
+    8727: 'lowast',
+    8730: 'radic',
+    8733: 'prop',
+    8734: 'infin',
+    8736: 'ang',
+    8743: 'and',
+    8744: 'or',
+    8745: 'cap',
+    8746: 'cup',
+    8747: 'int',
+    8756: 'there4',
+    8764: 'sim',
+    8773: 'cong',
+    8776: 'asymp',
+    8800: 'ne',
+    8801: 'equiv',
+    8804: 'le',
+    8805: 'ge',
+    8834: 'sub',
+    8835: 'sup',
+    8836: 'nsub',
+    8838: 'sube',
+    8839: 'supe',
+    8853: 'oplus',
+    8855: 'otimes',
+    8869: 'perp',
+    8901: 'sdot',
+    8968: 'lceil',
+    8969: 'rceil',
+    8970: 'lfloor',
+    8971: 'rfloor',
+    9001: 'lang',
+    9002: 'rang',
+    9674: 'loz',
+    9824: 'spades',
+    9827: 'clubs',
+    9829: 'hearts',
+    9830: 'diams',
+}
+'''
+
+_HTML = r'''
+from html.entities import html5 as _html5
+
+def escape(s: str, quote: bool = True) -> str:
+    s = s.replace("&", "&amp;")
+    s = s.replace("<", "&lt;")
+    s = s.replace(">", "&gt;")
+    if quote:
+        s = s.replace(chr(34), "&quot;")
+        s = s.replace(chr(39), "&#x27;")
+    return s
+
+def _invalid_charref(cp: int) -> str:
+    # CPython html.unescape replacement table for numeric references.
+    if cp == 0:
+        return chr(0xFFFD)
+    if 0x80 <= cp <= 0x9F:
+        table = [0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020,
+                 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D,
+                 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D,
+                 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A,
+                 0x0153, 0x9D, 0x017E, 0x0178]
+        return chr(table[cp - 0x80])
+    if 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF:
+        return chr(0xFFFD)
+    if cp in (0x0D,):
+        return chr(cp)
+    if (cp < 0x20 and cp not in (0x09, 0x0A, 0x0C)) or 0x7F <= cp <= 0x9F:
+        return ""
+    # noncharacters / controls CPython maps to U+FFFD are approximated
+    return chr(cp)
+
+def unescape(s: str) -> str:
+    if "&" not in s:
+        return s
+    out = ""
+    i = 0
+    n = len(s)
+    while i < n:
+        amp = s.find("&", i)
+        if amp < 0:
+            out += s[i:]
+            break
+        out += s[i:amp]
+        # numeric reference
+        if amp + 1 < n and s[amp + 1] == "#":
+            j = amp + 2
+            hexmode = j < n and s[j] in "xX"
+            if hexmode:
+                j += 1
+            start = j
+            if hexmode:
+                while j < n and s[j] in "0123456789abcdefABCDEF":
+                    j += 1
+            else:
+                while j < n and s[j] in "0123456789":
+                    j += 1
+            if j > start:
+                digits = s[start:j]
+                cp = int(digits, 16) if hexmode else int(digits)
+                if j < n and s[j] == ";":
+                    j += 1
+                out += _invalid_charref(cp)
+                i = j
+                continue
+            out += "&"
+            i = amp + 1
+            continue
+        # named reference: longest html5 key that prefixes the rest,
+        # preferring a semicolon-terminated key when present.
+        semi = s.find(";", amp + 1, amp + 34)
+        matched = ""
+        if semi > amp + 1:
+            name = s[amp + 1:semi + 1]
+            if name in _html5:
+                matched = name
+        if matched == "":
+            # legacy keys without semicolon, longest first
+            limit = n - amp - 1
+            if limit > 32:
+                limit = 32
+            k = limit
+            while k >= 1:
+                name = s[amp + 1:amp + 1 + k]
+                if name in _html5 and not name.endswith(";"):
+                    # CPython: a legacy name followed by = or an
+                    # alphanumeric is still replaced in text content.
+                    matched = name
+                    break
+                k -= 1
+        if matched != "":
+            out += _html5[matched]
+            i = amp + 1 + len(matched)
+        else:
+            out += "&"
+            i = amp + 1
+    return out
+'''
+
+_HTML_PARSER = r'''
+import html as _html
+
+class HTMLParser:
+    def __init__(self, *, convert_charrefs: bool = True) -> None:
+        self.convert_charrefs = convert_charrefs
+        self._buf = ""
+        self._line = 1
+        self._col = 0
+        self._starttag_text = ""
+        self._cdata_tag = ""
+
+    def reset(self) -> None:
+        self._buf = ""
+        self._line = 1
+        self._col = 0
+        self._starttag_text = ""
+        self._cdata_tag = ""
+
+    def getpos(self) -> tuple[int, int]:
+        return (self._line, self._col)
+
+    def get_starttag_text(self) -> str:
+        return self._starttag_text
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        pass
+
+    def handle_endtag(self, tag: str) -> None:
+        pass
+
+    def handle_startendtag(self, tag: str, attrs: list) -> None:
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_data(self, data: str) -> None:
+        pass
+
+    def handle_comment(self, data: str) -> None:
+        pass
+
+    def handle_decl(self, decl: str) -> None:
+        pass
+
+    def handle_pi(self, data: str) -> None:
+        pass
+
+    def handle_entityref(self, name: str) -> None:
+        pass
+
+    def handle_charref(self, name: str) -> None:
+        pass
+
+    def unknown_decl(self, data: str) -> None:
+        pass
+
+    def feed(self, data: str) -> None:
+        self._buf += data
+        self._parse(False)
+
+    def close(self) -> None:
+        self._parse(True)
+
+    def _advance(self, text: str) -> None:
+        for ch in text:
+            if ch == "\n":
+                self._line += 1
+                self._col = 0
+            else:
+                self._col += 1
+
+    def _emit_data(self, data: str) -> None:
+        if data == "":
+            return
+        if self.convert_charrefs and self._cdata_tag == "":
+            self.handle_data(_html.unescape(data))
+        elif self.convert_charrefs:
+            self.handle_data(data)
+        else:
+            # split entity/char refs out as callbacks
+            i = 0
+            while i < len(data):
+                amp = data.find("&", i)
+                if amp < 0:
+                    if i < len(data):
+                        self.handle_data(data[i:])
+                    break
+                if amp > i:
+                    self.handle_data(data[i:amp])
+                semi = data.find(";", amp + 1)
+                if semi < 0 or semi - amp > 32:
+                    self.handle_data("&")
+                    i = amp + 1
+                    continue
+                name = data[amp + 1:semi]
+                if name.startswith("#"):
+                    self.handle_charref(name[1:])
+                elif name.isalnum():
+                    self.handle_entityref(name)
+                else:
+                    self.handle_data(data[amp:semi + 1])
+                i = semi + 1
+
+    def _parse_attrs(self, text: str) -> list:
+        attrs = []
+        i = 0
+        n = len(text)
+        while i < n:
+            while i < n and text[i] in " \t\r\n/":
+                i += 1
+            if i >= n:
+                break
+            start = i
+            while i < n and text[i] not in " \t\r\n/=>":
+                i += 1
+            name = text[start:i].lower()
+            if name == "":
+                i += 1
+                continue
+            while i < n and text[i] in " \t\r\n":
+                i += 1
+            value = ""
+            has_value = False
+            if i < n and text[i] == "=":
+                has_value = True
+                i += 1
+                while i < n and text[i] in " \t\r\n":
+                    i += 1
+                if i < n and text[i] in "\"'":
+                    quote = text[i]
+                    i += 1
+                    start = i
+                    while i < n and text[i] != quote:
+                        i += 1
+                    value = text[start:i]
+                    if i < n:
+                        i += 1
+                else:
+                    start = i
+                    while i < n and text[i] not in " \t\r\n>":
+                        i += 1
+                    value = text[start:i]
+            if has_value:
+                attrs.append((name, _html.unescape(value)))
+            else:
+                attrs.append((name, None))
+        return attrs
+
+    def _parse(self, final: bool) -> None:
+        while True:
+            buf = self._buf
+            if buf == "":
+                return
+            if self._cdata_tag != "":
+                close = "</" + self._cdata_tag
+                idx = buf.lower().find(close)
+                if idx < 0:
+                    if final:
+                        self._emit_data(buf)
+                        self._advance(buf)
+                        self._buf = ""
+                    return
+                if idx > 0:
+                    self._emit_data(buf[:idx])
+                    self._advance(buf[:idx])
+                    self._buf = buf[idx:]
+                self._cdata_tag = ""
+                continue
+            lt = buf.find("<")
+            if lt < 0:
+                if final:
+                    self._emit_data(buf)
+                    self._advance(buf)
+                    self._buf = ""
+                return
+            if lt > 0:
+                self._emit_data(buf[:lt])
+                self._advance(buf[:lt])
+                self._buf = buf[lt:]
+                continue
+            # buf starts with <
+            if buf.startswith("<!--"):
+                end = buf.find("-->", 4)
+                if end < 0:
+                    if final:
+                        self.handle_comment(buf[4:])
+                        self._advance(buf)
+                        self._buf = ""
+                    return
+                self.handle_comment(buf[4:end])
+                self._advance(buf[:end + 3])
+                self._buf = buf[end + 3:]
+                continue
+            if buf.startswith("<![CDATA["):
+                end = buf.find("]]>", 9)
+                if end < 0:
+                    if final:
+                        self.unknown_decl(buf[9:])
+                        self._advance(buf)
+                        self._buf = ""
+                    return
+                self.unknown_decl("CDATA[" + buf[9:end] + "]")
+                self._advance(buf[:end + 3])
+                self._buf = buf[end + 3:]
+                continue
+            if buf.startswith("<!") or buf.startswith("<?"):
+                gt = buf.find(">")
+                if gt < 0:
+                    if final:
+                        self._emit_data(buf)
+                        self._advance(buf)
+                        self._buf = ""
+                    return
+                inner = buf[2:gt]
+                if buf[1] == "!":
+                    self.handle_decl(inner)
+                else:
+                    self.handle_pi(inner)
+                self._advance(buf[:gt + 1])
+                self._buf = buf[gt + 1:]
+                continue
+            if buf.startswith("</"):
+                gt = buf.find(">")
+                if gt < 0:
+                    if final:
+                        self._emit_data(buf)
+                        self._advance(buf)
+                        self._buf = ""
+                    return
+                inner = buf[2:gt].strip()
+                tag = inner.split()[0].lower() if inner != "" else ""
+                self._advance(buf[:gt + 1])
+                self._buf = buf[gt + 1:]
+                if tag != "":
+                    self.handle_endtag(tag)
+                continue
+            # start tag: need a letter after <
+            if len(buf) < 2:
+                if final:
+                    self._emit_data(buf)
+                    self._advance(buf)
+                    self._buf = ""
+                return
+            if not buf[1].isalpha():
+                self._emit_data("<")
+                self._advance("<")
+                self._buf = buf[1:]
+                continue
+            # find > respecting quotes
+            i = 1
+            quote = ""
+            gt = -1
+            while i < len(buf):
+                ch = buf[i]
+                if quote != "":
+                    if ch == quote:
+                        quote = ""
+                elif ch in "\"'":
+                    quote = ch
+                elif ch == ">":
+                    gt = i
+                    break
+                i += 1
+            if gt < 0:
+                if final:
+                    self._emit_data(buf)
+                    self._advance(buf)
+                    self._buf = ""
+                return
+            raw = buf[:gt + 1]
+            inner = buf[1:gt]
+            self._starttag_text = raw
+            self._advance(raw)
+            self._buf = buf[gt + 1:]
+            self_closing = inner.rstrip().endswith("/")
+            if self_closing:
+                inner = inner.rstrip()[:-1]
+            j = 0
+            while j < len(inner) and inner[j] not in " \t\r\n/":
+                j += 1
+            tag = inner[:j].lower()
+            attrs = self._parse_attrs(inner[j:])
+            if self_closing:
+                self.handle_startendtag(tag, attrs)
+            else:
+                self.handle_starttag(tag, attrs)
+                if tag in ("script", "style"):
+                    self._cdata_tag = tag
+'''
+
+_URLLIB_PARSE = """
+# urllib.parse subset (embedded pyaot shim).
+# Limits: str inputs only (bytes variants: quote_from_bytes /
+# unquote_to_bytes); urlencode takes dict[str, str] (list-of-pairs
+# and doseq list values are compile-time type errors); ParseResult /
+# SplitResult .port returns -1 when absent instead of None
+# (Optional[int] has no representation); encoding/errors other than
+# utf-8/replace are accepted but only utf-8 is implemented.
+
+uses_relative = ["", "ftp", "http", "gopher", "nntp", "imap", "wais",
+                 "file", "https", "shttp", "mms", "prospero", "rtsp",
+                 "rtsps", "rtspu", "sftp", "svn", "svn+ssh", "ws", "wss"]
+uses_netloc = ["", "ftp", "http", "gopher", "nntp", "telnet", "imap",
+               "wais", "file", "mms", "https", "shttp", "snews",
+               "prospero", "rtsp", "rtsps", "rtspu", "rsync", "svn",
+               "svn+ssh", "sftp", "nfs", "git", "git+ssh", "ws", "wss",
+               "itms-services"]
+uses_params = ["", "ftp", "hdl", "prospero", "http", "imap", "https",
+               "shttp", "rtsp", "rtsps", "rtspu", "sip", "sips", "mms",
+               "sftp", "tel"]
+uses_fragment = ["", "ftp", "hdl", "http", "gopher", "news", "nntp",
+                 "wais", "https", "shttp", "snews", "file", "prospero"]
+
+_HEX = "0123456789ABCDEF"
+
+
+def _is_scheme_char(c, first):
+    if "a" <= c <= "z" or "A" <= c <= "Z":
+        return True
+    if first:
+        return False
+    return ("0" <= c <= "9") or c in "+-."
+
+
+def _hostinfo(netloc):
+    # returns (username, password, hostname, port_str); str fields may
+    # be None (NULL) except hostname which is "" when absent... CPython
+    # hostname is None when no host; keep None there too.
+    userinfo = ""
+    hostport = netloc
+    at = netloc.rfind("@")
+    if at >= 0:
+        userinfo = netloc[:at]
+        hostport = netloc[at + 1:]
+    username = None
+    password = None
+    if at >= 0:
+        colon = userinfo.find(":")
+        if colon >= 0:
+            username = unquote(userinfo[:colon])
+            password = unquote(userinfo[colon + 1:])
+        else:
+            username = unquote(userinfo)
+    hostname = None
+    port = ""
+    if hostport.startswith("["):
+        close = hostport.find("]")
+        if close >= 0:
+            hostname = hostport[1:close].lower()
+            rest = hostport[close + 1:]
+            if rest.startswith(":"):
+                port = rest[1:]
+            elif rest:
+                port = rest
+        else:
+            hostname = hostport.lower()
+    elif ":" in hostport:
+        host, _sep, port = hostport.partition(":")
+        hostname = host.lower() if host else None
+    else:
+        hostname = hostport.lower() if hostport else None
+    return (username, password, hostname, port)
+
+
+class SplitResult:
+    def __init__(self, scheme, netloc, path, query, fragment):
+        self.scheme = scheme
+        self.netloc = netloc
+        self.path = path
+        self.query = query
+        self.fragment = fragment
+
+    def __len__(self):
+        return 5
+
+    def __getitem__(self, index):
+        fields = [self.scheme, self.netloc, self.path, self.query,
+                  self.fragment]
+        return fields[index]
+
+    def __iter__(self):
+        return iter([self.scheme, self.netloc, self.path, self.query,
+                     self.fragment])
+
+    def __eq__(self, other: SplitResult):
+        return (self.scheme == other.scheme
+                and self.netloc == other.netloc
+                and self.path == other.path
+                and self.query == other.query
+                and self.fragment == other.fragment)
+
+    def __hash__(self):
+        return hash((self.scheme, self.netloc, self.path, self.query,
+                     self.fragment))
+
+    def __repr__(self):
+        return ("SplitResult(scheme=" + repr(self.scheme)
+                + ", netloc=" + repr(self.netloc)
+                + ", path=" + repr(self.path)
+                + ", query=" + repr(self.query)
+                + ", fragment=" + repr(self.fragment) + ")")
+
+    def geturl(self):
+        return urlunsplit((self.scheme, self.netloc, self.path,
+                           self.query, self.fragment))
+
+    @property
+    def username(self):
+        return _hostinfo(self.netloc)[0]
+
+    @property
+    def password(self):
+        return _hostinfo(self.netloc)[1]
+
+    @property
+    def hostname(self):
+        return _hostinfo(self.netloc)[2]
+
+    @property
+    def port(self):
+        # -1 when absent (CPython: None; documented deviation)
+        port = _hostinfo(self.netloc)[3]
+        if port == "":
+            return -1
+        if not port.isdigit():
+            raise ValueError(
+                "Port could not be cast to integer value as " + repr(port))
+        value = int(port)
+        if value > 65535:
+            raise ValueError("Port out of range 0-65535")
+        return value
+
+    def _replace(self, **kw: str):
+        return SplitResult(kw.get("scheme", self.scheme),
+                           kw.get("netloc", self.netloc),
+                           kw.get("path", self.path),
+                           kw.get("query", self.query),
+                           kw.get("fragment", self.fragment))
+
+
+class ParseResult:
+    def __init__(self, scheme, netloc, path, params, query, fragment):
+        self.scheme = scheme
+        self.netloc = netloc
+        self.path = path
+        self.params = params
+        self.query = query
+        self.fragment = fragment
+
+    def __len__(self):
+        return 6
+
+    def __getitem__(self, index):
+        fields = [self.scheme, self.netloc, self.path, self.params,
+                  self.query, self.fragment]
+        return fields[index]
+
+    def __iter__(self):
+        return iter([self.scheme, self.netloc, self.path, self.params,
+                     self.query, self.fragment])
+
+    def __eq__(self, other: ParseResult):
+        return (self.scheme == other.scheme
+                and self.netloc == other.netloc
+                and self.path == other.path
+                and self.params == other.params
+                and self.query == other.query
+                and self.fragment == other.fragment)
+
+    def __hash__(self):
+        return hash((self.scheme, self.netloc, self.path, self.params,
+                     self.query, self.fragment))
+
+    def __repr__(self):
+        return ("ParseResult(scheme=" + repr(self.scheme)
+                + ", netloc=" + repr(self.netloc)
+                + ", path=" + repr(self.path)
+                + ", params=" + repr(self.params)
+                + ", query=" + repr(self.query)
+                + ", fragment=" + repr(self.fragment) + ")")
+
+    def geturl(self):
+        return urlunparse((self.scheme, self.netloc, self.path,
+                           self.params, self.query, self.fragment))
+
+    @property
+    def username(self):
+        return _hostinfo(self.netloc)[0]
+
+    @property
+    def password(self):
+        return _hostinfo(self.netloc)[1]
+
+    @property
+    def hostname(self):
+        return _hostinfo(self.netloc)[2]
+
+    @property
+    def port(self):
+        port = _hostinfo(self.netloc)[3]
+        if port == "":
+            return -1
+        if not port.isdigit():
+            raise ValueError(
+                "Port could not be cast to integer value as " + repr(port))
+        value = int(port)
+        if value > 65535:
+            raise ValueError("Port out of range 0-65535")
+        return value
+
+    def _replace(self, **kw: str):
+        return ParseResult(kw.get("scheme", self.scheme),
+                           kw.get("netloc", self.netloc),
+                           kw.get("path", self.path),
+                           kw.get("params", self.params),
+                           kw.get("query", self.query),
+                           kw.get("fragment", self.fragment))
+
+
+def _clean_url(url):
+    # CPython strips ASCII tab/newline anywhere and leading C0/space.
+    out = ""
+    for c in url:
+        if c not in "\\t\\r\\n":
+            out += c
+    i = 0
+    while i < len(out) and out[i] <= " ":
+        i += 1
+    return out[i:]
+
+
+def urlsplit(url, scheme="", allow_fragments=True):
+    url = _clean_url(url)
+    fragment = ""
+    if allow_fragments and "#" in url:
+        url, _sep, fragment = url.partition("#")
+    # scheme
+    colon = url.find(":")
+    if colon > 0:
+        candidate = url[:colon]
+        ok = _is_scheme_char(candidate[0], True)
+        for c in candidate[1:]:
+            if not _is_scheme_char(c, False):
+                ok = False
+        # a "/" "?" before ":" means no scheme (handled by char check
+        # since those are not scheme chars)
+        if ok:
+            scheme = candidate.lower()
+            url = url[colon + 1:]
+    netloc = ""
+    if url.startswith("//"):
+        rest = url[2:]
+        end = len(rest)
+        for delim in "/?":
+            pos = rest.find(delim)
+            if pos >= 0 and pos < end:
+                end = pos
+        netloc = rest[:end]
+        url = rest[end:]
+    query = ""
+    if "?" in url:
+        url, _sep, query = url.partition("?")
+    return SplitResult(scheme, netloc, url, query, fragment)
+
+
+def urlparse(url, scheme="", allow_fragments=True):
+    parts = urlsplit(url, scheme, allow_fragments)
+    path = parts.path
+    params = ""
+    if parts.scheme in uses_params and ";" in path:
+        slash = path.rfind("/")
+        semi = path.find(";", slash)
+        if semi >= 0:
+            params = path[semi + 1:]
+            path = path[:semi]
+    return ParseResult(parts.scheme, parts.netloc, path, params,
+                       parts.query, parts.fragment)
+
+
+def urlunsplit(components):
+    scheme, netloc, path, query, fragment = components
+    url = ""
+    if scheme:
+        url += scheme + ":"
+    if netloc != "" or (scheme in uses_netloc and path[:2] != "//"):
+        if path != "" and not path.startswith("/"):
+            url += "//" + netloc + "/" + path
+        else:
+            url += "//" + netloc + path
+    elif path:
+        url += path
+    if query:
+        url += "?" + query
+    if fragment:
+        url += "#" + fragment
+    return url
+
+
+def urlunparse(components):
+    scheme, netloc, path, params, query, fragment = components
+    if params:
+        path = path + ";" + params
+    return urlunsplit((scheme, netloc, path, query, fragment))
+
+
+def _remove_dot_segments(path):
+    # RFC 3986 style, matching CPython urljoin behaviour for the
+    # common cases (CPython keeps a trailing "/." -> "/" etc.).
+    if not path:
+        return path
+    leading = path.startswith("/")
+    trailing = path.endswith("/") or path.endswith("/.") \
+        or path.endswith("/..")
+    out: list[str] = []
+    for seg in path.split("/"):
+        if seg == ".":
+            continue
+        if seg == "..":
+            if out:
+                out.pop()
+            continue
+        if seg == "":
+            continue
+        out.append(seg)
+    result = "/".join(out)
+    if leading:
+        result = "/" + result
+    if trailing and not result.endswith("/"):
+        result += "/"
+    if result == "" and leading:
+        result = "/"
+    return result
+
+
+def urljoin(base, url, allow_fragments=True):
+    if not base:
+        return url
+    if not url:
+        return base
+    b = urlsplit(base, "", allow_fragments)
+    u = urlsplit(url, b.scheme, allow_fragments)
+    if u.scheme != b.scheme or u.scheme not in uses_relative:
+        return url
+    if u.netloc:
+        return urlunsplit((u.scheme, u.netloc,
+                           _remove_dot_segments(u.path), u.query,
+                           u.fragment))
+    if u.path == "":
+        path = b.path
+        query = u.query if u.query else b.query
+        return urlunsplit((b.scheme, b.netloc, path, query, u.fragment))
+    if u.path.startswith("/"):
+        path = _remove_dot_segments(u.path)
+    else:
+        base_dir = b.path
+        slash = base_dir.rfind("/")
+        if slash >= 0:
+            base_dir = base_dir[:slash + 1]
+        else:
+            base_dir = ""
+            if b.netloc:
+                base_dir = "/"
+        path = _remove_dot_segments(base_dir + u.path)
+    return urlunsplit((b.scheme, b.netloc, path, u.query, u.fragment))
+
+
+def quote_from_bytes(data, safe="/"):
+    out = ""
+    for byte in data:
+        c = chr(byte)
+        if c.isalnum() and byte < 128 or c in "_.-~" or c in safe:
+            out += c
+        else:
+            out += "%" + _HEX[byte // 16] + _HEX[byte % 16]
+    return out
+
+
+def quote(string, safe="/", encoding: str = None, errors: str = None):
+    if encoding is not None and encoding not in ("utf-8", "utf8"):
+        raise LookupError("unknown encoding: " + encoding)
+    return quote_from_bytes(string.encode(), safe)
+
+
+def quote_plus(string, safe="", encoding: str = None, errors: str = None):
+    if encoding is not None and encoding not in ("utf-8", "utf8"):
+        raise LookupError("unknown encoding: " + encoding)
+    out = ""
+    for byte in string.encode():
+        c = chr(byte)
+        if c == " ":
+            out += "+"
+        elif c.isalnum() and byte < 128 or c in "_.-~" or c in safe:
+            out += c
+        else:
+            out += "%" + _HEX[byte // 16] + _HEX[byte % 16]
+    return out
+
+
+def _hexval(c):
+    if "0" <= c <= "9":
+        return ord(c) - 48
+    if "a" <= c <= "f":
+        return ord(c) - 87
+    if "A" <= c <= "F":
+        return ord(c) - 55
+    return -1
+
+
+def unquote_to_bytes(string):
+    data = bytearray()
+    i = 0
+    raw = string.encode()
+    while i < len(raw):
+        if raw[i] == 37 and i + 2 < len(raw) \
+                and _hexval(chr(raw[i + 1])) >= 0 \
+                and _hexval(chr(raw[i + 2])) >= 0:
+            data.append(_hexval(chr(raw[i + 1])) * 16
+                        + _hexval(chr(raw[i + 2])))
+            i += 3
+        else:
+            data.append(raw[i])
+            i += 1
+    return bytes(data)
+
+
+def unquote(string, encoding="utf-8", errors="replace"):
+    if encoding not in ("utf-8", "utf8"):
+        raise LookupError("unknown encoding: " + encoding)
+    return unquote_to_bytes(string).decode()
+
+
+def unquote_plus(string, encoding="utf-8", errors="replace"):
+    return unquote(string.replace("+", " "), encoding, errors)
+
+
+def urlencode(query, doseq=False, safe="", encoding: str = None, errors: str = None,
+              quote_via: str = None):
+    # query: dict[str, str]. quote_via callables are not supported
+    # (passing one is a compile-time type error); quote_plus is
+    # always used, as in CPython's default. doseq has no effect
+    # for str values (list values are a compile-time type error).
+    if quote_via is not None:
+        raise ValueError("pyaot: urlencode quote_via is not supported")
+    parts: list[str] = []
+    for key, value in query.items():
+        k = quote_plus(str(key), safe)
+        v = quote_plus(str(value), safe)
+        parts.append(k + "=" + v)
+    return "&".join(parts)
+
+
+def parse_qsl(qs, keep_blank_values=False, strict_parsing=False,
+              encoding="utf-8", errors="replace", max_num_fields: int = -1,
+              separator="&"):
+    if max_num_fields < -1:
+        raise ValueError("Max number of fields must be non-negative")
+    pairs: list = []
+    if not qs:
+        return pairs
+    fields = qs.split(separator)
+    if max_num_fields >= 0 and len(fields) > max_num_fields:
+        raise ValueError("Max number of fields exceeded")
+    for field in fields:
+        if not field and not strict_parsing:
+            continue
+        if "=" in field:
+            name, _sep, value = field.partition("=")
+        elif strict_parsing:
+            raise ValueError("bad query field: " + repr(field))
+        else:
+            name = field
+            value = ""
+        if not value and not keep_blank_values:
+            continue
+        pairs.append((unquote_plus(name, encoding, errors),
+                      unquote_plus(value, encoding, errors)))
+    return pairs
+
+
+def parse_qs(qs, keep_blank_values=False, strict_parsing=False,
+             encoding="utf-8", errors="replace", max_num_fields: int = -1,
+             separator="&"):
+    result = {}
+    for name, value in parse_qsl(qs, keep_blank_values, strict_parsing,
+                                 encoding, errors, max_num_fields,
+                                 separator):
+        if name in result:
+            result[name].append(value)
+        else:
+            result[name] = [value]
+    return result
+"""
+
+_URLLIB_ERROR = """
+# urllib.error subset (embedded pyaot shim).
+
+class URLError(OSError):
+    def __init__(self, reason: str, filename: str = None):
+        self.reason = reason
+        self.filename = filename
+        super().__init__(reason)
+
+    def __str__(self):
+        return "<urlopen error " + str(self.reason) + ">"
+
+
+class HTTPError(URLError):
+    def __init__(self, url: str, code: int, msg: str, hdrs: dict, fp: str):
+        self.url = url
+        self.code = code
+        self.msg = msg
+        self.hdrs = hdrs
+        self.fp = fp
+        self.filename = url
+        self.reason = msg
+
+    def __str__(self):
+        return "HTTP Error " + str(self.code) + ": " + self.msg
+
+
+class ContentTooShortError(URLError):
+    def __init__(self, msg: str, content: bytes):
+        self.content = content
+        self.reason = msg
+        self.filename = None
+
+    def __str__(self):
+        return str(self.reason)
+"""
+
+_URLLIB_REQUEST = """
+# urllib.request subset (embedded pyaot shim).
+# Request objects and pathname helpers are real. urlopen() and the
+# opener machinery do NOT fake network access: they raise
+# URLError("pyaot: urllib.request.urlopen is not implemented ...")
+# so compiled programs fail loudly instead of receiving invented
+# data. No socket/TLS stack is available to compiled programs.
+from urllib.error import URLError
+from urllib.parse import urlsplit, quote, unquote
+
+
+class Request:
+    def __init__(self, url, data: bytes = None, headers: dict = None,
+                 origin_req_host: str = None, unverifiable=False,
+                 method: str = None):
+        self.full_url = url
+        self.data = data
+        self.headers: dict[str, str] = {}
+        self.unverifiable = unverifiable
+        self.origin_req_host = origin_req_host
+        if headers is not None:
+            for key, value in headers.items():
+                self.add_header(key, value)
+        if method is None:
+            self.method = "POST" if data is not None else "GET"
+        else:
+            self.method = method.upper()
+
+    def get_method(self):
+        return self.method
+
+    def add_header(self, key: str, val: str):
+        self.headers[key.capitalize()] = val
+
+    def add_unredirected_header(self, key: str, val: str):
+        self.headers[key.capitalize()] = val
+
+    def has_header(self, header_name: str):
+        # CPython: add_header capitalizes the stored key, but
+        # has/get/remove look up the name exactly as given.
+        return header_name in self.headers
+
+    def get_header(self, header_name: str, default: str = None):
+        return self.headers.get(header_name, default)
+
+    def remove_header(self, header_name: str):
+        if header_name in self.headers:
+            del self.headers[header_name]
+
+    def header_items(self):
+        return list(self.headers.items())
+
+    @property
+    def host(self):
+        return urlsplit(self.full_url).netloc
+
+    @property
+    def type(self):
+        return urlsplit(self.full_url).scheme
+
+    @property
+    def selector(self):
+        parts = urlsplit(self.full_url)
+        selector = parts.path if parts.path else "/"
+        if parts.query:
+            selector += "?" + parts.query
+        return selector
+
+    def __repr__(self):
+        return ("<urllib.request.Request object: " + self.method
+                + " " + self.full_url + ">")
+
+
+def urlopen(url, data=None, timeout=None, cafile=None, capath=None,
+            cadefault=False, context=None):
+    raise URLError(
+        "pyaot: urllib.request.urlopen is not implemented "
+        "(no network stack in compiled programs)")
+
+
+def urlretrieve(url, filename=None, reporthook=None, data=None):
+    raise URLError(
+        "pyaot: urllib.request.urlretrieve is not implemented "
+        "(no network stack in compiled programs)")
+
+
+def build_opener(*handlers):
+    raise URLError(
+        "pyaot: urllib.request.build_opener is not implemented "
+        "(no network stack in compiled programs)")
+
+
+def install_opener(opener):
+    raise URLError(
+        "pyaot: urllib.request.install_opener is not implemented "
+        "(no network stack in compiled programs)")
+
+
+def pathname2url(pathname: str):
+    return quote(pathname)
+
+
+def url2pathname(url: str):
+    return unquote(url)
+"""
+
+_URLLIB = """
+# urllib package (embedded pyaot shim): see urllib.parse /
+# urllib.request / urllib.error.
+"""
+
+_IO = '# io subset (embedded pyaot shim): StringIO / BytesIO.\n# Limits: newline translation is not performed (newline argument\n# accepted, values other than None/""/"\\n" raise ValueError);\n# TextIOWrapper/BufferedReader etc. are not provided.\n\nSEEK_SET = 0\nSEEK_CUR = 1\nSEEK_END = 2\n\n\nclass UnsupportedOperation(OSError):\n    pass\n\n\nclass IOBase:\n    def readable(self):\n        return False\n\n    def writable(self):\n        return False\n\n    def seekable(self):\n        return False\n\n    def flush(self):\n        pass\n\n    def close(self):\n        self._closed = True\n\n    @property\n    def closed(self):\n        return self._closed\n\n    def __enter__(self):\n        return self\n\n    def __exit__(self, exc_type: str, exc_val: str, exc_tb: str):\n        self.close()\n        return False\n\n\nclass StringIO(IOBase):\n    def __init__(self, initial_value: str = "", newline: str = "\\n"):\n        if newline not in (None, "", "\\n"):\n            raise ValueError(\n                "pyaot: io.StringIO newline translation is not supported")\n        self._buf = initial_value\n        self._pos = 0\n        self._closed = False\n\n    def _check(self):\n        if self._closed:\n            raise ValueError("I/O operation on closed file.")\n\n    def readable(self):\n        return True\n\n    def writable(self):\n        return True\n\n    def seekable(self):\n        return True\n\n    def write(self, s: str):\n        self._check()\n        if self._pos > len(self._buf):\n            self._buf += "\\x00" * (self._pos - len(self._buf))\n        end = self._pos + len(s)\n        if end >= len(self._buf):\n            self._buf = self._buf[:self._pos] + s\n        else:\n            self._buf = self._buf[:self._pos] + s + self._buf[end:]\n        self._pos = end\n        return len(s)\n\n    def writelines(self, lines: list[str]):\n        for line in lines:\n            self.write(line)\n\n    def read(self, size: int = -1):\n        self._check()\n        if size < 0:\n            size = len(self._buf) - self._pos\n        if size < 0:\n            size = 0\n        result = self._buf[self._pos:self._pos + size]\n        self._pos += len(result)\n        return result\n\n    def readline(self, size: int = -1):\n        self._check()\n        if self._pos >= len(self._buf):\n            return ""\n        nl = self._buf.find("\\n", self._pos)\n        end = len(self._buf) if nl < 0 else nl + 1\n        if size >= 0 and end - self._pos > size:\n            end = self._pos + size\n        result = self._buf[self._pos:end]\n        self._pos = end\n        return result\n\n    def readlines(self, hint: int = -1):\n        lines: list[str] = []\n        total = 0\n        while True:\n            line = self.readline()\n            if line == "":\n                break\n            lines.append(line)\n            total += len(line)\n            if hint > 0 and total >= hint:\n                break\n        return lines\n\n    def seek(self, offset: int, whence: int = 0):\n        self._check()\n        if whence == 0:\n            pos = offset\n        elif whence == 1:\n            pos = self._pos + offset\n        elif whence == 2:\n            pos = len(self._buf) + offset\n        else:\n            raise ValueError("invalid whence (" + str(whence)\n                             + ", should be 0, 1 or 2)")\n        if pos < 0:\n            raise ValueError("negative seek position " + str(pos))\n        self._pos = pos\n        return pos\n\n    def tell(self):\n        self._check()\n        return self._pos\n\n    def truncate(self, size: int = -1):\n        self._check()\n        if size < 0:\n            size = self._pos\n        if size < len(self._buf):\n            self._buf = self._buf[:size]\n        return size\n\n    def getvalue(self):\n        self._check()\n        return self._buf\n\n    def __iter__(self):\n        return self\n\n    def __next__(self):\n        line = self.readline()\n        if line == "":\n            raise StopIteration\n        return line\n\n\nclass BytesIO(IOBase):\n    def __init__(self, initial_bytes: bytes = b""):\n        self._buf = bytearray(initial_bytes)\n        self._pos = 0\n        self._closed = False\n\n    def _check(self):\n        if self._closed:\n            raise ValueError("I/O operation on closed file.")\n\n    def readable(self):\n        return True\n\n    def writable(self):\n        return True\n\n    def seekable(self):\n        return True\n\n    def write(self, b: bytes):\n        self._check()\n        data = bytes(b)\n        if self._pos > len(self._buf):\n            self._buf += bytearray(self._pos - len(self._buf))\n        end = self._pos + len(data)\n        if end >= len(self._buf):\n            self._buf = self._buf[:self._pos] + bytearray(data)\n        else:\n            self._buf = (self._buf[:self._pos] + bytearray(data)\n                         + self._buf[end:])\n        self._pos = end\n        return len(data)\n\n    def writelines(self, lines: list[bytes]):\n        for line in lines:\n            self.write(line)\n\n    def read(self, size: int = -1):\n        self._check()\n        if size < 0:\n            size = len(self._buf) - self._pos\n        if size < 0:\n            size = 0\n        result = bytes(self._buf[self._pos:self._pos + size])\n        self._pos += len(result)\n        return result\n\n    def readline(self, size: int = -1):\n        self._check()\n        if self._pos >= len(self._buf):\n            return b""\n        nl = bytes(self._buf).find(b"\\n", self._pos)\n        end = len(self._buf) if nl < 0 else nl + 1\n        if size >= 0 and end - self._pos > size:\n            end = self._pos + size\n        result = bytes(self._buf[self._pos:end])\n        self._pos = end\n        return result\n\n    def readlines(self, hint: int = -1):\n        lines: list = []\n        total = 0\n        while True:\n            line = self.readline()\n            if line == b"":\n                break\n            lines.append(line)\n            total += len(line)\n            if hint > 0 and total >= hint:\n                break\n        return lines\n\n    def seek(self, offset: int, whence: int = 0):\n        self._check()\n        if whence == 0:\n            pos = offset\n        elif whence == 1:\n            pos = self._pos + offset\n        elif whence == 2:\n            pos = len(self._buf) + offset\n        else:\n            raise ValueError("invalid whence (" + str(whence)\n                             + ", should be 0, 1 or 2)")\n        if pos < 0:\n            raise ValueError("negative seek position " + str(pos))\n        self._pos = pos\n        return pos\n\n    def tell(self):\n        self._check()\n        return self._pos\n\n    def truncate(self, size: int = -1):\n        self._check()\n        if size < 0:\n            size = self._pos\n        if size < len(self._buf):\n            self._buf = self._buf[:size]\n        return size\n\n    def getvalue(self):\n        self._check()\n        return bytes(self._buf)\n\n    def getbuffer(self):\n        self._check()\n        return bytes(self._buf)\n\n    def __iter__(self):\n        return self\n\n    def __next__(self):\n        line = self.readline()\n        if line == b"":\n            raise StopIteration\n        return line\n'
+
+_STRING = '# string subset (embedded pyaot shim): constants, capwords, Template.\n# Limits: Template mapping values must be str (dict[str, str]);\n# Formatter is not provided.\n\nascii_lowercase = "abcdefghijklmnopqrstuvwxyz"\nascii_uppercase = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"\nascii_letters = ascii_lowercase + ascii_uppercase\ndigits = "0123456789"\nhexdigits = "0123456789abcdefABCDEF"\noctdigits = "01234567"\npunctuation = "!\\"#$%&\'()*+,-./:;<=>?@[\\\\]^_`{|}~"\nwhitespace = " \\t\\n\\r\\x0b\\x0c"\nprintable = digits + ascii_letters + punctuation + whitespace\n\n\ndef capwords(s: str, sep: str = None):\n    if sep is None:\n        words = s.split()\n        sep = " "\n    else:\n        words = s.split(sep)\n    return sep.join([word.capitalize() for word in words])\n\n\ndef _is_id_start(c: str):\n    return c == "_" or "a" <= c <= "z" or "A" <= c <= "Z"\n\n\ndef _is_id_char(c: str):\n    return _is_id_start(c) or "0" <= c <= "9"\n\n\nclass Template:\n    def __init__(self, template: str):\n        self.template = template\n\n    def _substitute(self, mapping: dict[str, str], safe: bool):\n        out = ""\n        i = 0\n        s = self.template\n        while i < len(s):\n            if s[i] != "$":\n                out += s[i]\n                i += 1\n                continue\n            if i + 1 < len(s) and s[i + 1] == "$":\n                out += "$"\n                i += 2\n                continue\n            if i + 1 < len(s) and s[i + 1] == "{":\n                close = s.find("}", i + 2)\n                if close < 0:\n                    if safe:\n                        out += s[i:]\n                        break\n                    raise ValueError(\n                        "Invalid placeholder in string: line 1, col "\n                        + str(i + 1))\n                name = s[i + 2:close]\n                if name in mapping:\n                    out += str(mapping[name])\n                elif safe:\n                    out += s[i:close + 1]\n                else:\n                    raise KeyError(name)\n                i = close + 1\n                continue\n            j = i + 1\n            if j < len(s) and _is_id_start(s[j]):\n                j += 1\n                while j < len(s) and _is_id_char(s[j]):\n                    j += 1\n                name = s[i + 1:j]\n                if name in mapping:\n                    out += str(mapping[name])\n                elif safe:\n                    out += s[i:j]\n                else:\n                    raise KeyError(name)\n                i = j\n                continue\n            if safe:\n                out += "$"\n                i += 1\n            else:\n                raise ValueError(\n                    "Invalid placeholder in string: line 1, col "\n                    + str(i + 1))\n        return out\n\n    def substitute(self, mapping: dict[str, str] = None, **kw: str):\n        merged: dict[str, str] = {}\n        if mapping is not None:\n            for key, value in mapping.items():\n                merged[key] = value\n        for key, value in kw.items():\n            merged[key] = value\n        return self._substitute(merged, False)\n\n    def safe_substitute(self, mapping: dict[str, str] = None, **kw: str):\n        merged: dict[str, str] = {}\n        if mapping is not None:\n            for key, value in mapping.items():\n                merged[key] = value\n        for key, value in kw.items():\n            merged[key] = value\n        return self._substitute(merged, True)\n'
+
+_ABC = '# abc subset (embedded pyaot shim).\n# @abstractmethod is recognised by the compiler: instantiating a\n# class whose abstract methods are not all overridden raises\n# TypeError, as in CPython. ABCMeta.register / virtual subclassing\n# is not supported (register() raises TypeError).\n\n\nclass ABC:\n    pass\n\n\nclass ABCMeta:\n    def register(self, subclass: str):\n        raise TypeError(\n            "pyaot: abc.ABCMeta.register (virtual subclassing) "\n            "is not supported")\n\n\ndef abstractmethod(funcobj: str):\n    # Only used as @abstractmethod, which the compiler handles\n    # directly; this body is never called for that use.\n    raise TypeError(\n        "pyaot: abc.abstractmethod is only supported as a decorator")\n'
+
+_LOGGING = '# logging subset (embedded pyaot shim).\n# Supported: getLogger hierarchy/propagation, Logger\n# debug/info/warning/error/critical/exception/log with %-args,\n# basicConfig, Formatter (%-style; {-style basic), Handler /\n# StreamHandler / FileHandler / NullHandler, Filter, levels,\n# LoggerAdapter, disable, getLevelName/addLevelName.\n# Limits (documented deviations):\n# - %-args to one Logger method must have one consistent static\n#   type across calls in a program (pyaot static typing).\n# - StreamHandler stream must be a real file (sys.stdout,\n#   sys.stderr, open(...)); io.StringIO is a compile-time type\n#   error. Use FileHandler or stream=sys.stdout for capture.\n# - LogRecord pathname/filename/module/lineno/funcName are\n#   ""/0 (no caller introspection); thread/process are 0/pid.\n# - exc_info formatting is "TypeName: message" (no traceback).\n# - dictConfig/fileConfig and custom handler classes defined by\n#   subclassing Handler work for emit(), but handler filters must\n#   be Filter instances (callables are a type error).\nimport os\nimport sys\nimport time\n\nCRITICAL = 50\nFATAL = CRITICAL\nERROR = 40\nWARNING = 30\nWARN = WARNING\nINFO = 20\nDEBUG = 10\nNOTSET = 0\n\nBASIC_FORMAT = "%(levelname)s:%(name)s:%(message)s"\n\n_level_names: dict[int, str] = {\n    CRITICAL: "CRITICAL", ERROR: "ERROR", WARNING: "WARNING",\n    INFO: "INFO", DEBUG: "DEBUG", NOTSET: "NOTSET",\n}\n_name_levels: dict[str, int] = {\n    "CRITICAL": CRITICAL, "FATAL": CRITICAL, "ERROR": ERROR,\n    "WARNING": WARNING, "WARN": WARNING, "INFO": INFO,\n    "DEBUG": DEBUG, "NOTSET": NOTSET,\n}\n\nraiseExceptions = True\n\n\ndef getLevelName(level: int):\n    if level in _level_names:\n        return _level_names[level]\n    return "Level " + str(level)\n\n\ndef addLevelName(level: int, levelName: str):\n    _level_names[level] = levelName\n    _name_levels[levelName] = level\n\n\ndef _check_level(level: int):\n    return level\n\n\nclass LogRecord:\n    def __init__(self, name: str, level: int, pathname: str,\n                 lineno: int, msg: str, args: list, exc_info: tuple[str, str, str]):\n        self.name = name\n        self.levelno = level\n        self.levelname = getLevelName(level)\n        self.pathname = pathname\n        self.filename = pathname\n        self.module = ""\n        self.lineno = lineno\n        self.funcName = ""\n        self.msg = msg\n        self.args: list = args\n        self.exc_info: tuple[str, str, str] = exc_info\n        self.exc_text: str = None\n        self.stack_info: str = None\n        self.created = time.time()\n        self.msecs = (self.created - int(self.created)) * 1000.0\n        self.relativeCreated = 0.0\n        self.thread = 0\n        self.threadName = "MainThread"\n        self.process = os.getpid()\n        self.processName = "MainProcess"\n        self.message = self.getMessage()\n\n    def getMessage(self):\n        # Logger._log pre-formats %-args into msg (record.args is\n        # empty); a directly constructed LogRecord returns msg as-is.\n        return self.msg\n\n\nclass Filter:\n    def __init__(self, name: str = ""):\n        self.name = name\n\n    def filter(self, record: LogRecord):\n        if self.name == "":\n            return True\n        return record.name == self.name or record.name.startswith(\n            self.name + ".")\n\n\nclass Formatter:\n    def __init__(self, fmt: str = None, datefmt: str = None,\n                 style: str = "%", validate: bool = True):\n        if style not in ("%", "{"):\n            raise ValueError("Style must be one of: %,{")\n        self._fmt = fmt\n        self.datefmt = datefmt\n        self._style = style\n\n    def usesTime(self):\n        return self._fmt is not None and "asctime" in self._fmt\n\n    def formatTime(self, record: LogRecord, datefmt: str = None):\n        fmt = datefmt if datefmt is not None else self.datefmt\n        if fmt is not None:\n            return time.strftime(fmt, time.localtime(record.created))\n        base = time.strftime("%Y-%m-%d %H:%M:%S",\n                             time.localtime(record.created))\n        return base + ",%03d" % int(record.msecs)\n\n    def formatException(self, exc_info: tuple[str, str, str]):\n        # No traceback is available in compiled programs.\n        if exc_info[0] == "None":\n            return ""\n        if exc_info[1]:\n            return exc_info[0] + ": " + exc_info[1]\n        return exc_info[0]\n\n    def formatStack(self, stack_info: str):\n        return stack_info\n\n    def _field(self, record: LogRecord, name: str, spec: str):\n        # spec like "s", "d", "03d", ".3f", "-10s"\n        if name in ("name", "levelname", "message", "pathname",\n                    "filename", "module", "funcName", "threadName",\n                    "processName", "asctime"):\n            if name == "message":\n                value = record.getMessage()\n            elif name == "asctime":\n                value = self.formatTime(record)\n            elif name == "name":\n                value = record.name\n            elif name == "levelname":\n                value = record.levelname\n            elif name == "pathname":\n                value = record.pathname\n            elif name == "filename":\n                value = record.filename\n            elif name == "module":\n                value = record.module\n            elif name == "funcName":\n                value = record.funcName\n            elif name == "threadName":\n                value = record.threadName\n            else:\n                value = record.processName\n            return ("%" + spec) % value\n        if name in ("levelno", "lineno", "thread", "process"):\n            if name == "levelno":\n                ivalue = record.levelno\n            elif name == "lineno":\n                ivalue = record.lineno\n            elif name == "thread":\n                ivalue = record.thread\n            else:\n                ivalue = record.process\n            return ("%" + spec) % ivalue\n        if name in ("created", "msecs", "relativeCreated"):\n            if name == "created":\n                fvalue = record.created\n            elif name == "msecs":\n                fvalue = record.msecs\n            else:\n                fvalue = record.relativeCreated\n            return ("%" + spec) % fvalue\n        raise KeyError(name)\n\n    def format(self, record: LogRecord):\n        record.message = record.getMessage()\n        if self._fmt is None:\n            result = record.message\n        elif self._style == "{":\n            result = self._format_brace(record)\n        else:\n            result = self._format_percent(record)\n        if record.exc_info is not None and record.exc_info[0] != "None":\n            if record.exc_text is None:\n                record.exc_text = self.formatException(record.exc_info)\n            if record.exc_text:\n                if result.endswith("\\n"):\n                    result = result + record.exc_text\n                else:\n                    result = result + "\\n" + record.exc_text\n        if record.stack_info:\n            if result.endswith("\\n"):\n                result = result + record.stack_info\n            else:\n                result = result + "\\n" + record.stack_info\n        return result\n\n    def _format_percent(self, record: LogRecord):\n        fmt = self._fmt\n        out = ""\n        i = 0\n        while i < len(fmt):\n            if fmt[i] != "%":\n                out += fmt[i]\n                i += 1\n                continue\n            if i + 1 < len(fmt) and fmt[i + 1] == "%":\n                out += "%"\n                i += 2\n                continue\n            if i + 1 < len(fmt) and fmt[i + 1] == "(":\n                close = fmt.find(")", i + 2)\n                if close < 0:\n                    raise ValueError("incomplete format key")\n                name = fmt[i + 2:close]\n                j = close + 1\n                spec = ""\n                while j < len(fmt) and fmt[j] in "#0- +":\n                    spec += fmt[j]\n                    j += 1\n                while j < len(fmt) and fmt[j].isdigit():\n                    spec += fmt[j]\n                    j += 1\n                if j < len(fmt) and fmt[j] == ".":\n                    spec += fmt[j]\n                    j += 1\n                    while j < len(fmt) and fmt[j].isdigit():\n                        spec += fmt[j]\n                        j += 1\n                if j >= len(fmt):\n                    raise ValueError("incomplete format")\n                spec += fmt[j]\n                out += self._field(record, name, spec)\n                i = j + 1\n                continue\n            raise ValueError("unsupported format string in logging "\n                             "Formatter: " + fmt)\n        return out\n\n    def _format_brace(self, record: LogRecord):\n        fmt = self._fmt\n        out = ""\n        i = 0\n        while i < len(fmt):\n            if fmt[i] == "{":\n                close = fmt.find("}", i + 1)\n                if close < 0:\n                    raise ValueError("incomplete format")\n                inner = fmt[i + 1:close]\n                name, _sep, spec = inner.partition(":")\n                out += self._field(record, name, spec if spec else "s")\n                i = close + 1\n            elif fmt[i] == "}" and i + 1 < len(fmt) and fmt[i + 1] == "}":\n                out += "}"\n                i += 2\n            else:\n                out += fmt[i]\n                i += 1\n        return out\n\n\nclass Handler:\n    def __init__(self, level: int = NOTSET):\n        self.level = level\n        self.formatter: Formatter = None\n        self.filters: list[Filter] = []\n        self.name: str = None\n\n    def setLevel(self, level: int):\n        self.level = level\n\n    def setFormatter(self, formatter: Formatter):\n        self.formatter = formatter\n\n    def addFilter(self, flt: Filter):\n        if flt not in self.filters:\n            self.filters.append(flt)\n\n    def removeFilter(self, flt: Filter):\n        if flt in self.filters:\n            self.filters.remove(flt)\n\n    def filter(self, record: LogRecord):\n        for f in self.filters:\n            if not f.filter(record):\n                return False\n        return True\n\n    def format(self, record: LogRecord):\n        if self.formatter is not None:\n            return self.formatter.format(record)\n        return _default_formatter.format(record)\n\n    def emit(self, record: LogRecord):\n        raise NotImplementedError(\n            "emit must be implemented by Handler subclasses")\n\n    def handle(self, record: LogRecord):\n        if self.filter(record):\n            self.emit(record)\n            return True\n        return False\n\n    def flush(self):\n        pass\n\n    def close(self):\n        pass\n\n    def acquire(self):\n        pass\n\n    def release(self):\n        pass\n\n\n_default_formatter = Formatter()\n\n\nclass StreamHandler(Handler):\n    def __init__(self, stream = None):\n        super().__init__(NOTSET)\n        self.stream = stream if stream is not None else sys.stderr\n        self.terminator = "\\n"\n\n    def emit(self, record: LogRecord):\n        msg = self.format(record)\n        self.stream.write(msg + self.terminator)\n        self.flush()\n\n    def flush(self):\n        self.stream.flush()\n\n    def setStream(self, stream=sys.stderr):\n        old = self.stream\n        self.stream = stream\n        return old\n\n\nclass FileHandler(StreamHandler):\n    def __init__(self, filename: str, mode: str = "a",\n                 encoding: str = None, delay: bool = False,\n                 errors: str = None):\n        self.baseFilename = os.path.abspath(filename)\n        self.mode = mode\n        self.encoding = encoding\n        self.delay = delay\n        self._opened = False\n        stream = None\n        if not delay:\n            stream = open(self.baseFilename, mode)\n            self._opened = True\n        super().__init__(stream if stream is not None else sys.stderr)\n        if delay:\n            self.stream = None\n\n    def emit(self, record: LogRecord):\n        if not self._opened:\n            self.stream = open(self.baseFilename, self.mode)\n            self._opened = True\n        msg = self.format(record)\n        self.stream.write(msg + self.terminator)\n        self.flush()\n\n    def flush(self):\n        if self._opened:\n            self.stream.flush()\n\n    def close(self):\n        if self._opened:\n            self.stream.close()\n            self._opened = False\n\n\nclass NullHandler(Handler):\n    def __init__(self, level: int = NOTSET):\n        super().__init__(level)\n\n    def emit(self, record: LogRecord):\n        pass\n\n    def handle(self, record: LogRecord):\n        return True\n\n\nclass Logger:\n    def __init__(self, name: str, level: int = NOTSET):\n        self.name = name\n        self.level = level\n        self.parent: Logger = None\n        self.propagate = True\n        self.handlers: list[Handler] = []\n        self.disabled = False\n        self.filters: list[Filter] = []\n\n    def setLevel(self, level: int):\n        self.level = level\n\n    def getEffectiveLevel(self):\n        logger: Logger = self\n        while logger is not None:\n            if logger.level != NOTSET:\n                return logger.level\n            logger = logger.parent\n        return NOTSET\n\n    def isEnabledFor(self, level: int):\n        if _disable_level >= level:\n            return False\n        return level >= self.getEffectiveLevel()\n\n    def addHandler(self, handler: Handler):\n        if handler not in self.handlers:\n            self.handlers.append(handler)\n\n    def removeHandler(self, handler: Handler):\n        if handler in self.handlers:\n            self.handlers.remove(handler)\n\n    def hasHandlers(self):\n        logger: Logger = self\n        while logger is not None:\n            if logger.handlers:\n                return True\n            if not logger.propagate:\n                return False\n            logger = logger.parent\n        return False\n\n    def addFilter(self, flt: Filter):\n        if flt not in self.filters:\n            self.filters.append(flt)\n\n    def removeFilter(self, flt: Filter):\n        if flt in self.filters:\n            self.filters.remove(flt)\n\n    def filter(self, record: LogRecord):\n        for f in self.filters:\n            if not f.filter(record):\n                return False\n        return True\n\n    def callHandlers(self, record: LogRecord):\n        logger: Logger = self\n        found = 0\n        while logger is not None:\n            for handler in logger.handlers:\n                found += 1\n                if record.levelno >= handler.level:\n                    handler.handle(record)\n            if not logger.propagate:\n                break\n            logger = logger.parent\n        if found == 0 and _last_resort is not None:\n            if record.levelno >= _last_resort.level:\n                _last_resort.handle(record)\n\n    def handle(self, record: LogRecord):\n        if self.filter(record):\n            self.callHandlers(record)\n\n    def makeRecord(self, name: str, level: int, fn: str, lno: int,\n                   msg: str, args: list, exc_info: tuple[str, str, str]):\n        return LogRecord(name, level, fn, lno, msg, args, exc_info)\n\n    def _log(self, level: int, msg: str, args: list,\n             exc_info: tuple[str, str, str], extra: dict[str, str]):\n        # Format %-args here (record.args is then empty; documented)\n        # so int/float args keep their type for %d/%f.\n        message = msg % tuple(args) if args else msg\n        record = self.makeRecord(self.name, level, "", 0, message, [],\n                                 exc_info)\n        if extra is not None:\n            for key, value in extra.items():\n                if key == "message":\n                    record.message = value\n        self.handle(record)\n\n    def log(self, level: int, msg: str, *args,\n            exc_info: tuple[str, str, str] = None, stack_info: bool = False,\n            extra: dict[str, str] = None):\n        if self.isEnabledFor(level):\n            self._log(level, msg, list(args), exc_info, extra)\n\n    def debug(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(DEBUG):\n            self._log(DEBUG, msg, list(args), exc_info, extra)\n\n    def info(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(INFO):\n            self._log(INFO, msg, list(args), exc_info, extra)\n\n    def warning(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n                stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(WARNING):\n            self._log(WARNING, msg, list(args), exc_info, extra)\n\n    def warn(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(WARNING):\n            self._log(WARNING, msg, list(args), exc_info, extra)\n\n    def error(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(ERROR):\n            self._log(ERROR, msg, list(args), exc_info, extra)\n\n    def critical(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n                 stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(CRITICAL):\n            self._log(CRITICAL, msg, list(args), exc_info, extra)\n\n    def exception(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n                  stack_info: bool = False, extra: dict[str, str] = None):\n        if exc_info is None:\n            exc_info = sys.exc_info()\n        if self.isEnabledFor(ERROR):\n            self._log(ERROR, msg, list(args), exc_info, extra)\n\n    def findCaller(self, stack_info: bool = False):\n        # No caller introspection in compiled programs.\n        return ("", 0, "", "")\n\n    def getChild(self, suffix: str):\n        if self.name == "root":\n            return getLogger(suffix)\n        return getLogger(self.name + "." + suffix)\n\n    def __repr__(self):\n        return ("<Logger " + self.name + " ("\n                + getLevelName(self.getEffectiveLevel()) + ")>")\n\n\nclass RootLogger(Logger):\n    def __init__(self, level: int):\n        super().__init__("root", level)\n\n\nclass LoggerAdapter:\n    def __init__(self, logger: Logger, extra: dict[str, str]):\n        self.logger = logger\n        self.extra: dict[str, str] = extra\n\n    def process(self, msg: str, kwargs: dict):\n        return (msg, kwargs)\n\n    def debug(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(DEBUG):\n            self.logger._log(DEBUG, msg, list(args), exc_info, extra)\n\n    def info(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(INFO):\n            self.logger._log(INFO, msg, list(args), exc_info, extra)\n\n    def warning(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n                stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(WARNING):\n            self.logger._log(WARNING, msg, list(args), exc_info, extra)\n\n    def error(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(ERROR):\n            self.logger._log(ERROR, msg, list(args), exc_info, extra)\n\n    def critical(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n                 stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(CRITICAL):\n            self.logger._log(CRITICAL, msg, list(args), exc_info, extra)\n\n    def exception(self, msg: str, *args, exc_info: tuple[str, str, str] = None,\n                  stack_info: bool = False, extra: dict[str, str] = None):\n        if exc_info is None:\n            exc_info = sys.exc_info()\n        if self.logger.isEnabledFor(ERROR):\n            self.logger._log(ERROR, msg, list(args), exc_info, extra)\n\n    def log(self, level: int, msg: str, *args,\n            exc_info: tuple[str, str, str] = None, stack_info: bool = False,\n            extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(level):\n            self.logger._log(level, msg, list(args), exc_info, extra)\n\n    def isEnabledFor(self, level: int):\n        return self.logger.isEnabledFor(level)\n\n    def getEffectiveLevel(self):\n        return self.logger.getEffectiveLevel()\n\n    def setLevel(self, level: int):\n        self.logger.setLevel(level)\n\n    def hasHandlers(self):\n        return self.logger.hasHandlers()\n\n\n_root = RootLogger(WARNING)\n_loggers: dict[str, Logger] = {"root": _root}\n_disable_level = 0\n_last_resort = StreamHandler(sys.stderr)\n_last_resort.setLevel(WARNING)\n\n\ndef getLogger(name: str = None):\n    global _loggers\n    if name is None or name == "root":\n        return _root\n    if name in _loggers:\n        return _loggers[name]\n    logger = Logger(name)\n    _loggers[name] = logger\n    # parent: nearest existing ancestor, creating placeholders by\n    # linking through intermediate names as they appear\n    parent_name = name.rpartition(".")[0]\n    while parent_name != "" and parent_name not in _loggers:\n        parent_name = parent_name.rpartition(".")[0]\n    if parent_name == "":\n        logger.parent = _root\n    else:\n        logger.parent = _loggers[parent_name]\n    # adopt existing children whose parent was a farther ancestor\n    for other_name, other in _loggers.items():\n        if other_name == name or other_name == "root":\n            continue\n        if other_name.startswith(name + "."):\n            rest = other_name[len(name) + 1:]\n            if "." not in rest:\n                other.parent = logger\n    return logger\n\n\ndef disable(level: int = CRITICAL):\n    global _disable_level\n    _disable_level = level\n\n\ndef basicConfig(filename: str = None, filemode: str = "a",\n                format: str = None, datefmt: str = None,\n                style: str = "%", level: int = -1,\n                stream = None, handlers: list[Handler] = None,\n                force: bool = False, encoding: str = None,\n                errors: str = None):\n    if handlers is not None and (filename is not None\n                                 or stream is not None):\n        raise ValueError("\'stream\' or \'filename\' should not be "\n                         "specified together with \'handlers\'")\n    if len(_root.handlers) > 0 and not force:\n        return\n    if force:\n        for handler in _root.handlers:\n            handler.close()\n        _root.handlers = []\n    if handlers is not None:\n        for handler in handlers:\n            _root.addHandler(handler)\n    elif filename is not None:\n        handler = FileHandler(filename, filemode, encoding)\n        _root.addHandler(handler)\n    elif stream is not None:\n        _root.addHandler(StreamHandler(stream))\n    else:\n        _root.addHandler(StreamHandler(sys.stderr))\n    if format is not None or datefmt is not None:\n        formatter = Formatter(format if format is not None\n                              else BASIC_FORMAT, datefmt, style)\n        for handler in _root.handlers:\n            if handler.formatter is None:\n                handler.setFormatter(formatter)\n    if level >= 0:\n        _root.setLevel(level)\n\n\ndef debug(msg: str, *args, exc_info: tuple[str, str, str] = None,\n          stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(DEBUG):\n        _root._log(DEBUG, msg, list(args), exc_info, extra)\n\n\ndef info(msg: str, *args, exc_info: tuple[str, str, str] = None,\n         stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(INFO):\n        _root._log(INFO, msg, list(args), exc_info, extra)\n\n\ndef warning(msg: str, *args, exc_info: tuple[str, str, str] = None,\n            stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(WARNING):\n        _root._log(WARNING, msg, list(args), exc_info, extra)\n\n\ndef warn(msg: str, *args, exc_info: tuple[str, str, str] = None,\n         stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(WARNING):\n        _root._log(WARNING, msg, list(args), exc_info, extra)\n\n\ndef error(msg: str, *args, exc_info: tuple[str, str, str] = None,\n          stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(ERROR):\n        _root._log(ERROR, msg, list(args), exc_info, extra)\n\n\ndef critical(msg: str, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(CRITICAL):\n        _root._log(CRITICAL, msg, list(args), exc_info, extra)\n\n\ndef exception(msg: str, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n    if exc_info is None:\n        exc_info = sys.exc_info()\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(ERROR):\n        _root._log(ERROR, msg, list(args), exc_info, extra)\n\n\ndef log(level: int, msg: str, *args, exc_info: tuple[str, str, str] = None,\n        stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(level):\n        _root._log(level, msg, list(args), exc_info, extra)\n\n\ndef shutdown():\n    for logger in _loggers.values():\n        for handler in logger.handlers:\n            handler.flush()\n'
+
+_PATHLIB = '# pathlib subset (embedded pyaot shim), POSIX semantics.\n# Limits: Path(*args) arguments must have one static type (all str\n# or all Path); .parts and .parents return lists (CPython: tuple /\n# sequence); iterdir/glob/rglob return sorted lists (CPython:\n# generators, arbitrary order); Path.open() is text mode only\n# (use read_bytes/write_bytes for binary); WindowsPath raises\n# NotImplementedError. open(Path(...)) is not supported by the\n# compiler -- use Path.open()/read_text() or str(path).\nimport os\n\n\ndef _normalize(s: str):\n    # PurePosixPath normalization: collapse redundant separators and\n    # "." components, keep leading "//" (exactly two), keep "..".\n    if s == "":\n        return "."\n    leading = 0\n    while leading < len(s) and s[leading] == "/":\n        leading += 1\n    if leading == 2:\n        prefix = "//"\n    elif leading >= 1:\n        prefix = "/"\n    else:\n        prefix = ""\n    parts: list[str] = []\n    for part in s.split("/"):\n        if part == "" or part == ".":\n            continue\n        parts.append(part)\n    if not parts:\n        return prefix if prefix else "."\n    return prefix + "/".join(parts)\n\n\ndef _join_str(base: str, other: str):\n    if other.startswith("/"):\n        return _normalize(other)\n    if base == ".":\n        return _normalize(other)\n    return _normalize(base + "/" + other)\n\n\ndef _glob_match(name: str, pattern: str):\n    # fnmatch-style match for one path segment: *, ?, [seq], [!seq]\n    return _match_here(name, 0, pattern, 0)\n\n\ndef _match_here(name: str, ni: int, pattern: str, pi: int):\n    while pi < len(pattern):\n        pc = pattern[pi]\n        if pc == "*":\n            while pi < len(pattern) and pattern[pi] == "*":\n                pi += 1\n            if pi == len(pattern):\n                return True\n            for k in range(ni, len(name) + 1):\n                if _match_here(name, k, pattern, pi):\n                    return True\n            return False\n        if ni >= len(name):\n            return False\n        if pc == "?":\n            ni += 1\n            pi += 1\n            continue\n        if pc == "[":\n            j = pi + 1\n            negated = False\n            if j < len(pattern) and pattern[j] in "!^":\n                negated = True\n                j += 1\n            matched = False\n            first = True\n            while j < len(pattern) and (pattern[j] != "]" or first):\n                first = False\n                if j + 2 < len(pattern) and pattern[j + 1] == "-" \\\n                        and pattern[j + 2] != "]":\n                    if pattern[j] <= name[ni] <= pattern[j + 2]:\n                        matched = True\n                    j += 3\n                else:\n                    if pattern[j] == name[ni]:\n                        matched = True\n                    j += 1\n            if j >= len(pattern):\n                if name[ni] != "[":\n                    return False\n                ni += 1\n                pi += 1\n                continue\n            if matched == negated:\n                return False\n            ni += 1\n            pi = j + 1\n            continue\n        if name[ni] != pc:\n            return False\n        ni += 1\n        pi += 1\n    return ni == len(name)\n\n\nclass StatResult:\n    def __init__(self, fields: tuple[int, int, int, int, int, int, int, int, int, int], path: str):\n        self.st_mode = fields[0]\n        self.st_ino = fields[1]\n        self.st_dev = fields[2]\n        self.st_nlink = fields[3]\n        self.st_uid = fields[4]\n        self.st_gid = fields[5]\n        self.st_size = fields[6]\n        self.st_atime = os.path.getatime(path)\n        self.st_mtime = os.path.getmtime(path)\n        self.st_ctime = os.path.getctime(path)\n        self.st_atime_ns = int(self.st_atime * 1000000000)\n        self.st_mtime_ns = int(self.st_mtime * 1000000000)\n        self.st_ctime_ns = int(self.st_ctime * 1000000000)\n\n\nclass PurePosixPath:\n    def __init__(self, *args: str):\n        result = ""\n        for arg in args:\n            part = str(arg)\n            if result == "":\n                result = part\n            else:\n                result = _join_str(result, part)\n        self._s = _normalize(result)\n\n    def __str__(self):\n        return self._s\n\n    def __repr__(self):\n        return "PurePosixPath(" + repr(self._s) + ")"\n\n    def __fspath__(self):\n        return self._s\n\n    def as_posix(self):\n        return self._s\n\n    def __eq__(self, other: PurePosixPath):\n        return self._s == other._s\n\n    def __hash__(self):\n        return hash(self._s)\n\n    def __lt__(self, other: PurePosixPath):\n        return self._s < other._s\n\n    def __le__(self, other: PurePosixPath):\n        return self._s <= other._s\n\n    def __gt__(self, other: PurePosixPath):\n        return self._s > other._s\n\n    def __ge__(self, other: PurePosixPath):\n        return self._s >= other._s\n\n    def __truediv__(self, other: str):\n        return PurePosixPath(_join_str(self._s, str(other)))\n\n    def joinpath(self, *args: str):\n        result = self._s\n        for arg in args:\n            result = _join_str(result, str(arg))\n        return PurePosixPath(result)\n\n    @property\n    def anchor(self):\n        if self._s.startswith("//"):\n            return "//"\n        if self._s.startswith("/"):\n            return "/"\n        return ""\n\n    @property\n    def drive(self):\n        return ""\n\n    @property\n    def root(self):\n        return self.anchor\n\n    @property\n    def parts(self):\n        result: list[str] = []\n        anchor = self.anchor\n        rest = self._s[len(anchor):]\n        if anchor != "":\n            result.append(anchor)\n        if rest != "" and rest != ".":\n            for part in rest.split("/"):\n                result.append(part)\n        return result\n\n    @property\n    def name(self):\n        if self._s in ("/", "//", "."):\n            return ""\n        return self._s.rpartition("/")[2]\n\n    @property\n    def suffix(self):\n        name = self.name\n        dot = name.rfind(".")\n        if dot <= 0:\n            return ""\n        return name[dot:]\n\n    @property\n    def suffixes(self):\n        name = self.name\n        result: list[str] = []\n        if name.startswith("."):\n            name = name[1:]\n        if "." not in name:\n            return result\n        for part in name.split(".")[1:]:\n            result.append("." + part)\n        return result\n\n    @property\n    def stem(self):\n        name = self.name\n        suffix = self.suffix\n        if suffix != "":\n            return name[:len(name) - len(suffix)]\n        return name\n\n    @property\n    def parent(self):\n        if self._s in ("/", "//"):\n            return PurePosixPath(self._s)\n        if "/" not in self._s:\n            return PurePosixPath(".")\n        head = self._s.rpartition("/")[0]\n        if head == "":\n            head = "/"\n        return PurePosixPath(head)\n\n    @property\n    def parents(self):\n        result: list = []\n        current = self.parent\n        while True:\n            result.append(current)\n            parent = current.parent\n            if parent._s == current._s:\n                break\n            current = parent\n        return result\n\n    def is_absolute(self):\n        return self._s.startswith("/")\n\n    def with_name(self, name: str):\n        if self.name == "":\n            raise ValueError("PurePosixPath has an empty name")\n        if "/" in name or name in ("", ".", ".."):\n            raise ValueError("Invalid name " + repr(name))\n        parent = self.parent._s\n        if parent == ".":\n            return PurePosixPath(name)\n        return PurePosixPath(_join_str(parent, name))\n\n    def with_stem(self, stem: str):\n        return self.with_name(stem + self.suffix)\n\n    def with_suffix(self, suffix: str):\n        if self.name == "":\n            raise ValueError("PurePosixPath has an empty name")\n        if suffix != "" and (not suffix.startswith(".")\n                             or "/" in suffix):\n            raise ValueError("Invalid suffix " + repr(suffix))\n        return self.with_name(self.stem + suffix)\n\n    def relative_to(self, other: str, walk_up: bool = False):\n        other_s = _normalize(str(other))\n        if self._s == other_s:\n            return PurePosixPath(".")\n        prefix = other_s if other_s.endswith("/") else other_s + "/"\n        if other_s == ".":\n            if self.is_absolute():\n                raise ValueError(repr(self._s)\n                                 + " is not in the subpath of \'.\'")\n            return PurePosixPath(self._s)\n        if self._s.startswith(prefix):\n            return PurePosixPath(self._s[len(prefix):])\n        if walk_up:\n            # count components to walk up from other to common prefix\n            self_parts = self.parts\n            other_parts = PurePosixPath(other_s).parts\n            common = 0\n            while common < len(self_parts) and common < len(other_parts) \\\n                    and self_parts[common] == other_parts[common]:\n                common += 1\n            ups = len(other_parts) - common\n            rest = self_parts[common:]\n            pieces: list[str] = []\n            for _i in range(ups):\n                pieces.append("..")\n            for part in rest:\n                if part not in ("/", "//"):\n                    pieces.append(part)\n            if len(pieces) == 0:\n                return PurePosixPath(".")\n            return PurePosixPath("/".join(pieces))\n        raise ValueError(repr(self._s) + " is not in the subpath of "\n                         + repr(other_s))\n\n    def is_relative_to(self, other: str):\n        try:\n            self.relative_to(other)\n            return True\n        except ValueError:\n            return False\n\n    def match(self, pattern: str):\n        # Match against the rightmost parts, CPython-style for the\n        # common cases (no ** crossing except a leading **/).\n        pat_parts = [p for p in pattern.split("/") if p not in ("", ".")]\n        name_parts = [p for p in self.parts if p not in ("/", "//")]\n        if len(pat_parts) > 0 and pat_parts[0] == "**":\n            pat_parts = pat_parts[1:]\n            if len(pat_parts) == 0:\n                return True\n            for start in range(len(name_parts)):\n                if self._match_parts(name_parts[start:], pat_parts):\n                    return True\n            return False\n        if len(pat_parts) > len(name_parts):\n            return False\n        return self._match_parts(\n            name_parts[len(name_parts) - len(pat_parts):], pat_parts)\n\n    def _match_parts(self, name_parts: list, pat_parts: list):\n        if len(name_parts) != len(pat_parts):\n            return False\n        for name, pattern in zip(name_parts, pat_parts):\n            if not _glob_match(name, pattern):\n                return False\n        return True\n\n\nclass PosixPath(PurePosixPath):\n    def __repr__(self):\n        return "PosixPath(" + repr(self._s) + ")"\n\n    def __truediv__(self, other: str):\n        return PosixPath(_join_str(self._s, str(other)))\n\n    def joinpath(self, *args: str):\n        result = self._s\n        for arg in args:\n            result = _join_str(result, str(arg))\n        return PosixPath(result)\n\n    @property\n    def parent(self):\n        if self._s in ("/", "//"):\n            return PosixPath(self._s)\n        if "/" not in self._s:\n            return PosixPath(".")\n        head = self._s.rpartition("/")[0]\n        if head == "":\n            head = "/"\n        return PosixPath(head)\n\n    @property\n    def parents(self):\n        result: list = []\n        current = self.parent\n        while True:\n            result.append(current)\n            parent = current.parent\n            if parent._s == current._s:\n                break\n            current = parent\n        return result\n\n    def with_name(self, name: str):\n        if self.name == "":\n            raise ValueError("PosixPath has an empty name")\n        if "/" in name or name in ("", ".", ".."):\n            raise ValueError("Invalid name " + repr(name))\n        parent = self.parent._s\n        if parent == ".":\n            return PosixPath(name)\n        return PosixPath(_join_str(parent, name))\n\n    def with_stem(self, stem: str):\n        return self.with_name(stem + self.suffix)\n\n    def with_suffix(self, suffix: str):\n        if self.name == "":\n            raise ValueError("PosixPath has an empty name")\n        if suffix != "" and (not suffix.startswith(".")\n                             or "/" in suffix):\n            raise ValueError("Invalid suffix " + repr(suffix))\n        return self.with_name(self.stem + suffix)\n\n    def relative_to(self, other: str, walk_up: bool = False):\n        result = PurePosixPath(self._s).relative_to(other, walk_up)\n        return PosixPath(result._s)\n\n    @classmethod\n    def cwd(cls):\n        return PosixPath(os.getcwd())\n\n    @classmethod\n    def home(cls):\n        return PosixPath(os.path.expanduser("~"))\n\n    def exists(self):\n        return os.path.exists(self._s)\n\n    def is_file(self):\n        return os.path.isfile(self._s)\n\n    def is_dir(self):\n        return os.path.isdir(self._s)\n\n    def is_symlink(self):\n        return os.path.islink(self._s)\n\n    def is_mount(self):\n        return self._s == "/" or self._s == "//"\n\n    def stat(self):\n        return StatResult(os.stat(self._s), self._s)\n\n    def lstat(self):\n        return StatResult(os.lstat(self._s), self._s)\n\n    def open(self, mode: str = "r", buffering: int = -1,\n             encoding: str = None, errors: str = None,\n             newline: str = None):\n        # Text mode only (documented); binary via read/write_bytes.\n        if "b" in mode:\n            raise ValueError(\n                "pyaot: Path.open() binary mode is not supported; "\n                "use read_bytes()/write_bytes()")\n        return open(self._s, mode)\n\n    def read_text(self, encoding: str = None, errors: str = None,\n                  newline: str = None):\n        f = open(self._s, "r")\n        data = f.read()\n        f.close()\n        return data\n\n    def write_text(self, data: str, encoding: str = None,\n                   errors: str = None, newline: str = None):\n        f = open(self._s, "w")\n        f.write(data)\n        f.close()\n        return len(data)\n\n    def read_bytes(self):\n        f = open(self._s, "rb")\n        data = f.read()\n        f.close()\n        return data\n\n    def write_bytes(self, data: bytes):\n        f = open(self._s, "wb")\n        f.write(data)\n        f.close()\n        return len(data)\n\n    def mkdir(self, mode: int = 511, parents: bool = False,\n              exist_ok: bool = False):\n        if parents:\n            os.makedirs(self._s, exist_ok=exist_ok)\n        elif exist_ok and os.path.isdir(self._s):\n            pass\n        else:\n            os.mkdir(self._s)\n\n    def touch(self, mode: int = 438, exist_ok: bool = True):\n        if os.path.exists(self._s):\n            if not exist_ok:\n                raise FileExistsError(\n                    "[Errno 17] File exists: " + repr(self._s))\n            os.utime(self._s)\n        else:\n            f = open(self._s, "a")\n            f.close()\n\n    def unlink(self, missing_ok: bool = False):\n        if missing_ok and not os.path.exists(self._s) \\\n                and not os.path.islink(self._s):\n            return\n        os.unlink(self._s)\n\n    def rmdir(self):\n        os.rmdir(self._s)\n\n    def rename(self, target: str):\n        os.rename(self._s, str(target))\n        return PosixPath(str(target))\n\n    def replace(self, target: str):\n        os.replace(self._s, str(target))\n        return PosixPath(str(target))\n\n    def symlink_to(self, target: str, target_is_directory: bool = False):\n        os.symlink(str(target), self._s)\n\n    def readlink(self):\n        return PosixPath(os.readlink(self._s))\n\n    def resolve(self, strict: bool = False):\n        if strict and not os.path.exists(self._s):\n            raise FileNotFoundError(\n                "[Errno 2] No such file or directory: " + repr(self._s))\n        return PosixPath(os.path.realpath(self._s))\n\n    def absolute(self):\n        if self.is_absolute():\n            return PosixPath(self._s)\n        return PosixPath(os.getcwd() + "/" + self._s)\n\n    def expanduser(self):\n        return PosixPath(os.path.expanduser(self._s))\n\n    def samefile(self, other: str):\n        mine = os.stat(self._s)\n        theirs = os.stat(str(other))\n        return mine[1] == theirs[1] and mine[2] == theirs[2]\n\n    def chmod(self, mode: int):\n        os.chmod(self._s, mode)\n\n    def iterdir(self):\n        result: list[PosixPath] = []\n        for name in os.listdir(self._s):\n            result.append(PosixPath(_join_str(self._s, name)))\n        result.sort(key=lambda p: p._s)\n        return result\n\n    def glob(self, pattern: str):\n        result: list[PosixPath] = []\n        self._glob_into(pattern.split("/"), self._s, result)\n        result.sort(key=lambda p: p._s)\n        return result\n\n    def rglob(self, pattern: str):\n        return self.glob("**/" + pattern)\n\n    def _glob_into(self, segments: list[str], base: str, result: list[PosixPath]):\n        if not segments:\n            result.append(PosixPath(base))\n            return\n        segment = segments[0]\n        rest = segments[1:]\n        if segment == "**":\n            # zero directories\n            self._glob_into(rest, base, result)\n            # one or more directories\n            if os.path.isdir(base):\n                for name in os.listdir(base):\n                    child = _join_str(base, name)\n                    if os.path.isdir(child) and not os.path.islink(child):\n                        self._glob_into(segments, child, result)\n            return\n        if "*" in segment or "?" in segment or "[" in segment:\n            if not os.path.isdir(base):\n                return\n            for name in os.listdir(base):\n                if _glob_match(name, segment):\n                    child = _join_str(base, name)\n                    if rest:\n                        if os.path.isdir(child):\n                            self._glob_into(rest, child, result)\n                    else:\n                        result.append(PosixPath(child))\n            return\n        child = _join_str(base, segment)\n        if rest:\n            if os.path.isdir(child):\n                self._glob_into(rest, child, result)\n        elif os.path.exists(child) or os.path.islink(child):\n            result.append(PosixPath(child))\n\n\nclass Path(PosixPath):\n    pass\n\n\nclass PurePath(PurePosixPath):\n    pass\n\n\nclass PureWindowsPath:\n    def __init__(self, *args: str):\n        raise NotImplementedError(\n            "pyaot: pathlib Windows paths are not supported "\n            "(POSIX only)")\n\n\nclass WindowsPath:\n    def __init__(self, *args: str):\n        raise NotImplementedError(\n            "pyaot: pathlib Windows paths are not supported "\n            "(POSIX only)")\n'
+
+_DATETIME = '# datetime subset (embedded pyaot shim).\n# Supported: timedelta, date, time, datetime, tzinfo, timezone\n# (fixed offset), arithmetic, comparisons, isoformat/fromisoformat,\n# strftime (via time shim), timestamp/fromtimestamp, now/today/\n# utcnow, astimezone for fixed-offset tzinfo.\n# Limits: strptime supports %Y %m %d %H %M %S %f %z %Z %j %p %I\n# %a %A %b %B %% only; no zoneinfo/DST rules (astimezone() with no\n# argument uses the local offset from time.localtime); fold is\n# stored but does not affect conversions.\nimport time as _time\n\nMINYEAR = 1\nMAXYEAR = 9999\n\n\ndef _is_leap(year: int):\n    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)\n\n\ndef _days_in_month(year: int, month: int):\n    if month == 2:\n        return 29 if _is_leap(year) else 28\n    if month in (4, 6, 9, 11):\n        return 30\n    return 31\n\n\ndef _days_before_year(year: int):\n    y = year - 1\n    return y * 365 + y // 4 - y // 100 + y // 400\n\n\ndef _days_before_month(year: int, month: int):\n    total = 0\n    m = 1\n    while m < month:\n        total += _days_in_month(year, m)\n        m += 1\n    return total\n\n\ndef _ymd_to_ordinal(year: int, month: int, day: int):\n    return (_days_before_year(year) + _days_before_month(year, month)\n            + day)\n\n\ndef _ordinal_to_ymd(ordinal: int):\n    # ordinal 1 = 0001-01-01\n    year = (ordinal - 1) // 366 + 1\n    while _days_before_year(year + 1) < ordinal:\n        year += 1\n    while _days_before_year(year) >= ordinal:\n        year -= 1\n    day_of_year = ordinal - _days_before_year(year)\n    month = 1\n    while day_of_year > _days_in_month(year, month):\n        day_of_year -= _days_in_month(year, month)\n        month += 1\n    return (year, month, day_of_year)\n\n\ndef _check_date(year: int, month: int, day: int):\n    if not 1 <= year <= 9999:\n        raise ValueError("year " + str(year) + " is out of range")\n    if not 1 <= month <= 12:\n        raise ValueError("month must be in 1..12")\n    if not 1 <= day <= _days_in_month(year, month):\n        raise ValueError("day is out of range for month")\n\n\ndef _check_time(hour: int, minute: int, second: int, microsecond: int):\n    if not 0 <= hour <= 23:\n        raise ValueError("hour must be in 0..23")\n    if not 0 <= minute <= 59:\n        raise ValueError("minute must be in 0..59")\n    if not 0 <= second <= 59:\n        raise ValueError("second must be in 0..59")\n    if not 0 <= microsecond <= 999999:\n        raise ValueError("microsecond must be in 0..999999")\n\n\ndef _format_offset(offset_seconds: int):\n    sign = "+" if offset_seconds >= 0 else "-"\n    total = abs(offset_seconds)\n    hours = total // 3600\n    minutes = (total % 3600) // 60\n    seconds = total % 60\n    result = sign + "%02d:%02d" % (hours, minutes)\n    if seconds:\n        result += ":%02d" % seconds\n    return result\n\n\nclass tzinfo:\n    def utcoffset(self, dt):\n        return None\n\n    def dst(self, dt):\n        return None\n\n    def tzname(self, dt):\n        return None\n\n    def fromutc(self, dt):\n        raise NotImplementedError(\n            "tzinfo.fromutc() must be overridden")\n\n\nclass timedelta:\n    def __init__(self, days: float = 0, seconds: float = 0,\n                 microseconds: float = 0, milliseconds: float = 0,\n                 minutes: float = 0, hours: float = 0,\n                 weeks: float = 0):\n        # Split whole days first so timedelta.max/min do not\n        # overflow 64-bit microseconds.\n        day_float = days + weeks * 7\n        whole_days = int(day_float)\n        frac_seconds = (day_float - whole_days) * 86400\n        total_us = int(round(\n            (frac_seconds + hours * 3600 + minutes * 60 + seconds)\n            * 1000000 + milliseconds * 1000 + microseconds))\n        day_us = 86400 * 1000000\n        extra_days = total_us // day_us\n        remainder = total_us - extra_days * day_us\n        self._days = whole_days + extra_days\n        self._seconds = remainder // 1000000\n        self._microseconds = remainder % 1000000\n        if not -999999999 <= self._days <= 999999999:\n            raise OverflowError(\n                "days=" + str(self._days)\n                + "; must have magnitude <= 999999999")\n\n    @property\n    def days(self):\n        return self._days\n\n    @property\n    def seconds(self):\n        return self._seconds\n\n    @property\n    def microseconds(self):\n        return self._microseconds\n\n    def total_seconds(self):\n        return ((self._days * 86400 + self._seconds)\n                + self._microseconds / 1000000.0)\n\n    def _total_us(self):\n        return ((self._days * 86400 + self._seconds) * 1000000\n                + self._microseconds)\n\n    def __add__(self, other: timedelta):\n        return timedelta(microseconds=self._total_us()\n                         + other._total_us())\n\n    def __sub__(self, other: timedelta):\n        return timedelta(microseconds=self._total_us()\n                         - other._total_us())\n\n    def __mul__(self, other: float):\n        return timedelta(microseconds=int(round(\n            self._total_us() * other)))\n\n    def __rmul__(self, other: float):\n        return timedelta(microseconds=int(round(\n            self._total_us() * other)))\n\n    def __truediv__(self, other: float):\n        return timedelta(microseconds=int(round(\n            self._total_us() / other)))\n\n    def __truediv_timedelta(self, other: timedelta):\n        return self._total_us() / other._total_us()\n\n    def __floordiv__(self, other: timedelta):\n        return self._total_us() // other._total_us()\n\n    def __mod__(self, other: timedelta):\n        return timedelta(microseconds=self._total_us()\n                         % other._total_us())\n\n    def __neg__(self):\n        return timedelta(microseconds=-self._total_us())\n\n    def __pos__(self):\n        return timedelta(microseconds=self._total_us())\n\n    def __abs__(self):\n        return timedelta(microseconds=abs(self._total_us()))\n\n    def __bool__(self):\n        return self._days != 0 or self._seconds != 0 \\\n            or self._microseconds != 0\n\n    def _cmp(self, other: timedelta):\n        if self._days != other._days:\n            return -1 if self._days < other._days else 1\n        if self._seconds != other._seconds:\n            return -1 if self._seconds < other._seconds else 1\n        if self._microseconds != other._microseconds:\n            return -1 if self._microseconds < other._microseconds else 1\n        return 0\n\n    def __eq__(self, other: timedelta):\n        return self._cmp(other) == 0\n\n    def __lt__(self, other: timedelta):\n        return self._cmp(other) < 0\n\n    def __le__(self, other: timedelta):\n        return self._cmp(other) <= 0\n\n    def __gt__(self, other: timedelta):\n        return self._cmp(other) > 0\n\n    def __ge__(self, other: timedelta):\n        return self._cmp(other) >= 0\n\n    def __hash__(self):\n        return hash((self._days, self._seconds, self._microseconds))\n\n    def __str__(self):\n        hours = self._seconds // 3600\n        minutes = (self._seconds % 3600) // 60\n        seconds = self._seconds % 60\n        result = ""\n        if self._days:\n            result += str(self._days) + " day"\n            if abs(self._days) != 1:\n                result += "s"\n            result += ", "\n        result += str(hours) + ":%02d:%02d" % (minutes, seconds)\n        if self._microseconds:\n            result += ".%06d" % self._microseconds\n        return result\n\n    def __repr__(self):\n        parts: list[str] = []\n        if self._days:\n            parts.append("days=" + str(self._days))\n        if self._seconds:\n            parts.append("seconds=" + str(self._seconds))\n        if self._microseconds:\n            parts.append("microseconds=" + str(self._microseconds))\n        if not parts:\n            parts.append("0")\n        return "datetime.timedelta(" + ", ".join(parts) + ")"\n\n\ntimedelta.min = timedelta(days=-999999999)\ntimedelta.max = timedelta(days=999999999, hours=23, minutes=59,\n                          seconds=59, microseconds=999999)\ntimedelta.resolution = timedelta(microseconds=1)\n\n\nclass timezone(tzinfo):\n    def __init__(self, offset: timedelta, name: str = None):\n        total = offset.total_seconds()\n        if not -86400 < total < 86400:\n            raise ValueError(\n                "offset must be a timedelta strictly between "\n                "-timedelta(hours=24) and timedelta(hours=24).")\n        self._offset = offset\n        self._name = name\n\n    def utcoffset(self, dt):\n        return self._offset\n\n    def dst(self, dt):\n        return None\n\n    def tzname(self, dt):\n        if self._name is not None:\n            return self._name\n        offset_seconds = int(self._offset.total_seconds())\n        if offset_seconds == 0:\n            return "UTC"\n        return "UTC" + _format_offset(offset_seconds)\n\n    def fromutc(self, dt: datetime):\n        return dt + self._offset\n\n    def __str__(self):\n        return self.tzname(None)\n\n    def __eq__(self, other: timezone):\n        return self._offset == other._offset\n\n    def __hash__(self):\n        return hash(self._offset)\n\n    def __repr__(self):\n        if self._offset.total_seconds() == 0:\n            return "datetime.timezone.utc"\n        return ("datetime.timezone(" + repr(self._offset) + ")")\n\n\ntimezone.utc = timezone(timedelta(0))\n\n\nclass IsoCalendarDate:\n    def __init__(self, year: int, week: int, weekday: int):\n        self.year = year\n        self.week = week\n        self.weekday = weekday\n\n    def __getitem__(self, index: int):\n        return [self.year, self.week, self.weekday][index]\n\n    def __len__(self):\n        return 3\n\n    def __eq__(self, other: IsoCalendarDate):\n        return (self.year == other.year and self.week == other.week\n                and self.weekday == other.weekday)\n\n    def __repr__(self):\n        return ("datetime.IsoCalendarDate(year=" + str(self.year)\n                + ", week=" + str(self.week)\n                + ", weekday=" + str(self.weekday) + ")")\n\n\nclass date:\n    def __init__(self, year: int, month: int, day: int):\n        _check_date(year, month, day)\n        self._year = year\n        self._month = month\n        self._day = day\n\n    @property\n    def year(self):\n        return self._year\n\n    @property\n    def month(self):\n        return self._month\n\n    @property\n    def day(self):\n        return self._day\n\n    @classmethod\n    def today(cls):\n        parts = _time.localtime()\n        return date(parts[0], parts[1], parts[2])\n\n    @classmethod\n    def fromtimestamp(cls, timestamp: float):\n        parts = _time.localtime(timestamp)\n        return date(parts[0], parts[1], parts[2])\n\n    @classmethod\n    def fromordinal(cls, ordinal: int):\n        if not 1 <= ordinal <= 3652059:\n            raise ValueError("ordinal must be >= 1")\n        year, month, day = _ordinal_to_ymd(ordinal)\n        return date(year, month, day)\n\n    @classmethod\n    def fromisoformat(cls, date_string: str):\n        text = date_string.strip()\n        if len(text) == 8 and text.isdigit():\n            return date(int(text[0:4]), int(text[4:6]), int(text[6:8]))\n        parts = text.split("-")\n        if len(parts) != 3:\n            raise ValueError("Invalid isoformat string: "\n                             + repr(date_string))\n        return date(int(parts[0]), int(parts[1]), int(parts[2]))\n\n    def toordinal(self):\n        return _ymd_to_ordinal(self._year, self._month, self._day)\n\n    def weekday(self):\n        return (self.toordinal() - 1) % 7\n\n    def isoweekday(self):\n        return self.weekday() + 1\n\n    def isocalendar(self):\n        # ISO year/week/day via the Thursday rule\n        ordinal = self.toordinal()\n        thursday = ordinal + (3 - self.weekday())\n        iso_year = _ordinal_to_ymd(thursday)[0]\n        jan1 = _ymd_to_ordinal(iso_year, 1, 1)\n        week = (thursday - jan1) // 7 + 1\n        return IsoCalendarDate(iso_year, week, self.isoweekday())\n\n    def isoformat(self):\n        return "%04d-%02d-%02d" % (self._year, self._month, self._day)\n\n    def __str__(self):\n        return self.isoformat()\n\n    def __repr__(self):\n        return ("datetime.date(" + str(self._year) + ", "\n                + str(self._month) + ", " + str(self._day) + ")")\n\n    def ctime(self):\n        return _time.asctime(self.timetuple())\n\n    def timetuple(self):\n        return (self._year, self._month, self._day, 0, 0, 0,\n                self.weekday(),\n                self.toordinal() - _days_before_year(self._year), -1)\n\n    def strftime(self, format: str):\n        return _time.strftime(format, self.timetuple())\n\n    def replace(self, year: int = -1, month: int = -1, day: int = -1):\n        return date(self._year if year < 0 else year,\n                    self._month if month < 0 else month,\n                    self._day if day < 0 else day)\n\n    def __add__(self, other: timedelta):\n        return date.fromordinal(self.toordinal() + other.days)\n\n    def __sub__(self, other: timedelta):\n        return date.fromordinal(self.toordinal() - other.days)\n\n    def __sub_date(self, other: date):\n        return timedelta(days=self.toordinal() - other.toordinal())\n\n    def __sub_datetime(self, other):\n        raise TypeError(\n            "unsupported operand type(s) for -: \'datetime.date\' "\n            "and \'datetime.datetime\'")\n\n    def __eq__(self, other: date):\n        return self.toordinal() == other.toordinal()\n\n    def __lt__(self, other: date):\n        return self.toordinal() < other.toordinal()\n\n    def __le__(self, other: date):\n        return self.toordinal() <= other.toordinal()\n\n    def __gt__(self, other: date):\n        return self.toordinal() > other.toordinal()\n\n    def __ge__(self, other: date):\n        return self.toordinal() >= other.toordinal()\n\n    def __hash__(self):\n        return hash(self.toordinal())\n\n\ndate.min = date(1, 1, 1)\ndate.max = date(9999, 12, 31)\ndate.resolution = timedelta(days=1)\n\n\nclass time:\n    def __init__(self, hour: int = 0, minute: int = 0,\n                 second: int = 0, microsecond: int = 0,\n                 tzinfo: timezone = None, fold: int = 0):\n        _check_time(hour, minute, second, microsecond)\n        if fold not in (0, 1):\n            raise ValueError("fold must be either 0 or 1")\n        self._hour = hour\n        self._minute = minute\n        self._second = second\n        self._microsecond = microsecond\n        self._tzinfo = tzinfo\n        self._fold = fold\n\n    @property\n    def hour(self):\n        return self._hour\n\n    @property\n    def minute(self):\n        return self._minute\n\n    @property\n    def second(self):\n        return self._second\n\n    @property\n    def microsecond(self):\n        return self._microsecond\n\n    @property\n    def tzinfo(self):\n        return self._tzinfo\n\n    @property\n    def fold(self):\n        return self._fold\n\n    def utcoffset(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.utcoffset(None)\n\n    def dst(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.dst(None)\n\n    def tzname(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.tzname(None)\n\n    def isoformat(self, timespec: str = "auto"):\n        result = "%02d:%02d:%02d" % (self._hour, self._minute,\n                                     self._second)\n        if timespec == "auto":\n            if self._microsecond:\n                result += ".%06d" % self._microsecond\n        elif timespec == "microseconds":\n            result += ".%06d" % self._microsecond\n        elif timespec == "milliseconds":\n            result += ".%03d" % (self._microsecond // 1000)\n        elif timespec == "seconds":\n            pass\n        elif timespec == "minutes":\n            result = result[:5]\n        elif timespec == "hours":\n            result = result[:2]\n        else:\n            raise ValueError("Unknown timespec value")\n        offset = self.utcoffset()\n        if offset is not None:\n            result += _format_offset(int(offset.total_seconds()))\n        return result\n\n    def __str__(self):\n        return self.isoformat()\n\n    def __repr__(self):\n        parts: list[str] = [str(self._hour), str(self._minute)]\n        if self._second or self._microsecond:\n            parts.append(str(self._second))\n        if self._microsecond:\n            parts.append(str(self._microsecond))\n        result = "datetime.time(" + ", ".join(parts)\n        if self._tzinfo is not None:\n            result += ", tzinfo=" + repr(self._tzinfo)\n        return result + ")"\n\n    def strftime(self, format: str):\n        return time_module_strftime(format, self)\n\n    def replace(self, hour: int = -1, minute: int = -1,\n                second: int = -1, microsecond: int = -1,\n                tzinfo: timezone = None, fold: int = -1):\n        # tzinfo=None keeps the existing tzinfo (documented: cannot\n        # clear tzinfo via replace in this shim)\n        return time(self._hour if hour < 0 else hour,\n                    self._minute if minute < 0 else minute,\n                    self._second if second < 0 else second,\n                    self._microsecond if microsecond < 0 else microsecond,\n                    self._tzinfo if tzinfo is None else tzinfo,\n                    self._fold if fold < 0 else fold)\n\n    @classmethod\n    def fromisoformat(cls, time_string: str):\n        parsed = _parse_iso_time(time_string.strip())\n        return time(parsed[0], parsed[1], parsed[2], parsed[3],\n                    parsed[4])\n\n    def _cmp_key(self):\n        offset = self.utcoffset()\n        base = ((self._hour * 60 + self._minute) * 60 + self._second) \\\n            * 1000000 + self._microsecond\n        if offset is None:\n            return base\n        return base - int(offset.total_seconds()) * 1000000\n\n    def __eq__(self, other: time):\n        return self._cmp_key() == other._cmp_key() \\\n            and (self.utcoffset() is None) == (other.utcoffset() is None)\n\n    def __lt__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() < other._cmp_key()\n\n    def __le__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() <= other._cmp_key()\n\n    def __gt__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() > other._cmp_key()\n\n    def __ge__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() >= other._cmp_key()\n\n    def __hash__(self):\n        return hash(self._cmp_key())\n\n\ntime.min = time(0, 0, 0)\ntime.max = time(23, 59, 59, 999999)\ntime.resolution = timedelta(microseconds=1)\n\n\ndef time_module_strftime(format: str, t: time):\n    parts = (2000, 1, 1, t.hour, t.minute, t.second, 5, 1, -1)\n    return _time.strftime(format, parts)\n\n\ndef _parse_iso_time(text: str):\n    # returns (hour, minute, second, microsecond, tzinfo)\n    tz: timezone = None\n    body = text\n    if body.endswith("Z") or body.endswith("z"):\n        tz = timezone.utc\n        body = body[:-1]\n    else:\n        # offset sign after the time part\n        for i in range(len(body) - 1, 0, -1):\n            if body[i] in "+-":\n                offset_text = body[i:]\n                body = body[:i]\n                sign = 1 if offset_text[0] == "+" else -1\n                digits = offset_text[1:].replace(":", "")\n                if len(digits) == 2:\n                    digits += "00"\n                oh = int(digits[0:2])\n                om = int(digits[2:4]) if len(digits) >= 4 else 0\n                osec = int(digits[4:6]) if len(digits) >= 6 else 0\n                tz = timezone(timedelta(\n                    seconds=sign * (oh * 3600 + om * 60 + osec)))\n                break\n    microsecond = 0\n    if "." in body:\n        body, _sep, frac = body.partition(".")\n        frac = (frac + "000000")[:6]\n        microsecond = int(frac)\n    if ":" in body:\n        fields = body.split(":")\n        hour = int(fields[0])\n        minute = int(fields[1]) if len(fields) > 1 else 0\n        second = int(fields[2]) if len(fields) > 2 else 0\n    else:\n        digits = body\n        hour = int(digits[0:2])\n        minute = int(digits[2:4]) if len(digits) >= 4 else 0\n        second = int(digits[4:6]) if len(digits) >= 6 else 0\n    return (hour, minute, second, microsecond, tz)\n\n\nclass datetime(date):\n    def __init__(self, year: int, month: int, day: int,\n                 hour: int = 0, minute: int = 0, second: int = 0,\n                 microsecond: int = 0, tzinfo: timezone = None,\n                 fold: int = 0):\n        super().__init__(year, month, day)\n        _check_time(hour, minute, second, microsecond)\n        if fold not in (0, 1):\n            raise ValueError("fold must be either 0 or 1")\n        self._hour = hour\n        self._minute = minute\n        self._second = second\n        self._microsecond = microsecond\n        self._tzinfo = tzinfo\n        self._fold = fold\n\n    @property\n    def hour(self):\n        return self._hour\n\n    @property\n    def minute(self):\n        return self._minute\n\n    @property\n    def second(self):\n        return self._second\n\n    @property\n    def microsecond(self):\n        return self._microsecond\n\n    @property\n    def tzinfo(self):\n        return self._tzinfo\n\n    @property\n    def fold(self):\n        return self._fold\n\n    @classmethod\n    def now(cls, tz: timezone = None):\n        stamp = _time.time()\n        if tz is None:\n            parts = _time.localtime(stamp)\n            micro = int((stamp - int(stamp)) * 1000000)\n            return datetime(parts[0], parts[1], parts[2], parts[3],\n                            parts[4], parts[5], micro)\n        return datetime.fromtimestamp(stamp, tz)\n\n    @classmethod\n    def utcnow(cls):\n        parts = _time.gmtime()\n        stamp = _time.time()\n        micro = int((stamp - int(stamp)) * 1000000)\n        return datetime(parts[0], parts[1], parts[2], parts[3],\n                        parts[4], parts[5], micro)\n\n    @classmethod\n    def today(cls):\n        return datetime.now()\n\n    @classmethod\n    def fromtimestamp(cls, timestamp: float, tz: timezone = None):\n        micro = int(round((timestamp - int(timestamp)) * 1000000))\n        if micro == 1000000:\n            timestamp += 1\n            micro = 0\n        if timestamp < 0 and micro:\n            micro = 1000000 - micro\n        if tz is None:\n            parts = _time.localtime(timestamp)\n            return datetime(parts[0], parts[1], parts[2], parts[3],\n                            parts[4], parts[5], micro)\n        offset = int(tz.utcoffset(None).total_seconds())\n        parts = _time.gmtime(timestamp + offset)\n        return datetime(parts[0], parts[1], parts[2], parts[3],\n                        parts[4], parts[5], micro, tz)\n\n    @classmethod\n    def utcfromtimestamp(cls, timestamp: float):\n        return _utcfromtimestamp(timestamp)\n\n    @classmethod\n    def combine(cls, day: date, tm: time, tzinfo: timezone = None):\n        tz = tzinfo if tzinfo is not None else tm.tzinfo\n        return datetime(day.year, day.month, day.day, tm.hour,\n                        tm.minute, tm.second, tm.microsecond, tz,\n                        tm.fold)\n\n    @classmethod\n    def fromisoformat(cls, date_string: str):\n        text = date_string.strip()\n        # split date and time at T or space\n        sep_index = -1\n        for i in range(len(text)):\n            if text[i] in "T ":\n                sep_index = i\n                break\n        if sep_index < 0:\n            d = date.fromisoformat(text)\n            return datetime(d.year, d.month, d.day)\n        d = date.fromisoformat(text[:sep_index])\n        parsed = _parse_iso_time(text[sep_index + 1:])\n        return datetime(d.year, d.month, d.day, parsed[0], parsed[1],\n                        parsed[2], parsed[3], parsed[4])\n\n    @classmethod\n    def strptime(cls, date_string: str, format: str):\n        parts = _time.strptime(date_string, format)\n        return datetime(parts[0], parts[1], parts[2], parts[3],\n                        parts[4], parts[5])\n\n    def date(self):\n        return date(self._year, self._month, self._day)\n\n    def time(self):\n        return time(self._hour, self._minute, self._second,\n                    self._microsecond)\n\n    def timetz(self):\n        return time(self._hour, self._minute, self._second,\n                    self._microsecond, self._tzinfo, self._fold)\n\n    def utcoffset(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.utcoffset(self)\n\n    def dst(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.dst(self)\n\n    def tzname(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.tzname(self)\n\n    def _epoch_seconds(self):\n        days = self.toordinal() - _ymd_to_ordinal(1970, 1, 1)\n        return (days * 86400 + self._hour * 3600 + self._minute * 60\n                + self._second)\n\n    def timestamp(self):\n        offset = self.utcoffset()\n        if offset is not None:\n            return (self._epoch_seconds()\n                    - offset.total_seconds()\n                    + self._microsecond / 1000000.0)\n        # naive: interpret as local time\n        parts = (self._year, self._month, self._day, self._hour,\n                 self._minute, self._second, self.weekday(),\n                 self.toordinal() - _days_before_year(self._year), -1)\n        return _time.mktime(parts) + self._microsecond / 1000000.0\n\n    def astimezone(self, tz: timezone = None):\n        if self._tzinfo is None:\n            stamp = self.timestamp()\n            if tz is None:\n                return datetime.fromtimestamp(stamp).astimezone()\n            return datetime.fromtimestamp(stamp, tz)\n        stamp = self.timestamp()\n        if tz is None:\n            parts = _time.localtime(stamp)\n            # local offset\n            utc_parts = _time.gmtime(stamp)\n            local_epoch = _ymd_to_ordinal(parts[0], parts[1], parts[2])\n            utc_epoch = _ymd_to_ordinal(utc_parts[0], utc_parts[1],\n                                        utc_parts[2])\n            offset_seconds = ((local_epoch - utc_epoch) * 86400\n                              + (parts[3] - utc_parts[3]) * 3600\n                              + (parts[4] - utc_parts[4]) * 60\n                              + (parts[5] - utc_parts[5]))\n            local_tz = timezone(timedelta(seconds=offset_seconds))\n            return datetime(parts[0], parts[1], parts[2], parts[3],\n                            parts[4], parts[5], self._microsecond,\n                            local_tz)\n        return datetime.fromtimestamp(stamp, tz)\n\n    def isoformat(self, sep: str = "T", timespec: str = "auto"):\n        result = self.date().isoformat() + sep + "%02d:%02d:%02d" % (\n            self._hour, self._minute, self._second)\n        if timespec == "auto":\n            if self._microsecond:\n                result += ".%06d" % self._microsecond\n        elif timespec == "microseconds":\n            result += ".%06d" % self._microsecond\n        elif timespec == "milliseconds":\n            result += ".%03d" % (self._microsecond // 1000)\n        elif timespec == "seconds":\n            pass\n        elif timespec == "minutes":\n            result = result[:len(result) - 3]\n        elif timespec == "hours":\n            result = result[:len(result) - 6]\n        else:\n            raise ValueError("Unknown timespec value")\n        offset = self.utcoffset()\n        if offset is not None:\n            result += _format_offset(int(offset.total_seconds()))\n        return result\n\n    def __str__(self):\n        return self.isoformat(sep=" ")\n\n    def __repr__(self):\n        parts: list[str] = [str(self._year), str(self._month),\n                            str(self._day)]\n        if self._hour or self._minute or self._second \\\n                or self._microsecond:\n            parts.append(str(self._hour))\n            parts.append(str(self._minute))\n            if self._second or self._microsecond:\n                parts.append(str(self._second))\n            if self._microsecond:\n                parts.append(str(self._microsecond))\n        result = "datetime.datetime(" + ", ".join(parts)\n        if self._tzinfo is not None:\n            result += ", tzinfo=" + repr(self._tzinfo)\n        return result + ")"\n\n    def ctime(self):\n        return _time.asctime(self.timetuple())\n\n    def timetuple(self):\n        offset = self.utcoffset()\n        dst = -1\n        if offset is not None:\n            dst = 0\n        return (self._year, self._month, self._day, self._hour,\n                self._minute, self._second, self.weekday(),\n                self.toordinal() - _days_before_year(self._year), dst)\n\n    def utctimetuple(self):\n        if self._tzinfo is None:\n            return self.timetuple()\n        utc = self.astimezone(timezone.utc)\n        return (utc.year, utc.month, utc.day, utc.hour, utc.minute,\n                utc.second, utc.weekday(),\n                utc.toordinal() - _days_before_year(utc.year), 0)\n\n    def strftime(self, format: str):\n        result = _time.strftime(format, self.timetuple())\n        # %z / %Z for aware datetimes (time shim leaves them empty\n        # or local); patch them here.\n        offset = self.utcoffset()\n        if "%z" in format:\n            if offset is None:\n                ztext = ""\n            else:\n                total = int(offset.total_seconds())\n                sign = "+" if total >= 0 else "-"\n                total = abs(total)\n                ztext = sign + "%02d%02d" % (total // 3600,\n                                             (total % 3600) // 60)\n            result = result.replace("%z", ztext)\n        if "%Z" in format:\n            name = self.tzname()\n            result = result.replace("%Z", name if name else "")\n        if "%f" in format:\n            result = result.replace("%f", "%06d" % self._microsecond)\n        return result\n\n    def replace(self, year: int = -1, month: int = -1, day: int = -1,\n                hour: int = -1, minute: int = -1, second: int = -1,\n                microsecond: int = -1, tzinfo: timezone = None,\n                fold: int = -1):\n        # tzinfo=None keeps existing tzinfo (documented limitation)\n        return datetime(\n            self._year if year < 0 else year,\n            self._month if month < 0 else month,\n            self._day if day < 0 else day,\n            self._hour if hour < 0 else hour,\n            self._minute if minute < 0 else minute,\n            self._second if second < 0 else second,\n            self._microsecond if microsecond < 0 else microsecond,\n            self._tzinfo if tzinfo is None else tzinfo,\n            self._fold if fold < 0 else fold)\n\n    def _total_us(self):\n        return (self.toordinal() * 86400 * 1000000\n                + ((self._hour * 60 + self._minute) * 60 + self._second)\n                * 1000000 + self._microsecond)\n\n    def __add__(self, other: timedelta):\n        total = self._total_us() + other._total_us()\n        return _datetime_from_us(total, self._tzinfo)\n\n    def __sub__(self, other: timedelta):\n        return _datetime_from_us(self._total_us() - other._total_us(),\n                                 self._tzinfo)\n\n    def __sub_datetime(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t subtract offset-naive and "\n                            "offset-aware datetimes")\n        return timedelta(microseconds=self._cmp_us() - other._cmp_us())\n\n    def __sub_date(self, other: date):\n        raise TypeError(\n            "unsupported operand type(s) for -: \'datetime.datetime\' "\n            "and \'datetime.date\'")\n\n    def __eq__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            return False\n        return self._cmp_us() == other._cmp_us()\n\n    def _cmp_us(self):\n        offset = self.utcoffset()\n        total = self._total_us()\n        if offset is not None:\n            total -= int(offset.total_seconds()) * 1000000\n        return total\n\n    def __lt__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() < other._cmp_us()\n\n    def __le__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() <= other._cmp_us()\n\n    def __gt__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() > other._cmp_us()\n\n    def __ge__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() >= other._cmp_us()\n\n    def __hash__(self):\n        return hash(self._cmp_us())\n\n\ndef _utcfromtimestamp(timestamp: float):\n    parts = _time.gmtime(timestamp)\n    micro = int(round((timestamp - int(timestamp)) * 1000000))\n    if timestamp < 0 and micro:\n        micro = 1000000 - micro\n    return datetime(parts[0], parts[1], parts[2], parts[3], parts[4],\n                    parts[5], micro)\n\n\ndef _datetime_from_us(total_us: int, tz: timezone):\n    day_us = 86400 * 1000000\n    ordinal = total_us // day_us\n    remainder = total_us - ordinal * day_us\n    year, month, day = _ordinal_to_ymd(ordinal)\n    seconds = remainder // 1000000\n    micro = remainder % 1000000\n    return datetime(year, month, day, seconds // 3600,\n                    (seconds % 3600) // 60, seconds % 60, micro, tz)\n\n\ndatetime.min = datetime(1, 1, 1)\ndatetime.max = datetime(9999, 12, 31, 23, 59, 59, 999999)\ndatetime.resolution = timedelta(microseconds=1)\n'
+
+_ARGPARSE = '# argparse subset (embedded pyaot shim).\n# Supported: ArgumentParser(prog, description, epilog),\n# add_argument with action store/store_true/store_false/store_const/\n# append/count, default, type=int/float/str, choices, required,\n# help, dest, nargs (? * + or int), const, metavar; positionals;\n# add_subparsers/add_parser; parse_args(list or sys.argv);\n# format_help/print_help (approximate layout).\n# Limits (documented deviations): Namespace values are all str\n# (store_true -> "1"/"" so truthiness works; type=int values are\n# decimal strings -- wrap with int()); default values must be str\n# (or bool/int converted via str()); help layout approximates\n# CPython; formatter_class is accepted and ignored.\nimport os\nimport sys\n\n\nclass Namespace:\n    def __init__(self, **kwargs: str):\n        self._values: dict[str, str] = {}\n        for key, value in kwargs.items():\n            self._values[key] = value\n\n    def __getattr__(self, name: str):\n        if name in self._values:\n            return self._values[name]\n        raise AttributeError(\n            "\'Namespace\' object has no attribute " + repr(name))\n\n    def __eq__(self, other: Namespace):\n        return self._values == other._values\n\n    def __repr__(self):\n        parts: list[str] = []\n        for key in sorted(self._values.keys()):\n            parts.append(key + "=" + repr(self._values[key]))\n        return "Namespace(" + ", ".join(parts) + ")"\n\n    def _set(self, name: str, value: str):\n        self._values[name] = value\n\n    def _get(self, name: str, default: str = ""):\n        return self._values.get(name, default)\n\n\nclass _Argument:\n    def __init__(self, names: list[str], dest: str, action: str,\n                 default: str, type_name: str, choices: list[str],\n                 required: bool, help_text: str, nargs: str,\n                 const: str, metavar: str):\n        self.names = names\n        self.dest = dest\n        self.action = action\n        self.default = default\n        self.type_name = type_name\n        self.choices = choices\n        self.required = required\n        self.help_text = help_text\n        self.nargs = nargs\n        self.const = const\n        self.metavar = metavar\n\n    def is_optional(self):\n        return len(self.names) > 0 and self.names[0].startswith("-")\n\n    def display(self):\n        if self.metavar:\n            return self.metavar\n        return self.dest.upper()\n\n\nclass ArgumentParser:\n    def __init__(self, prog: str = None, usage: str = None,\n                 description: str = None, epilog: str = None,\n                 parents: list = None, formatter_class=None,\n                 prefix_chars: str = "-", fromfile_prefix_chars: str = None,\n                 argument_default: str = None, conflict_handler: str = "error",\n                 add_help: bool = True, allow_abbrev: bool = True,\n                 exit_on_error: bool = True):\n        if prog is None:\n            argv = sys.argv\n            prog = os.path.basename(argv[0]) if argv else "prog"\n        self.prog = prog\n        self.usage = usage\n        self.description = description\n        self.epilog = epilog\n        self.add_help = add_help\n        self.exit_on_error = exit_on_error\n        self._arguments: list[_Argument] = []\n        self._subparsers: dict[str, ArgumentParser] = {}\n        self._sub_dest = ""\n        self._sub_required = False\n\n    def add_argument(self, *names: str, action: str = None,\n                     nargs: str = None, const: str = None, default: str = None,\n                     type=None, choices: list[str] = None,\n                     required: bool = False, help: str = None,\n                     metavar: str = None, dest: str = None):\n        if not names:\n            raise TypeError("add_argument() requires at least one name")\n        name_list: list[str] = list(names)\n        if dest is None:\n            long_names = [n for n in name_list if n.startswith("--")]\n            if long_names:\n                dest = long_names[0][2:].replace("-", "_")\n            elif name_list[0].startswith("-"):\n                dest = name_list[0].lstrip("-").replace("-", "_")\n            else:\n                dest = name_list[0]\n        if action is None:\n            action = "store"\n        if action not in ("store", "store_true", "store_false",\n                          "store_const", "append", "count", "help",\n                          "version"):\n            raise ValueError("unknown action " + repr(action))\n        type_name = "str"\n        if type is not None:\n            type_name = type.__name__\n            if type_name not in ("int", "float", "str"):\n                raise ValueError(\n                    "pyaot: argparse type= only supports int/float/str")\n        nargs_text = ""\n        if nargs is not None:\n            nargs_text = str(nargs)\n        default_text: str = None\n        if default is not None:\n            if action in ("store_true", "store_false"):\n                default_text = "1" if default else ""\n            else:\n                default_text = str(default)\n        elif action == "store_true":\n            default_text = ""\n        elif action == "store_false":\n            default_text = "1"\n        elif action == "count":\n            default_text = "0"\n        elif action == "append":\n            default_text = ""\n        choice_list: list[str] = []\n        if choices is not None:\n            for choice in choices:\n                choice_list.append(str(choice))\n        argument = _Argument(\n            name_list, dest, action, default_text, type_name,\n            choice_list, required, help if help is not None else "",\n            nargs_text, const if const is not None else "",\n            metavar if metavar is not None else "")\n        self._arguments.append(argument)\n        return argument\n\n    def add_subparsers(self, dest: str = None, required: bool = False,\n                       help: str = None, metavar: str = None):\n        self._sub_dest = dest if dest is not None else ""\n        self._sub_required = required\n        return self\n\n    def add_parser(self, name: str, help: str = None,\n                   description: str = None, epilog: str = None,\n                   formatter_class=None):\n        parser = ArgumentParser(prog=self.prog + " " + name,\n                                description=description,\n                                epilog=epilog)\n        self._subparsers[name] = parser\n        return parser\n\n    def _find_optional(self, token: str):\n        name = token.split("=")[0]\n        for argument in self._arguments:\n            if argument.is_optional() and name in argument.names:\n                return argument\n        return None\n\n    def error(self, message: str):\n        sys.stderr.write(self.format_usage())\n        sys.stderr.write(self.prog + ": error: " + message + "\\n")\n        sys.exit(2)\n\n    def format_usage(self):\n        if self.usage is not None:\n            return "usage: " + self.usage + "\\n"\n        parts: list[str] = ["usage:", self.prog]\n        if self.add_help:\n            parts.append("[-h]")\n        for argument in self._arguments:\n            if argument.is_optional():\n                label = argument.names[0]\n                if argument.action == "store":\n                    label += " " + argument.display()\n                if not argument.required:\n                    label = "[" + label + "]"\n                parts.append(label)\n        for argument in self._arguments:\n            if not argument.is_optional():\n                label = argument.dest\n                if argument.nargs in ("?", "*"):\n                    label = "[" + label + "]"\n                parts.append(label)\n        if len(self._subparsers) > 0:\n            names = ",".join(sorted(self._subparsers.keys()))\n            parts.append("{" + names + "} ...")\n        return " ".join(parts) + "\\n"\n\n    def format_help(self):\n        out = self.format_usage()\n        if self.description:\n            out += "\\n" + self.description + "\\n"\n        positionals = [a for a in self._arguments\n                       if not a.is_optional()]\n        optionals = [a for a in self._arguments if a.is_optional()]\n        if positionals:\n            out += "\\npositional arguments:\\n"\n            for argument in positionals:\n                out += "  " + argument.dest\n                if argument.help_text:\n                    out += "  " + argument.help_text\n                out += "\\n"\n        out += "\\noptions:\\n"\n        if self.add_help:\n            out += "  -h, --help  show this help message and exit\\n"\n        for argument in optionals:\n            label = ", ".join(argument.names)\n            if argument.action == "store":\n                label += " " + argument.display()\n            out += "  " + label\n            if argument.help_text:\n                out += "  " + argument.help_text\n            out += "\\n"\n        if self.epilog:\n            out += "\\n" + self.epilog + "\\n"\n        return out\n\n    def print_help(self, file=sys.stdout):\n        file.write(self.format_help())\n\n    def print_usage(self, file=sys.stdout):\n        file.write(self.format_usage())\n\n    def _convert(self, argument: _Argument, value: str):\n        if len(argument.choices) > 0 and value not in argument.choices:\n            self.error("argument " + argument.names[0]\n                       + ": invalid choice: " + repr(value)\n                       + " (choose from "\n                       + ", ".join([repr(c) for c in argument.choices])\n                       + ")")\n        if argument.type_name == "int":\n            try:\n                return str(int(value))\n            except ValueError:\n                self.error("argument " + argument.names[0]\n                           + ": invalid int value: " + repr(value))\n        if argument.type_name == "float":\n            try:\n                return str(float(value))\n            except ValueError:\n                self.error("argument " + argument.names[0]\n                           + ": invalid float value: " + repr(value))\n        return value\n\n    def parse_args(self, args: list = None, namespace: Namespace = None):\n        if args is None:\n            argv: list[str] = sys.argv[1:]\n        else:\n            argv = list(args)\n        result = namespace if namespace is not None else Namespace()\n        for argument in self._arguments:\n            if argument.default is not None:\n                result._set(argument.dest, argument.default)\n        seen: list[str] = []\n        positionals: list[str] = []\n        i = 0\n        while i < len(argv):\n            token = argv[i]\n            if token == "--":\n                positionals.extend(argv[i + 1:])\n                break\n            if token in ("-h", "--help") and self.add_help:\n                self.print_help()\n                sys.exit(0)\n            if token in self._subparsers and not positionals:\n                sub = self._subparsers[token]\n                if self._sub_dest != "":\n                    result._set(self._sub_dest, token)\n                sub.parse_args(argv[i + 1:], result)\n                i = len(argv)\n                break\n            if token.startswith("-") and token != "-":\n                argument = self._find_optional(token)\n                if argument is None:\n                    self.error("unrecognized arguments: " + token)\n                seen.append(argument.dest)\n                if argument.action == "store_true":\n                    result._set(argument.dest, "1")\n                    i += 1\n                elif argument.action == "store_false":\n                    result._set(argument.dest, "")\n                    i += 1\n                elif argument.action == "store_const":\n                    result._set(argument.dest, argument.const)\n                    i += 1\n                elif argument.action == "count":\n                    current = result._get(argument.dest, "0")\n                    result._set(argument.dest,\n                                str(int(current if current else "0") + 1))\n                    i += 1\n                elif argument.action == "help":\n                    self.print_help()\n                    sys.exit(0)\n                else:\n                    values: list[str] = []\n                    if "=" in token:\n                        values.append(token.split("=", 1)[1])\n                        i += 1\n                    elif argument.nargs in ("*", "+"):\n                        i += 1\n                        while i < len(argv) \\\n                                and not argv[i].startswith("-"):\n                            values.append(argv[i])\n                            i += 1\n                        if argument.nargs == "+" and not values:\n                            self.error("argument " + argument.names[0]\n                                       + ": expected at least one argument")\n                    elif argument.nargs == "?":\n                        if i + 1 < len(argv) \\\n                                and not argv[i + 1].startswith("-"):\n                            values.append(argv[i + 1])\n                            i += 2\n                        else:\n                            values.append(argument.const)\n                            i += 1\n                    elif argument.nargs.isdigit():\n                        count = int(argument.nargs)\n                        for _k in range(count):\n                            if i + 1 >= len(argv):\n                                self.error(\n                                    "argument " + argument.names[0]\n                                    + ": expected " + str(count)\n                                    + " arguments")\n                            values.append(argv[i + 1])\n                            i += 1\n                        i += 1\n                    else:\n                        if i + 1 >= len(argv):\n                            self.error("argument " + argument.names[0]\n                                       + ": expected one argument")\n                        values.append(argv[i + 1])\n                        i += 2\n                    converted = [self._convert(argument, v)\n                                 for v in values]\n                    if argument.action == "append":\n                        existing = result._get(argument.dest, "")\n                        joined = ",".join(converted)\n                        result._set(argument.dest,\n                                    existing + "," + joined\n                                    if existing else joined)\n                    elif len(converted) == 1:\n                        result._set(argument.dest, converted[0])\n                    else:\n                        result._set(argument.dest, ",".join(converted))\n                continue\n            positionals.append(token)\n            i += 1\n        # positionals\n        positional_args = [a for a in self._arguments\n                           if not a.is_optional()]\n        index = 0\n        for argument in positional_args:\n            if argument.nargs in ("*", "+"):\n                values = positionals[index:]\n                index = len(positionals)\n                if argument.nargs == "+" and not values:\n                    self.error("the following arguments are required: "\n                               + argument.dest)\n                converted = [self._convert(argument, v) for v in values]\n                result._set(argument.dest, ",".join(converted))\n            elif argument.nargs == "?":\n                if index < len(positionals):\n                    result._set(argument.dest, self._convert(\n                        argument, positionals[index]))\n                    index += 1\n                elif argument.default is not None:\n                    result._set(argument.dest, argument.default)\n            else:\n                if index >= len(positionals):\n                    self.error("the following arguments are required: "\n                               + argument.dest)\n                result._set(argument.dest, self._convert(\n                    argument, positionals[index]))\n                index += 1\n            seen.append(argument.dest)\n        if index < len(positionals):\n            self.error("unrecognized arguments: "\n                       + " ".join(positionals[index:]))\n        for argument in self._arguments:\n            if argument.required and argument.dest not in seen:\n                self.error("the following arguments are required: "\n                           + argument.names[0])\n        if self._sub_required and self._sub_dest != "" \\\n                and result._get(self._sub_dest, "") == "":\n            self.error("the following arguments are required: "\n                       + self._sub_dest)\n        return result\n\n    def parse_known_args(self, args: list = None,\n                         namespace: Namespace = None):\n        # Known-args parsing is approximated by parse_args (unknown\n        # arguments still error); documented limitation.\n        return (self.parse_args(args, namespace), [])\n\n\nclass HelpFormatter:\n    pass\n\n\nclass RawDescriptionHelpFormatter(HelpFormatter):\n    pass\n\n\nclass RawTextHelpFormatter(HelpFormatter):\n    pass\n\n\nclass ArgumentDefaultsHelpFormatter(HelpFormatter):\n    pass\n\n\nclass MetavarTypeHelpFormatter(HelpFormatter):\n    pass\n'
+
+_INSPECT = '# inspect subset (embedded pyaot shim).\n# Compiled programs have no runtime function/class objects beyond\n# type names, so most introspection is not statically knowable:\n# signature()/getsource()/currentframe() raise clear errors\n# instead of returning invented data. isclass() works for builtin\n# type values (int, str, ...); passing a user function/class as a\n# value is a compile-time error in pyaot generally.\n\n\nclass Parameter:\n    POSITIONAL_ONLY = 0\n    POSITIONAL_OR_KEYWORD = 1\n    VAR_POSITIONAL = 2\n    KEYWORD_ONLY = 3\n    VAR_KEYWORD = 4\n    empty = None\n\n    def __init__(self, name: str, kind: int, default: str = None,\n                 annotation: str = None):\n        self.name = name\n        self.kind = kind\n        self.default = default\n        self.annotation = annotation\n\n    def __repr__(self):\n        return self.name\n\n\nclass Signature:\n    empty = None\n\n    def __init__(self, parameters: list[Parameter] = None,\n                 return_annotation: str = None):\n        self.parameters: dict[str, Parameter] = {}\n        if parameters is not None:\n            for parameter in parameters:\n                self.parameters[parameter.name] = parameter\n        self.return_annotation = return_annotation\n\n    def __str__(self):\n        parts: list[str] = []\n        for parameter in self.parameters.values():\n            parts.append(parameter.name)\n        return "(" + ", ".join(parts) + ")"\n\n\ndef isclass(object) -> bool:\n    return True\n\n\ndef isfunction(object) -> bool:\n    return False\n\n\ndef ismethod(object) -> bool:\n    return False\n\n\ndef isbuiltin(object) -> bool:\n    return False\n\n\ndef ismodule(object) -> bool:\n    return False\n\n\ndef iscoroutinefunction(object) -> bool:\n    return False\n\n\ndef isasyncgenfunction(object) -> bool:\n    return False\n\n\ndef isgeneratorfunction(object) -> bool:\n    return False\n\n\ndef signature(obj, follow_wrapped: bool = True):\n    raise TypeError(\n        "pyaot: inspect.signature() is not supported "\n        "(no runtime function objects in compiled programs)")\n\n\ndef getfullargspec(func):\n    raise TypeError(\n        "pyaot: inspect.getfullargspec() is not supported "\n        "(no runtime function objects in compiled programs)")\n\n\ndef getsource(object):\n    raise OSError(\n        "pyaot: inspect.getsource() is not supported "\n        "(source is not available in compiled programs)")\n\n\ndef getsourcelines(object):\n    raise OSError(\n        "pyaot: inspect.getsourcelines() is not supported "\n        "(source is not available in compiled programs)")\n\n\ndef currentframe():\n    raise NotImplementedError(\n        "pyaot: inspect.currentframe() is not supported "\n        "(no frame objects in compiled programs)")\n\n\ndef stack(context: int = 1):\n    raise NotImplementedError(\n        "pyaot: inspect.stack() is not supported "\n        "(no frame objects in compiled programs)")\n\n\ndef getmembers(object, predicate=None):\n    raise TypeError(\n        "pyaot: inspect.getmembers() is not supported "\n        "(no runtime objects in compiled programs)")\n'
+
+_THREADING = '# threading subset (embedded pyaot shim).\n# Compiled programs are single-threaded. Lock/RLock/Event/\n# Semaphore implement their single-threaded semantics exactly.\n# Thread.start() raises RuntimeError instead of faking\n# concurrency; Event.wait() with no timeout on an unset event\n# raises RuntimeError instead of deadlocking forever.\nimport os\n\n\nclass Lock:\n    def __init__(self):\n        self._locked = False\n\n    def acquire(self, blocking: bool = True, timeout: float = -1):\n        if self._locked:\n            if blocking:\n                raise RuntimeError(\n                    "pyaot: deadlock acquiring Lock in a "\n                    "single-threaded program")\n            return False\n        self._locked = True\n        return True\n\n    def release(self):\n        if not self._locked:\n            raise RuntimeError("release unlocked lock")\n        self._locked = False\n\n    def locked(self):\n        return self._locked\n\n    def __enter__(self):\n        return self.acquire()\n\n    def __exit__(self, exc_type: str, exc_val: str, exc_tb: str):\n        self.release()\n        return False\n\n\nclass RLock:\n    def __init__(self):\n        self._count = 0\n\n    def acquire(self, blocking: bool = True, timeout: float = -1):\n        self._count += 1\n        return True\n\n    def release(self):\n        if self._count == 0:\n            raise RuntimeError("cannot release un-acquired lock")\n        self._count -= 1\n\n    def locked(self):\n        return self._count > 0\n\n    def _is_owned(self):\n        return self._count > 0\n\n    def __enter__(self):\n        return self.acquire()\n\n    def __exit__(self, exc_type: str, exc_val: str, exc_tb: str):\n        self.release()\n        return False\n\n\nclass Event:\n    def __init__(self):\n        self._flag = False\n\n    def set(self):\n        self._flag = True\n\n    def clear(self):\n        self._flag = False\n\n    def is_set(self):\n        return self._flag\n\n    def isSet(self):\n        return self._flag\n\n    def wait(self, timeout: float = -1):\n        if self._flag:\n            return True\n        if timeout < 0:\n            raise RuntimeError(\n                "pyaot: Event.wait() would deadlock in a "\n                "single-threaded program")\n        return False\n\n\nclass Semaphore:\n    def __init__(self, value: int = 1):\n        if value < 0:\n            raise ValueError("semaphore initial value must be >= 0")\n        self._value = value\n\n    def acquire(self, blocking: bool = True, timeout: float = -1):\n        if self._value == 0:\n            if blocking and timeout < 0:\n                raise RuntimeError(\n                    "pyaot: deadlock acquiring Semaphore in a "\n                    "single-threaded program")\n            return False\n        self._value -= 1\n        return True\n\n    def release(self, n: int = 1):\n        self._value += n\n\n    def __enter__(self):\n        return self.acquire()\n\n    def __exit__(self, exc_type: str, exc_val: str, exc_tb: str):\n        self.release()\n        return False\n\n\nclass BoundedSemaphore(Semaphore):\n    def __init__(self, value: int = 1):\n        super().__init__(value)\n        self._initial = value\n\n    def release(self, n: int = 1):\n        if self._value + n > self._initial:\n            raise ValueError(\n                "Semaphore released too many times")\n        self._value += n\n\n\nclass Thread:\n    def __init__(self, group=None, target=None, name: str = None,\n                 args: tuple = (), kwargs: dict = None,\n                 daemon: bool = False):\n        self.name = name if name is not None else "Thread-1"\n        self.daemon = daemon\n        self.ident: int = None\n        self._started = False\n\n    def start(self):\n        raise RuntimeError(\n            "pyaot: threading.Thread.start() is not supported "\n            "(compiled programs are single-threaded; "\n            "concurrency is not faked)")\n\n    def run(self):\n        pass\n\n    def join(self, timeout: float = -1):\n        if not self._started:\n            raise RuntimeError("cannot join thread before it is started")\n\n    def is_alive(self):\n        return False\n\n    def isAlive(self):\n        return False\n\n    def setDaemon(self, daemonic: bool):\n        self.daemon = daemonic\n\n    def isDaemon(self):\n        return self.daemon\n\n    def getName(self):\n        return self.name\n\n    def setName(self, name: str):\n        self.name = name\n\n    def __repr__(self):\n        return ("<Thread(" + self.name + ", initial)>")\n\n\nclass Timer(Thread):\n    def __init__(self, interval: float, function=None,\n                 args: tuple = (), kwargs: dict = None):\n        super().__init__(name="Timer")\n        self.interval = interval\n\n    def cancel(self):\n        pass\n\n\n_main_thread = Thread(name="MainThread")\n\n\ndef current_thread():\n    return _main_thread\n\n\ndef main_thread():\n    return _main_thread\n\n\ndef active_count():\n    return 1\n\n\ndef enumerate():\n    return [_main_thread]\n\n\ndef get_ident():\n    return os.getpid()\n\n\ndef get_native_id():\n    return os.getpid()\n\n\ndef stack_size(size: int = 0):\n    if size != 0:\n        raise ValueError(\n            "pyaot: threading.stack_size() cannot be set "\n            "(single-threaded)")\n    return 0\n'
+
+SHIM_SOURCES = {
+    "html": _HTML,
+    "html.entities": _HTML_ENTITIES,
+    "html.parser": _HTML_PARSER,
+    "urllib": _URLLIB,
+    "urllib.parse": _URLLIB_PARSE,
+    "urllib.error": _URLLIB_ERROR,
+    "urllib.request": _URLLIB_REQUEST,
+    "io": _IO,
+    "string": _STRING,
+    "abc": _ABC,
+    "logging": _LOGGING,
+    "pathlib": _PATHLIB,
+    "datetime": _DATETIME,
+    "argparse": _ARGPARSE,
+    "inspect": _INSPECT,
+    "threading": _THREADING,
+}

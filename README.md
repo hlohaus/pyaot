@@ -242,12 +242,20 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
     `environ[name]` (missing key raises `KeyError`),
     `name in environ`, `getcwd`, `listdir([path])`, `makedirs(path,
     exist_ok=)`, `mkdir`, `remove`/`unlink`, `rmdir`, `rename`,
-    `cpu_count`, `sep`/`name`/`linesep`/`pathsep`/`curdir`/`pardir`;
+    `cpu_count`, `getpid`, `readlink`, `symlink`, `access`, `chmod`,
+    `utime` (literal `(atime, mtime)` tuple or `None`), `replace`,
+    `chdir`, `stat`/`lstat` (10-tuple of ints, not a `stat_result`
+    object), `F_OK`/`R_OK`/`W_OK`/`X_OK`,
+    `sep`/`name`/`linesep`/`pathsep`/`curdir`/`pardir`;
     `path.join/basename/dirname/splitext/split/exists/isfile/isdir/
-    abspath/expanduser/normpath/getsize` with POSIX `posixpath`
-    semantics. Filesystem errors raise `OSError`.
+    islink/isabs/abspath/realpath/relpath/commonpath/splitdrive/
+    expanduser/expandvars/normpath/getsize/getmtime/getatime/
+    getctime` with POSIX `posixpath` semantics. Filesystem errors
+    raise `OSError`.
   - `time`: `time`, `monotonic`, `perf_counter`, `time_ns`,
-    `monotonic_ns`, `perf_counter_ns`, `sleep(seconds)`.
+    `monotonic_ns`, `perf_counter_ns`, `sleep(seconds)`,
+    `localtime`/`gmtime` (9-tuple of ints, not `struct_time`),
+    `strftime`, `strptime`, `mktime`, `ctime`, `asctime`.
   - `random`: `seed([int])`, `random`, `randint`, `uniform`,
     `choice(list/tuple/str)`, `randrange`, `shuffle(list)`,
     `getrandbits(k)` for `k <= 63`. This is MT19937 with
@@ -256,7 +264,10 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   - `uuid`: `uuid4()` returns a `str` in canonical version-4 format
     (not a `UUID` object; no `.hex` etc.).
   - `sys`: `platform`, `argv` (`list[str]`), `maxsize`, `byteorder`,
-    `exit([code-or-message])`.
+    `stdout`/`stderr`/`stdin` (real files; `print(file=..., flush=)`
+    works), `exit([code-or-message])`, `exc_info()` returning a
+    `(type_name, message, "")` tuple of strings (CPython returns
+    type/value/traceback objects).
   - `base64`: `b64encode`/`b64decode` and the `urlsafe_` variants,
     `bytes` in and `bytes` out as in CPython (`b64decode` also
     accepts `str`), `b64decode(..., validate=True)` supported as a
@@ -309,6 +320,98 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
     are accepted no-ops (no filter state is kept, `warn` always
     prints); `catch_warnings()` works as a context manager but does
     not record warnings.
+  - The following shims are embedded Python sources
+    (`pyaot/shim_sources.py`) compiled into the program like local
+    modules, so subclassing, `isinstance`, and annotations work:
+  - `html`: `escape`/`unescape` with the full HTML5 entity table
+    (`html.entities.html5`/`name2codepoint`/`codepoint2name`);
+    `html.parser.HTMLParser` subset (`feed`/`close`, `handle_*`
+    callbacks, `convert_charrefs`, script/style raw text,
+    `getpos`/`get_starttag_text`). Limits: incomplete tags split
+    across `feed()` chunks and malformed-HTML recovery approximate
+    CPython; `getpos` columns are byte offsets.
+  - `logging`: `getLogger` hierarchy/propagation, `Logger`
+    `debug`/`info`/`warning`/`error`/`critical`/`exception`/`log`
+    with `%-args` and `exc_info`, `basicConfig`, levels,
+    `Formatter` (`%`-style and basic `{`-style), `Handler`/
+    `StreamHandler`/`FileHandler`/`NullHandler`, `Filter`,
+    `LoggerAdapter`, `disable`, `getLevelName`/`addLevelName`.
+    Limits: `%-args` to one `Logger` method must have one consistent
+    static type across calls; `StreamHandler` stream must be a real
+    file (`sys.stdout`/`sys.stderr`/`open(...)`, not `io.StringIO`);
+    `LogRecord` pathname/filename/lineno/funcName are `""`/`0` (no
+    caller introspection); exception formatting is
+    `TypeName: message` with no traceback; `record.args` is empty
+    (the message is pre-formatted); no `dictConfig`/`fileConfig`.
+  - `urllib.parse`: `quote`/`quote_plus`/`unquote`/`unquote_plus`/
+    `quote_from_bytes`/`unquote_to_bytes`, `urlencode`
+    (`dict[str, str]` only; list-of-pairs, `doseq` list values, and
+    `quote_via` callables are compile errors), `parse_qs`/
+    `parse_qsl`, `urlparse`/`urlsplit`/`urlunparse`/`urlunsplit`/
+    `urljoin`, `ParseResult`/`SplitResult` (fields, indexing,
+    iteration, `geturl`, `_replace`, `hostname`/`username`/
+    `password`; `.port` returns `-1` when absent instead of `None`).
+    Str inputs only; only UTF-8 encoding. `urllib.error`:
+    `URLError`/`HTTPError`/`ContentTooShortError`.
+    `urllib.request`: `Request` objects and
+    `pathname2url`/`url2pathname` are real; `urlopen`/`urlretrieve`/
+    `build_opener`/`install_opener` raise `URLError` — compiled
+    programs have no network stack and never return fake data.
+  - `pathlib`: `Path`/`PosixPath`/`PurePath`/`PurePosixPath` with
+    construction, `/` operator, `name`/`stem`/`suffix`/`suffixes`/
+    `parent`/`parents`/`parts`, `with_name`/`with_stem`/
+    `with_suffix`, `relative_to`/`is_relative_to`, `match`,
+    `exists`/`is_file`/`is_dir`/`is_symlink`, `stat`/`lstat`
+    (`StatResult` fields), `read_text`/`write_text`/`read_bytes`/
+    `write_bytes`, `open` (text mode only), `mkdir`/`touch`/
+    `unlink`/`rmdir`/`rename`/`replace`/`symlink_to`/`readlink`,
+    `glob`/`rglob`/`iterdir`, `resolve`/`absolute`/`expanduser`,
+    `cwd`/`home`, `__str__`/`__repr__`/eq/hash/order. Limits:
+    constructor/`joinpath`/`relative_to` arguments must be `str`
+    (use `str(path)`); `.parts`/`.parents` return lists;
+    `iterdir`/`glob`/`rglob` return sorted lists, not generators;
+    `open(Path(...))` is not supported (use `Path.open()` or
+    `str(path)`); `WindowsPath` raises `NotImplementedError`.
+  - `datetime`: `timedelta`, `date`, `time`, `datetime`, `tzinfo`,
+    fixed-offset `timezone` (incl. `timezone.utc`), arithmetic
+    (incl. date/datetime subtraction), comparisons, `isoformat`/
+    `fromisoformat`, `strftime`, `strptime` (via the `time` shim),
+    `timestamp`/`fromtimestamp`, `now`/`today`/`utcnow`,
+    `astimezone` for fixed offsets, `isocalendar`. Limits: no
+    zoneinfo/DST rules (`astimezone()` uses the local offset);
+    `replace(tzinfo=None)` keeps the existing tzinfo instead of
+    clearing it; `fold` is stored but does not affect conversions.
+  - `io`: `StringIO`/`BytesIO` (`read`/`write`/`readline`/
+    `readlines`/`seek`/`tell`/`getvalue`/`truncate`/iteration),
+    `SEEK_SET`/`SEEK_CUR`/`SEEK_END`, `UnsupportedOperation`.
+    No newline translation; no `TextIOWrapper` etc.
+  - `string`: constants (`ascii_letters`, `digits`, `punctuation`,
+    …), `capwords`, `Template` (`substitute`/`safe_substitute`
+    with `dict[str, str]`). No `Formatter`.
+  - `abc`: `ABC`, `@abstractmethod` (recognised by the compiler;
+    instantiating a class with unimplemented abstract methods
+    raises `TypeError` as in CPython). `ABCMeta.register` raises
+    `TypeError` (no virtual subclassing).
+  - `argparse`: `ArgumentParser`, `add_argument` (`store`,
+    `store_true`/`store_false`/`store_const`, `append`, `count`,
+    `default`, `type=int`/`float`/`str`, `choices`, `required`,
+    `help`, `dest`, `nargs`, `const`, `metavar`), positionals,
+    `add_subparsers`/`add_parser`, `parse_args`, `format_help`
+    (approximate layout). Limits: `Namespace` values are all `str`
+    (`store_true` is `"1"`/`""`, so truthiness works; `type=int`
+    values are decimal strings — wrap with `int()`);
+    `parse_known_args` still errors on unknown arguments.
+  - `inspect`: `isclass` for builtin type values and the
+    `Parameter`/`Signature` containers only; `signature`,
+    `getfullargspec`, `getsource`, `currentframe`, `stack`,
+    `getmembers` raise clear errors (no runtime function/frame
+    objects exist in compiled programs).
+  - `threading`: `Lock`/`RLock`/`Event`/`Semaphore`/
+    `BoundedSemaphore` with exact single-threaded semantics,
+    `current_thread`/`main_thread`/`active_count`/`get_ident`.
+    `Thread.start()` raises `RuntimeError` — concurrency is not
+    faked; `Event.wait()` with no timeout on an unset event raises
+    instead of deadlocking.
 - **Control flow:** `if`/`elif`/`else`, `while`, `for` over
   `range`/list/str/dict/set/tuple/`enumerate`/`zip`/dict views,
   `break`, `continue`, loop `else`, `pass`.
@@ -336,7 +439,7 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
   `asyncio.sleep` is a no-op) — no concurrency. A function containing
   `yield`/`yield from` is evaluated eagerly and returns a `list` of the
   yielded values; iterating/`sum`/`list(...)` over it works.
-- **Builtins:** `print` (`sep=`/`end=`), `len int float str bool repr
+- **Builtins:** `print` (`sep=`/`end=`/`file=`/`flush=`), `len int float str bool repr
   abs min max round range isinstance list dict set frozenset tuple
   bytes bytearray sum any all sorted reversed enumerate zip map
   filter chr ord hex oct bin open input type id hash iter next
@@ -349,16 +452,18 @@ The C is compiled with `-std=c11 -Wall -Wextra -lm`.
 
 ## Not supported (clear compile error with line number)
 
-Nested class definitions, user decorators, metaclasses,
+Nested class definitions, user decorators (except the listed
+`@staticmethod`/`@classmethod`/`@property`/`@dataclass`/
+`@abstractmethod`/`@lru_cache`), metaclasses,
 descriptors, multiple inheritance, `complex`, heterogeneous /
 `Any`-typed containers, dicts with mixed value types, sets of
 non-scalar elements, tuple repetition, star imports, imports inside
 functions, and — importantly — **external packages** (`aiohttp`,
 `requests`, …) and standard-library modules without a shim
-(`pathlib`, `logging`, `urllib`, `html`, `datetime`, …): pyaot
+(`shutil`, `socket`, `subprocess`, `collections`, …): pyaot
 compiles only the program's own local modules plus the shims above,
 and only the listed shim functions (e.g. `json.load`, `os.urandom`,
-`time.strftime`, `uuid.uuid1`, `hashlib.sha3_512` are compile errors
+`uuid.uuid1`, `hashlib.sha3_512` are compile errors
 naming the supported set). See the feature audit below for the full
 supported/partial/unsupported list. Unsupported constructs are
 rejected during compilation — never silently miscompiled. Example:
@@ -430,7 +535,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` | supported | user classes, builtin types, tuples |
 | local imports / packages / relative imports | supported |  |
 | star imports, function-level imports | unsupported |  |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/re/hashlib/warnings/...) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | unsupported | runtime-bound, see below |
 | `eval`/`exec`/`compile` of arbitrary code | unsupported | runtime-bound, see below |
 | dynamic class creation `type(name, bases, dict)` | unsupported | runtime-bound, see below |
@@ -523,7 +628,10 @@ tuples/sets/slices, comprehensions, exceptions, str/list/set methods,
 dataclasses/`with`/files, generators/async, a local package with
 relative imports, the standard-library shims (`stdlib_json.py`,
 `stdlib_os.py`, `stdlib_time_random.py`, `stdlib_misc.py`,
-`stdlib_re.py`, `stdlib_hashlib.py`; seeded `random` output and
+`stdlib_re.py`, `stdlib_hashlib.py`, `stdlib_html.py`,
+`stdlib_logging.py`, `stdlib_urllib.py`, `stdlib_pathlib.py`,
+`stdlib_datetime.py`, `stdlib_argparse_threading.py`; seeded
+`random` output and
 `json`/`os.path`/`re`/`hashlib` output are diffed exactly against
 CPython, time/uuid values are checked by range/format), generalized
 dicts (`dict_general.py`), formatting (`formatting.py`: f-string
@@ -534,7 +642,7 @@ tuples; `language_b3.py`: `__bool__`/`__len__`, `getattr`/`hasattr`/
 closure/match/dunder/bytes batches (`closures.py`, `match_stmt.py`,
 `dunders.py`, `bytes_bytearray.py`, `property_setters.py`,
 `classmethod.py`, `user_exceptions.py`). The suite currently runs
-54 tests (examples + cases + error cases), all passing.
+60 tests (examples + cases + error cases), all passing.
 
 ```sh
 python3 tests/run_tests.py        # add -v to see program output
@@ -552,6 +660,9 @@ number in the error message.
 pyaot/
   pyaot/__main__.py    CLI (python3 -m pyaot ...)
   pyaot/compiler.py    parser front-end, type inference, C codegen, cc driver
+  pyaot/shim_sources.py embedded Python sources for html/logging/urllib/
+                       pathlib/datetime/io/string/abc/argparse/inspect/
+                       threading shims
   examples/            sample programs
   tests/run_tests.py   test runner (native vs CPython diff)
   tests/cases/         programs that must compile and match CPython
