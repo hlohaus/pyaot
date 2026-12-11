@@ -28,12 +28,13 @@ C_TYPE = {
     "void": "void",
 }
 C_ZERO = {"int": "0", "float": "0.0", "bool": "0", "str": '""'}
-ANNOTATIONS = {"int": "int", "float": "float", "bool": "bool", "str": "str", "list": "list:unknown", "dict": "dict:str:unknown", "set": "set:unknown", "tuple": "tuple:", "None": "none"}
+ANNOTATIONS = {"int": "int", "float": "float", "bool": "bool", "str": "str", "list": "list:unknown", "dict": "dict(str;unknown)", "set": "set:unknown", "tuple": "tuple()", "None": "none"}
 BUILTINS = {"print", "len", "int", "float", "str", "bool", "abs", "min",
             "max", "range", "round", "isinstance", "dict", "list", "repr",
             "set", "frozenset", "tuple", "sum", "any", "all", "sorted",
             "reversed", "enumerate", "zip", "map", "filter", "chr", "ord",
-            "hex", "oct", "bin", "open", "input", "type"}
+            "hex", "oct", "bin", "open", "input", "type", "getattr",
+            "hasattr", "setattr", "id"}
 DICT_VALUES = {"int", "float", "bool", "str", "unknown"}
 EXCEPTIONS = {"Exception", "BaseException", "ValueError", "TypeError",
               "KeyError", "IndexError", "ZeroDivisionError", "RuntimeError",
@@ -58,17 +59,238 @@ MATH_FUNCS = {
 MATH_CONSTS = {"pi": "M_PI", "e": "M_E", "tau": "(2.0 * M_PI)",
                "inf": "INFINITY", "nan": "NAN"}
 
+# Standard-library shims. A shim module is not loaded from a file; calls
+# and constants are recognised statically and lowered to C runtime
+# helpers (see C_RUNTIME). Anything not listed here is a compile error.
+SHIM_MODULES = {"math", "typing", "__future__", "asyncio", "dataclasses",
+                "json", "os", "os.path", "time", "random", "uuid", "sys",
+                "base64", "re", "hashlib", "warnings"}
+SHIM_FUNCS = {
+    "json": {"dumps", "loads"},
+    "os": {"getenv", "getcwd", "listdir", "makedirs", "mkdir", "remove",
+           "unlink", "rmdir", "rename", "cpu_count"},
+    "os.path": {"join", "basename", "dirname", "splitext", "split",
+                "exists", "isfile", "isdir", "abspath", "expanduser",
+                "normpath", "getsize"},
+    "time": {"time", "monotonic", "perf_counter", "sleep", "time_ns",
+             "monotonic_ns", "perf_counter_ns"},
+    "random": {"seed", "random", "randint", "uniform", "choice",
+               "randrange", "shuffle", "getrandbits"},
+    "uuid": {"uuid4"},
+    "sys": {"exit"},
+    "base64": {"b64encode", "b64decode", "urlsafe_b64encode",
+               "urlsafe_b64decode"},
+    "re": {"compile", "search", "match", "fullmatch", "findall",
+           "finditer", "sub", "subn", "split", "escape"},
+    "hashlib": {"md5", "sha1", "sha224", "sha256", "sha384", "sha512",
+                "new"},
+    "warnings": {"warn", "filterwarnings", "simplefilter",
+                 "catch_warnings"},
+}
+RE_FLAGS = {"IGNORECASE": 2, "I": 2, "MULTILINE": 8, "M": 8,
+            "DOTALL": 16, "S": 16, "VERBOSE": 64, "X": 64,
+            "ASCII": 256, "A": 256, "UNICODE": 32, "U": 32}
+HASH_ALGOS = {"md5": 0, "sha1": 1, "sha224": 2, "sha256": 3,
+              "sha384": 4, "sha512": 5}
+# module -> attribute -> (pyaot type, C expression)
+SHIM_CONSTS = {
+    "os": {"sep": ("str", "PYAOT_SEP"), "name": ("str", "PYAOT_OS_NAME"),
+           "linesep": ("str", r'"\n"'), "pathsep": ("str", '":"'),
+           "curdir": ("str", '"."'), "pardir": ("str", '".."')},
+    "os.path": {"sep": ("str", "PYAOT_SEP"),
+                "curdir": ("str", '"."'), "pardir": ("str", '".."')},
+    "re": {name: ("int", f"{value}LL") for name, value in RE_FLAGS.items()},
+    "sys": {"platform": ("str", "PYAOT_PLATFORM"),
+            "maxsize": ("int", "9223372036854775807LL"),
+            "byteorder": ("str", "py_sys_byteorder()"),
+            "argv": ("list:str", "py_sys_argv()")},
+}
+SHIM_SUBMODULES = {"os": {"path": "os.path"}}
+
+
+def resolve_shim_chain(func, module):
+    """(shim module, attribute) for a call target like os.path.join,
+    os.environ.get or environ.get (from os import environ), else None."""
+    if not isinstance(func, ast.Attribute):
+        return None
+    obj = func.value
+    if isinstance(obj, ast.Name):
+        if obj.id in module.imports:
+            mod = module.imports[obj.id]
+            if mod in SHIM_MODULES:
+                return mod, func.attr
+        elif module.from_imports.get(obj.id) == ("os", "environ"):
+            return "os.environ", func.attr
+    elif isinstance(obj, ast.Attribute) and isinstance(obj.value, ast.Name) \
+            and obj.value.id in module.imports:
+        mod = module.imports[obj.value.id]
+        if mod == "os" and obj.attr == "environ":
+            return "os.environ", func.attr
+        sub = SHIM_SUBMODULES.get(mod, {}).get(obj.attr)
+        if sub:
+            return sub, func.attr
+    return None
+
+
+def shim_attr_chain(node, module):
+    """(shim module, attribute) for an attribute read like os.sep or
+    os.path.sep, else None. os.environ reads return ("os", "environ")."""
+    if not isinstance(node, ast.Attribute):
+        return None
+    obj = node.value
+    if isinstance(obj, ast.Name) and obj.id in module.imports:
+        mod = module.imports[obj.id]
+        if mod in SHIM_MODULES:
+            return mod, node.attr
+    elif isinstance(obj, ast.Attribute) and isinstance(obj.value, ast.Name) \
+            and obj.value.id in module.imports:
+        mod = module.imports[obj.value.id]
+        sub = SHIM_SUBMODULES.get(mod, {}).get(obj.attr)
+        if sub:
+            return sub, node.attr
+    return None
+
+
+def is_environ_node(node, module):
+    if isinstance(node, ast.Name):
+        return module.from_imports.get(node.id) == ("os", "environ")
+    return shim_attr_chain(node, module) == ("os", "environ")
+
+
+def validate_re_pattern(pattern, node):
+    """Validate a literal pattern with CPython's re (the compiler is
+    Python) plus pyaot-subset restrictions; return (ngroups, names).
+    Invalid/unsupported literal patterns are compile-time errors."""
+    if "\\N{" in pattern:
+        raise CompileError(
+            "unsupported regex escape \\N{...} in pyaot re shim", node)
+    # non-ASCII inside a character class would be byte-wise wrong
+    in_class = False
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        elif in_class and ord(ch) > 127:
+            raise CompileError(
+                "unsupported non-ASCII character in regex character "
+                "class in pyaot re shim (byte-oriented engine)", node)
+        i += 1
+    try:
+        import warnings as _warnings
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore")
+            compiled = re.compile(pattern)
+    except re.error as e:
+        raise CompileError(f"invalid regex pattern: {e}", node)
+    return compiled.groups, dict(compiled.groupindex)
+
+
+def json_dumps_options(node):
+    """Validate json.dumps kwargs; return dict with indent (None/int/str),
+    separators ((item, key) or None), ensure_ascii, sort_keys."""
+    opts = {"indent": None, "separators": None,
+            "ensure_ascii": True, "sort_keys": False}
+    for kw in node.keywords:
+        if kw.arg not in opts:
+            raise CompileError(
+                f"json.dumps() keyword {kw.arg!r} is not supported "
+                "(indent, separators, ensure_ascii, sort_keys)", node)
+        value = kw.value
+        if kw.arg == "indent":
+            if isinstance(value, ast.Constant) and value.value is None:
+                opts["indent"] = None
+            elif isinstance(value, ast.Constant) \
+                    and isinstance(value.value, int) \
+                    and not isinstance(value.value, bool):
+                if value.value < 0:
+                    raise CompileError(
+                        "json.dumps() indent must be non-negative in pyaot",
+                        value)
+                opts["indent"] = value.value
+            elif isinstance(value, ast.Constant) \
+                    and isinstance(value.value, str):
+                opts["indent"] = value.value
+            else:
+                raise CompileError(
+                    "json.dumps() indent= must be an int, str, or None "
+                    "literal in pyaot", value)
+        elif kw.arg == "separators":
+            if isinstance(value, (ast.Tuple, ast.List)) \
+                    and len(value.elts) == 2 and all(
+                        isinstance(e, ast.Constant)
+                        and isinstance(e.value, str) for e in value.elts):
+                opts["separators"] = (value.elts[0].value, value.elts[1].value)
+            else:
+                raise CompileError(
+                    "json.dumps() separators= must be a tuple of two "
+                    "string literals in pyaot", value)
+        else:  # ensure_ascii / sort_keys
+            if isinstance(value, ast.Constant) \
+                    and isinstance(value.value, bool):
+                opts[kw.arg] = value.value
+            else:
+                raise CompileError(
+                    f"json.dumps() {kw.arg}= must be a True/False literal "
+                    "in pyaot", value)
+    return opts
+
 
 def is_dict(t):
-    return isinstance(t, str) and t.startswith("dict:")
+    return isinstance(t, str) and t.startswith("dict(")
+
+
+def _split_top(body):
+    parts, depth, cur = [], 0, ""
+    for ch in body:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == ";" and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    return parts
+
+
+def dict_key_type(t):
+    return _split_top(t[len("dict("):-1])[0] if is_dict(t) else "unknown"
 
 
 def dict_value_type(t):
-    return t.split(":")[2] if is_dict(t) else "unknown"
+    if not is_dict(t):
+        return "unknown"
+    parts = _split_top(t[len("dict("):-1])
+    return parts[1] if len(parts) > 1 else "unknown"
 
 
-def make_dict(value_type):
-    return f"dict:str:{value_type}"
+def make_dict(value_type, key_type="str"):
+    return f"dict({key_type};{value_type})"
+
+
+DICT_KEY_TYPES = {"int", "float", "bool", "str"}
+
+
+def dict_key_kind(key_type):
+    return {"int": 0, "float": 1, "str": 2, "bool": 3}.get(key_type, 2)
+
+
+def dict_suffix(value_type):
+    return {"float": "f", "str": "s"}.get(
+        value_type, "i" if value_type in ("int", "bool", "unknown")
+        else "p")
+
+
+def dict_key_suffix(key_type):
+    return {"int": "i", "bool": "i", "float": "f"}.get(key_type, "s")
 
 
 def is_set(t):
@@ -84,16 +306,32 @@ def set_elem_type(t):
 
 
 def is_tuple(t):
-    return isinstance(t, str) and t.startswith("tuple:")
+    return isinstance(t, str) and t.startswith("tuple(")
 
 
 def make_tuple(elem_types):
-    return "tuple:" + ",".join(elem_types)
+    return "tuple(" + ";".join(elem_types) + ")"
 
 
 def tuple_elem_types(t):
-    body = t[len("tuple:"):] if is_tuple(t) else ""
-    return body.split(",") if body else []
+    if not is_tuple(t):
+        return []
+    body = t[len("tuple("):-1]
+    if not body:
+        return []
+    parts, depth, cur = [], 0, ""
+    for ch in body:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == ";" and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    return parts
 
 
 def is_list(t):
@@ -119,6 +357,18 @@ def class_key(t):
 def c_type(t):
     if t == "file":
         return "FILE *"
+    if t == "environ":
+        return "void *"  # os.environ pseudo-value; only .get/[]/in work
+    if t == "re_pattern":
+        return "PyRePattern *"
+    if t == "re_match":
+        return "PyReMatch *"
+    if t == "hash":
+        return "PyHash *"
+    if t == "warnings_ctx":
+        return "void *"
+    if t == "typeobj":
+        return "char *"
     if t == "none":
         return "void *"
     if is_list(t) or is_set(t) or is_tuple(t):
@@ -134,7 +384,9 @@ def c_type(t):
 def c_zero(t):
     if t == "none":
         return "NULL"
-    if is_dict(t) or is_class(t) or is_list(t) or is_set(t) or is_tuple(t) or t == "file":
+    if is_dict(t) or is_class(t) or is_list(t) or is_set(t) or is_tuple(t) \
+            or t in ("file", "environ", "re_pattern", "re_match", "hash",
+                     "warnings_ctx", "str", "typeobj"):
         return "NULL"
     return C_ZERO[t]
 
@@ -197,8 +449,17 @@ def promote(a, b):
             merged.append(m)
         return make_tuple(merged)
     if is_dict(a) and is_dict(b):
+        ka, kb = dict_key_type(a), dict_key_type(b)
+        if ka == "unknown":
+            key = kb
+        elif kb == "unknown" or ka == kb:
+            key = ka
+        elif {ka, kb} == {"int", "bool"}:
+            key = "int"
+        else:
+            return None
         merged = promote(dict_value_type(a), dict_value_type(b))
-        return make_dict(merged) if merged is not None else None
+        return make_dict(merged, key) if merged is not None else None
     return None
 
 
@@ -294,11 +555,38 @@ class Scope:
 
 
 C_RUNTIME = r"""
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <setjmp.h>
+#include <time.h>
+#include <unistd.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#if defined(__linux__)
+#define PYAOT_PLATFORM "linux"
+#elif defined(__APPLE__)
+#define PYAOT_PLATFORM "darwin"
+#elif defined(_WIN32)
+#define PYAOT_PLATFORM "win32"
+#else
+#define PYAOT_PLATFORM "posix"
+#endif
+#if defined(_WIN32)
+#define PYAOT_OS_NAME "nt"
+#define PYAOT_SEP "\\"
+#else
+#define PYAOT_OS_NAME "posix"
+#define PYAOT_SEP "/"
+#endif
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -368,7 +656,15 @@ static PYAOT_UNUSED double py_mod_d(double a, double b) {
 static PYAOT_UNUSED long long py_pow_ll(long long a, long long b) {
     if (b < 0) py_die("ValueError: negative exponent for int ** int in pyaot; use float base");
     long long r = 1;
-    while (b > 0) { if (b & 1) r *= a; a *= a; b >>= 1; }
+    while (b > 0) {
+        if (b & 1) {
+            if (__builtin_mul_overflow(r, a, &r))
+                py_die("OverflowError: int overflow (pyaot ints are 64-bit)");
+        }
+        b >>= 1;
+        if (b && __builtin_mul_overflow(a, a, &a))
+            py_die("OverflowError: int overflow (pyaot ints are 64-bit)");
+    }
     return r;
 }
 static PYAOT_UNUSED char *py_strdup(const char *s) {
@@ -378,7 +674,29 @@ static PYAOT_UNUSED char *py_strdup(const char *s) {
     memcpy(p, s, n);
     return p;
 }
+static PYAOT_UNUSED long long py_str_len(const char *s) {
+    if (!s) py_die("TypeError: object of type 'NoneType' has no len()");
+    return (long long)strlen(s);
+}
+static PYAOT_UNUSED int py_str_truthy(const char *s) {
+    return s && s[0] != '\0';
+}
+static PYAOT_UNUSED char *py_str_or_none(char *s) {
+    return s ? s : (char *)"None";
+}
+static PYAOT_UNUSED int py_str_eq_nullable(const char *a, const char *b) {
+    if (!a || !b) return a == b;
+    return strcmp(a, b) == 0;
+}
+static PYAOT_UNUSED int py_str_cmp_nullable(const char *a, const char *b) {
+    if (!a || !b)
+        py_die("TypeError: '<' not supported between instances of "
+               "'NoneType' and 'str'");
+    return strcmp(a, b);
+}
 static PYAOT_UNUSED char *py_str_concat(const char *a, const char *b) {
+    if (!a || !b)
+        py_die("TypeError: can only concatenate str (not \"NoneType\") to str");
     size_t na = strlen(a), nb = strlen(b);
     char *p = (char *)malloc(na + nb + 1);
     if (!p) py_die("MemoryError");
@@ -529,7 +847,8 @@ static PYAOT_UNUSED int py_list_contains_f(List *l, double v) {
     return 0;
 }
 static PYAOT_UNUSED int py_list_contains_s(List *l, const char *v) {
-    for (long long i = 0; i < l->len; i++) if (strcmp(l->data[i].s, v) == 0) return 1;
+    for (long long i = 0; i < l->len; i++)
+        if (py_str_eq_nullable(l->data[i].s, v)) return 1;
     return 0;
 }
 static PYAOT_UNUSED int py_list_contains_p(List *l, void *v) {
@@ -576,6 +895,67 @@ static PYAOT_UNUSED List *py_list_slice(List *l, long long start, long long stop
         for (long long i = a; i > b; i += step) *py_list_slot(out) = l->data[i];
     }
     return out;
+}
+static PYAOT_UNUSED void py_slice_normalize(long long n, long long *a,
+                                            long long *b, long long step,
+                                            int has_start, int has_stop) {
+    if (step == 0) py_die("ValueError: slice step cannot be zero");
+    long long lo = step > 0 ? 0 : -1;
+    long long hi = step > 0 ? n : n - 1;
+    long long x = has_start ? *a : (step > 0 ? 0 : n - 1);
+    long long y = has_stop ? *b : (step > 0 ? n : -1);
+    if (x < 0) x += n;
+    if (y < 0 && has_stop) y += n;
+    if (x < lo) x = lo;
+    if (x > hi) x = hi;
+    if (y < lo) y = lo;
+    if (y > hi) y = hi;
+    *a = x;
+    *b = y;
+}
+static PYAOT_UNUSED void py_list_slice_assign(List *l, long long start,
+                                              long long stop, long long step,
+                                              int has_start, int has_stop,
+                                              List *values) {
+    long long a = start, b = stop;
+    py_slice_normalize(l->len, &a, &b, step, has_start, has_stop);
+    if (step == 1) {
+        if (b < a) b = a;
+        List *out = py_list_new();
+        for (long long i = 0; i < a; i++) *py_list_slot(out) = l->data[i];
+        for (long long i = 0; i < values->len; i++)
+            *py_list_slot(out) = values->data[i];
+        for (long long i = b; i < l->len; i++)
+            *py_list_slot(out) = l->data[i];
+        *l = *out;
+        return;
+    }
+    long long count = 0;
+    if (step > 0) { for (long long i = a; i < b; i += step) count++; }
+    else { for (long long i = a; i > b; i += step) count++; }
+    if (count != values->len)
+        py_die("ValueError: attempt to assign sequence of size "
+               "different from slice size");
+    long long j = 0;
+    if (step > 0) {
+        for (long long i = a; i < b; i += step) l->data[i] = values->data[j++];
+    } else {
+        for (long long i = a; i > b; i += step) l->data[i] = values->data[j++];
+    }
+}
+static PYAOT_UNUSED void py_list_del_slice(List *l, long long start,
+                                           long long stop, long long step,
+                                           int has_start, int has_stop) {
+    long long a = start, b = stop;
+    py_slice_normalize(l->len, &a, &b, step, has_start, has_stop);
+    List *out = py_list_new();
+    for (long long i = 0; i < l->len; i++) {
+        int drop = 0;
+        if (step > 0) drop = i >= a && i < b && (i - a) % step == 0;
+        else drop = i <= a && i > b && (a - i) % (-step) == 0;
+        if (!drop) *py_list_slot(out) = l->data[i];
+    }
+    *l = *out;
 }
 static PYAOT_UNUSED char *py_str_slice(const char *s, long long start, long long stop,
                                        long long step, int has_start, int has_stop) {
@@ -712,19 +1092,25 @@ static PYAOT_UNUSED void py_list_insert_entry(List *l, long long idx) {
     l->data[idx].i = 0; l->data[idx].f = 0.0;
     l->data[idx].s = (char *)""; l->data[idx].p = NULL;
 }
-/* ---- dict[str, V]: insertion-ordered, linear search ---- */
+/* ---- dict[K, V]: insertion-ordered, linear search. Key kinds:
+   0 int, 1 float, 2 str, 3 bool. Value stored in i/f/s/p fields. ---- */
 typedef struct {
-    char *key;
+    char *key;        /* str key, or printed form of int/float/bool key */
+    long long ki;
+    double kf;
     long long i;
     double f;
     char *s;
+    void *p;
 } DictEntry;
 typedef struct {
     DictEntry *data;
     long long len;
     long long cap;
+    int key_kind;
 } Dict;
 static PYAOT_UNUSED char *py_str_repr(const char *s) {
+    if (!s) return py_strdup("None");
     size_t cap = strlen(s) * 4 + 3, n = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) py_die("MemoryError");
@@ -741,98 +1127,192 @@ static PYAOT_UNUSED char *py_str_repr(const char *s) {
     buf[n] = '\0';
     return buf;
 }
-static PYAOT_UNUSED Dict *py_dict_new(void) {
+static PYAOT_UNUSED Dict *py_dict_new_kind(int key_kind) {
     Dict *d = (Dict *)malloc(sizeof(Dict));
     if (!d) py_die("MemoryError");
-    d->data = NULL; d->len = 0; d->cap = 0;
+    d->data = NULL; d->len = 0; d->cap = 0; d->key_kind = key_kind;
     return d;
 }
-static PYAOT_UNUSED long long py_dict_find(Dict *d, const char *key) {
+static PYAOT_UNUSED Dict *py_dict_new(void) { return py_dict_new_kind(2); }
+static PYAOT_UNUSED long long py_dict_find_s(Dict *d, const char *key) {
     for (long long i = 0; i < d->len; i++)
         if (strcmp(d->data[i].key, key) == 0) return i;
     return -1;
 }
-static PYAOT_UNUSED int py_dict_contains(Dict *d, const char *key) {
-    return py_dict_find(d, key) >= 0;
+static PYAOT_UNUSED long long py_dict_find_i(Dict *d, long long key) {
+    for (long long i = 0; i < d->len; i++)
+        if (d->data[i].ki == key) return i;
+    return -1;
 }
-static PYAOT_UNUSED DictEntry *py_dict_slot(Dict *d, const char *key) {
-    long long i = py_dict_find(d, key);
-    if (i >= 0) return &d->data[i];
+static PYAOT_UNUSED long long py_dict_find_f(Dict *d, double key) {
+    for (long long i = 0; i < d->len; i++)
+        if (d->data[i].kf == key) return i;
+    return -1;
+}
+static PYAOT_UNUSED long long py_dict_find_entry(Dict *d, DictEntry *e) {
+    if (d->key_kind == 0 || d->key_kind == 3)
+        return py_dict_find_i(d, e->ki);
+    if (d->key_kind == 1) return py_dict_find_f(d, e->kf);
+    return py_dict_find_s(d, e->key);
+}
+static PYAOT_UNUSED DictEntry *py_dict_new_entry(Dict *d) {
     if (d->len == d->cap) {
         d->cap = d->cap ? d->cap * 2 : 8;
-        d->data = (DictEntry *)realloc(d->data, sizeof(DictEntry) * (size_t)d->cap);
+        d->data = (DictEntry *)realloc(
+            d->data, sizeof(DictEntry) * (size_t)d->cap);
         if (!d->data) py_die("MemoryError");
     }
     DictEntry *e = &d->data[d->len++];
-    e->key = py_strdup(key); e->i = 0; e->f = 0.0; e->s = (char *)"";
+    e->key = (char *)""; e->ki = 0; e->kf = 0.0;
+    e->i = 0; e->f = 0.0; e->s = (char *)""; e->p = NULL;
     return e;
 }
-static PYAOT_UNUSED void py_dict_set_i(Dict *d, const char *k, long long v) { py_dict_slot(d, k)->i = v; }
-static PYAOT_UNUSED void py_dict_set_f(Dict *d, const char *k, double v) { py_dict_slot(d, k)->f = v; }
-static PYAOT_UNUSED void py_dict_set_s(Dict *d, const char *k, char *v) { py_dict_slot(d, k)->s = v; }
-static PYAOT_UNUSED void py_dict_key_error(const char *key) {
-    char *r = py_str_repr(key);
-    size_t n = strlen(r) + 16;
+static PYAOT_UNUSED DictEntry *py_dict_slot_s(Dict *d, const char *key) {
+    long long i = py_dict_find_s(d, key);
+    if (i >= 0) return &d->data[i];
+    DictEntry *e = py_dict_new_entry(d);
+    e->key = py_strdup(key);
+    return e;
+}
+static PYAOT_UNUSED DictEntry *py_dict_slot_i(Dict *d, long long key) {
+    long long i = py_dict_find_i(d, key);
+    if (i >= 0) return &d->data[i];
+    DictEntry *e = py_dict_new_entry(d);
+    e->ki = key;
+    e->key = d->key_kind == 3 ? py_strdup(key ? "True" : "False")
+                              : py_int_to_str(key);
+    return e;
+}
+static PYAOT_UNUSED DictEntry *py_dict_slot_f(Dict *d, double key) {
+    long long i = py_dict_find_f(d, key);
+    if (i >= 0) return &d->data[i];
+    DictEntry *e = py_dict_new_entry(d);
+    e->kf = key;
+    e->key = py_float_to_str(key);
+    return e;
+}
+static PYAOT_UNUSED void py_dict_key_error(const char *key_repr) {
+    size_t n = strlen(key_repr) + 16;
     char *msg = (char *)malloc(n);
     if (!msg) py_die("MemoryError");
-    snprintf(msg, n, "KeyError: %s", r);
+    snprintf(msg, n, "KeyError: %s", key_repr);
     py_die(msg);
 }
-static PYAOT_UNUSED long long py_dict_get_i(Dict *d, const char *k) {
-    long long i = py_dict_find(d, k);
-    if (i < 0) py_dict_key_error(k);
-    return d->data[i].i;
-}
-static PYAOT_UNUSED double py_dict_get_f(Dict *d, const char *k) {
-    long long i = py_dict_find(d, k);
-    if (i < 0) py_dict_key_error(k);
-    return d->data[i].f;
-}
-static PYAOT_UNUSED char *py_dict_get_s(Dict *d, const char *k) {
-    long long i = py_dict_find(d, k);
-    if (i < 0) py_dict_key_error(k);
-    return d->data[i].s;
-}
-static PYAOT_UNUSED long long py_dict_getdef_i(Dict *d, const char *k, long long def) {
-    long long i = py_dict_find(d, k);
-    return i < 0 ? def : d->data[i].i;
-}
-static PYAOT_UNUSED double py_dict_getdef_f(Dict *d, const char *k, double def) {
-    long long i = py_dict_find(d, k);
-    return i < 0 ? def : d->data[i].f;
-}
-static PYAOT_UNUSED char *py_dict_getdef_s(Dict *d, const char *k, char *def) {
-    long long i = py_dict_find(d, k);
-    return i < 0 ? def : d->data[i].s;
-}
-static PYAOT_UNUSED void py_dict_del(Dict *d, const char *k) {
-    long long i = py_dict_find(d, k);
-    if (i < 0) py_dict_key_error(k);
-    for (long long j = i + 1; j < d->len; j++) d->data[j - 1] = d->data[j];
-    d->len--;
-}
+#define PY_DICT_OPS(KSUFFIX, KTYPE, FIND, SLOT, KEYREPR) \
+    static PYAOT_UNUSED int py_dict_contains_##KSUFFIX(Dict *d, KTYPE k) { \
+        return FIND(d, k) >= 0; \
+    } \
+    static PYAOT_UNUSED void py_dict_del_##KSUFFIX(Dict *d, KTYPE k) { \
+        long long i = FIND(d, k); \
+        if (i < 0) py_dict_key_error(KEYREPR); \
+        for (long long j = i + 1; j < d->len; j++) \
+            d->data[j - 1] = d->data[j]; \
+        d->len--; \
+    } \
+    static PYAOT_UNUSED void py_dict_set_##KSUFFIX##i(Dict *d, KTYPE k, \
+                                                      long long v) { \
+        SLOT(d, k)->i = v; \
+    } \
+    static PYAOT_UNUSED void py_dict_set_##KSUFFIX##f(Dict *d, KTYPE k, \
+                                                      double v) { \
+        SLOT(d, k)->f = v; \
+    } \
+    static PYAOT_UNUSED void py_dict_set_##KSUFFIX##s(Dict *d, KTYPE k, \
+                                                      char *v) { \
+        SLOT(d, k)->s = v; \
+    } \
+    static PYAOT_UNUSED void py_dict_set_##KSUFFIX##p(Dict *d, KTYPE k, \
+                                                      void *v) { \
+        SLOT(d, k)->p = v; \
+    } \
+    static PYAOT_UNUSED long long py_dict_get_##KSUFFIX##i(Dict *d, \
+                                                           KTYPE k) { \
+        long long i = FIND(d, k); \
+        if (i < 0) py_dict_key_error(KEYREPR); \
+        return d->data[i].i; \
+    } \
+    static PYAOT_UNUSED double py_dict_get_##KSUFFIX##f(Dict *d, KTYPE k) { \
+        long long i = FIND(d, k); \
+        if (i < 0) py_dict_key_error(KEYREPR); \
+        return d->data[i].f; \
+    } \
+    static PYAOT_UNUSED char *py_dict_get_##KSUFFIX##s(Dict *d, KTYPE k) { \
+        long long i = FIND(d, k); \
+        if (i < 0) py_dict_key_error(KEYREPR); \
+        return d->data[i].s; \
+    } \
+    static PYAOT_UNUSED void *py_dict_get_##KSUFFIX##p(Dict *d, KTYPE k) { \
+        long long i = FIND(d, k); \
+        if (i < 0) py_dict_key_error(KEYREPR); \
+        return d->data[i].p; \
+    } \
+    static PYAOT_UNUSED long long py_dict_getdef_##KSUFFIX##i( \
+            Dict *d, KTYPE k, long long def) { \
+        long long i = FIND(d, k); \
+        return i < 0 ? def : d->data[i].i; \
+    } \
+    static PYAOT_UNUSED double py_dict_getdef_##KSUFFIX##f( \
+            Dict *d, KTYPE k, double def) { \
+        long long i = FIND(d, k); \
+        return i < 0 ? def : d->data[i].f; \
+    } \
+    static PYAOT_UNUSED char *py_dict_getdef_##KSUFFIX##s( \
+            Dict *d, KTYPE k, char *def) { \
+        long long i = FIND(d, k); \
+        return i < 0 ? def : d->data[i].s; \
+    } \
+    static PYAOT_UNUSED void *py_dict_getdef_##KSUFFIX##p( \
+            Dict *d, KTYPE k, void *def) { \
+        long long i = FIND(d, k); \
+        return i < 0 ? def : d->data[i].p; \
+    }
+PY_DICT_OPS(s, const char *, py_dict_find_s, py_dict_slot_s,
+            py_str_repr(k))
+PY_DICT_OPS(i, long long, py_dict_find_i, py_dict_slot_i,
+            d->key_kind == 3 ? (k ? "True" : "False") : py_int_to_str(k))
+PY_DICT_OPS(f, double, py_dict_find_f, py_dict_slot_f, py_float_to_str(k))
+#undef PY_DICT_OPS
 static PYAOT_UNUSED void py_dict_clear(Dict *d) { d->len = 0; }
 static PYAOT_UNUSED void py_dict_update(Dict *d, Dict *other) {
+    if (d->len == 0 && d->key_kind != other->key_kind)
+        d->key_kind = other->key_kind;
     for (long long i = 0; i < other->len; i++) {
-        DictEntry *e = py_dict_slot(d, other->data[i].key);
-        e->i = other->data[i].i; e->f = other->data[i].f; e->s = other->data[i].s;
+        DictEntry *src = &other->data[i];
+        long long j = py_dict_find_entry(d, src);
+        DictEntry *e;
+        if (j >= 0) {
+            e = &d->data[j];
+        } else {
+            e = py_dict_new_entry(d);
+            e->key = py_strdup(src->key);
+            e->ki = src->ki;
+            e->kf = src->kf;
+        }
+        e->i = src->i; e->f = src->f; e->s = src->s; e->p = src->p;
     }
 }
 static PYAOT_UNUSED Dict *py_dict_copy(Dict *d) {
-    Dict *r = py_dict_new();
+    Dict *r = py_dict_new_kind(d->key_kind);
     py_dict_update(r, d);
     return r;
 }
 static PYAOT_UNUSED int py_dict_eq(Dict *a, Dict *b, int kind) {
     if (a->len != b->len) return 0;
     for (long long i = 0; i < a->len; i++) {
-        long long j = py_dict_find(b, a->data[i].key);
+        long long j = py_dict_find_entry(b, &a->data[i]);
         if (j < 0) return 0;
         if (kind == 1) { if (a->data[i].f != b->data[j].f) return 0; }
-        else if (kind == 2) { if (strcmp(a->data[i].s, b->data[j].s) != 0) return 0; }
+        else if (kind == 2) {
+            if (!py_str_eq_nullable(a->data[i].s, b->data[j].s)) return 0;
+        }
+        else if (kind == 4) { if (a->data[i].p != b->data[j].p) return 0; }
         else if (a->data[i].i != b->data[j].i) return 0;
     }
     return 1;
+}
+static PYAOT_UNUSED char *py_dict_key_repr(Dict *d, DictEntry *e) {
+    if (d->key_kind == 2) return py_str_repr(e->key);
+    return py_strdup(e->key);
 }
 static PYAOT_UNUSED char *py_dict_to_str(Dict *d, int kind) {
     size_t cap = 128, n = 0;
@@ -844,11 +1324,12 @@ static PYAOT_UNUSED char *py_dict_to_str(Dict *d, int kind) {
         if (i < 0) {
             piece = py_strdup("{");
         } else {
-            char *kr = py_str_repr(d->data[i].key);
+            char *kr = py_dict_key_repr(d, &d->data[i]);
             char *vr;
             if (kind == 1) vr = py_float_to_str(d->data[i].f);
             else if (kind == 2) vr = py_str_repr(d->data[i].s);
-            else if (kind == 3) vr = py_strdup(d->data[i].i ? "True" : "False");
+            else if (kind == 3)
+                vr = py_strdup(d->data[i].i ? "True" : "False");
             else vr = py_int_to_str(d->data[i].i);
             size_t plen = strlen(kr) + strlen(vr) + 8;
             piece = (char *)malloc(plen);
@@ -867,6 +1348,475 @@ static PYAOT_UNUSED char *py_dict_to_str(Dict *d, int kind) {
     return buf;
 }
 
+/* ---- format-spec mini-language + %-formatting ----
+   py_format_value(kind, i, f, s, spec): kind 0 int, 1 float, 2 str,
+   3 bool. Implements [[fill]align][sign][#][0][width][grouping]
+   [.precision][type] for types s d b o x X e E f F g G % c n. */
+static PYAOT_UNUSED char *py_fmt_pad(const char *body, const char *sign,
+                                     const char *prefix, char fill,
+                                     char align, long long width) {
+    long long total = (long long)(strlen(sign) + strlen(prefix)
+                                  + strlen(body));
+    long long pad = width > total ? width - total : 0;
+    char *out = (char *)malloc((size_t)(total + pad) + 1);
+    if (!out) py_die("MemoryError");
+    char *w = out;
+    if (align == '<') {
+        w += sprintf(w, "%s%s%s", sign, prefix, body);
+        for (long long i = 0; i < pad; i++) *w++ = fill;
+    } else if (align == '^') {
+        long long left = pad / 2;
+        for (long long i = 0; i < left; i++) *w++ = fill;
+        w += sprintf(w, "%s%s%s", sign, prefix, body);
+        for (long long i = left; i < pad; i++) *w++ = fill;
+    } else if (align == '=') {
+        w += sprintf(w, "%s%s", sign, prefix);
+        for (long long i = 0; i < pad; i++) *w++ = fill;
+        w += sprintf(w, "%s", body);
+    } else { /* '>' */
+        for (long long i = 0; i < pad; i++) *w++ = fill;
+        w += sprintf(w, "%s%s%s", sign, prefix, body);
+    }
+    *w = '\0';
+    return out;
+}
+static PYAOT_UNUSED char *py_fmt_group(const char *digits, char sep,
+                                       int every) {
+    long long n = (long long)strlen(digits);
+    long long groups = n > 0 ? (n - 1) / every : 0;
+    char *out = (char *)malloc((size_t)n + (size_t)groups + 1);
+    if (!out) py_die("MemoryError");
+    char *w = out;
+    for (long long i = 0; i < n; i++) {
+        if (i > 0 && (n - i) % every == 0) *w++ = sep;
+        *w++ = digits[i];
+    }
+    *w = '\0';
+    return out;
+}
+static PYAOT_UNUSED char *py_format_value(int kind, long long iv,
+                                          double fv, const char *sv,
+                                          const char *spec) {
+    const char *p = spec;
+    char fill = ' ', align = 0, sign_opt = '-', grouping = 0, type = 0;
+    int alt = 0, zero = 0;
+    long long width = 0;
+    long long prec = -1;
+    if (p[0] && p[1] && strchr("<>=^", p[1])) { fill = p[0]; align = p[1]; p += 2; }
+    else if (p[0] && strchr("<>=^", p[0])) { align = p[0]; p++; }
+    if (*p == '+' || *p == '-' || *p == ' ') { sign_opt = *p; p++; }
+    if (*p == '#') { alt = 1; p++; }
+    if (*p == '0' && isdigit((unsigned char)p[1])) { zero = 1; p++; }
+    else if (*p == '0' && !p[1]) { zero = 1; p++; }
+    while (isdigit((unsigned char)*p)) { width = width * 10 + (*p - '0'); p++; }
+    if (*p == ',' || *p == '_') { grouping = *p; p++; }
+    if (*p == '.') {
+        p++;
+        if (!isdigit((unsigned char)*p))
+            py_die("ValueError: format specifier missing precision");
+        prec = 0;
+        while (isdigit((unsigned char)*p)) {
+            prec = prec * 10 + (*p - '0'); p++;
+        }
+    }
+    if (*p) { type = *p; p++; }
+    if (*p) py_die("ValueError: invalid format specifier");
+    if (type == 'n') { type = kind == 1 ? 'g' : 'd'; if (!grouping) grouping = ','; }
+    /* bool: empty spec formats like str, any spec like int */
+    if (kind == 3 && !spec[0]) {
+        kind = 2;
+        sv = iv ? "True" : "False";
+        type = 's';
+    }
+    if (kind == 3) kind = 0;
+    if (kind == 2) {
+        if (type && type != 's')
+            py_die("ValueError: unknown format code for str");
+        if (sign_opt == '+' || sign_opt == ' ')
+            py_die("ValueError: sign not allowed in string format specifier");
+        if (alt) py_die("ValueError: alternate form not allowed for str");
+        if (align == '=') py_die("ValueError: '=' alignment not allowed for str");
+        if (zero && !align) { fill = '0'; align = '>'; }
+        const char *body = sv ? sv : "None";
+        char *trunc = NULL;
+        if (prec >= 0 && (long long)strlen(body) > prec) {
+            trunc = (char *)malloc((size_t)prec + 1);
+            if (!trunc) py_die("MemoryError");
+            memcpy(trunc, body, (size_t)prec);
+            trunc[prec] = '\0';
+            body = trunc;
+        }
+        return py_fmt_pad(body, "", "", fill, align ? align : '<', width);
+    }
+    if (type == 's') py_die("ValueError: 's' format code for number");
+    if (kind == 0 && (type == 'e' || type == 'E' || type == 'f'
+                      || type == 'F' || type == 'g' || type == 'G'
+                      || type == '%')) {
+        kind = 1;
+        fv = (double)iv;
+    }
+    if (kind == 0) {
+        if (prec >= 0)
+            py_die("ValueError: precision not allowed in integer format specifier");
+        char digits[80];
+        const char *prefix = "";
+        int neg = iv < 0;
+        unsigned long long mag = neg
+            ? (unsigned long long)(-(iv + 1)) + 1 : (unsigned long long)iv;
+        if (!type || type == 'd') {
+            if (grouping == ',') { /* ok */ }
+            snprintf(digits, sizeof digits, "%llu", mag);
+        } else if (type == 'b' || type == 'o' || type == 'x' || type == 'X') {
+            if (grouping == ',')
+                py_die("ValueError: cannot specify ',' with b/o/x");
+            int base = type == 'b' ? 2 : type == 'o' ? 8 : 16;
+            const char *alpha = type == 'X' ? "0123456789ABCDEF"
+                                            : "0123456789abcdef";
+            char rev[80];
+            int n = 0;
+            if (mag == 0) rev[n++] = '0';
+            while (mag) { rev[n++] = alpha[mag % (unsigned)base]; mag /= (unsigned)base; }
+            for (int i = 0; i < n; i++) digits[i] = rev[n - 1 - i];
+            digits[n] = '\0';
+            if (alt)
+                prefix = type == 'b' ? "0b" : type == 'o' ? "0o"
+                         : type == 'x' ? "0x" : "0X";
+        } else if (type == 'c') {
+            if (iv < 0 || iv > 0x10FFFF)
+                py_die("OverflowError: %c arg not in range");
+            if (iv < 128) {
+                digits[0] = (char)iv; digits[1] = '\0';
+            } else {
+                /* UTF-8 encode */
+                unsigned cp = (unsigned)iv;
+                int n = 0;
+                if (cp < 0x800) {
+                    digits[n++] = (char)(0xC0 | (cp >> 6));
+                    digits[n++] = (char)(0x80 | (cp & 0x3F));
+                } else if (cp < 0x10000) {
+                    digits[n++] = (char)(0xE0 | (cp >> 12));
+                    digits[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    digits[n++] = (char)(0x80 | (cp & 0x3F));
+                } else {
+                    digits[n++] = (char)(0xF0 | (cp >> 18));
+                    digits[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                    digits[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    digits[n++] = (char)(0x80 | (cp & 0x3F));
+                }
+                digits[n] = '\0';
+            }
+            neg = 0;
+            if (sign_opt == '+' || sign_opt == ' ')
+                py_die("ValueError: sign not allowed with c");
+            return py_fmt_pad(digits, "", "", fill, align ? align : '>',
+                              width);
+        } else {
+            py_die("ValueError: unknown format code for int");
+        }
+        char *body = digits;
+        if (grouping) {
+            int every = (type == 'b' || type == 'o' || type == 'x'
+                         || type == 'X') ? 4 : 3;
+            body = py_fmt_group(digits, grouping, every);
+        }
+        const char *sign = neg ? "-" : sign_opt == '+' ? "+"
+                           : sign_opt == ' ' ? " " : "";
+        if (zero && !align) { fill = '0'; align = '='; }
+        return py_fmt_pad(body, sign, prefix, fill, align ? align : '>',
+                          width);
+    }
+    /* float */
+    if (!type) type = prec >= 0 ? 'f' : 'g';
+    if (type != 'e' && type != 'E' && type != 'f' && type != 'F'
+        && type != 'g' && type != 'G' && type != '%')
+        py_die("ValueError: unknown format code for float");
+    int neg = signbit(fv) != 0;
+    double mag = fabs(fv);
+    char body[512];
+    if (isnan(fv)) {
+        snprintf(body, sizeof body, "%s",
+                 (type == 'E' || type == 'F' || type == 'G') ? "NAN" : "nan");
+        neg = 0;
+    } else if (isinf(fv)) {
+        snprintf(body, sizeof body, "%s",
+                 (type == 'E' || type == 'F' || type == 'G') ? "INF" : "inf");
+    } else {
+        long long pr = prec >= 0 ? prec : 6;
+        char cspec[32];
+        if (type == '%') {
+            snprintf(cspec, sizeof cspec, "%%.%lldf", pr);
+            snprintf(body, sizeof body, cspec, mag * 100.0);
+            size_t bl = strlen(body);
+            body[bl] = '%'; body[bl + 1] = '\0';
+        } else if (type == 'g' || type == 'G') {
+            if (pr == 0) pr = 1;
+            snprintf(cspec, sizeof cspec, "%%%s.%lld%c",
+                     alt ? "#" : "", pr, type);
+            snprintf(body, sizeof body, cspec, mag);
+            /* CPython uses e+XX with at least two exponent digits;
+               C printf already does. */
+        } else {
+            snprintf(cspec, sizeof cspec, "%%%s.%lld%c",
+                     alt ? "#" : "", pr,
+                     type == 'F' ? 'f' : type);
+            snprintf(body, sizeof body, cspec, mag);
+        }
+        if (grouping) {
+            /* group integer part */
+            char *dot = strchr(body, '.');
+            char *exp = strchr(body, 'e');
+            if (!exp) exp = strchr(body, 'E');
+            char *end_int = dot ? dot : exp ? exp : body + strlen(body);
+            /* strip trailing % for grouping calc */
+            int pct = body[strlen(body) - 1] == '%';
+            if (pct && !dot) end_int = body + strlen(body) - 1;
+            long long intlen = end_int - body;
+            char intpart[256];
+            if (intlen < (long long)sizeof intpart) {
+                memcpy(intpart, body, (size_t)intlen);
+                intpart[intlen] = '\0';
+                char *grouped = py_fmt_group(intpart, grouping, 3);
+                char rest[512];
+                snprintf(rest, sizeof rest, "%s", end_int);
+                snprintf(body, sizeof body, "%s%s", grouped, rest);
+            }
+        }
+    }
+    const char *sign = neg ? "-" : sign_opt == '+' ? "+"
+                       : sign_opt == ' ' ? " " : "";
+    if (zero && !align && !isnan(fv) && !isinf(fv)) { fill = '0'; align = '='; }
+    return py_fmt_pad(body, sign, "", fill, align ? align : '>', width);
+}
+typedef struct { long long i; double f; char *s; } PyVal;
+/* %-formatting: kinds per arg: i int, f float, s str-form, r repr-form.
+   For %s/%r the caller passes the already-rendered string in .s. */
+static PYAOT_UNUSED char *py_percent_format(const char *fmt, long long nargs,
+                                            const char *kinds,
+                                            PyVal *args) {
+    size_t cap = strlen(fmt) + 256, n = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) py_die("MemoryError");
+    out[0] = '\0';
+    long long argi = 0;
+    for (const char *p = fmt; *p; p++) {
+        if (*p != '%') {
+            if (n + 2 > cap) { cap *= 2; out = (char *)realloc(out, cap); }
+            out[n++] = *p; out[n] = '\0';
+            continue;
+        }
+        p++;
+        if (*p == '%') {
+            if (n + 2 > cap) { cap *= 2; out = (char *)realloc(out, cap); }
+            out[n++] = '%'; out[n] = '\0';
+            continue;
+        }
+        if (!*p) py_die("ValueError: incomplete format");
+        /* build an equivalent format spec */
+        char spec[64];
+        int sn = 0;
+        int left = 0, plus = 0, space = 0, zero = 0, alt = 0;
+        long long width = -1, prec = -1;
+        int have_prec = 0;
+        while (*p && strchr("#0- +", *p)) {
+            if (*p == '#') alt = 1;
+            if (*p == '0') zero = 1;
+            if (*p == '-') left = 1;
+            if (*p == '+') plus = 1;
+            if (*p == ' ') space = 1;
+            p++;
+        }
+        if (*p == '*') {
+            if (argi >= nargs) py_die("TypeError: not enough arguments for format string");
+            width = args[argi].i; argi++;
+            if (width < 0) { left = 1; width = -width; }
+            p++;
+        } else if (isdigit((unsigned char)*p)) {
+            width = 0;
+            while (isdigit((unsigned char)*p)) width = width * 10 + (*p++ - '0');
+        }
+        if (*p == '.') {
+            p++; have_prec = 1; prec = 0;
+            if (*p == '*') {
+                if (argi >= nargs) py_die("TypeError: not enough arguments for format string");
+                prec = args[argi].i; argi++;
+                if (prec < 0) { have_prec = 0; prec = -1; }
+                p++;
+            } else {
+                while (isdigit((unsigned char)*p)) prec = prec * 10 + (*p++ - '0');
+            }
+        }
+        while (*p == 'h' || *p == 'l' || *p == 'L') p++;
+        char conv = *p;
+        if (!conv) py_die("ValueError: incomplete format");
+        if (!strchr("diouxXeEfFgGcsr a", conv) && conv != 'a')
+            py_die("ValueError: unsupported format character");
+        if (argi >= nargs)
+            py_die("TypeError: not enough arguments for format string");
+        PyVal v = args[argi];
+        char akind = kinds[argi];
+        argi++;
+        if (left) spec[sn++] = '<';
+        if (plus) spec[sn++] = '+';
+        else if (space) spec[sn++] = ' ';
+        if (alt) spec[sn++] = '#';
+        if (zero && !left) spec[sn++] = '0';
+        if (width >= 0) sn += sprintf(spec + sn, "%lld", width);
+        char *piece;
+        if (conv == 's' || conv == 'r' || conv == 'a') {
+            if (have_prec) sn += sprintf(spec + sn, ".%lld", prec);
+            spec[sn++] = 's'; spec[sn] = '\0';
+            const char *sv = akind == 'i' ? py_int_to_str(v.i)
+                             : akind == 'f' ? py_float_to_str(v.f) : v.s;
+            piece = py_format_value(2, 0, 0.0, sv, spec);
+        } else if (conv == 'c') {
+            spec[sn++] = 'c'; spec[sn] = '\0';
+            if (akind == 's' || akind == 'r') {
+                if (!v.s || strlen(v.s) != 1)
+                    py_die("TypeError: %c requires int or char");
+                piece = py_format_value(0, (unsigned char)v.s[0], 0.0,
+                                        NULL, spec);
+            } else {
+                piece = py_format_value(0, v.i, 0.0, NULL, spec);
+            }
+        } else if (strchr("eEfFgG", conv)) {
+            if (have_prec) sn += sprintf(spec + sn, ".%lld", prec);
+            spec[sn++] = conv; spec[sn] = '\0';
+            double dv = akind == 'f' ? v.f : (double)v.i;
+            piece = py_format_value(1, 0, dv, NULL, spec);
+        } else {
+            /* integer conversions; precision = min digits */
+            char type = conv == 'i' || conv == 'u' ? 'd' : conv;
+            spec[sn++] = type; spec[sn] = '\0';
+            long long iv = akind == 'f' ? (long long)v.f : v.i;
+            piece = py_format_value(0, iv, 0.0, NULL, spec);
+            if (have_prec && prec > 0) {
+                /* re-pad digits to precision (sign/prefix aware) */
+                char *digits = piece;
+                while (*digits == '-' || *digits == '+' || *digits == ' '
+                       || (*digits == '0' && (digits[1] == 'x' || digits[1] == 'X')))
+                    digits += (*digits == '0') ? 2 : 1;
+                long long dlen = (long long)strlen(digits);
+                /* count only digit chars at end */
+                if (dlen < prec && width < 0) {
+                    char *np = (char *)malloc(strlen(piece)
+                                              + (size_t)(prec - dlen) + 1);
+                    if (!np) py_die("MemoryError");
+                    long long pre = digits - piece;
+                    memcpy(np, piece, (size_t)pre);
+                    memset(np + pre, '0', (size_t)(prec - dlen));
+                    strcpy(np + pre + (prec - dlen), digits);
+                    piece = np;
+                }
+            }
+            if (conv == 'u' && iv < 0) {
+                /* CPython %u of negative prints the negative value */
+            }
+        }
+        size_t plen = strlen(piece);
+        if (n + plen + 1 > cap) {
+            while (n + plen + 1 > cap) cap *= 2;
+            out = (char *)realloc(out, cap);
+            if (!out) py_die("MemoryError");
+        }
+        memcpy(out + n, piece, plen + 1);
+        n += plen;
+    }
+    if (argi < nargs)
+        py_die("TypeError: not all arguments converted during string formatting");
+    return out;
+}
+
+static PYAOT_UNUSED char *py_percent_dict(const char *fmt, Dict *d, char value_kind) {
+    size_t cap = strlen(fmt) + 256, n = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) py_die("MemoryError");
+    out[0] = '\0';
+    for (const char *p = fmt; *p; p++) {
+        if (*p != '%') {
+            if (n + 2 > cap) { cap *= 2; out = (char *)realloc(out, cap); }
+            out[n++] = *p; out[n] = '\0';
+            continue;
+        }
+        const char *start = p;
+        p++;
+        if (*p == '%') {
+            if (n + 2 > cap) { cap *= 2; out = (char *)realloc(out, cap); }
+            out[n++] = '%'; out[n] = '\0';
+            continue;
+        }
+        if (*p != '(')
+            py_die("TypeError: format requires a mapping");
+        const char *close = strchr(p, ')');
+        if (!close) py_die("ValueError: incomplete format key");
+        char *name = (char *)malloc((size_t)(close - p));
+        if (!name) py_die("MemoryError");
+        memcpy(name, p + 1, (size_t)(close - p - 1));
+        name[close - p - 1] = '\0';
+        long long idx = py_dict_find_s(d, name);
+        if (idx < 0) py_dict_key_error(py_str_repr(name));
+        DictEntry *e = &d->data[idx];
+        /* find conversion char */
+        const char *q = close + 1;
+        while (*q && strchr("#0- +", *q)) q++;
+        while (isdigit((unsigned char)*q)) q++;
+        if (*q == '.') { q++; while (isdigit((unsigned char)*q)) q++; }
+        while (*q == 'h' || *q == 'l' || *q == 'L') q++;
+        if (!*q) py_die("ValueError: incomplete format");
+        char sub[128];
+        size_t sublen = (size_t)(q - start) + 1;
+        if (sublen >= sizeof sub) py_die("ValueError: format too long");
+        /* rebuild as %<spec> without (name) */
+        sub[0] = '%';
+        memcpy(sub + 1, close + 1, (size_t)(q - close));
+        sub[1 + (q - close)] = '\0';
+        PyVal v;
+        v.i = e->i; v.f = e->f; v.s = e->s;
+        char kind = value_kind == 'b' ? 'i' : value_kind;
+        if (kind == 's' && !e->s) e->s = (char *)"";
+        char *piece = py_percent_format(sub, 1, &kind, &v);
+        size_t plen = strlen(piece);
+        if (n + plen + 1 > cap) {
+            while (n + plen + 1 > cap) cap *= 2;
+            out = (char *)realloc(out, cap);
+            if (!out) py_die("MemoryError");
+        }
+        memcpy(out + n, piece, plen + 1);
+        n += plen;
+        p = q;
+    }
+    return out;
+}
+static PYAOT_UNUSED char *py_type_repr(const char *name) {
+    if (!name) return py_strdup("None");
+    size_t n = strlen(name) + 16;
+    char *out = (char *)malloc(n);
+    if (!out) py_die("MemoryError");
+    snprintf(out, n, "<class '%s'>", name);
+    return out;
+}
+static PYAOT_UNUSED long long py_int_add(long long a, long long b) {
+    long long r;
+    if (__builtin_add_overflow(a, b, &r))
+        py_die("OverflowError: int overflow (pyaot ints are 64-bit)");
+    return r;
+}
+static PYAOT_UNUSED long long py_int_sub(long long a, long long b) {
+    long long r;
+    if (__builtin_sub_overflow(a, b, &r))
+        py_die("OverflowError: int overflow (pyaot ints are 64-bit)");
+    return r;
+}
+static PYAOT_UNUSED long long py_int_mul(long long a, long long b) {
+    long long r;
+    if (__builtin_mul_overflow(a, b, &r))
+        py_die("OverflowError: int overflow (pyaot ints are 64-bit)");
+    return r;
+}
+static PYAOT_UNUSED long long py_int_neg(long long a) {
+    if (a == LLONG_MIN)
+        py_die("OverflowError: int overflow (pyaot ints are 64-bit)");
+    return -a;
+}
 static PYAOT_UNUSED char *py_list_to_str(List *l, int kind) {
     size_t cap = 128, n = 0;
     char *buf = (char *)malloc(cap);
@@ -1166,6 +2116,2579 @@ static PYAOT_UNUSED char *py_set_to_str(List *l, int kind) {
     out[n] = '\0';
     return out;
 }
+/* ---- standard-library shims: sys / os / os.path / time / random /
+   uuid / json / base64 ---- */
+static int py_argc = 0;
+static char **py_argv = NULL;
+static PYAOT_UNUSED List *py_sys_argv(void) {
+    static List *cached = NULL;
+    if (!cached) {
+        cached = py_list_new();
+        for (int i = 0; i < py_argc; i++)
+            py_list_append_s(cached, py_strdup(py_argv[i]));
+    }
+    return cached;
+}
+static PYAOT_UNUSED const char *py_sys_byteorder(void) {
+    unsigned short one = 1;
+    return *(unsigned char *)&one ? "little" : "big";
+}
+typedef struct { char *buf; size_t len; size_t cap; } PyBuf;
+static PYAOT_UNUSED void py_buf_init(PyBuf *b) {
+    b->cap = 64; b->len = 0;
+    b->buf = (char *)malloc(b->cap);
+    if (!b->buf) py_die("MemoryError");
+    b->buf[0] = '\0';
+}
+static PYAOT_UNUSED void py_buf_putn(PyBuf *b, const char *s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        while (b->len + n + 1 > b->cap) b->cap *= 2;
+        b->buf = (char *)realloc(b->buf, b->cap);
+        if (!b->buf) py_die("MemoryError");
+    }
+    memcpy(b->buf + b->len, s, n);
+    b->len += n;
+    b->buf[b->len] = '\0';
+}
+static PYAOT_UNUSED void py_buf_puts(PyBuf *b, const char *s) {
+    py_buf_putn(b, s, strlen(s));
+}
+static PYAOT_UNUSED void py_buf_putc(PyBuf *b, char c) { py_buf_putn(b, &c, 1); }
+static PYAOT_UNUSED void py_os_error(const char *path) {
+    int e = errno;
+    size_t n = strlen(path) + 128;
+    char *msg = (char *)malloc(n);
+    if (!msg) py_die("MemoryError");
+    snprintf(msg, n, "OSError: [Errno %d] %s: '%s'", e, strerror(e), path);
+    py_die(msg);
+}
+extern char **environ;
+static PYAOT_UNUSED char *py_getenv_or(const char *name, const char *def) {
+    const char *v = getenv(name);
+    return py_strdup(v ? v : def);
+}
+static PYAOT_UNUSED int py_environ_contains(const char *name) {
+    return getenv(name) != NULL;
+}
+static PYAOT_UNUSED long long py_environ_len(void) {
+    long long n = 0;
+    if (environ) while (environ[n]) n++;
+    return n;
+}
+static PYAOT_UNUSED char *py_environ_required(const char *name) {
+    const char *v = getenv(name);
+    if (!v) py_dict_key_error(name);
+    return py_strdup(v);
+}
+static PYAOT_UNUSED char *py_getcwd_str(void) {
+    size_t cap = 256;
+    for (;;) {
+        char *buf = (char *)malloc(cap);
+        if (!buf) py_die("MemoryError");
+        if (getcwd(buf, cap)) return buf;
+        free(buf);
+        if (errno != ERANGE) py_os_error(".");
+        cap *= 2;
+    }
+}
+static PYAOT_UNUSED long long py_cpu_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (long long)n : 1;
+}
+static PYAOT_UNUSED List *py_listdir(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) py_os_error(path);
+    List *out = py_list_new();
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        py_list_append_s(out, py_strdup(ent->d_name));
+    }
+    closedir(d);
+    return out;
+}
+static PYAOT_UNUSED void py_mkdir_one(const char *path) {
+    if (mkdir(path, 0777) != 0) py_os_error(path);
+}
+static PYAOT_UNUSED void py_makedirs(const char *path, int exist_ok) {
+    if (!*path) py_os_error(path);
+    char *tmp = py_strdup(path);
+    size_t n = strlen(tmp);
+    while (n > 1 && tmp[n - 1] == '/') tmp[--n] = '\0';
+    for (size_t i = 1; i < n; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0777) != 0 && errno != EEXIST) py_os_error(path);
+            tmp[i] = '/';
+        }
+    }
+    if (mkdir(tmp, 0777) != 0) {
+        if (!(exist_ok && errno == EEXIST)) py_os_error(path);
+        struct stat st;
+        if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) py_os_error(path);
+    }
+}
+static PYAOT_UNUSED void py_remove_file(const char *path) {
+    if (unlink(path) != 0) py_os_error(path);
+}
+static PYAOT_UNUSED void py_rmdir_one(const char *path) {
+    if (rmdir(path) != 0) py_os_error(path);
+}
+static PYAOT_UNUSED void py_rename_path(const char *src, const char *dst) {
+    if (rename(src, dst) != 0) py_os_error(src);
+}
+/* os.path, POSIX semantics (posixpath) */
+static PYAOT_UNUSED char *py_path_join2(const char *a, const char *b) {
+    if (b[0] == '/') return py_strdup(b);
+    if (!*a) return py_strdup(b);
+    PyBuf out; py_buf_init(&out);
+    py_buf_puts(&out, a);
+    if (a[strlen(a) - 1] != '/') py_buf_putc(&out, '/');
+    py_buf_puts(&out, b);
+    return out.buf;
+}
+static PYAOT_UNUSED void py_path_split(const char *p, char **head, char **tail) {
+    const char *slash = strrchr(p, '/');
+    long long i = slash ? (long long)(slash - p) + 1 : 0;
+    char *h = (char *)malloc((size_t)i + 1);
+    if (!h) py_die("MemoryError");
+    memcpy(h, p, (size_t)i); h[i] = '\0';
+    long long hn = i;
+    while (hn > 0 && h[hn - 1] == '/') hn--;
+    if (hn > 0) h[hn] = '\0';  /* all-slashes head keeps its slashes */
+    *head = h;
+    *tail = py_strdup(p + i);
+}
+static PYAOT_UNUSED char *py_path_basename(const char *p) {
+    char *h, *t; py_path_split(p, &h, &t); return t;
+}
+static PYAOT_UNUSED char *py_path_dirname(const char *p) {
+    char *h, *t; py_path_split(p, &h, &t); return h;
+}
+static PYAOT_UNUSED void py_path_splitext(const char *p, char **root, char **ext) {
+    const char *slash = strrchr(p, '/');
+    long long sep = slash ? (long long)(slash - p) : -1;
+    long long dot = -1;
+    for (long long i = (long long)strlen(p) - 1; i > sep; i--)
+        if (p[i] == '.') { dot = i; break; }
+    long long j = sep + 1;
+    while (j < (long long)strlen(p) && p[j] == '.') j++;
+    if (dot < j) dot = -1;  /* leading dots of the basename don't count */
+    if (dot < 0) { *root = py_strdup(p); *ext = py_strdup(""); return; }
+    char *r = (char *)malloc((size_t)dot + 1);
+    if (!r) py_die("MemoryError");
+    memcpy(r, p, (size_t)dot); r[dot] = '\0';
+    *root = r;
+    *ext = py_strdup(p + dot);
+}
+static PYAOT_UNUSED int py_path_exists(const char *p) {
+    struct stat st; return stat(p, &st) == 0;
+}
+static PYAOT_UNUSED int py_path_isfile(const char *p) {
+    struct stat st; return stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+static PYAOT_UNUSED int py_path_isdir(const char *p) {
+    struct stat st; return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+}
+static PYAOT_UNUSED long long py_path_getsize(const char *p) {
+    struct stat st;
+    if (stat(p, &st) != 0) py_os_error(p);
+    return (long long)st.st_size;
+}
+static PYAOT_UNUSED char *py_path_normpath(const char *p) {
+    if (!*p) return py_strdup(".");
+    int absolute = p[0] == '/';
+    int double_slash = absolute && p[1] == '/' && p[2] != '/';
+    List *parts = py_list_new();
+    const char *cur = p;
+    while (*cur) {
+        while (*cur == '/') cur++;
+        if (!*cur) break;
+        const char *start = cur;
+        while (*cur && *cur != '/') cur++;
+        size_t len = (size_t)(cur - start);
+        if (len == 1 && start[0] == '.') continue;
+        if (len == 2 && start[0] == '.' && start[1] == '.') {
+            if (parts->len > 0 &&
+                strcmp(parts->data[parts->len - 1].s, "..") != 0) {
+                parts->len--;
+                continue;
+            }
+            if (absolute) continue;
+        }
+        char *comp = (char *)malloc(len + 1);
+        if (!comp) py_die("MemoryError");
+        memcpy(comp, start, len); comp[len] = '\0';
+        py_list_append_s(parts, comp);
+    }
+    PyBuf out; py_buf_init(&out);
+    if (absolute) py_buf_puts(&out, double_slash ? "//" : "/");
+    for (long long i = 0; i < parts->len; i++) {
+        if (i) py_buf_putc(&out, '/');
+        py_buf_puts(&out, parts->data[i].s);
+    }
+    if (out.len == 0) py_buf_putc(&out, '.');
+    return out.buf;
+}
+static PYAOT_UNUSED char *py_path_abspath(const char *p) {
+    if (p[0] == '/') return py_path_normpath(p);
+    char *cwd = py_getcwd_str();
+    char *joined = py_path_join2(cwd, p);
+    return py_path_normpath(joined);
+}
+static PYAOT_UNUSED char *py_path_expanduser(const char *p) {
+    if (p[0] != '~' || (p[1] != '\0' && p[1] != '/'))
+        return py_strdup(p);  /* ~user is not resolved (documented) */
+    const char *home = getenv("HOME");
+    if (!home || !*home) return py_strdup(p);
+    PyBuf out; py_buf_init(&out);
+    py_buf_puts(&out, home);
+    py_buf_puts(&out, p + 1);
+    return out.buf;
+}
+/* time */
+static PYAOT_UNUSED double py_clock_seconds(int which) {
+    struct timespec ts;
+    clock_gettime(which ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+static PYAOT_UNUSED long long py_clock_ns(int which) {
+    struct timespec ts;
+    clock_gettime(which ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
+}
+static PYAOT_UNUSED void py_sleep_seconds(double seconds) {
+    if (seconds < 0) py_die("ValueError: sleep length must be non-negative");
+    struct timespec req;
+    req.tv_sec = (time_t)seconds;
+    req.tv_nsec = (long)((seconds - (double)req.tv_sec) * 1e9);
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) { }
+}
+/* random: MT19937 with CPython-compatible seeding/output, so
+   seed(n); random()/randint()/uniform()/choice() match CPython. */
+static uint32_t py_mt[624];
+static int py_mt_index = 625;  /* >624: not seeded yet */
+static PYAOT_UNUSED void py_mt_init_genrand(uint32_t s) {
+    py_mt[0] = s;
+    for (int i = 1; i < 624; i++)
+        py_mt[i] = 1812433253U * (py_mt[i - 1] ^ (py_mt[i - 1] >> 30))
+                   + (uint32_t)i;
+    py_mt_index = 624;
+}
+static PYAOT_UNUSED void py_mt_init_by_array(const uint32_t *key, int key_length) {
+    py_mt_init_genrand(19650218U);
+    int i = 1, j = 0;
+    int k = key_length > 624 ? key_length : 624;
+    for (; k; k--) {
+        py_mt[i] = (py_mt[i] ^ ((py_mt[i - 1] ^ (py_mt[i - 1] >> 30)) * 1664525U))
+                   + key[j] + (uint32_t)j;
+        i++; j++;
+        if (i >= 624) { py_mt[0] = py_mt[623]; i = 1; }
+        if (j >= key_length) j = 0;
+    }
+    for (k = 623; k; k--) {
+        py_mt[i] = (py_mt[i] ^ ((py_mt[i - 1] ^ (py_mt[i - 1] >> 30)) * 1566083941U))
+                   - (uint32_t)i;
+        i++;
+        if (i >= 624) { py_mt[0] = py_mt[623]; i = 1; }
+    }
+    py_mt[0] = 0x80000000U;
+    py_mt_index = 624;
+}
+static PYAOT_UNUSED void py_random_seed_ll(long long seed) {
+    unsigned long long v = seed < 0
+        ? (unsigned long long)(-(seed + 1)) + 1ULL
+        : (unsigned long long)seed;
+    uint32_t key[2];
+    int n = 0;
+    if (v == 0) key[n++] = 0;
+    while (v) { key[n++] = (uint32_t)(v & 0xffffffffULL); v >>= 32; }
+    py_mt_init_by_array(key, n);
+}
+static PYAOT_UNUSED int py_read_urandom(unsigned char *buf, size_t n) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f) return 0;
+    size_t got = fread(buf, 1, n, f);
+    fclose(f);
+    return got == n;
+}
+static PYAOT_UNUSED void py_random_seed_entropy(void) {
+    unsigned char bytes[32];
+    uint32_t key[8];
+    if (py_read_urandom(bytes, sizeof bytes)) {
+        memcpy(key, bytes, sizeof key);
+    } else {
+        unsigned long long v = (unsigned long long)py_clock_ns(0)
+            ^ ((unsigned long long)(unsigned int)getpid() << 32);
+        for (int i = 0; i < 8; i++) {
+            v = v * 6364136223846793005ULL + 1442695040888963407ULL;
+            key[i] = (uint32_t)(v >> 32);
+        }
+    }
+    py_mt_init_by_array(key, 8);
+}
+static PYAOT_UNUSED uint32_t py_mt_uint32(void) {
+    static const uint32_t mag01[2] = {0U, 0x9908b0dfU};
+    if (py_mt_index >= 624) {
+        if (py_mt_index > 624) py_random_seed_entropy();
+        int kk;
+        for (kk = 0; kk < 624 - 397; kk++) {
+            uint32_t y = (py_mt[kk] & 0x80000000U) | (py_mt[kk + 1] & 0x7fffffffU);
+            py_mt[kk] = py_mt[kk + 397] ^ (y >> 1) ^ mag01[y & 1U];
+        }
+        for (; kk < 623; kk++) {
+            uint32_t y = (py_mt[kk] & 0x80000000U) | (py_mt[kk + 1] & 0x7fffffffU);
+            py_mt[kk] = py_mt[kk + (397 - 624)] ^ (y >> 1) ^ mag01[y & 1U];
+        }
+        uint32_t y = (py_mt[623] & 0x80000000U) | (py_mt[0] & 0x7fffffffU);
+        py_mt[623] = py_mt[396] ^ (y >> 1) ^ mag01[y & 1U];
+        py_mt_index = 0;
+    }
+    uint32_t y = py_mt[py_mt_index++];
+    y ^= y >> 11;
+    y ^= (y << 7) & 0x9d2c5680U;
+    y ^= (y << 15) & 0xefc60000U;
+    y ^= y >> 18;
+    return y;
+}
+static PYAOT_UNUSED double py_random_random(void) {
+    uint32_t a = py_mt_uint32() >> 5;
+    uint32_t b = py_mt_uint32() >> 6;
+    return ((double)a * 67108864.0 + (double)b) * (1.0 / 9007199254740992.0);
+}
+static PYAOT_UNUSED unsigned long long py_random_getrandbits(int k) {
+    if (k <= 0) return 0;
+    if (k <= 32) return (unsigned long long)(py_mt_uint32() >> (32 - k));
+    unsigned long long result = 0;
+    int shift = 0;
+    while (k > 0) {
+        uint32_t r = py_mt_uint32();
+        if (k < 32) r >>= (32 - k);
+        result |= (unsigned long long)r << shift;
+        shift += 32;
+        k -= 32;
+    }
+    return result;
+}
+static PYAOT_UNUSED long long py_random_randbelow(long long n) {
+    if (n <= 0) py_die("ValueError: randbelow() argument must be positive");
+    int k = 0;
+    for (unsigned long long v = (unsigned long long)n; v; v >>= 1) k++;
+    for (;;) {
+        unsigned long long r = py_random_getrandbits(k);
+        if (r < (unsigned long long)n) return (long long)r;
+    }
+}
+static PYAOT_UNUSED long long py_random_randint(long long a, long long b) {
+    if (b < a) py_die("ValueError: empty range for randint()");
+    return a + py_random_randbelow(b - a + 1);
+}
+static PYAOT_UNUSED long long py_random_randrange(long long start,
+                                                  long long stop,
+                                                  long long step,
+                                                  int has_stop) {
+    if (!has_stop) { stop = start; start = 0; }
+    if (step == 0) py_die("ValueError: zero step for randrange()");
+    long long width;
+    if (step > 0) {
+        if (start >= stop)
+            py_die("ValueError: empty range for randrange()");
+        width = (stop - start + step - 1) / step;
+    } else {
+        if (start <= stop)
+            py_die("ValueError: empty range for randrange()");
+        width = (start - stop - step - 1) / (-step);
+    }
+    return start + step * py_random_randbelow(width);
+}
+static PYAOT_UNUSED long long py_random_choice_index(long long n) {
+    if (n <= 0) py_die("IndexError: Cannot choose from an empty sequence");
+    return py_random_randbelow(n);
+}
+static PYAOT_UNUSED void py_random_shuffle(List *l) {
+    for (long long i = l->len - 1; i > 0; i--) {
+        long long j = py_random_randbelow(i + 1);
+        ListEntry e = l->data[i];
+        l->data[i] = l->data[j];
+        l->data[j] = e;
+    }
+}
+static PYAOT_UNUSED long long py_random_getrandbits_ll(long long k) {
+    if (k < 0) py_die("ValueError: number of bits must be non-negative");
+    if (k > 63)
+        py_die("ValueError: getrandbits() above 63 bits is not supported "
+               "in pyaot (64-bit int)");
+    return (long long)py_random_getrandbits((int)k);
+}
+/* uuid */
+static PYAOT_UNUSED char *py_uuid4_str(void) {
+    unsigned char b[16];
+    if (!py_read_urandom(b, sizeof b)) {
+        unsigned long long v = (unsigned long long)py_clock_ns(0)
+            ^ ((unsigned long long)(unsigned int)getpid() << 32);
+        for (int i = 0; i < 16; i++) {
+            v = v * 6364136223846793005ULL + 1442695040888963407ULL;
+            b[i] = (unsigned char)(v >> 56);
+        }
+    }
+    b[6] = (unsigned char)((b[6] & 0x0f) | 0x40);  /* version 4 */
+    b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);  /* variant 10xx */
+    char *out = (char *)malloc(37);
+    if (!out) py_die("MemoryError");
+    snprintf(out, 37,
+             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
+             "%02x%02x%02x%02x%02x%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+             b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    return out;
+}
+/* base64 (str in, str out: pyaot has no bytes type) */
+static PYAOT_UNUSED char *py_b64encode_str(const char *s, int urlsafe) {
+    static const char std_alpha[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static const char url_alpha[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const char *alpha = urlsafe ? url_alpha : std_alpha;
+    size_t n = strlen(s);
+    PyBuf out; py_buf_init(&out);
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned int a = (unsigned char)s[i];
+        unsigned int b = i + 1 < n ? (unsigned char)s[i + 1] : 0;
+        unsigned int c = i + 2 < n ? (unsigned char)s[i + 2] : 0;
+        py_buf_putc(&out, alpha[a >> 2]);
+        py_buf_putc(&out, alpha[((a & 3) << 4) | (b >> 4)]);
+        py_buf_putc(&out, i + 1 < n ? alpha[((b & 15) << 2) | (c >> 6)] : '=');
+        py_buf_putc(&out, i + 2 < n ? alpha[c & 63] : '=');
+    }
+    return out.buf;
+}
+static PYAOT_UNUSED int py_b64_value(char c, int urlsafe) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (urlsafe && c == '-') return 62;
+    if (urlsafe && c == '_') return 63;
+    if (!urlsafe && c == '+') return 62;
+    if (!urlsafe && c == '/') return 63;
+    return -1;
+}
+static PYAOT_UNUSED char *py_b64decode_str(const char *s, int urlsafe,
+                                           int validate) {
+    PyBuf clean; py_buf_init(&clean);
+    for (const char *p = s; *p; p++) {
+        if (py_b64_value(*p, urlsafe) >= 0 || *p == '=') py_buf_putc(&clean, *p);
+        else if (validate)
+            py_die("ValueError: Only base64 data is allowed");
+        /* otherwise CPython discards non-alphabet characters */
+    }
+    const char *t = clean.buf;
+    size_t n = clean.len;
+    size_t pad = 0;
+    while (pad < n && t[n - 1 - pad] == '=') pad++;
+    if (n % 4 != 0 || pad > 2)
+        py_die("ValueError: Invalid base64-encoded string: "
+               "number of data characters cannot be 1 more than a "
+               "multiple of 4 or padding is incorrect");
+    for (size_t i = 0; i + pad < n; i++)
+        if (t[i] == '=')
+            py_die("ValueError: Excess data after padding");
+    PyBuf out; py_buf_init(&out);
+    for (size_t i = 0; i < n; i += 4) {
+        int v[4];
+        for (int j = 0; j < 4; j++)
+            v[j] = t[i + j] == '=' ? 0 : py_b64_value(t[i + j], urlsafe);
+        py_buf_putc(&out, (char)((v[0] << 2) | (v[1] >> 4)));
+        if (t[i + 2] != '=') py_buf_putc(&out, (char)(((v[1] & 15) << 4) | (v[2] >> 2)));
+        if (t[i + 3] != '=') py_buf_putc(&out, (char)(((v[2] & 3) << 6) | v[3]));
+    }
+    return out.buf;
+}
+/* json */
+static PYAOT_UNUSED void py_buf_put_utf8(PyBuf *b, unsigned int cp) {
+    if (cp < 0x80) {
+        py_buf_putc(b, (char)cp);
+    } else if (cp < 0x800) {
+        py_buf_putc(b, (char)(0xc0 | (cp >> 6)));
+        py_buf_putc(b, (char)(0x80 | (cp & 0x3f)));
+    } else if (cp < 0x10000) {
+        py_buf_putc(b, (char)(0xe0 | (cp >> 12)));
+        py_buf_putc(b, (char)(0x80 | ((cp >> 6) & 0x3f)));
+        py_buf_putc(b, (char)(0x80 | (cp & 0x3f)));
+    } else {
+        py_buf_putc(b, (char)(0xf0 | (cp >> 18)));
+        py_buf_putc(b, (char)(0x80 | ((cp >> 12) & 0x3f)));
+        py_buf_putc(b, (char)(0x80 | ((cp >> 6) & 0x3f)));
+        py_buf_putc(b, (char)(0x80 | (cp & 0x3f)));
+    }
+}
+static PYAOT_UNUSED char *py_json_escape(const char *s, int ensure_ascii) {
+    PyBuf out; py_buf_init(&out);
+    py_buf_putc(&out, '"');
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        unsigned char c = *p;
+        switch (c) {
+        case '"': py_buf_puts(&out, "\\\""); p++; continue;
+        case '\\': py_buf_puts(&out, "\\\\"); p++; continue;
+        case '\b': py_buf_puts(&out, "\\b"); p++; continue;
+        case '\f': py_buf_puts(&out, "\\f"); p++; continue;
+        case '\n': py_buf_puts(&out, "\\n"); p++; continue;
+        case '\r': py_buf_puts(&out, "\\r"); p++; continue;
+        case '\t': py_buf_puts(&out, "\\t"); p++; continue;
+        default: break;
+        }
+        if (c < 0x20 || (c == 0x7f && ensure_ascii)) {
+            char tmp[8];
+            snprintf(tmp, sizeof tmp, "\\u%04x", c);
+            py_buf_puts(&out, tmp);
+            p++;
+            continue;
+        }
+        if (c < 0x80 || !ensure_ascii) {
+            py_buf_putc(&out, (char)c);
+            p++;
+            continue;
+        }
+        /* ensure_ascii: decode one UTF-8 sequence, emit \uXXXX */
+        unsigned int cp; int extra;
+        if ((c & 0xe0) == 0xc0) { cp = c & 0x1f; extra = 1; }
+        else if ((c & 0xf0) == 0xe0) { cp = c & 0x0f; extra = 2; }
+        else if ((c & 0xf8) == 0xf0) { cp = c & 0x07; extra = 3; }
+        else { cp = c; extra = 0; }  /* invalid byte: escape as-is */
+        int valid = 1;
+        for (int i = 1; i <= extra; i++) {
+            if ((p[i] & 0xc0) != 0x80) { valid = 0; break; }
+            cp = (cp << 6) | (p[i] & 0x3f);
+        }
+        if (!valid) { cp = c; extra = 0; }
+        char tmp[16];
+        if (cp < 0x10000) {
+            snprintf(tmp, sizeof tmp, "\\u%04x", cp);
+        } else {
+            cp -= 0x10000;
+            snprintf(tmp, sizeof tmp, "\\u%04x\\u%04x",
+                     0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+        }
+        py_buf_puts(&out, tmp);
+        p += 1 + extra;
+    }
+    py_buf_putc(&out, '"');
+    return out.buf;
+}
+static PYAOT_UNUSED char *py_json_float(double v) {
+    if (isnan(v)) return py_strdup("NaN");
+    if (isinf(v)) return py_strdup(v < 0 ? "-Infinity" : "Infinity");
+    return py_float_to_str(v);
+}
+static PYAOT_UNUSED void py_json_error(void) {
+    py_die("ValueError: invalid JSON (pyaot json.loads)");
+}
+static PYAOT_UNUSED void py_json_skip_ws(char **p) {
+    while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') (*p)++;
+}
+static PYAOT_UNUSED int py_json_peek(char **p) {
+    py_json_skip_ws(p);
+    return (unsigned char)**p;
+}
+static PYAOT_UNUSED void py_json_expect(char **p, char want) {
+    py_json_skip_ws(p);
+    if (**p != want) py_json_error();
+    (*p)++;
+}
+static PYAOT_UNUSED int py_json_try_consume(char **p, char want) {
+    py_json_skip_ws(p);
+    if (**p != want) return 0;
+    (*p)++;
+    return 1;
+}
+static PYAOT_UNUSED void py_json_finish(char **p) {
+    py_json_skip_ws(p);
+    if (**p != '\0') py_json_error();
+}
+static PYAOT_UNUSED unsigned int py_json_hex4(char **p) {
+    unsigned int v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = (*p)[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned int)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned int)(c - 'A' + 10);
+        else py_json_error();
+    }
+    *p += 4;
+    return v;
+}
+static PYAOT_UNUSED char *py_json_parse_string(char **p) {
+    py_json_skip_ws(p);
+    if (**p != '"') py_json_error();
+    (*p)++;
+    PyBuf out; py_buf_init(&out);
+    for (;;) {
+        unsigned char c = (unsigned char)**p;
+        if (c == '\0') py_json_error();
+        if (c == '"') { (*p)++; break; }
+        if (c < 0x20) py_json_error();
+        if (c != '\\') { py_buf_putc(&out, (char)c); (*p)++; continue; }
+        (*p)++;
+        char e = **p;
+        if (e) (*p)++;
+        switch (e) {
+        case '"': py_buf_putc(&out, '"'); break;
+        case '\\': py_buf_putc(&out, '\\'); break;
+        case '/': py_buf_putc(&out, '/'); break;
+        case 'b': py_buf_putc(&out, '\b'); break;
+        case 'f': py_buf_putc(&out, '\f'); break;
+        case 'n': py_buf_putc(&out, '\n'); break;
+        case 'r': py_buf_putc(&out, '\r'); break;
+        case 't': py_buf_putc(&out, '\t'); break;
+        case 'u': {
+            unsigned int cp = py_json_hex4(p);
+            if (cp >= 0xd800 && cp <= 0xdbff
+                    && (*p)[0] == '\\' && (*p)[1] == 'u') {
+                char *save = *p;
+                *p += 2;
+                unsigned int lo = py_json_hex4(p);
+                if (lo >= 0xdc00 && lo <= 0xdfff)
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                else
+                    *p = save;  /* lone surrogate: emit as-is */
+            }
+            py_buf_put_utf8(&out, cp);
+            break;
+        }
+        default: py_json_error();
+        }
+    }
+    return out.buf;
+}
+static PYAOT_UNUSED void py_json_parse_literal(char **p, const char *word) {
+    py_json_skip_ws(p);
+    size_t n = strlen(word);
+    if (strncmp(*p, word, n) != 0) py_json_error();
+    *p += n;
+}
+static PYAOT_UNUSED int py_json_parse_bool(char **p) {
+    py_json_skip_ws(p);
+    if (strncmp(*p, "true", 4) == 0) { *p += 4; return 1; }
+    if (strncmp(*p, "false", 5) == 0) { *p += 5; return 0; }
+    py_json_error();
+    return 0;
+}
+static PYAOT_UNUSED const char *py_json_scan_number(char **p, int *is_float) {
+    py_json_skip_ws(p);
+    const char *start = *p;
+    const char *q = start;
+    *is_float = 0;
+    if (*q == '-') q++;
+    if (strncmp(q, "Infinity", 8) == 0) { *is_float = 1; *p = (char *)q + 8; return start; }
+    if (strncmp(start, "NaN", 3) == 0) { *is_float = 1; *p = (char *)start + 3; return start; }
+    if (*q == '0') q++;
+    else if (*q >= '1' && *q <= '9') { while (*q >= '0' && *q <= '9') q++; }
+    else py_json_error();
+    if (*q == '.') {
+        *is_float = 1; q++;
+        if (!(*q >= '0' && *q <= '9')) py_json_error();
+        while (*q >= '0' && *q <= '9') q++;
+    }
+    if (*q == 'e' || *q == 'E') {
+        *is_float = 1; q++;
+        if (*q == '+' || *q == '-') q++;
+        if (!(*q >= '0' && *q <= '9')) py_json_error();
+        while (*q >= '0' && *q <= '9') q++;
+    }
+    *p = (char *)q;
+    return start;
+}
+static PYAOT_UNUSED long long py_json_parse_int(char **p) {
+    int is_float;
+    const char *start = py_json_scan_number(p, &is_float);
+    if (is_float)
+        py_die("ValueError: json.loads target type is int but the JSON "
+               "value is not an integer");
+    errno = 0;
+    long long v = strtoll(start, NULL, 10);
+    if (errno == ERANGE)
+        py_die("OverflowError: JSON integer out of 64-bit range");
+    return v;
+}
+static PYAOT_UNUSED double py_json_parse_float(char **p) {
+    int is_float;
+    const char *start = py_json_scan_number(p, &is_float);
+    (void)is_float;
+    if (strncmp(start, "NaN", 3) == 0) return NAN;
+    if (strncmp(start, "Infinity", 8) == 0) return INFINITY;
+    if (strncmp(start, "-Infinity", 9) == 0) return -INFINITY;
+    return strtod(start, NULL);
+}
+
+static PYAOT_UNUSED void py_set_update_from(List *dst, List *src,
+                                            int kind) {
+    for (long long i = 0; i < src->len; i++)
+        py_list_add_unique(dst, kind, src->data[i].i, src->data[i].f,
+                           src->data[i].s, src->data[i].p);
+}
+static PYAOT_UNUSED List *py_str_to_list(const char *s) {
+    List *out = py_list_new();
+    for (long long i = 0; s && s[i]; i++)
+        py_list_append_s(out, py_str_index(s, i));
+    return out;
+}
+static PYAOT_UNUSED List *py_dict_keys_list(Dict *d) {
+    List *out = py_list_new();
+    for (long long i = 0; i < d->len; i++) {
+        if (d->key_kind == 1) py_list_append_f(out, d->data[i].kf);
+        else if (d->key_kind == 2) py_list_append_s(out, d->data[i].key);
+        else py_list_append_i(out, d->data[i].ki);
+    }
+    return out;
+}
+/* ---- re shim: backtracking regex engine (byte-oriented; \w/\d/\s and
+   IGNORECASE are ASCII, '.' matches one byte) ---- */
+#define PY_RE_I 2
+#define PY_RE_M 8
+#define PY_RE_S 16
+#define PY_RE_X 64
+#define PY_RE_A 256
+#define PY_RE_U 32
+typedef struct PyRePattern PyRePattern;
+typedef struct PyReMatch PyReMatch;
+enum { RE_CHAR, RE_ANY, RE_CLASS, RE_BOL, RE_EOL, RE_WB, RE_NWB, RE_BOS,
+       RE_EOS, RE_SAVE, RE_SPLIT, RE_JMP, RE_MARK, RE_PROGRESS, RE_REPCHAR,
+       RE_BACKREF, RE_LOOK, RE_ATOMIC, RE_COND, RE_RET };
+typedef struct { int op, a, b, c, d, e; } PyReInstr;
+struct PyRePattern {
+    char *pattern;
+    long long flags;
+    int ngroups;
+    char **names;          /* ngroups+1 entries, NULL or group name */
+    PyReInstr *prog;
+    int nprog, capprog;
+    unsigned char (*classes)[32];
+    int nclasses, capclasses;
+    int nmarks;
+};
+struct PyReMatch {
+    PyRePattern *pat;
+    char *string;
+    long long pos, endpos;
+    long long *caps;       /* 2*(ngroups+1), -1 = unmatched */
+};
+static PYAOT_UNUSED void py_re_error(const char *msg) {
+    char buf[512];
+    snprintf(buf, sizeof buf, "re.error: %s", msg);
+    py_die(py_strdup(buf));
+}
+static PYAOT_UNUSED int py_re_isword(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+static PYAOT_UNUSED int py_re_isdigit(int c) { return c >= '0' && c <= '9'; }
+static PYAOT_UNUSED int py_re_isspace(int c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+           c == '\v';
+}
+static PYAOT_UNUSED int py_re_lower(int c) {
+    return (c >= 'A' && c <= 'Z') ? c + 32 : c;
+}
+static PYAOT_UNUSED void py_re_class_set(unsigned char *bm, int c) {
+    bm[(c & 255) >> 3] |= (unsigned char)(1 << (c & 7));
+}
+static PYAOT_UNUSED int py_re_class_test(const unsigned char *bm, int c) {
+    return (bm[(c & 255) >> 3] >> (c & 7)) & 1;
+}
+static PYAOT_UNUSED void py_re_class_fill(unsigned char *bm, int kind) {
+    /* kind: d w s D W S */
+    for (int c = 0; c < 256; c++) {
+        int m = 0;
+        if (kind == 'd' || kind == 'D') m = py_re_isdigit(c);
+        else if (kind == 'w' || kind == 'W') m = py_re_isword(c);
+        else m = py_re_isspace(c);
+        if (kind >= 'A' && kind <= 'Z') m = !m;
+        if (m) py_re_class_set(bm, c);
+    }
+}
+/* --- pattern AST --- */
+enum { RN_EMPTY, RN_CHAR, RN_ANY, RN_CLASS, RN_BOL, RN_EOL, RN_WB, RN_NWB,
+       RN_BOS, RN_EOS, RN_GROUP, RN_ALT, RN_SEQ, RN_REP, RN_BACKREF,
+       RN_LOOK, RN_ATOMIC, RN_COND };
+typedef struct PyReNode {
+    int kind, x, y, z;
+    struct PyReNode *a, *b;
+    struct PyReNode **kids;
+    int nkids, capkids;
+    unsigned char cls[32];
+} PyReNode;
+static PYAOT_UNUSED PyReNode *py_re_node(int kind) {
+    PyReNode *n = (PyReNode *)calloc(1, sizeof(PyReNode));
+    if (!n) py_die("MemoryError");
+    n->kind = kind;
+    return n;
+}
+static PYAOT_UNUSED void py_re_add(PyReNode *parent, PyReNode *kid) {
+    if (parent->nkids == parent->capkids) {
+        parent->capkids = parent->capkids ? parent->capkids * 2 : 4;
+        parent->kids = (PyReNode **)realloc(
+            parent->kids, sizeof(PyReNode *) * (size_t)parent->capkids);
+        if (!parent->kids) py_die("MemoryError");
+    }
+    parent->kids[parent->nkids++] = kid;
+}
+typedef struct {
+    const unsigned char *p;
+    const unsigned char *start;
+    PyRePattern *pat;
+    int ngroups;
+    int depth;
+    int seen_any;   /* any item parsed yet (for global inline flags) */
+} PyReParser;
+static PYAOT_UNUSED PyReNode *py_re_parse_alt(PyReParser *ps, int flags);
+static PYAOT_UNUSED int py_re_parse_flags(PyReParser *ps, int flags,
+                                          int *scoped) {
+    /* ps->p is after "(?"; parse [flags][-flags] then ':' or ')'.
+       Returns new flags; *scoped=1 for (?flags:...). */
+    int add = 0, sub = 0, negate = 0, any = 0;
+    while (1) {
+        int c = *ps->p;
+        int bit = 0;
+        if (c == 'i') bit = PY_RE_I;
+        else if (c == 'm') bit = PY_RE_M;
+        else if (c == 's') bit = PY_RE_S;
+        else if (c == 'x') bit = PY_RE_X;
+        else if (c == 'a') bit = PY_RE_A;
+        else if (c == 'u') bit = PY_RE_U;
+        else if (c == 'L') py_re_error("bad inline flags: locale flag "
+                                       "not supported for str patterns");
+        else if (c == '-' && !negate) { negate = 1; ps->p++; continue; }
+        else break;
+        if (negate) sub |= bit; else add |= bit;
+        any = 1;
+        ps->p++;
+    }
+    if (*ps->p == ':') {
+        if (!any && !negate) py_re_error("missing flags in (?-:...)");
+        ps->p++;
+        *scoped = 1;
+        return (flags | add) & ~sub;
+    }
+    if (*ps->p == ')') {
+        if (negate) py_re_error("bad inline flags: cannot turn off flags "
+                                "globally");
+        if (!any) py_re_error("missing flags in (?...)");
+        if (ps->seen_any)
+            py_re_error("global flags not at the start of the expression");
+        ps->p++;
+        *scoped = 0;
+        return flags | add;
+    }
+    py_re_error("bad inline flags");
+    return flags;
+}
+static PYAOT_UNUSED int py_re_hexval(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static PYAOT_UNUSED PyReNode *py_re_char_node(int c, int flags) {
+    PyReNode *n = py_re_node(RN_CHAR);
+    n->x = c;
+    n->y = (flags & PY_RE_I) != 0;
+    return n;
+}
+static PYAOT_UNUSED PyReNode *py_re_codepoint_node(long cp, int flags) {
+    if (cp < 128) return py_re_char_node((int)cp, flags);
+    /* encode as UTF-8 byte sequence */
+    unsigned char buf[4];
+    int len;
+    if (cp < 0x800) {
+        buf[0] = (unsigned char)(0xC0 | (cp >> 6));
+        buf[1] = (unsigned char)(0x80 | (cp & 0x3F)); len = 2;
+    } else if (cp < 0x10000) {
+        buf[0] = (unsigned char)(0xE0 | (cp >> 12));
+        buf[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[2] = (unsigned char)(0x80 | (cp & 0x3F)); len = 3;
+    } else {
+        buf[0] = (unsigned char)(0xF0 | (cp >> 18));
+        buf[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+        buf[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[3] = (unsigned char)(0x80 | (cp & 0x3F)); len = 4;
+    }
+    PyReNode *seq = py_re_node(RN_SEQ);
+    for (int i = 0; i < len; i++)
+        py_re_add(seq, py_re_char_node(buf[i], 0));
+    return seq;
+}
+/* Parse an escape after backslash. in_class: return via *cls_bm merge and
+   *single = char value or -1 for class escapes. Outside class returns a
+   node (or NULL for class escapes handled by caller via cls_bm). */
+static PYAOT_UNUSED PyReNode *py_re_parse_escape(PyReParser *ps, int flags,
+                                                 int in_class,
+                                                 unsigned char *cls_bm,
+                                                 int *single) {
+    int c = *ps->p;
+    if (!c) py_re_error("bad escape (end of pattern)");
+    ps->p++;
+    *single = -1;
+    if (c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' ||
+        c == 'S') {
+        unsigned char bm[32] = {0};
+        py_re_class_fill(bm, c);
+        if (in_class) {
+            for (int i = 0; i < 32; i++) cls_bm[i] |= bm[i];
+            return NULL;
+        }
+        PyReNode *n = py_re_node(RN_CLASS);
+        memcpy(n->cls, bm, 32);
+        n->x = (flags & PY_RE_I) != 0;
+        return n;
+    }
+    if (!in_class) {
+        if (c == 'b') return py_re_node(RN_WB);
+        if (c == 'B') return py_re_node(RN_NWB);
+        if (c == 'A') return py_re_node(RN_BOS);
+        if (c == 'Z' || c == 'z') return py_re_node(RN_EOS);
+        if (c >= '1' && c <= '9') {
+            int idx = c - '0';
+            if (idx > ps->ngroups)
+                py_re_error("invalid group reference");
+            PyReNode *n = py_re_node(RN_BACKREF);
+            n->x = idx;
+            n->y = (flags & PY_RE_I) != 0;
+            return n;
+        }
+        if (c == 'g') {
+            if (*ps->p != '<') py_re_error("bad escape \\g");
+            ps->p++;
+            const unsigned char *s = ps->p;
+            while (*ps->p && *ps->p != '>') ps->p++;
+            if (*ps->p != '>') py_re_error("missing >, unterminated name");
+            long len = ps->p - s;
+            ps->p++;
+            int idx = -1;
+            if (len > 0 && py_re_isdigit(s[0])) {
+                idx = atoi((const char *)s);
+                if (idx < 1 || idx > ps->ngroups)
+                    py_re_error("invalid group reference");
+            } else {
+                for (int i = 1; i <= ps->ngroups; i++) {
+                    const char *nm = ps->pat->names ? ps->pat->names[i] : NULL;
+                    if (nm && (long)strlen(nm) == len &&
+                        strncmp(nm, (const char *)s, (size_t)len) == 0)
+                        idx = i;
+                }
+                if (idx < 0) py_re_error("unknown group name");
+            }
+            PyReNode *n = py_re_node(RN_BACKREF);
+            n->x = idx;
+            n->y = (flags & PY_RE_I) != 0;
+            return n;
+        }
+    }
+    long cp = -1;
+    if (c == 'n') cp = '\n';
+    else if (c == 'r') cp = '\r';
+    else if (c == 't') cp = '\t';
+    else if (c == 'f') cp = '\f';
+    else if (c == 'v') cp = '\v';
+    else if (c == 'a') cp = '\a';
+    else if (c == 'b' && in_class) cp = '\b';
+    else if (c == 'x') {
+        int h1 = py_re_hexval(ps->p[0]), h2 = py_re_hexval(ps->p[1]);
+        if (h1 < 0 || h2 < 0) py_re_error("incomplete escape \\x");
+        cp = h1 * 16 + h2;
+        ps->p += 2;
+    } else if (c == 'u' || c == 'U') {
+        int digits = c == 'u' ? 4 : 8;
+        cp = 0;
+        for (int i = 0; i < digits; i++) {
+            int h = py_re_hexval(ps->p[i]);
+            if (h < 0) py_re_error("incomplete escape \\u");
+            cp = cp * 16 + h;
+        }
+        ps->p += digits;
+        if (cp > 0x10FFFF) py_re_error("bad escape \\U: out of range");
+    } else if (c == 'N') {
+        py_re_error("unsupported escape \\N{...} in pyaot re shim");
+    } else if (c >= '0' && c <= '7') {
+        cp = c - '0';
+        int n = 1;
+        while (n < 3 && ps->p[0] >= '0' && ps->p[0] <= '7') {
+            cp = cp * 8 + (*ps->p - '0');
+            ps->p++;
+            n++;
+        }
+        if (cp > 255) py_re_error("octal escape value out of range");
+    } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9')) {
+        char buf[64];
+        snprintf(buf, sizeof buf, "bad escape \\%c", c);
+        py_re_error(buf);
+    } else {
+        cp = c;  /* escaped punctuation is literal */
+    }
+    if (in_class) {
+        if (cp > 255)
+            py_re_error("unsupported non-ASCII character in character "
+                        "class in pyaot re shim");
+        *single = (int)cp;
+        return NULL;
+    }
+    return py_re_codepoint_node(cp, flags);
+}
+static PYAOT_UNUSED PyReNode *py_re_parse_class(PyReParser *ps, int flags) {
+    /* ps->p after '[' */
+    PyReNode *n = py_re_node(RN_CLASS);
+    n->x = (flags & PY_RE_I) != 0;
+    int negate = 0;
+    if (*ps->p == '^') { negate = 1; ps->p++; }
+    int first = 1;
+    while (1) {
+        int c = *ps->p;
+        if (!c) py_re_error("unterminated character set");
+        if (c == ']' && !first) { ps->p++; break; }
+        first = 0;
+        int lo;
+        if (c == '\\') {
+            ps->p++;
+            int single;
+            py_re_parse_escape(ps, flags, 1, n->cls, &single);
+            if (single < 0) continue;  /* class escape merged */
+            lo = single;
+        } else {
+            if (c >= 128)
+                py_re_error("unsupported non-ASCII character in "
+                            "character class in pyaot re shim");
+            lo = c;
+            ps->p++;
+        }
+        if (*ps->p == '-' && ps->p[1] && ps->p[1] != ']') {
+            ps->p++;
+            int hi;
+            if (*ps->p == '\\') {
+                ps->p++;
+                int single;
+                unsigned char bm[32] = {0};
+                py_re_parse_escape(ps, flags, 1, bm, &single);
+                if (single < 0)
+                    py_re_error("bad character range");
+                hi = single;
+            } else {
+                if (*ps->p >= 128)
+                    py_re_error("unsupported non-ASCII character in "
+                                "character class in pyaot re shim");
+                hi = *ps->p;
+                ps->p++;
+            }
+            if (hi < lo) py_re_error("bad character range");
+            for (int i = lo; i <= hi; i++) py_re_class_set(n->cls, i);
+        } else {
+            py_re_class_set(n->cls, lo);
+        }
+    }
+    if (negate)
+        for (int i = 0; i < 32; i++) n->cls[i] = (unsigned char)~n->cls[i];
+    return n;
+}
+static PYAOT_UNUSED long py_re_node_width(PyReNode *n) {
+    /* fixed width in bytes, or -1 if variable */
+    switch (n->kind) {
+    case RN_EMPTY: case RN_BOL: case RN_EOL: case RN_WB: case RN_NWB:
+    case RN_BOS: case RN_EOS: case RN_LOOK:
+        return 0;
+    case RN_CHAR: case RN_ANY: case RN_CLASS:
+        return 1;
+    case RN_GROUP: case RN_ATOMIC:
+        return py_re_node_width(n->a);
+    case RN_SEQ: {
+        long total = 0;
+        for (int i = 0; i < n->nkids; i++) {
+            long w = py_re_node_width(n->kids[i]);
+            if (w < 0) return -1;
+            total += w;
+        }
+        return total;
+    }
+    case RN_ALT: {
+        long w = -2;
+        for (int i = 0; i < n->nkids; i++) {
+            long kw = py_re_node_width(n->kids[i]);
+            if (kw < 0) return -1;
+            if (w == -2) w = kw;
+            else if (w != kw) return -1;
+        }
+        return w < 0 ? 0 : w;
+    }
+    case RN_REP: {
+        if (n->x != n->y) return -1;
+        long w = py_re_node_width(n->a);
+        return w < 0 ? -1 : w * n->x;
+    }
+    case RN_COND: {
+        long wa = py_re_node_width(n->a);
+        long wb = n->b ? py_re_node_width(n->b) : 0;
+        return (wa >= 0 && wa == wb) ? wa : -1;
+    }
+    default:
+        return -1;
+    }
+}
+static PYAOT_UNUSED void py_re_expect_close(PyReParser *ps) {
+    if (*ps->p != ')') py_re_error("missing ), unterminated subpattern");
+    ps->p++;
+}
+static PYAOT_UNUSED PyReNode *py_re_parse_group(PyReParser *ps, int flags) {
+    /* ps->p after '(' */
+    if (++ps->depth > 200) py_re_error("pattern nesting too deep");
+    PyReNode *result;
+    if (*ps->p != '?') {
+        int idx = ++ps->ngroups;
+        PyReNode *inner = py_re_parse_alt(ps, flags);
+        py_re_expect_close(ps);
+        result = py_re_node(RN_GROUP);
+        result->x = idx;
+        result->a = inner;
+    } else {
+        ps->p++;
+        int c = *ps->p;
+        if (c == ':') {
+            ps->p++;
+            result = py_re_parse_alt(ps, flags);
+            py_re_expect_close(ps);
+        } else if (c == 'P') {
+            ps->p++;
+            if (*ps->p == '<') {
+                ps->p++;
+                const unsigned char *s = ps->p;
+                while (*ps->p && *ps->p != '>') ps->p++;
+                if (*ps->p != '>') py_re_error("missing >, unterminated name");
+                long len = ps->p - s;
+                if (len == 0) py_re_error("missing group name");
+                ps->p++;
+                int idx = ++ps->ngroups;
+                for (int i = 1; i < idx; i++) {
+                    const char *nm = ps->pat->names[i];
+                    if (nm && (long)strlen(nm) == len &&
+                        strncmp(nm, (const char *)s, (size_t)len) == 0)
+                        py_re_error("redefinition of group name");
+                }
+                char *name = (char *)malloc((size_t)len + 1);
+                if (!name) py_die("MemoryError");
+                memcpy(name, s, (size_t)len);
+                name[len] = '\0';
+                ps->pat->names[idx] = name;
+                PyReNode *inner = py_re_parse_alt(ps, flags);
+                py_re_expect_close(ps);
+                result = py_re_node(RN_GROUP);
+                result->x = idx;
+                result->a = inner;
+            } else if (*ps->p == '=') {
+                ps->p++;
+                const unsigned char *s = ps->p;
+                while (*ps->p && *ps->p != ')') ps->p++;
+                if (*ps->p != ')') py_re_error("missing ), unterminated name");
+                long len = ps->p - s;
+                ps->p++;
+                int idx = -1;
+                for (int i = 1; i <= ps->ngroups; i++) {
+                    const char *nm = ps->pat->names ? ps->pat->names[i] : NULL;
+                    if (nm && (long)strlen(nm) == len &&
+                        strncmp(nm, (const char *)s, (size_t)len) == 0)
+                        idx = i;
+                }
+                if (idx < 0) py_re_error("unknown group name");
+                result = py_re_node(RN_BACKREF);
+                result->x = idx;
+                result->y = (flags & PY_RE_I) != 0;
+            } else {
+                py_re_error("unknown extension ?P");
+                result = NULL;
+            }
+        } else if (c == '=' || c == '!') {
+            ps->p++;
+            PyReNode *inner = py_re_parse_alt(ps, flags);
+            py_re_expect_close(ps);
+            result = py_re_node(RN_LOOK);
+            result->x = c == '=';
+            result->y = 0;
+            result->a = inner;
+        } else if (c == '<') {
+            ps->p++;
+            int c2 = *ps->p;
+            if (c2 != '=' && c2 != '!')
+                py_re_error("unknown extension ?<");
+            ps->p++;
+            PyReNode *inner = py_re_parse_alt(ps, flags);
+            py_re_expect_close(ps);
+            long w = py_re_node_width(inner);
+            if (w < 0)
+                py_re_error("look-behind requires fixed-width pattern");
+            result = py_re_node(RN_LOOK);
+            result->x = c2 == '=';
+            result->y = 1;
+            result->z = (int)w;
+            result->a = inner;
+        } else if (c == '>') {
+            ps->p++;
+            PyReNode *inner = py_re_parse_alt(ps, flags);
+            py_re_expect_close(ps);
+            result = py_re_node(RN_ATOMIC);
+            result->a = inner;
+        } else if (c == '#') {
+            while (*ps->p && *ps->p != ')') ps->p++;
+            py_re_expect_close(ps);
+            result = py_re_node(RN_EMPTY);
+        } else if (c == '(') {
+            ps->p++;
+            const unsigned char *s = ps->p;
+            while (*ps->p && *ps->p != ')') ps->p++;
+            if (*ps->p != ')') py_re_error("missing ), unterminated name");
+            long len = ps->p - s;
+            ps->p++;
+            int idx = -1;
+            if (len > 0 && py_re_isdigit(s[0])) {
+                idx = atoi((const char *)s);
+                if (idx < 1 || idx > ps->ngroups)
+                    py_re_error("invalid group reference");
+            } else {
+                for (int i = 1; i <= ps->ngroups; i++) {
+                    const char *nm = ps->pat->names ? ps->pat->names[i] : NULL;
+                    if (nm && (long)strlen(nm) == len &&
+                        strncmp(nm, (const char *)s, (size_t)len) == 0)
+                        idx = i;
+                }
+                if (idx < 0) py_re_error("unknown group name");
+            }
+            PyReNode *inner = py_re_parse_alt(ps, flags);
+            py_re_expect_close(ps);
+            result = py_re_node(RN_COND);
+            result->x = idx;
+            if (inner->kind == RN_ALT && inner->nkids == 2) {
+                result->a = inner->kids[0];
+                result->b = inner->kids[1];
+            } else if (inner->kind == RN_ALT) {
+                py_re_error("conditional backref with more than two branches");
+                result->a = inner;
+            } else {
+                result->a = inner;
+            }
+        } else {
+            int scoped;
+            int new_flags = py_re_parse_flags(ps, flags, &scoped);
+            if (scoped) {
+                result = py_re_parse_alt(ps, new_flags);
+                py_re_expect_close(ps);
+            } else {
+                /* global flags: apply to the rest of the enclosing
+                   sequence; signal via empty node and let caller use
+                   ps->pat->flags update through a side channel */
+                ps->pat->flags = new_flags;
+                result = py_re_node(RN_EMPTY);
+                result->x = new_flags;
+                result->y = 1;  /* marker: set flags for rest of seq */
+            }
+        }
+    }
+    ps->depth--;
+    return result;
+}
+static PYAOT_UNUSED int py_re_parse_brace_quant(PyReParser *ps, int *mn,
+                                                int *mx) {
+    /* ps->p at '{'; return 1 if a valid {m}, {m,}, {m,n}, {,n} */
+    const unsigned char *p = ps->p + 1;
+    long a = -1, b = -1;
+    if (py_re_isdigit(*p)) {
+        a = 0;
+        while (py_re_isdigit(*p)) { a = a * 10 + (*p - '0'); p++; }
+    }
+    if (*p == ',') {
+        p++;
+        if (py_re_isdigit(*p)) {
+            b = 0;
+            while (py_re_isdigit(*p)) { b = b * 10 + (*p - '0'); p++; }
+        }
+    } else {
+        b = a;
+    }
+    if (*p != '}' || (a < 0 && b < 0)) return 0;
+    if (a < 0) a = 0;
+    if (b >= 0 && b < a) py_re_error("min repeat greater than max repeat");
+    if (a > 100000 || b > 100000) py_re_error("repeat count too large");
+    *mn = (int)a;
+    *mx = (int)b;
+    ps->p = p + 1;
+    return 1;
+}
+static PYAOT_UNUSED PyReNode *py_re_parse_seq(PyReParser *ps, int flags) {
+    PyReNode *seq = py_re_node(RN_SEQ);
+    while (1) {
+        int c = *ps->p;
+        if (!c || c == '|' || c == ')') break;
+        if (flags & PY_RE_X) {
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                c == '\f' || c == '\v') { ps->p++; continue; }
+            if (c == '#') {
+                while (*ps->p && *ps->p != '\n') ps->p++;
+                continue;
+            }
+        }
+        if (c == '*' || c == '+' || c == '?')
+            py_re_error("nothing to repeat");
+        PyReNode *atom;
+        int quantifiable = 1;
+        if (c == '(') {
+            ps->p++;
+            atom = py_re_parse_group(ps, flags);
+            if (atom->kind == RN_EMPTY && atom->y == 1) {
+                flags = atom->x;  /* global inline flags */
+                continue;
+            }
+            if (atom->kind == RN_LOOK) quantifiable = 0;
+        } else if (c == '[') {
+            ps->p++;
+            atom = py_re_parse_class(ps, flags);
+        } else if (c == '.') {
+            ps->p++;
+            atom = py_re_node(RN_ANY);
+            atom->x = (flags & PY_RE_S) != 0;
+        } else if (c == '^') {
+            ps->p++;
+            atom = py_re_node(RN_BOL);
+            atom->x = (flags & PY_RE_M) != 0;
+            quantifiable = 0;
+        } else if (c == '$') {
+            ps->p++;
+            atom = py_re_node(RN_EOL);
+            atom->x = (flags & PY_RE_M) != 0;
+            quantifiable = 0;
+        } else if (c == '\\') {
+            ps->p++;
+            unsigned char bm[32] = {0};
+            int single;
+            atom = py_re_parse_escape(ps, flags, 0, bm, &single);
+            if (atom->kind == RN_WB || atom->kind == RN_NWB ||
+                atom->kind == RN_BOS || atom->kind == RN_EOS)
+                quantifiable = 0;
+        } else if (c == '{') {
+            int mn, mx;
+            const unsigned char *save = ps->p;
+            if (py_re_parse_brace_quant(ps, &mn, &mx))
+                py_re_error("nothing to repeat");
+            ps->p = save + 1;
+            atom = py_re_char_node('{', flags);
+        } else {
+            ps->p++;
+            atom = py_re_char_node(c, flags);
+        }
+        ps->seen_any = 1;
+        /* quantifier? */
+        int mn = -1, mx = -1;
+        c = *ps->p;
+        if (c == '*') { mn = 0; mx = -1; ps->p++; }
+        else if (c == '+') { mn = 1; mx = -1; ps->p++; }
+        else if (c == '?') { mn = 0; mx = 1; ps->p++; }
+        else if (c == '{') {
+            const unsigned char *save = ps->p;
+            if (!py_re_parse_brace_quant(ps, &mn, &mx)) {
+                ps->p = save;
+                mn = -1;
+            }
+        }
+        if (mn >= 0) {
+            if (!quantifiable)
+                py_re_error("nothing to repeat");
+            int greedy = 1;
+            if (*ps->p == '?') { greedy = 0; ps->p++; }
+            else if (*ps->p == '+') { greedy = 2; ps->p++; }
+            int c2 = *ps->p;
+            if (c2 == '*' || c2 == '+' || c2 == '?')
+                py_re_error("multiple repeat");
+            if (c2 == '{') {
+                const unsigned char *save = ps->p;
+                int m2, x2;
+                if (py_re_parse_brace_quant(ps, &m2, &x2))
+                    py_re_error("multiple repeat");
+                ps->p = save;
+            }
+            PyReNode *rep = py_re_node(RN_REP);
+            rep->x = mn;
+            rep->y = mx;
+            rep->z = greedy;
+            rep->a = atom;
+            atom = rep;
+        }
+        py_re_add(seq, atom);
+    }
+    if (seq->nkids == 1) return seq->kids[0];
+    return seq;
+}
+static PYAOT_UNUSED PyReNode *py_re_parse_alt(PyReParser *ps, int flags) {
+    PyReNode *first = py_re_parse_seq(ps, flags);
+    if (*ps->p != '|') return first;
+    PyReNode *alt = py_re_node(RN_ALT);
+    py_re_add(alt, first);
+    while (*ps->p == '|') {
+        ps->p++;
+        py_re_add(alt, py_re_parse_seq(ps, flags));
+    }
+    return alt;
+}
+/* --- compile AST to instructions --- */
+static PYAOT_UNUSED int py_re_emit(PyRePattern *pat, int op, int a, int b,
+                                   int c, int d, int e) {
+    if (pat->nprog >= 200000) py_re_error("pattern too large");
+    if (pat->nprog == pat->capprog) {
+        pat->capprog = pat->capprog ? pat->capprog * 2 : 64;
+        pat->prog = (PyReInstr *)realloc(
+            pat->prog, sizeof(PyReInstr) * (size_t)pat->capprog);
+        if (!pat->prog) py_die("MemoryError");
+    }
+    PyReInstr *in = &pat->prog[pat->nprog];
+    in->op = op; in->a = a; in->b = b; in->c = c; in->d = d; in->e = e;
+    return pat->nprog++;
+}
+static PYAOT_UNUSED int py_re_add_class(PyRePattern *pat,
+                                        const unsigned char *bm) {
+    if (pat->nclasses == pat->capclasses) {
+        pat->capclasses = pat->capclasses ? pat->capclasses * 2 : 8;
+        pat->classes = realloc(pat->classes,
+                               sizeof(*pat->classes) * (size_t)pat->capclasses);
+        if (!pat->classes) py_die("MemoryError");
+    }
+    memcpy(pat->classes[pat->nclasses], bm, 32);
+    return pat->nclasses++;
+}
+static PYAOT_UNUSED void py_re_compile_node(PyRePattern *pat, PyReNode *n);
+static PYAOT_UNUSED void py_re_compile_rep(PyRePattern *pat, PyReNode *n) {
+    /* n is RN_REP; z: 1 greedy, 0 lazy, 2 possessive */
+    PyReNode *child = n->a;
+    if (child->kind == RN_CHAR || child->kind == RN_ANY ||
+        child->kind == RN_CLASS) {
+        int cls = child->kind == RN_CLASS
+                      ? py_re_add_class(pat, child->cls) : -1;
+        py_re_emit(pat, RE_REPCHAR, n->x, n->y, n->z, child->kind,
+                   child->kind == RN_CHAR ? child->x : cls);
+        /* ci/dotall flag packed into a second instruction slot via e of
+           a following marker is wasteful; store in prog via RE_CHAR
+           semantics: use d=kind, and flag in instr->e high bit for
+           char/class, any uses x. Encode: */
+        PyReInstr *in = &pat->prog[pat->nprog - 1];
+        if (child->kind == RN_ANY) in->e = child->x;
+        else if (child->x || (child->kind == RN_CHAR && child->y))
+            in->e |= 1 << 20;
+        return;
+    }
+    if (n->z == 2) {
+        /* possessive = atomic(rep greedy) */
+        int at = py_re_emit(pat, RE_ATOMIC, 0, 0, 0, 0, 0);
+        int jmp = py_re_emit(pat, RE_JMP, 0, 0, 0, 0, 0);
+        pat->prog[at].a = pat->nprog;
+        PyReNode copy = *n;
+        copy.z = 1;
+        py_re_compile_rep(pat, &copy);
+        py_re_emit(pat, RE_RET, 0, 0, 0, 0, 0);
+        pat->prog[jmp].a = pat->nprog;
+        return;
+    }
+    for (int i = 0; i < n->x; i++) py_re_compile_node(pat, child);
+    if (n->y < 0) {
+        /* star loop over child */
+        int mark = pat->nmarks++;
+        int split = py_re_emit(pat, RE_SPLIT, 0, 0, 0, 0, 0);
+        int body = pat->nprog;
+        py_re_emit(pat, RE_MARK, mark, 0, 0, 0, 0);
+        py_re_compile_node(pat, child);
+        py_re_emit(pat, RE_PROGRESS, mark, split, 0, 0, 0);
+        int after = pat->nprog;
+        pat->prog[split].a = n->z ? body : after;
+        pat->prog[split].b = n->z ? after : body;
+    } else {
+        int extra = n->y - n->x;
+        int splits[1024];
+        if (extra > 1024) py_re_error("repeat count too large");
+        for (int i = 0; i < extra; i++) {
+            splits[i] = py_re_emit(pat, RE_SPLIT, 0, 0, 0, 0, 0);
+            pat->prog[splits[i]].a = pat->nprog;      /* body (greedy) */
+            pat->prog[splits[i]].b = -1;              /* after, patched */
+            if (!n->z) {
+                pat->prog[splits[i]].b = pat->nprog;
+                pat->prog[splits[i]].a = -1;
+            }
+            py_re_compile_node(pat, child);
+        }
+        for (int i = 0; i < extra; i++) {
+            if (pat->prog[splits[i]].a == -1)
+                pat->prog[splits[i]].a = pat->nprog;
+            if (pat->prog[splits[i]].b == -1)
+                pat->prog[splits[i]].b = pat->nprog;
+        }
+    }
+}
+static PYAOT_UNUSED void py_re_compile_node(PyRePattern *pat, PyReNode *n) {
+    switch (n->kind) {
+    case RN_EMPTY: break;
+    case RN_CHAR: py_re_emit(pat, RE_CHAR, n->x, n->y, 0, 0, 0); break;
+    case RN_ANY: py_re_emit(pat, RE_ANY, n->x, 0, 0, 0, 0); break;
+    case RN_CLASS:
+        py_re_emit(pat, RE_CLASS, py_re_add_class(pat, n->cls), n->x,
+                   0, 0, 0);
+        break;
+    case RN_BOL: py_re_emit(pat, RE_BOL, n->x, 0, 0, 0, 0); break;
+    case RN_EOL: py_re_emit(pat, RE_EOL, n->x, 0, 0, 0, 0); break;
+    case RN_WB: py_re_emit(pat, RE_WB, 0, 0, 0, 0, 0); break;
+    case RN_NWB: py_re_emit(pat, RE_NWB, 0, 0, 0, 0, 0); break;
+    case RN_BOS: py_re_emit(pat, RE_BOS, 0, 0, 0, 0, 0); break;
+    case RN_EOS: py_re_emit(pat, RE_EOS, 0, 0, 0, 0, 0); break;
+    case RN_BACKREF: py_re_emit(pat, RE_BACKREF, n->x, n->y, 0, 0, 0); break;
+    case RN_GROUP:
+        py_re_emit(pat, RE_SAVE, 2 * n->x, 0, 0, 0, 0);
+        py_re_compile_node(pat, n->a);
+        py_re_emit(pat, RE_SAVE, 2 * n->x + 1, 0, 0, 0, 0);
+        break;
+    case RN_SEQ:
+        for (int i = 0; i < n->nkids; i++)
+            py_re_compile_node(pat, n->kids[i]);
+        break;
+    case RN_ALT: {
+        int jmps[256];
+        int nj = 0;
+        for (int i = 0; i < n->nkids; i++) {
+            if (i + 1 < n->nkids) {
+                int split = py_re_emit(pat, RE_SPLIT, 0, 0, 0, 0, 0);
+                pat->prog[split].a = pat->nprog;
+                py_re_compile_node(pat, n->kids[i]);
+                if (nj >= 256) py_re_error("too many alternatives");
+                jmps[nj++] = py_re_emit(pat, RE_JMP, 0, 0, 0, 0, 0);
+                pat->prog[split].b = pat->nprog;
+            } else {
+                py_re_compile_node(pat, n->kids[i]);
+            }
+        }
+        for (int i = 0; i < nj; i++) pat->prog[jmps[i]].a = pat->nprog;
+        break;
+    }
+    case RN_REP: py_re_compile_rep(pat, n); break;
+    case RN_LOOK: {
+        int look = py_re_emit(pat, RE_LOOK, 0, n->x, n->y, n->z, 0);
+        int jmp = py_re_emit(pat, RE_JMP, 0, 0, 0, 0, 0);
+        pat->prog[look].a = pat->nprog;
+        py_re_compile_node(pat, n->a);
+        py_re_emit(pat, RE_RET, 0, 0, 0, 0, 0);
+        pat->prog[jmp].a = pat->nprog;
+        break;
+    }
+    case RN_ATOMIC: {
+        int at = py_re_emit(pat, RE_ATOMIC, 0, 0, 0, 0, 0);
+        int jmp = py_re_emit(pat, RE_JMP, 0, 0, 0, 0, 0);
+        pat->prog[at].a = pat->nprog;
+        py_re_compile_node(pat, n->a);
+        py_re_emit(pat, RE_RET, 0, 0, 0, 0, 0);
+        pat->prog[jmp].a = pat->nprog;
+        break;
+    }
+    case RN_COND: {
+        int cond = py_re_emit(pat, RE_COND, n->x, 0, 0, 0, 0);
+        pat->prog[cond].b = pat->nprog;
+        py_re_compile_node(pat, n->a);
+        int jmp = py_re_emit(pat, RE_JMP, 0, 0, 0, 0, 0);
+        pat->prog[cond].c = pat->nprog;
+        if (n->b) py_re_compile_node(pat, n->b);
+        pat->prog[jmp].a = pat->nprog;
+        break;
+    }
+    }
+}
+static PYAOT_UNUSED PyRePattern *py_re_compile_uncached(const char *pattern,
+                                                        long long flags) {
+    PyRePattern *pat = (PyRePattern *)calloc(1, sizeof(PyRePattern));
+    if (!pat) py_die("MemoryError");
+    pat->pattern = py_strdup(pattern);
+    pat->flags = flags;
+    pat->names = (char **)calloc(strlen(pattern) + 2, sizeof(char *));
+    if (!pat->names) py_die("MemoryError");
+    PyReParser ps;
+    ps.p = (const unsigned char *)pattern;
+    ps.start = ps.p;
+    ps.pat = pat;
+    ps.ngroups = 0;
+    ps.depth = 0;
+    ps.seen_any = 0;
+    int parse_flags = (int)flags;
+    PyReNode *root = py_re_parse_alt(&ps, parse_flags);
+    if (*ps.p == ')') py_re_error("unbalanced parenthesis");
+    if (*ps.p) py_re_error("bad pattern");
+    pat->ngroups = ps.ngroups;
+    py_re_emit(pat, RE_SAVE, 0, 0, 0, 0, 0);
+    py_re_compile_node(pat, root);
+    py_re_emit(pat, RE_SAVE, 1, 0, 0, 0, 0);
+    py_re_emit(pat, RE_RET, 0, 0, 0, 0, 0);
+    return pat;
+}
+static PyRePattern *py_re_cache[64];
+static int py_re_cache_n = 0;
+static PYAOT_UNUSED PyRePattern *py_re_compile(const char *pattern,
+                                               long long flags) {
+    if (!(flags & PY_RE_A)) flags |= PY_RE_U;  /* str patterns: UNICODE */
+    for (int i = 0; i < py_re_cache_n; i++)
+        if (py_re_cache[i]->flags == flags &&
+            strcmp(py_re_cache[i]->pattern, pattern) == 0)
+            return py_re_cache[i];
+    PyRePattern *pat = py_re_compile_uncached(pattern, flags);
+    if (py_re_cache_n < 64) py_re_cache[py_re_cache_n++] = pat;
+    return pat;
+}
+/* --- matcher --- */
+typedef struct {
+    PyRePattern *pat;
+    const unsigned char *s;
+    long long len;         /* endpos: matching sees s[0..len) */
+    long long *caps;
+    long long *marks;
+    long long must_end;    /* -1 or required final pos */
+    long long forbid_empty_at;
+    long long start_pos;
+    long long final_pos;
+    long long steps;
+} PyReState;
+static PYAOT_UNUSED int py_re_match_pc(PyReState *st, int pc, long long pos);
+static PYAOT_UNUSED void py_re_save_state(PyReState *st, long long *caps,
+                                          long long *marks) {
+    memcpy(caps, st->caps,
+           sizeof(long long) * (size_t)(2 * (st->pat->ngroups + 1)));
+    if (st->pat->nmarks)
+        memcpy(marks, st->marks,
+               sizeof(long long) * (size_t)st->pat->nmarks);
+}
+static PYAOT_UNUSED void py_re_restore_state(PyReState *st, long long *caps,
+                                             long long *marks) {
+    memcpy(st->caps, caps,
+           sizeof(long long) * (size_t)(2 * (st->pat->ngroups + 1)));
+    if (st->pat->nmarks)
+        memcpy(st->marks, marks,
+               sizeof(long long) * (size_t)st->pat->nmarks);
+}
+static PYAOT_UNUSED int py_re_repchar_test(PyReState *st, PyReInstr *in,
+                                           int c) {
+    int kind = in->d;
+    if (kind == RN_ANY) return in->e || c != '\n';
+    if (kind == RN_CHAR) {
+        int want = in->e & 0xFFFFF;
+        if (in->e & (1 << 20))
+            return py_re_lower(c) == py_re_lower(want);
+        return c == want;
+    }
+    /* RN_CLASS */
+    int cls = in->e & 0xFFFFF;
+    if (py_re_class_test(st->pat->classes[cls], c)) return 1;
+    if (in->e & (1 << 20)) {
+        int other = (c >= 'a' && c <= 'z') ? c - 32
+                    : (c >= 'A' && c <= 'Z') ? c + 32 : c;
+        return py_re_class_test(st->pat->classes[cls], other);
+    }
+    return 0;
+}
+static PYAOT_UNUSED int py_re_match_pc(PyReState *st, int pc, long long pos) {
+    if (++st->steps > 200000000LL)
+        py_die("RuntimeError: re match step limit exceeded in pyaot "
+               "(catastrophic backtracking?)");
+    PyReInstr *in = &st->pat->prog[pc];
+    switch (in->op) {
+    case RE_RET:
+        if (st->must_end >= 0 && pos != st->must_end) return 0;
+        if (st->forbid_empty_at >= 0 && st->start_pos == st->forbid_empty_at &&
+            pos == st->forbid_empty_at)
+            return 0;
+        st->final_pos = pos;
+        return 1;
+    case RE_CHAR: {
+        if (pos >= st->len) return 0;
+        int c = st->s[pos];
+        int ok = in->b ? py_re_lower(c) == py_re_lower(in->a) : c == in->a;
+        return ok && py_re_match_pc(st, pc + 1, pos + 1);
+    }
+    case RE_ANY:
+        return pos < st->len && (in->a || st->s[pos] != '\n') &&
+               py_re_match_pc(st, pc + 1, pos + 1);
+    case RE_CLASS: {
+        if (pos >= st->len) return 0;
+        int c = st->s[pos];
+        int ok = py_re_class_test(st->pat->classes[in->a], c);
+        if (!ok && in->b) {
+            int other = (c >= 'a' && c <= 'z') ? c - 32
+                        : (c >= 'A' && c <= 'Z') ? c + 32 : c;
+            ok = py_re_class_test(st->pat->classes[in->a], other);
+        }
+        return ok && py_re_match_pc(st, pc + 1, pos + 1);
+    }
+    case RE_BOL:
+        return (pos == 0 || (in->a && pos > 0 && st->s[pos - 1] == '\n')) &&
+               py_re_match_pc(st, pc + 1, pos);
+    case RE_EOL:
+        return (pos == st->len ||
+                (pos == st->len - 1 && st->s[pos] == '\n') ||
+                (in->a && pos < st->len && st->s[pos] == '\n')) &&
+               py_re_match_pc(st, pc + 1, pos);
+    case RE_WB: case RE_NWB: {
+        int before = pos > 0 && py_re_isword(st->s[pos - 1]);
+        int after = pos < st->len && py_re_isword(st->s[pos]);
+        int boundary = before != after;
+        return (in->op == RE_WB ? boundary : !boundary) &&
+               py_re_match_pc(st, pc + 1, pos);
+    }
+    case RE_BOS:
+        return pos == 0 && py_re_match_pc(st, pc + 1, pos);
+    case RE_EOS:
+        return pos == st->len && py_re_match_pc(st, pc + 1, pos);
+    case RE_SAVE: {
+        long long old = st->caps[in->a];
+        st->caps[in->a] = pos;
+        if (py_re_match_pc(st, pc + 1, pos)) return 1;
+        st->caps[in->a] = old;
+        return 0;
+    }
+    case RE_SPLIT: {
+        long long *caps = (long long *)malloc(
+            sizeof(long long) * (size_t)(2 * (st->pat->ngroups + 1)));
+        long long *marks = (long long *)malloc(
+            sizeof(long long) * (size_t)(st->pat->nmarks ? st->pat->nmarks : 1));
+        if (!caps || !marks) py_die("MemoryError");
+        py_re_save_state(st, caps, marks);
+        int ok = py_re_match_pc(st, in->a, pos);
+        if (!ok) {
+            py_re_restore_state(st, caps, marks);
+            ok = py_re_match_pc(st, in->b, pos);
+        }
+        free(caps);
+        free(marks);
+        return ok;
+    }
+    case RE_JMP:
+        return py_re_match_pc(st, in->a, pos);
+    case RE_MARK: {
+        long long old = st->marks[in->a];
+        st->marks[in->a] = pos;
+        if (py_re_match_pc(st, pc + 1, pos)) return 1;
+        st->marks[in->a] = old;
+        return 0;
+    }
+    case RE_PROGRESS:
+        if (pos == st->marks[in->a]) return 0;
+        return py_re_match_pc(st, in->b, pos);
+    case RE_REPCHAR: {
+        long long count = 0;
+        long long maxc = in->b < 0 ? st->len - pos : in->b;
+        while (count < maxc && pos + count < st->len &&
+               py_re_repchar_test(st, in, st->s[pos + count]))
+            count++;
+        if (count < in->a) return 0;
+        if (in->c == 2)  /* possessive */
+            return py_re_match_pc(st, pc + 1, pos + count);
+        long long *caps = (long long *)malloc(
+            sizeof(long long) * (size_t)(2 * (st->pat->ngroups + 1)));
+        long long *marks = (long long *)malloc(
+            sizeof(long long) * (size_t)(st->pat->nmarks ? st->pat->nmarks : 1));
+        if (!caps || !marks) py_die("MemoryError");
+        py_re_save_state(st, caps, marks);
+        int ok = 0;
+        if (in->c == 1) {
+            for (long long k = count; k >= in->a && !ok; k--) {
+                py_re_restore_state(st, caps, marks);
+                ok = py_re_match_pc(st, pc + 1, pos + k);
+            }
+        } else {
+            for (long long k = in->a; k <= count && !ok; k++) {
+                py_re_restore_state(st, caps, marks);
+                ok = py_re_match_pc(st, pc + 1, pos + k);
+            }
+        }
+        free(caps);
+        free(marks);
+        return ok;
+    }
+    case RE_BACKREF: {
+        long long gs = st->caps[2 * in->a], ge = st->caps[2 * in->a + 1];
+        if (gs < 0 || ge < 0) return 0;
+        long long n = ge - gs;
+        if (pos + n > st->len) return 0;
+        for (long long i = 0; i < n; i++) {
+            int a = st->s[pos + i], b = st->s[gs + i];
+            if (in->b ? py_re_lower(a) != py_re_lower(b) : a != b)
+                return 0;
+        }
+        return py_re_match_pc(st, pc + 1, pos + n);
+    }
+    case RE_LOOK: {
+        long long *caps = (long long *)malloc(
+            sizeof(long long) * (size_t)(2 * (st->pat->ngroups + 1)));
+        long long *marks = (long long *)malloc(
+            sizeof(long long) * (size_t)(st->pat->nmarks ? st->pat->nmarks : 1));
+        if (!caps || !marks) py_die("MemoryError");
+        py_re_save_state(st, caps, marks);
+        long long save_must = st->must_end;
+        long long save_forbid = st->forbid_empty_at;
+        long long save_start = st->start_pos;
+        st->forbid_empty_at = -1;
+        int ok;
+        if (in->c) {  /* lookbehind */
+            if (pos < in->d) {
+                free(caps); free(marks);
+                return 0;
+            }
+            st->must_end = pos;
+            st->start_pos = pos - in->d;
+            ok = py_re_match_pc(st, in->a, pos - in->d);
+        } else {
+            st->must_end = -1;
+            st->start_pos = pos;
+            ok = py_re_match_pc(st, in->a, pos);
+        }
+        st->must_end = save_must;
+        st->forbid_empty_at = save_forbid;
+        st->start_pos = save_start;
+        if (in->b) {  /* positive */
+            if (!ok) {
+                py_re_restore_state(st, caps, marks);
+                free(caps); free(marks);
+                return 0;
+            }
+            /* captures from lookaround are kept; atomic: no retry */
+            if (py_re_match_pc(st, pc + 1, pos)) {
+                free(caps); free(marks);
+                return 1;
+            }
+            py_re_restore_state(st, caps, marks);
+            free(caps); free(marks);
+            return 0;
+        }
+        py_re_restore_state(st, caps, marks);
+        free(caps); free(marks);
+        if (ok) return 0;
+        return py_re_match_pc(st, pc + 1, pos);
+    }
+    case RE_ATOMIC: {
+        long long *caps = (long long *)malloc(
+            sizeof(long long) * (size_t)(2 * (st->pat->ngroups + 1)));
+        long long *marks = (long long *)malloc(
+            sizeof(long long) * (size_t)(st->pat->nmarks ? st->pat->nmarks : 1));
+        if (!caps || !marks) py_die("MemoryError");
+        py_re_save_state(st, caps, marks);
+        long long save_must = st->must_end;
+        long long save_forbid = st->forbid_empty_at;
+        st->must_end = -1;
+        st->forbid_empty_at = -1;
+        int ok = py_re_match_pc(st, in->a, pos);
+        long long end = st->final_pos;
+        st->must_end = save_must;
+        st->forbid_empty_at = save_forbid;
+        if (ok && py_re_match_pc(st, pc + 1, end)) {
+            free(caps); free(marks);
+            return 1;
+        }
+        py_re_restore_state(st, caps, marks);
+        free(caps); free(marks);
+        return 0;
+    }
+    case RE_COND:
+        return py_re_match_pc(st, st->caps[2 * in->a] >= 0 ? in->b : in->c,
+                              pos);
+    }
+    return 0;
+}
+static PYAOT_UNUSED PyReMatch *py_re_run(PyRePattern *pat, const char *str,
+                                         long long pos, long long endpos,
+                                         int mode, long long forbid_empty) {
+    /* mode: 0 search, 1 match (anchored), 2 fullmatch */
+    long long real_len = (long long)strlen(str);
+    if (pos < 0) pos = 0;
+    if (endpos < 0 || endpos > real_len) endpos = real_len;
+    if (pos > endpos) return NULL;
+    PyReState st;
+    st.pat = pat;
+    st.s = (const unsigned char *)str;
+    st.len = endpos;
+    st.caps = (long long *)malloc(
+        sizeof(long long) * (size_t)(2 * (pat->ngroups + 1)));
+    st.marks = (long long *)malloc(
+        sizeof(long long) * (size_t)(pat->nmarks ? pat->nmarks : 1));
+    if (!st.caps || !st.marks) py_die("MemoryError");
+    st.must_end = mode == 2 ? endpos : -1;
+    st.forbid_empty_at = forbid_empty;
+    st.steps = 0;
+    long long last_start = mode == 0 ? endpos : pos;
+    for (long long start = pos; start <= last_start; start++) {
+        for (int i = 0; i < 2 * (pat->ngroups + 1); i++) st.caps[i] = -1;
+        for (int i = 0; i < pat->nmarks; i++) st.marks[i] = -1;
+        st.start_pos = start;
+        st.final_pos = -1;
+        if (py_re_match_pc(&st, 0, start)) {
+            PyReMatch *m = (PyReMatch *)malloc(sizeof(PyReMatch));
+            if (!m) py_die("MemoryError");
+            m->pat = pat;
+            m->string = py_strdup(str);
+            m->pos = pos;
+            m->endpos = endpos;
+            m->caps = st.caps;
+            free(st.marks);
+            return m;
+        }
+    }
+    free(st.caps);
+    free(st.marks);
+    return NULL;
+}
+static PYAOT_UNUSED PyReMatch *py_re_search(PyRePattern *pat,
+                                            const char *str, long long pos,
+                                            long long endpos) {
+    return py_re_run(pat, str, pos, endpos, 0, -1);
+}
+static PYAOT_UNUSED PyReMatch *py_re_match(PyRePattern *pat, const char *str,
+                                           long long pos, long long endpos) {
+    return py_re_run(pat, str, pos, endpos, 1, -1);
+}
+static PYAOT_UNUSED PyReMatch *py_re_fullmatch(PyRePattern *pat,
+                                               const char *str, long long pos,
+                                               long long endpos) {
+    return py_re_run(pat, str, pos, endpos, 2, -1);
+}
+static PYAOT_UNUSED int py_re_group_index(PyReMatch *m, const char *name) {
+    for (int i = 1; i <= m->pat->ngroups; i++) {
+        const char *nm = m->pat->names ? m->pat->names[i] : NULL;
+        if (nm && strcmp(nm, name) == 0) return i;
+    }
+    py_die("IndexError: no such group");
+    return -1;
+}
+static PYAOT_UNUSED char *py_re_group_str(PyReMatch *m, long long idx) {
+    if (idx < 0 || idx > m->pat->ngroups)
+        py_die("IndexError: no such group");
+    long long s = m->caps[2 * idx], e = m->caps[2 * idx + 1];
+    if (s < 0 || e < 0) return NULL;  /* None */
+    char *out = (char *)malloc((size_t)(e - s) + 1);
+    if (!out) py_die("MemoryError");
+    memcpy(out, m->string + s, (size_t)(e - s));
+    out[e - s] = '\0';
+    return out;
+}
+static PYAOT_UNUSED long long py_re_group_start(PyReMatch *m, long long idx) {
+    if (idx < 0 || idx > m->pat->ngroups)
+        py_die("IndexError: no such group");
+    return m->caps[2 * idx];
+}
+static PYAOT_UNUSED long long py_re_group_end(PyReMatch *m, long long idx) {
+    if (idx < 0 || idx > m->pat->ngroups)
+        py_die("IndexError: no such group");
+    return m->caps[2 * idx + 1];
+}
+static PYAOT_UNUSED List *py_re_groups_list(PyReMatch *m, char *def,
+                                            int has_def) {
+    List *out = py_list_new();
+    for (int i = 1; i <= m->pat->ngroups; i++) {
+        char *g = py_re_group_str(m, i);
+        py_list_append_s(out, g ? g : (has_def ? def : NULL));
+    }
+    return out;
+}
+static PYAOT_UNUSED Dict *py_re_groupdict(PyReMatch *m, char *def,
+                                          int has_def) {
+    Dict *out = py_dict_new();
+    for (int i = 1; i <= m->pat->ngroups; i++) {
+        const char *nm = m->pat->names ? m->pat->names[i] : NULL;
+        if (!nm) continue;
+        char *g = py_re_group_str(m, i);
+        py_dict_set_ss(out, nm, g ? g : (has_def ? def : NULL));
+    }
+    return out;
+}
+static PYAOT_UNUSED Dict *py_re_groupindex(PyRePattern *pat) {
+    Dict *out = py_dict_new();
+    for (int i = 1; i <= pat->ngroups; i++) {
+        const char *nm = pat->names ? pat->names[i] : NULL;
+        if (nm) py_dict_set_si(out, nm, i);
+    }
+    return out;
+}
+static PYAOT_UNUSED long long py_re_lastindex(PyReMatch *m) {
+    long long best = -1, best_end = -1;
+    for (int i = 1; i <= m->pat->ngroups; i++) {
+        long long e = m->caps[2 * i + 1];
+        if (e >= 0 && e >= best_end) { best_end = e; best = i; }
+    }
+    return best;
+}
+static PYAOT_UNUSED char *py_re_lastgroup(PyReMatch *m) {
+    long long idx = py_re_lastindex(m);
+    if (idx < 0) return NULL;
+    const char *nm = m->pat->names ? m->pat->names[idx] : NULL;
+    return nm ? py_strdup(nm) : NULL;
+}
+static PYAOT_UNUSED char *py_re_pattern_repr(PyRePattern *pat) {
+    char *r = py_str_repr(pat->pattern);
+    char flagbuf[128] = "";
+    struct { int bit; const char *name; } known[] = {
+        {PY_RE_I, "IGNORECASE"}, {PY_RE_M, "MULTILINE"},
+        {PY_RE_S, "DOTALL"}, {PY_RE_X, "VERBOSE"}, {PY_RE_A, "ASCII"}};
+    for (int i = 0; i < 5; i++) {
+        if (pat->flags & known[i].bit) {
+            if (flagbuf[0]) strcat(flagbuf, "|");
+            strcat(flagbuf, "re.");
+            strcat(flagbuf, known[i].name);
+        }
+    }
+    size_t n = strlen(r) + strlen(flagbuf) + 32;
+    char *out = (char *)malloc(n);
+    if (!out) py_die("MemoryError");
+    if (flagbuf[0])
+        snprintf(out, n, "re.compile(%s, %s)", r, flagbuf);
+    else
+        snprintf(out, n, "re.compile(%s)", r);
+    return out;
+}
+static PYAOT_UNUSED char *py_re_match_repr(PyReMatch *m) {
+    char *g = py_re_group_str(m, 0);
+    char *r = py_str_repr(g ? g : "");
+    size_t n = strlen(r) + 96;
+    char *out = (char *)malloc(n);
+    if (!out) py_die("MemoryError");
+    snprintf(out, n, "<re.Match object; span=(%lld, %lld), match=%s>",
+             m->caps[0], m->caps[1], r);
+    return out;
+}
+/* Scanner shared by finditer/findall/sub/split: CPython empty-match
+   semantics (an empty match is followed by a non-empty match at the
+   same position if one exists). */
+typedef struct {
+    PyRePattern *pat;
+    const char *str;
+    long long pos, endpos;
+    long long forbid_empty;
+    int done;
+} PyReScanner;
+static PYAOT_UNUSED PyReMatch *py_re_scan_next(PyReScanner *sc) {
+    if (sc->done) return NULL;
+    PyReMatch *m = py_re_run(sc->pat, sc->str, sc->pos, sc->endpos, 0,
+                              sc->forbid_empty);
+    if (!m) { sc->done = 1; return NULL; }
+    if (m->caps[0] == m->caps[1]) {
+        sc->pos = m->caps[1];
+        sc->forbid_empty = m->caps[1];
+    } else {
+        sc->pos = m->caps[1];
+        sc->forbid_empty = -1;
+    }
+    return m;
+}
+static PYAOT_UNUSED List *py_re_finditer(PyRePattern *pat, const char *str,
+                                         long long pos, long long endpos) {
+    List *out = py_list_new();
+    PyReScanner sc = {pat, str, pos, endpos, -1, 0};
+    PyReMatch *m;
+    while ((m = py_re_scan_next(&sc)) != NULL)
+        py_list_append_p(out, m);
+    return out;
+}
+static PYAOT_UNUSED List *py_re_findall(PyRePattern *pat, const char *str,
+                                        long long pos, long long endpos,
+                                        int mode) {
+    /* mode: 0 whole match, 1 group 1, 2 tuples of all groups */
+    List *out = py_list_new();
+    PyReScanner sc = {pat, str, pos, endpos, -1, 0};
+    PyReMatch *m;
+    while ((m = py_re_scan_next(&sc)) != NULL) {
+        if (mode == 2) {
+            List *tup = py_list_new();
+            for (int i = 1; i <= pat->ngroups; i++) {
+                char *g = py_re_group_str(m, i);
+                py_list_append_s(tup, g ? g : py_strdup(""));
+            }
+            py_list_append_p(out, tup);
+        } else {
+            char *g = py_re_group_str(m, mode == 1 ? 1 : 0);
+            py_list_append_s(out, g ? g : py_strdup(""));
+        }
+    }
+    return out;
+}
+static PYAOT_UNUSED char *py_re_expand(PyReMatch *m, const char *templ) {
+    PyBuf out; py_buf_init(&out);
+    const unsigned char *p = (const unsigned char *)templ;
+    while (*p) {
+        if (*p != '\\') {
+            py_buf_putc(&out, (char)*p);
+            p++;
+            continue;
+        }
+        p++;
+        int c = *p;
+        if (!c) py_re_error("bad escape (end of pattern)");
+        p++;
+        if (c == 'g') {
+            if (*p != '<') py_re_error("bad escape \\g");
+            p++;
+            const unsigned char *s = p;
+            while (*p && *p != '>') p++;
+            if (*p != '>') py_re_error("missing >, unterminated name");
+            long len = p - s;
+            p++;
+            int idx;
+            if (len > 0 && py_re_isdigit(s[0])) {
+                char buf[32];
+                if (len >= 31) py_re_error("invalid group reference");
+                memcpy(buf, s, (size_t)len);
+                buf[len] = '\0';
+                idx = atoi(buf);
+                if (idx < 0 || idx > m->pat->ngroups)
+                    py_re_error("invalid group reference");
+            } else {
+                char *name = (char *)malloc((size_t)len + 1);
+                if (!name) py_die("MemoryError");
+                memcpy(name, s, (size_t)len);
+                name[len] = '\0';
+                idx = py_re_group_index(m, name);
+            }
+            char *g = py_re_group_str(m, idx);
+            if (g) py_buf_puts(&out, g);
+        } else if (c >= '1' && c <= '9') {
+            int idx = c - '0';
+            if (idx > m->pat->ngroups)
+                py_re_error("invalid group reference");
+            char *g = py_re_group_str(m, idx);
+            if (g) py_buf_puts(&out, g);
+        } else if (c == 'n') py_buf_putc(&out, '\n');
+        else if (c == 'r') py_buf_putc(&out, '\r');
+        else if (c == 't') py_buf_putc(&out, '\t');
+        else if (c == 'f') py_buf_putc(&out, '\f');
+        else if (c == 'v') py_buf_putc(&out, '\v');
+        else if (c == 'a') py_buf_putc(&out, '\a');
+        else if (c == '0') {
+            long v = 0;
+            int n = 1;
+            while (n < 3 && *p >= '0' && *p <= '7') {
+                v = v * 8 + (*p - '0');
+                p++;
+                n++;
+            }
+            py_buf_putc(&out, (char)v);
+        } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            char buf[64];
+            snprintf(buf, sizeof buf, "bad escape \\%c", c);
+            py_re_error(buf);
+        } else {
+            py_buf_putc(&out, (char)c);
+        }
+    }
+    return out.buf;
+}
+static PYAOT_UNUSED char *py_re_sub(PyRePattern *pat, const char *repl,
+                                    const char *str, long long count,
+                                    long long *nsub) {
+    PyBuf out; py_buf_init(&out);
+    PyReScanner sc = {pat, str, 0, (long long)strlen(str), -1, 0};
+    long long last = 0, done = 0;
+    PyReMatch *m;
+    while ((count <= 0 || done < count) &&
+           (m = py_re_scan_next(&sc)) != NULL) {
+        py_buf_putn(&out, str + last, (size_t)(m->caps[0] - last));
+        char *expanded = py_re_expand(m, repl);
+        py_buf_puts(&out, expanded);
+        last = m->caps[1];
+        done++;
+    }
+    py_buf_puts(&out, str + last);
+    if (nsub) *nsub = done;
+    return out.buf;
+}
+static PYAOT_UNUSED List *py_re_subn(PyRePattern *pat, const char *repl,
+                                     const char *str, long long count) {
+    long long n = 0;
+    char *result = py_re_sub(pat, repl, str, count, &n);
+    List *out = py_list_new();
+    py_list_append_s(out, result);
+    py_list_append_i(out, n);
+    return out;
+}
+static PYAOT_UNUSED List *py_re_split(PyRePattern *pat, const char *str,
+                                      long long maxsplit) {
+    List *out = py_list_new();
+    PyReScanner sc = {pat, str, 0, (long long)strlen(str), -1, 0};
+    long long last = 0, done = 0;
+    PyReMatch *m;
+    while ((maxsplit <= 0 || done < maxsplit) &&
+           (m = py_re_scan_next(&sc)) != NULL) {
+        char *piece = (char *)malloc((size_t)(m->caps[0] - last) + 1);
+        if (!piece) py_die("MemoryError");
+        memcpy(piece, str + last, (size_t)(m->caps[0] - last));
+        piece[m->caps[0] - last] = '\0';
+        py_list_append_s(out, piece);
+        for (int i = 1; i <= pat->ngroups; i++)
+            py_list_append_s(out, py_re_group_str(m, i));  /* NULL = None */
+        last = m->caps[1];
+        done++;
+    }
+    py_list_append_s(out, py_strdup(str + last));
+    return out;
+}
+static PYAOT_UNUSED char *py_str_substring(const char *s, long long a,
+                                           long long b) {
+    if (b < a) b = a;
+    char *out = (char *)malloc((size_t)(b - a) + 1);
+    if (!out) py_die("MemoryError");
+    memcpy(out, s + a, (size_t)(b - a));
+    out[b - a] = '\0';
+    return out;
+}
+static PYAOT_UNUSED char *py_re_escape(const char *str) {
+    PyBuf out; py_buf_init(&out);
+    for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
+        if (py_re_isword(*p))
+            py_buf_putc(&out, (char)*p);
+        else {
+            py_buf_putc(&out, '\\');
+            py_buf_putc(&out, (char)*p);
+        }
+    }
+    return out.buf;
+}
+
+/* ---- hashlib shim: md5/sha1/sha224/sha256/sha384/sha512 on str
+   (UTF-8 bytes; pyaot has no bytes type yet) ---- */
+typedef struct {
+    int algo;              /* 0 md5, 1 sha1, 2 sha224, 3 sha256,
+                              4 sha384, 5 sha512 */
+    uint32_t h32[8];
+    uint64_t h64[8];
+    unsigned char buf[128];
+    size_t buflen;
+    uint64_t total;
+} PyHash;
+static PYAOT_UNUSED int py_hash_blocksize(int algo) {
+    return algo >= 4 ? 128 : 64;
+}
+static PYAOT_UNUSED int py_hash_digestsize(int algo) {
+    static const int sizes[] = {16, 20, 28, 32, 48, 64};
+    return sizes[algo];
+}
+static PYAOT_UNUSED const char *py_hash_name(int algo) {
+    static const char *names[] = {"md5", "sha1", "sha224", "sha256",
+                                  "sha384", "sha512"};
+    return names[algo];
+}
+static PYAOT_UNUSED uint32_t py_rotr32(uint32_t x, int n) {
+    return (x >> n) | (x << (32 - n));
+}
+static PYAOT_UNUSED uint32_t py_rotl32(uint32_t x, int n) {
+    return (x << n) | (x >> (32 - n));
+}
+static PYAOT_UNUSED uint64_t py_rotr64(uint64_t x, int n) {
+    return (x >> n) | (x << (64 - n));
+}
+static PYAOT_UNUSED void py_md5_block(uint32_t *h, const unsigned char *p) {
+    static const uint32_t K[64] = {
+        0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,
+        0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,
+        0x6b901122,0xfd987193,0xa679438e,0x49b40821,0xf61e2562,0xc040b340,
+        0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+        0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,
+        0x676f02d9,0x8d2a4c8a,0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,
+        0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,0x289b7ec6,0xeaa127fa,
+        0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+        0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,
+        0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,
+        0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391};
+    static const int S[64] = {
+        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+        5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21};
+    uint32_t w[16];
+    for (int i = 0; i < 16; i++)
+        w[i] = (uint32_t)p[4*i] | ((uint32_t)p[4*i+1] << 8) |
+               ((uint32_t)p[4*i+2] << 16) | ((uint32_t)p[4*i+3] << 24);
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+    for (int i = 0; i < 64; i++) {
+        uint32_t f;
+        int g;
+        if (i < 16) { f = (b & c) | (~b & d); g = i; }
+        else if (i < 32) { f = (d & b) | (~d & c); g = (5*i + 1) % 16; }
+        else if (i < 48) { f = b ^ c ^ d; g = (3*i + 5) % 16; }
+        else { f = c ^ (b | ~d); g = (7*i) % 16; }
+        f = f + a + K[i] + w[g];
+        a = d; d = c; c = b;
+        b = b + py_rotl32(f, S[i]);
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+}
+static PYAOT_UNUSED void py_sha1_block(uint32_t *h, const unsigned char *p) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[4*i] << 24) | ((uint32_t)p[4*i+1] << 16) |
+               ((uint32_t)p[4*i+2] << 8) | (uint32_t)p[4*i+3];
+    for (int i = 16; i < 80; i++)
+        w[i] = py_rotl32(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 80; i++) {
+        uint32_t f, k;
+        if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+        else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+        else { f = b ^ c ^ d; k = 0xca62c1d6; }
+        uint32_t tmp = py_rotl32(a, 5) + f + e + k + w[i];
+        e = d; d = c; c = py_rotl32(b, 30); b = a; a = tmp;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+}
+static PYAOT_UNUSED void py_sha256_block(uint32_t *h,
+                                         const unsigned char *p) {
+    static const uint32_t K[64] = {
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
+        0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
+        0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,
+        0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,
+        0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
+        0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,
+        0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
+        0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
+        0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[4*i] << 24) | ((uint32_t)p[4*i+1] << 16) |
+               ((uint32_t)p[4*i+2] << 8) | (uint32_t)p[4*i+3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = py_rotr32(w[i-15], 7) ^ py_rotr32(w[i-15], 18) ^
+                      (w[i-15] >> 3);
+        uint32_t s1 = py_rotr32(w[i-2], 17) ^ py_rotr32(w[i-2], 19) ^
+                      (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = py_rotr32(e,6) ^ py_rotr32(e,11) ^ py_rotr32(e,25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+        uint32_t S0 = py_rotr32(a,2) ^ py_rotr32(a,13) ^ py_rotr32(a,22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+    }
+    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+}
+static PYAOT_UNUSED void py_sha512_block(uint64_t *h,
+                                         const unsigned char *p) {
+    static const uint64_t K[80] = {
+        0x428a2f98d728ae22ULL,0x7137449123ef65cdULL,0xb5c0fbcfec4d3b2fULL,
+        0xe9b5dba58189dbbcULL,0x3956c25bf348b538ULL,0x59f111f1b605d019ULL,
+        0x923f82a4af194f9bULL,0xab1c5ed5da6d8118ULL,0xd807aa98a3030242ULL,
+        0x12835b0145706fbeULL,0x243185be4ee4b28cULL,0x550c7dc3d5ffb4e2ULL,
+        0x72be5d74f27b896fULL,0x80deb1fe3b1696b1ULL,0x9bdc06a725c71235ULL,
+        0xc19bf174cf692694ULL,0xe49b69c19ef14ad2ULL,0xefbe4786384f25e3ULL,
+        0x0fc19dc68b8cd5b5ULL,0x240ca1cc77ac9c65ULL,0x2de92c6f592b0275ULL,
+        0x4a7484aa6ea6e483ULL,0x5cb0a9dcbd41fbd4ULL,0x76f988da831153b5ULL,
+        0x983e5152ee66dfabULL,0xa831c66d2db43210ULL,0xb00327c898fb213fULL,
+        0xbf597fc7beef0ee4ULL,0xc6e00bf33da88fc2ULL,0xd5a79147930aa725ULL,
+        0x06ca6351e003826fULL,0x142929670a0e6e70ULL,0x27b70a8546d22ffcULL,
+        0x2e1b21385c26c926ULL,0x4d2c6dfc5ac42aedULL,0x53380d139d95b3dfULL,
+        0x650a73548baf63deULL,0x766a0abb3c77b2a8ULL,0x81c2c92e47edaee6ULL,
+        0x92722c851482353bULL,0xa2bfe8a14cf10364ULL,0xa81a664bbc423001ULL,
+        0xc24b8b70d0f89791ULL,0xc76c51a30654be30ULL,0xd192e819d6ef5218ULL,
+        0xd69906245565a910ULL,0xf40e35855771202aULL,0x106aa07032bbd1b8ULL,
+        0x19a4c116b8d2d0c8ULL,0x1e376c085141ab53ULL,0x2748774cdf8eeb99ULL,
+        0x34b0bcb5e19b48a8ULL,0x391c0cb3c5c95a63ULL,0x4ed8aa4ae3418acbULL,
+        0x5b9cca4f7763e373ULL,0x682e6ff3d6b2b8a3ULL,0x748f82ee5defb2fcULL,
+        0x78a5636f43172f60ULL,0x84c87814a1f0ab72ULL,0x8cc702081a6439ecULL,
+        0x90befffa23631e28ULL,0xa4506cebde82bde9ULL,0xbef9a3f7b2c67915ULL,
+        0xc67178f2e372532bULL,0xca273eceea26619cULL,0xd186b8c721c0c207ULL,
+        0xeada7dd6cde0eb1eULL,0xf57d4f7fee6ed178ULL,0x06f067aa72176fbaULL,
+        0x0a637dc5a2c898a6ULL,0x113f9804bef90daeULL,0x1b710b35131c471bULL,
+        0x28db77f523047d84ULL,0x32caab7b40c72493ULL,0x3c9ebe0a15c9bebcULL,
+        0x431d67c49c100d4cULL,0x4cc5d4becb3e42b6ULL,0x597f299cfc657e2aULL,
+        0x5fcb6fab3ad6faecULL,0x6c44198c4a475817ULL};
+    uint64_t w[80];
+    for (int i = 0; i < 16; i++) {
+        uint64_t v = 0;
+        for (int j = 0; j < 8; j++) v = (v << 8) | p[8*i+j];
+        w[i] = v;
+    }
+    for (int i = 16; i < 80; i++) {
+        uint64_t s0 = py_rotr64(w[i-15],1) ^ py_rotr64(w[i-15],8) ^
+                      (w[i-15] >> 7);
+        uint64_t s1 = py_rotr64(w[i-2],19) ^ py_rotr64(w[i-2],61) ^
+                      (w[i-2] >> 6);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint64_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+    for (int i = 0; i < 80; i++) {
+        uint64_t S1 = py_rotr64(e,14) ^ py_rotr64(e,18) ^ py_rotr64(e,41);
+        uint64_t ch = (e & f) ^ (~e & g);
+        uint64_t t1 = hh + S1 + ch + K[i] + w[i];
+        uint64_t S0 = py_rotr64(a,28) ^ py_rotr64(a,34) ^ py_rotr64(a,39);
+        uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint64_t t2 = S0 + maj;
+        hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+    }
+    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+}
+static PYAOT_UNUSED void py_hash_init(PyHash *hs, int algo) {
+    memset(hs, 0, sizeof(PyHash));
+    hs->algo = algo;
+    if (algo == 0) {
+        hs->h32[0]=0x67452301; hs->h32[1]=0xefcdab89;
+        hs->h32[2]=0x98badcfe; hs->h32[3]=0x10325476;
+    } else if (algo == 1) {
+        hs->h32[0]=0x67452301; hs->h32[1]=0xefcdab89; hs->h32[2]=0x98badcfe;
+        hs->h32[3]=0x10325476; hs->h32[4]=0xc3d2e1f0;
+    } else if (algo == 2) {
+        hs->h32[0]=0xc1059ed8; hs->h32[1]=0x367cd507; hs->h32[2]=0x3070dd17;
+        hs->h32[3]=0xf70e5939; hs->h32[4]=0xffc00b31; hs->h32[5]=0x68581511;
+        hs->h32[6]=0x64f98fa7; hs->h32[7]=0xbefa4fa4;
+    } else if (algo == 3) {
+        hs->h32[0]=0x6a09e667; hs->h32[1]=0xbb67ae85; hs->h32[2]=0x3c6ef372;
+        hs->h32[3]=0xa54ff53a; hs->h32[4]=0x510e527f; hs->h32[5]=0x9b05688c;
+        hs->h32[6]=0x1f83d9ab; hs->h32[7]=0x5be0cd19;
+    } else if (algo == 4) {
+        hs->h64[0]=0xcbbb9d5dc1059ed8ULL; hs->h64[1]=0x629a292a367cd507ULL;
+        hs->h64[2]=0x9159015a3070dd17ULL; hs->h64[3]=0x152fecd8f70e5939ULL;
+        hs->h64[4]=0x67332667ffc00b31ULL; hs->h64[5]=0x8eb44a8768581511ULL;
+        hs->h64[6]=0xdb0c2e0d64f98fa7ULL; hs->h64[7]=0x47b5481dbefa4fa4ULL;
+    } else {
+        hs->h64[0]=0x6a09e667f3bcc908ULL; hs->h64[1]=0xbb67ae8584caa73bULL;
+        hs->h64[2]=0x3c6ef372fe94f82bULL; hs->h64[3]=0xa54ff53a5f1d36f1ULL;
+        hs->h64[4]=0x510e527fade682d1ULL; hs->h64[5]=0x9b05688c2b3e6c1fULL;
+        hs->h64[6]=0x1f83d9abfb41bd6bULL; hs->h64[7]=0x5be0cd19137e2179ULL;
+    }
+}
+static PYAOT_UNUSED void py_hash_block(PyHash *hs, const unsigned char *p) {
+    if (hs->algo == 0) py_md5_block(hs->h32, p);
+    else if (hs->algo == 1) py_sha1_block(hs->h32, p);
+    else if (hs->algo <= 3) py_sha256_block(hs->h32, p);
+    else py_sha512_block(hs->h64, p);
+}
+static PYAOT_UNUSED void py_hash_update(PyHash *hs, const char *data) {
+    const unsigned char *p = (const unsigned char *)data;
+    size_t n = strlen(data);
+    hs->total += n;
+    int bs = py_hash_blocksize(hs->algo);
+    while (n > 0) {
+        size_t take = (size_t)bs - hs->buflen;
+        if (take > n) take = n;
+        memcpy(hs->buf + hs->buflen, p, take);
+        hs->buflen += take;
+        p += take;
+        n -= take;
+        if (hs->buflen == (size_t)bs) {
+            py_hash_block(hs, hs->buf);
+            hs->buflen = 0;
+        }
+    }
+}
+static PYAOT_UNUSED void py_hash_final(PyHash *orig, unsigned char *out) {
+    PyHash hs = *orig;
+    int bs = py_hash_blocksize(hs.algo);
+    uint64_t bits = hs.total * 8;
+    unsigned char pad[256];
+    size_t padlen = 0;
+    pad[padlen++] = 0x80;
+    size_t len_bytes = hs.algo >= 4 ? 16 : 8;
+    while ((hs.buflen + padlen) % (size_t)bs != (size_t)bs - len_bytes)
+        pad[padlen++] = 0;
+    if (hs.algo == 0) {
+        for (int i = 0; i < 8; i++)
+            pad[padlen++] = (unsigned char)(bits >> (8 * i));
+    } else {
+        if (len_bytes == 16)
+            for (int i = 0; i < 8; i++) pad[padlen++] = 0;
+        for (int i = 7; i >= 0; i--)
+            pad[padlen++] = (unsigned char)(bits >> (8 * i));
+    }
+    /* feed padding without touching total */
+    const unsigned char *p = pad;
+    size_t n = padlen;
+    while (n > 0) {
+        size_t take = (size_t)bs - hs.buflen;
+        if (take > n) take = n;
+        memcpy(hs.buf + hs.buflen, p, take);
+        hs.buflen += take;
+        p += take;
+        n -= take;
+        if (hs.buflen == (size_t)bs) {
+            py_hash_block(&hs, hs.buf);
+            hs.buflen = 0;
+        }
+    }
+    int digest = py_hash_digestsize(hs.algo);
+    if (hs.algo == 0) {
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+                out[4*i+j] = (unsigned char)(hs.h32[i] >> (8*j));
+    } else if (hs.algo <= 3) {
+        int words = digest / 4;
+        for (int i = 0; i < words; i++)
+            for (int j = 0; j < 4; j++)
+                out[4*i+j] = (unsigned char)(hs.h32[i] >> (24 - 8*j));
+    } else {
+        int words = digest / 8;
+        for (int i = 0; i < words; i++)
+            for (int j = 0; j < 8; j++)
+                out[8*i+j] = (unsigned char)(hs.h64[i] >> (56 - 8*j));
+    }
+}
+static PYAOT_UNUSED PyHash *py_hash_new(int algo, const char *data) {
+    PyHash *hs = (PyHash *)malloc(sizeof(PyHash));
+    if (!hs) py_die("MemoryError");
+    py_hash_init(hs, algo);
+    if (data) py_hash_update(hs, data);
+    return hs;
+}
+static PYAOT_UNUSED PyHash *py_hash_named(const char *name,
+                                          const char *data) {
+    static const char *names[] = {"md5", "sha1", "sha224", "sha256",
+                                  "sha384", "sha512"};
+    for (int i = 0; i < 6; i++)
+        if (strcmp(name, names[i]) == 0) return py_hash_new(i, data);
+    py_die("ValueError: unsupported hash type in pyaot hashlib shim");
+    return NULL;
+}
+static PYAOT_UNUSED char *py_hash_hexdigest(PyHash *hs) {
+    unsigned char digest[64];
+    py_hash_final(hs, digest);
+    int n = py_hash_digestsize(hs->algo);
+    char *out = (char *)malloc((size_t)n * 2 + 1);
+    if (!out) py_die("MemoryError");
+    static const char *hex = "0123456789abcdef";
+    for (int i = 0; i < n; i++) {
+        out[2*i] = hex[digest[i] >> 4];
+        out[2*i+1] = hex[digest[i] & 15];
+    }
+    out[2*n] = '\0';
+    return out;
+}
+static PYAOT_UNUSED char *py_hash_digest_str(PyHash *hs) {
+    /* raw digest as str; embedded NUL bytes truncate later str ops */
+    unsigned char digest[64];
+    py_hash_final(hs, digest);
+    int n = py_hash_digestsize(hs->algo);
+    char *out = (char *)malloc((size_t)n + 1);
+    if (!out) py_die("MemoryError");
+    memcpy(out, digest, (size_t)n);
+    out[n] = '\0';
+    return out;
+}
+static PYAOT_UNUSED PyHash *py_hash_copy(PyHash *hs) {
+    PyHash *out = (PyHash *)malloc(sizeof(PyHash));
+    if (!out) py_die("MemoryError");
+    *out = *hs;
+    return out;
+}
+static PYAOT_UNUSED char *py_hash_repr(PyHash *hs) {
+    char buf[128];
+    snprintf(buf, sizeof buf, "<%s _hashlib.HASH object @ %p>",
+             py_hash_name(hs->algo), (void *)hs);
+    return py_strdup(buf);
+}
+/* ---- warnings shim (warn prints to stderr; filters are no-ops) ---- */
+static PYAOT_UNUSED void py_warn(const char *msg, const char *category) {
+    fprintf(stderr, "%s: %s\n", category ? category : "UserWarning", msg);
+}
 """
 
 
@@ -1240,8 +4763,12 @@ def annotation_type(node, owner, compiler=None, module=None):
             return make_list(annotation_type(node.slice, owner, compiler, module) or "unknown")
         if head_name in ("Dict", "Mapping", "MutableMapping"):
             if isinstance(node.slice, ast.Tuple) and len(node.slice.elts) == 2:
-                vt = annotation_type(node.slice.elts[1], owner, compiler, module)
-                return make_dict(vt if vt in DICT_VALUES else "unknown")
+                kt = annotation_type(node.slice.elts[0], owner, compiler,
+                                     module)
+                vt = annotation_type(node.slice.elts[1], owner, compiler,
+                                     module)
+                return make_dict(vt or "unknown",
+                                 kt if kt in DICT_KEY_TYPES else "str")
             return make_dict("unknown")
         if head_name in ("Tuple", "tuple"):
             if isinstance(node.slice, ast.Tuple):
@@ -1255,6 +4782,10 @@ def annotation_type(node, owner, compiler=None, module=None):
                     for e in node.slice.elts])
             return make_tuple([
                 annotation_type(node.slice, owner, compiler, module) or "unknown"])
+        if head_name in ("Pattern",):
+            return "re_pattern"
+        if head_name in ("Match",):
+            return "re_match"
         if head_name in ("Callable", "Literal", "Any", "Type", "ClassVar", "Final"):
             if head_name in ("ClassVar", "Final"):
                 return annotation_type(node.slice, owner, compiler, module)
@@ -1274,6 +4805,11 @@ def annotation_type(node, owner, compiler=None, module=None):
         if module is not None and node.id in module.from_imports \
                 and module.from_imports[node.id][0] == "typing":
             return "unknown"
+        if module is not None and node.id in module.from_imports \
+                and module.from_imports[node.id][0] == "re":
+            return {"Pattern": "re_pattern",
+                    "Match": "re_match"}.get(
+                        module.from_imports[node.id][1], "unknown")
         if node.id in ANNOTATIONS:
             return ANNOTATIONS[node.id]
         if node.id == "dict":
@@ -1296,15 +4832,18 @@ def annotation_type(node, owner, compiler=None, module=None):
                 raise CompileError("dict annotation must be dict[str, V]", node)
             kt = annotation_type(node.slice.elts[0], owner, compiler, module)
             vt = annotation_type(node.slice.elts[1], owner, compiler, module)
-            if kt != "str" or vt not in DICT_VALUES:
+            if kt not in DICT_KEY_TYPES:
                 raise CompileError(
-                    "only dict[str, int|float|bool|str] is supported", node)
-            return make_dict(vt)
+                    "dict keys must be int, float, bool, or str in pyaot",
+                    node)
+            return make_dict(vt, kt)
     if isinstance(node, ast.Attribute) and compiler is not None and module is not None:
         # helper.ClassName annotation
         if isinstance(node.value, ast.Name) and node.value.id in module.imports:
             mod_name = module.imports[node.value.id]
-            if mod_name != "math":
+            if mod_name == "re" and node.attr in ("Pattern", "Match"):
+                return "re_pattern" if node.attr == "Pattern" else "re_match"
+            if mod_name not in SHIM_MODULES:
                 key = f"{compiler.modules[mod_name].prefix}.{node.attr}"
                 if key in compiler.classes:
                     return "class:" + key
@@ -1333,12 +4872,17 @@ class Compiler:
         self.module_order = []   # Module objects, dependencies first
         self.classes = {}        # class key -> ClassInfo
         self.changed = False
+        self.json_loads_targets = {}  # id(json.loads call) -> target type
+        self.json_loads_calls = {}    # id(json.loads call) -> call node
         self._loading = []       # module names on the import stack
         self._next_tid = 1
         entry_dir = os.path.dirname(os.path.abspath(filename)) \
             if filename != "<input>" else None
         self.entry_dir = entry_dir
         self.entry = self._load_module("__main__", source, filename)
+        self.re_var_groups = {}   # var/attr name -> {ngroups} for patterns
+        self.re_match_groups = {} # var/attr name -> {ngroups} for matches
+        self._scan_re_info()
 
     # ---------- module loading / imports ----------
     def _parse(self, source, filename):
@@ -1414,7 +4958,7 @@ class Compiler:
 
     def _import_module(self, mod_name, node, importer):
         """Load a local module (sibling or package) or a shim; return name."""
-        if mod_name in ("math", "typing", "__future__", "asyncio", "dataclasses"):
+        if mod_name in SHIM_MODULES:
             return mod_name
         if mod_name in self.modules:
             if mod_name in self._loading:
@@ -1429,9 +4973,9 @@ class Compiler:
         if not candidate:
             raise CompileError(
                 f"cannot import {mod_name!r}: no local module file found "
-                "(only local modules/packages and the math/typing/asyncio/"
-                "dataclasses shims are supported; external packages cannot "
-                "be compiled by pyaot)", node)
+                "(only local modules/packages and the stdlib shims "
+                f"{', '.join(sorted(SHIM_MODULES))} are supported; external "
+                "packages cannot be compiled by pyaot)", node)
         with open(candidate, "r", encoding="utf-8") as f:
             source = f.read()
         self._load_module(mod_name, source, candidate)
@@ -1486,6 +5030,23 @@ class Compiler:
                                 f"math.{alias.name} is not in the pyaot math shim "
                                 f"(supported: {', '.join(sorted(MATH_FUNCS))} and "
                                 f"{', '.join(sorted(MATH_CONSTS))})", stmt)
+                    elif target in SHIM_MODULES:
+                        if alias.name in SHIM_SUBMODULES.get(target, {}):
+                            module.imports[bind] = \
+                                SHIM_SUBMODULES[target][alias.name]
+                            continue
+                        supported = SHIM_FUNCS.get(target, set()) | \
+                            set(SHIM_CONSTS.get(target, {}))
+                        if target == "re":
+                            supported = supported | {"error", "Pattern",
+                                                     "Match"}
+                        if target == "os":
+                            supported = supported | {"environ", "path"}
+                        if alias.name not in supported:
+                            raise CompileError(
+                                f"{target}.{alias.name} is not in the pyaot "
+                                f"{target} shim (supported: "
+                                f"{', '.join(sorted(supported))})", stmt)
                     elif alias.name in self.modules[target].from_imports:
                         # re-exported name: from pkg import name where
                         # pkg/__init__ did from .mod import name
@@ -1574,7 +5135,7 @@ class Compiler:
                 elif isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name) \
                         and base.value.id in module.imports:
                     mod_name = module.imports[base.value.id]
-                    if mod_name != "math" and base.attr in self.modules[mod_name].classes:
+                    if mod_name not in SHIM_MODULES and base.attr in self.modules[mod_name].classes:
                         base_key = f"{self.modules[mod_name].prefix}.{base.attr}"
                 if base_key is None:
                     raise CompileError(
@@ -1754,8 +5315,18 @@ class Compiler:
             merged = self.promote_type(list_elem_type(a), list_elem_type(b))
             return make_list(merged) if merged is not None else None
         if is_dict(a) and is_dict(b):
-            merged = self.promote_type(dict_value_type(a), dict_value_type(b))
-            return make_dict(merged) if merged is not None else None
+            ka, kb = dict_key_type(a), dict_key_type(b)
+            if ka == "unknown":
+                key = kb
+            elif kb == "unknown" or ka == kb:
+                key = ka
+            elif {ka, kb} == {"int", "bool"}:
+                key = "int"
+            else:
+                return None
+            merged = self.promote_type(dict_value_type(a),
+                                       dict_value_type(b))
+            return make_dict(merged, key) if merged is not None else None
         merged = promote(a, b)
         if merged is not None:
             return merged
@@ -2026,6 +5597,12 @@ class Compiler:
             target, orig = module.from_imports[name]
             if target == "math":
                 return "float" if orig in MATH_CONSTS else "unknown"
+            if (target, orig) == ("os", "environ"):
+                return "environ"
+            if orig in SHIM_CONSTS.get(target, {}):
+                return SHIM_CONSTS[target][orig][0]
+            if target in SHIM_MODULES:
+                return "unknown"
             dep = self.modules[target]
             if orig in dep.module_vars:
                 return dep.module_vars[orig]
@@ -2044,6 +5621,14 @@ class Compiler:
                 self.infer_stmts(fn.node.body, Scope(fn.module, fn))
             if not self.changed:
                 break
+        for call_id, call_node in self.json_loads_calls.items():
+            if call_id not in self.json_loads_targets:
+                raise CompileError(
+                    "json.loads() needs a known target type in pyaot: "
+                    "annotate the variable, e.g. "
+                    "data: dict[str, int] = json.loads(s), assign to an "
+                    "already-typed variable, or return it from a function "
+                    "with a return annotation", call_node)
         for fn in self.all_functions():
             for p in fn.all_params:
                 if fn.param_types[p] == "unknown":
@@ -2077,6 +5662,12 @@ class Compiler:
                         continue
                     value = item.value
                     if value is not None:
+                        if isinstance(item, ast.AnnAssign):
+                            self._record_json_loads(
+                                value,
+                                annotation_type(item.annotation, "variable",
+                                                self, scope.module),
+                                scope)
                         t = self.expr_type(value, scope)
                         targets = item.targets if isinstance(item, ast.Assign) else [item.target]
                         for target in targets:
@@ -2091,6 +5682,8 @@ class Compiler:
             self.infer_assign(node.targets, node.value, scope, node)
         elif isinstance(node, ast.AnnAssign):
             ann = annotation_type(node.annotation, "variable", self, scope.module)
+            if node.value is not None:
+                self._record_json_loads(node.value, ann, scope)
             if isinstance(node.target, ast.Name):
                 self.set_type(self.var_table(scope, node.target.id),
                               node.target.id, ann, node)
@@ -2148,6 +5741,8 @@ class Compiler:
                     raise CompileError(
                         "return with a value in a generator function is not "
                         "supported (eager yield subset)", node)
+                self._record_json_loads(
+                    node.value, scope.function.return_type, scope)
                 t = self.expr_type(node.value, scope)
                 fn = scope.function
                 merged = self.promote_type(fn.return_type, t)
@@ -2162,14 +5757,36 @@ class Compiler:
             self.expr_type(node.value, scope)
         elif isinstance(node, ast.Delete):
             for target in node.targets:
+                if isinstance(target, ast.Name):
+                    continue
+                if isinstance(target, ast.Attribute):
+                    self.expr_type(target.value, scope)
+                    continue
                 if not isinstance(target, ast.Subscript):
-                    raise CompileError("only del dict[key] is supported", node)
+                    raise CompileError(
+                        "unsupported del target", node)
                 base = self.expr_type(target.value, scope)
+                if isinstance(target.slice, ast.Slice):
+                    for part in (target.slice.lower, target.slice.upper,
+                                 target.slice.step):
+                        if part is not None:
+                            self.expr_type(part, scope)
+                    if not is_list(base) and base != "unknown":
+                        raise CompileError(
+                            f"cannot del a slice of {base}", node)
+                    continue
                 idx = self.expr_type(target.slice, scope)
-                if not is_dict(base) and base != "unknown":
-                    raise CompileError("only del dict[key] is supported", node)
-                if idx not in ("str", "unknown"):
-                    raise CompileError("dict key must be str", node)
+                if is_dict(base):
+                    if idx not in (dict_key_type(base), "unknown") and \
+                            not (dict_key_type(base) == "int"
+                                 and idx == "bool"):
+                        raise CompileError(
+                            f"dict key must be {dict_key_type(base)}", node)
+                elif is_list(base):
+                    if idx not in ("int", "bool", "unknown"):
+                        raise CompileError("list index must be int", node)
+                elif base != "unknown":
+                    raise CompileError(f"cannot del items of {base}", node)
         elif isinstance(node, ast.With):
             for item in node.items:
                 t = self.expr_type(item.context_expr, scope)
@@ -2193,8 +5810,17 @@ class Compiler:
                     names = handler.type.elts if isinstance(
                         handler.type, ast.Tuple) else [handler.type]
                     for name_node in names:
-                        if not isinstance(name_node, ast.Name) \
-                                or name_node.id not in EXCEPTIONS:
+                        ok = isinstance(name_node, ast.Name) and (
+                            name_node.id in EXCEPTIONS or
+                            scope.module.from_imports.get(name_node.id)
+                            == ("re", "error"))
+                        if isinstance(name_node, ast.Attribute) \
+                                and name_node.attr == "error" \
+                                and isinstance(name_node.value, ast.Name) \
+                                and scope.module.imports.get(
+                                    name_node.value.id) == "re":
+                            ok = True
+                        if not ok:
                             raise CompileError(
                                 "except clause must name a builtin exception "
                                 f"({', '.join(sorted(EXCEPTIONS))})", handler)
@@ -2238,9 +5864,10 @@ class Compiler:
             if not is_dict(base) and base != "unknown":
                 raise CompileError(f".{it.func.attr}() is only supported on dicts", it)
             value_t = dict_value_type(base) if is_dict(base) else "unknown"
+            key_t = dict_key_type(base) if is_dict(base) else "str"
             if it.func.attr == "items":
-                return ["str", value_t]
-            return ["str" if it.func.attr == "keys" else value_t]
+                return [key_t, value_t]
+            return [key_t if it.func.attr == "keys" else value_t]
         if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
                 and it.func.id == "enumerate":
             if it.keywords or not (1 <= len(it.args) <= 2):
@@ -2313,7 +5940,20 @@ class Compiler:
         elif isinstance(target, ast.Subscript):
             self.infer_subscript_assign(target, t, scope, node)
         elif isinstance(target, (ast.Tuple, ast.List)):
-            raise CompileError("nested unpacking is not supported", node)
+            if is_tuple(t):
+                elems = tuple_elem_types(t)
+                if len(elems) != len(target.elts):
+                    raise CompileError(
+                        "nested unpacking length mismatch", node)
+                for elt, elem_t in zip(target.elts, elems):
+                    self.infer_assign_typed(elt, elem_t, scope, node)
+                return
+            if is_list(t):
+                for elt in target.elts:
+                    self.infer_assign_typed(elt, list_elem_type(t),
+                                            scope, node)
+                return
+            raise CompileError(f"cannot unpack {t}", node)
         else:
             raise CompileError(
                 f"unsupported assignment target: {type(target).__name__}", node)
@@ -2325,9 +5965,56 @@ class Compiler:
             # unpacking: a, b = expr (tuple literal, tuple value, or
             # homogeneous list of matching length is not known statically,
             # so list unpacking checks length at runtime in codegen)
-            if any(isinstance(e, ast.Starred) for e in targets[0].elts):
-                raise CompileError("starred unpacking targets are not supported", node)
+            starred = [i for i, e in enumerate(targets[0].elts)
+                       if isinstance(e, ast.Starred)]
+            if len(starred) > 1:
+                raise CompileError(
+                    "multiple starred unpacking targets are not supported",
+                    node)
             t = self.expr_type(value, scope)
+            if starred:
+                si = starred[0]
+                before = targets[0].elts[:si]
+                after = targets[0].elts[si + 1:]
+                if is_tuple(t):
+                    elems = tuple_elem_types(t)
+                    if len(elems) < len(before) + len(after):
+                        raise CompileError(
+                            "unpacking assignment length mismatch", node)
+                    mid = elems[len(before):len(elems) - len(after)
+                                if after else len(elems)]
+                    mid_t = "unknown"
+                    for e in mid:
+                        merged = self.promote_type(mid_t, e)
+                        if merged is None:
+                            raise CompileError(
+                                "starred unpacking of a heterogeneous "
+                                "tuple is not supported", node)
+                        mid_t = merged
+                    for target, elem_t in zip(before, elems):
+                        self.infer_assign_typed(target, elem_t, scope, node)
+                    self.infer_assign_typed(targets[0].elts[si].value,
+                                            make_list(mid_t), scope, node)
+                    for target, elem_t in zip(
+                            after, elems[len(elems) - len(after):]):
+                        self.infer_assign_typed(target, elem_t, scope, node)
+                    return
+                if is_list(t) or t == "str":
+                    elem_t = list_elem_type(t) if is_list(t) else "str"
+                    for target in before + after:
+                        self.infer_assign_typed(target, elem_t, scope, node)
+                    self.infer_assign_typed(targets[0].elts[si].value,
+                                            make_list(elem_t), scope, node)
+                    return
+                if t == "unknown":
+                    for target in before + after:
+                        self.infer_assign_typed(target, "unknown", scope,
+                                                node)
+                    self.infer_assign_typed(targets[0].elts[si].value,
+                                            make_list("unknown"), scope,
+                                            node)
+                    return
+                raise CompileError(f"cannot unpack {t}", node)
             if is_tuple(t):
                 elems = tuple_elem_types(t)
                 if len(elems) != len(targets[0].elts):
@@ -2344,6 +6031,16 @@ class Compiler:
                     self.infer_assign_typed(target, "unknown", scope, node)
                 return
             raise CompileError(f"cannot unpack {t}", node)
+        for target in targets:
+            if isinstance(target, ast.Name):
+                self._record_json_loads(
+                    value, self.lookup_type(scope, target.id), scope)
+            elif isinstance(target, ast.Attribute):
+                try:
+                    self._record_json_loads(
+                        value, self.attribute_type(target, scope), scope)
+                except CompileError:
+                    pass
         t = self.expr_type(value, scope)
         for target in targets:
             if isinstance(target, ast.Name):
@@ -2367,6 +6064,12 @@ class Compiler:
     def infer_subscript_assign(self, target, value_type, scope, node):
         base_node = target.value
         base = self.expr_type(base_node, scope)
+        if isinstance(target.slice, ast.Slice):
+            if is_list(base) and is_list(value_type):
+                if isinstance(base_node, ast.Name):
+                    self.set_type(self.var_table(scope, base_node.id),
+                                  base_node.id, value_type, node)
+            return
         if is_list(base):
             if isinstance(base_node, ast.Name):
                 self.set_type(self.var_table(scope, base_node.id), base_node.id,
@@ -2380,16 +6083,19 @@ class Compiler:
                     node)
             return
         if is_dict(base) or base == "unknown":
-            if value_type != "unknown" and value_type not in DICT_VALUES:
-                raise CompileError(
-                    f"dict values must be int/float/bool/str, not {value_type}", node)
-            if isinstance(base_node, ast.Name) and base in ("unknown",) or is_dict(base):
-                if isinstance(base_node, ast.Name):
-                    self.set_type(self.var_table(scope, base_node.id), base_node.id,
-                                  make_dict(value_type), node)
-                elif isinstance(base_node, ast.Attribute):
-                    self.infer_attribute_assign(base_node, make_dict(value_type),
-                                                scope, node)
+            key_t = dict_key_type(base) if is_dict(base) else "str"
+            if isinstance(target.slice, ast.Slice):
+                return
+            kt = self.expr_type(target.slice, scope)
+            if kt in DICT_KEY_TYPES:
+                key_t = kt
+            if isinstance(base_node, ast.Name):
+                self.set_type(self.var_table(scope, base_node.id),
+                              base_node.id,
+                              make_dict(value_type, key_t), node)
+            elif isinstance(base_node, ast.Attribute):
+                self.infer_attribute_assign(
+                    base_node, make_dict(value_type, key_t), scope, node)
             return
         raise CompileError(f"cannot assign items on {base}", node)
 
@@ -2401,8 +6107,9 @@ class Compiler:
             module = scope.module
             if obj.id in module.imports:
                 mod_name = module.imports[obj.id]
-                if mod_name == "math":
-                    raise CompileError("cannot assign to math attributes", node)
+                if mod_name in SHIM_MODULES:
+                    raise CompileError(
+                        f"cannot assign to {mod_name} attributes", node)
                 dep = self.modules[mod_name]
                 if attr not in dep.module_vars:
                     raise CompileError(
@@ -2420,6 +6127,10 @@ class Compiler:
                               what="class variable")
                 return
         obj_type = self.expr_type(obj, scope)
+        if obj_type in ("re_pattern", "re_match", "hash"):
+            raise CompileError(
+                f"cannot set attribute {attr!r} on {obj_type} "
+                "(read-only)", node)
         if is_class(obj_type):
             info = self.classes[class_key(obj_type)]
             # Assigning defines/updates the instance field on the exact class
@@ -2441,7 +6152,18 @@ class Compiler:
     def check_subscript_target(self, node, scope):
         """Validate d[k]/lst[i] target; return element type."""
         if isinstance(node.slice, ast.Slice):
-            raise CompileError("slices are not supported", node)
+            base = self.expr_type(node.value, scope)
+            for part in (node.slice.lower, node.slice.upper,
+                         node.slice.step):
+                if part is not None:
+                    self.expr_type(part, scope)
+            if is_list(base):
+                return base
+            if base == "unknown":
+                return "unknown"
+            raise CompileError(
+                f"slice assignment is only supported on lists, not {base}",
+                node)
         base = self.expr_type(node.value, scope)
         idx = self.expr_type(node.slice, scope)
         if is_list(base):
@@ -2449,8 +6171,11 @@ class Compiler:
                 raise CompileError("list index must be int", node)
             return list_elem_type(base)
         if is_dict(base):
-            if idx not in ("str", "unknown"):
-                raise CompileError("dict key must be str", node)
+            if idx not in (dict_key_type(base), "unknown") and not (
+                    dict_key_type(base) == "int" and idx == "bool"):
+                raise CompileError(
+                    f"dict key must be {dict_key_type(base)}, not {idx}",
+                    node)
             return dict_value_type(base)
         if base == "unknown":
             return "unknown"
@@ -2473,7 +6198,7 @@ class Compiler:
         if t == "str":
             return "str"
         if is_dict(t):
-            return "str"  # iterating a dict yields keys
+            return dict_key_type(t)  # iterating a dict yields keys
         if is_set(t):
             return set_elem_type(t)
         if is_tuple(t):
@@ -2494,6 +6219,8 @@ class Compiler:
             "a set, or a tuple", node)
 
     def binop_type(self, lt, op, rt, node):
+        if lt == "str" and isinstance(op, ast.Mod):
+            return "str"
         if isinstance(op, ast.BitOr) and (is_dict(lt) or is_dict(rt)):
             if lt == "unknown" or rt == "unknown":
                 return lt if is_dict(lt) else rt
@@ -2521,6 +6248,8 @@ class Compiler:
         if lt == "unknown" or rt == "unknown":
             return "unknown"
         if lt == "str" or rt == "str":
+            if isinstance(op, ast.Mod) and lt == "str":
+                return "str"
             if isinstance(op, ast.Add) and lt == rt == "str":
                 return "str"
             if isinstance(op, ast.Mult) and {lt, rt} <= {"str", "int", "bool"}:
@@ -2557,6 +6286,23 @@ class Compiler:
 
     def attribute_type(self, node, scope):
         obj, attr = node.value, node.attr
+        shim = shim_attr_chain(node, scope.module)
+        if shim is not None and shim[0] != "math":
+            mod, name = shim
+            if (mod, name) == ("os", "environ"):
+                return "environ"
+            if name in SHIM_CONSTS.get(mod, {}):
+                return SHIM_CONSTS[mod][name][0]
+            if name in SHIM_SUBMODULES.get(mod, {}):
+                raise CompileError(
+                    f"module {mod}.{name} used as a value is not supported "
+                    f"(call {mod}.{name}.<function>(...) directly)", node)
+            if name in SHIM_FUNCS.get(mod, set()):
+                raise CompileError(
+                    f"function {mod}.{name} used as a value is not "
+                    "supported", node)
+            raise CompileError(
+                f"{mod}.{name} is not in the pyaot {mod} shim", node)
         if isinstance(obj, ast.Name):
             module = scope.module
             if obj.id in module.imports:
@@ -2585,6 +6331,37 @@ class Compiler:
                 raise CompileError(
                     f"class {obj.id!r} has no class variable {attr!r}", node)
         obj_type = self.expr_type(obj, scope)
+        if obj_type == "re_pattern":
+            types = {"pattern": "str", "flags": "int", "groups": "int",
+                     "groupindex": make_dict("int")}
+            if attr in types:
+                return types[attr]
+            raise CompileError(
+                f"pattern has no attribute {attr!r} in pyaot "
+                "(pattern, flags, groups, groupindex)", node)
+        if obj_type == "re_match":
+            types = {"re": "re_pattern", "string": "str", "pos": "int",
+                     "endpos": "int", "lastindex": "int",
+                     "lastgroup": "str"}
+            if attr in types:
+                return types[attr]
+            raise CompileError(
+                f"match has no attribute {attr!r} in pyaot (re, string, "
+                "pos, endpos, lastindex, lastgroup)", node)
+        if obj_type == "hash":
+            types = {"name": "str", "digest_size": "int",
+                     "block_size": "int"}
+            if attr in types:
+                return types[attr]
+            raise CompileError(
+                f"hash has no attribute {attr!r} in pyaot (name, "
+                "digest_size, block_size)", node)
+        if obj_type == "typeobj":
+            if attr == "__name__":
+                return "str"
+            raise CompileError(
+                f"type object has no attribute {attr!r} in pyaot "
+                "(__name__ only)", node)
         if is_class(obj_type):
             key = class_key(obj_type)
             _, method = self.find_method(key, attr)
@@ -2634,7 +6411,13 @@ class Compiler:
                     f"module {node.id!r} used as a value is not supported", node)
             if node.id in module.from_imports:
                 target, orig = module.from_imports[node.id]
-                if target != "math" and orig not in self.modules[target].module_vars:
+                if target == "math" or (target, orig) == ("os", "environ") \
+                        or orig in SHIM_CONSTS.get(target, {}):
+                    pass
+                elif target in SHIM_MODULES:
+                    raise CompileError(
+                        f"imported {node.id!r} used as a value is not supported", node)
+                elif orig not in self.modules[target].module_vars:
                     raise CompileError(
                         f"imported {node.id!r} used as a value is not supported", node)
             if node.id in BUILTINS:
@@ -2676,13 +6459,20 @@ class Compiler:
                     [self.expr_type(c, scope) for c in node.comparators]
             for op, lt, rt in zip(node.ops, types, types[1:]):
                 if isinstance(op, (ast.In, ast.NotIn)):
-                    if rt not in ("str", "unknown") and not is_dict(rt) \
+                    if rt not in ("str", "unknown", "environ") and not is_dict(rt) \
                             and not is_list(rt) and not is_set(rt) and not is_tuple(rt):
                         raise CompileError(
                             "in operator needs a list, string, dict, set, or tuple "
                             "on the right", node)
-                    if is_dict(rt) and lt not in ("str", "unknown"):
-                        raise CompileError("dict membership test needs a str key", node)
+                    if is_dict(rt) and lt not in (
+                            dict_key_type(rt), "unknown") and not (
+                            dict_key_type(rt) == "int" and lt == "bool"):
+                        raise CompileError(
+                            f"dict membership test needs a "
+                            f"{dict_key_type(rt)} key", node)
+                    if rt == "environ" and lt not in ("str", "unknown"):
+                        raise CompileError(
+                            "environ membership test needs a str key", node)
                 elif isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)):
                     if isinstance(op, (ast.Is, ast.IsNot)) \
                             and "none" not in (lt, rt) and "unknown" not in (lt, rt):
@@ -2714,10 +6504,24 @@ class Compiler:
             return merged
         if isinstance(node, ast.Call):
             return self.call_type(node, scope)
+        if isinstance(node, ast.NamedExpr):
+            t = self.expr_type(node.value, scope)
+            if not isinstance(node.target, ast.Name):
+                raise CompileError("walrus target must be a name", node)
+            self.set_type(self.var_table(scope, node.target.id),
+                          node.target.id, t, node)
+            return t
         if isinstance(node, ast.List):
             elem_type = "unknown"
             for elt in node.elts:
-                t = self.expr_type(elt, scope)
+                if isinstance(elt, ast.Starred):
+                    t = self.expr_type(elt.value, scope)
+                    t = list_elem_type(t) if is_list(t) else \
+                        "str" if t == "str" else \
+                        dict_key_type(t) if is_dict(t) else \
+                        set_elem_type(t) if is_set(t) else t
+                else:
+                    t = self.expr_type(elt, scope)
                 if t == "void":
                     raise CompileError("list element cannot be a void call/None result", elt)
                 merged = self.promote_type(elem_type, t)
@@ -2730,8 +6534,12 @@ class Compiler:
             elem_type = "unknown"
             for elt in node.elts:
                 if isinstance(elt, ast.Starred):
-                    raise CompileError("set unpacking {*s} is not supported", elt)
-                t = self.expr_type(elt, scope)
+                    t = self.expr_type(elt.value, scope)
+                    t = list_elem_type(t) if is_list(t) else \
+                        "str" if t == "str" else \
+                        set_elem_type(t) if is_set(t) else t
+                else:
+                    t = self.expr_type(elt, scope)
                 merged = self.promote_type(elem_type, t)
                 if merged is None:
                     raise CompileError(
@@ -2748,34 +6556,65 @@ class Compiler:
             elem_types = []
             for elt in node.elts:
                 if isinstance(elt, ast.Starred):
-                    raise CompileError("tuple unpacking (*t,) is not supported", elt)
+                    t = self.expr_type(elt.value, scope)
+                    if is_tuple(t):
+                        elem_types.extend(tuple_elem_types(t))
+                        continue
+                    if is_list(t):
+                        raise CompileError(
+                            "tuple unpacking (*list,) needs a tuple value "
+                            "in pyaot (length is static)", elt)
+                    raise CompileError(
+                        f"cannot unpack {t} in tuple literal", elt)
                 t = self.expr_type(elt, scope)
-                if is_tuple(t):
-                    raise CompileError("nested tuples are not supported", elt)
                 if t == "void":
                     raise CompileError("tuple element cannot be a void call", elt)
                 elem_types.append(t)
             return make_tuple(elem_types)
         if isinstance(node, ast.Dict):
             value_type = "unknown"
+            key_type = "unknown"
             for k_node, v_node in zip(node.keys, node.values):
                 if k_node is None:
-                    raise CompileError("dict unpacking {**d} is not supported", node)
+                    t = self.expr_type(v_node, scope)
+                    if not is_dict(t) and t != "unknown":
+                        raise CompileError(
+                            "dict unpacking {**d} needs a dict", v_node)
+                    if is_dict(t):
+                        merged = promote(value_type, dict_value_type(t))
+                        if merged is None:
+                            raise CompileError(
+                                "dict values must have one type", v_node)
+                        value_type = merged
+                        km = promote(key_type, dict_key_type(t))
+                        if km is None:
+                            raise CompileError(
+                                "dict keys must have one type", v_node)
+                        key_type = km
+                    continue
                 kt = self.expr_type(k_node, scope)
-                if kt not in ("str", "unknown"):
+                if kt not in DICT_KEY_TYPES and kt != "unknown":
                     raise CompileError(
-                        f"only dict[str, V] is supported, found key of type {kt}", k_node)
+                        f"dict keys must be int, float, bool, or str, "
+                        f"not {kt}", k_node)
+                km = promote(key_type, kt)
+                if km is None:
+                    raise CompileError(
+                        f"dict keys must have one type, found "
+                        f"{key_type} and {kt}", k_node)
+                key_type = km
                 vt = self.expr_type(v_node, scope)
-                if vt != "unknown" and vt not in DICT_VALUES:
+                if vt == "void":
                     raise CompileError(
-                        f"dict values must be int/float/bool/str, not {vt}", v_node)
-                merged = promote(value_type, vt)
+                        "dict value cannot be a void call", v_node)
+                merged = self.promote_type(value_type, vt)
                 if merged is None:
                     raise CompileError(
                         f"dict values must have one type, found {value_type} and {vt}",
                         v_node)
                 value_type = merged
-            return make_dict(value_type)
+            return make_dict(value_type,
+                             key_type if key_type != "unknown" else "str")
         if isinstance(node, ast.Subscript):
             if isinstance(node.slice, ast.Slice):
                 base = self.expr_type(node.value, scope)
@@ -2801,6 +6640,10 @@ class Compiler:
                 raise CompileError(f"cannot slice {base}", node)
             base = self.expr_type(node.value, scope)
             idx = self.expr_type(node.slice, scope)
+            if base == "environ":
+                if idx not in ("str", "unknown"):
+                    raise CompileError("os.environ key must be str", node)
+                return "str"
             if is_list(base):
                 if idx not in ("int", "bool", "unknown"):
                     raise CompileError("list index must be int", node)
@@ -2810,8 +6653,11 @@ class Compiler:
                     raise CompileError("string index must be int", node)
                 return "str"
             if is_dict(base):
-                if idx not in ("str", "unknown"):
-                    raise CompileError("dict key must be str", node)
+                if idx not in (dict_key_type(base), "unknown") and not (
+                        dict_key_type(base) == "int" and idx == "bool"):
+                    raise CompileError(
+                        f"dict key must be {dict_key_type(base)}, "
+                        f"not {idx}", node)
                 return dict_value_type(base)
             if is_tuple(base):
                 elems = tuple_elem_types(base)
@@ -2835,6 +6681,11 @@ class Compiler:
                 if idx not in ("int", "bool", "unknown"):
                     raise CompileError("tuple index must be int", node)
                 return result
+            if base == "re_match":
+                if idx not in ("int", "bool", "str", "unknown"):
+                    raise CompileError(
+                        "match index must be int or str", node)
+                return "str"
             if is_set(base):
                 raise CompileError("sets are not subscriptable", node)
             if base == "unknown":
@@ -2849,14 +6700,12 @@ class Compiler:
         if isinstance(node, ast.DictComp):
             self.infer_generators(node.generators, scope, node)
             kt = self.expr_type(node.key, scope)
-            if kt not in ("str", "unknown"):
-                raise CompileError("only dict[str, V] comprehensions are supported",
-                                   node.key)
-            vt = self.expr_type(node.value, scope)
-            if vt != "unknown" and vt not in DICT_VALUES:
+            if kt not in DICT_KEY_TYPES and kt != "unknown":
                 raise CompileError(
-                    f"dict values must be int/float/bool/str, not {vt}", node.value)
-            return make_dict(vt)
+                    "dict comprehension keys must be int, float, bool, "
+                    "or str", node.key)
+            vt = self.expr_type(node.value, scope)
+            return make_dict(vt, kt if kt != "unknown" else "str")
         if isinstance(node, ast.Await):
             return self.expr_type(node.value, scope)
         if isinstance(node, ast.Yield):
@@ -2893,18 +6742,11 @@ class Compiler:
         if isinstance(node, ast.JoinedStr):
             for part in node.values:
                 if isinstance(part, ast.FormattedValue):
-                    if part.conversion != -1:
-                        raise CompileError("f-string conversions (!r/!s/!a) are not supported", part)
                     self.expr_type(part.value, scope)
                     if part.format_spec is not None:
-                        spec = "".join(
-                            p.value for p in part.format_spec.values
-                            if isinstance(p, ast.Constant))
-                        if len(part.format_spec.values) != 1 or \
-                                not _valid_format_spec(spec):
-                            raise CompileError(
-                                f"unsupported f-string format spec {spec!r}; "
-                                "supported: .Nf, .Ne, .Ng, width for int/str", part)
+                        for sub in part.format_spec.values:
+                            if isinstance(sub, ast.FormattedValue):
+                                self.expr_type(sub.value, scope)
                 elif not isinstance(part, ast.Constant):
                     raise CompileError("unsupported f-string part", part)
             return "str"
@@ -3005,6 +6847,7 @@ class Compiler:
         assigned, vararg_nodes, vararg_starred, kwarg_entries, kwarg_starred = \
             self.map_call_args(fn, node, skip_self)
         for param, arg in assigned.items():
+            self._record_json_loads(arg, fn.param_types.get(param), scope)
             t = self.expr_type(arg, scope)
             self.set_type(fn.param_types, param, t, node, what="parameter")
         if fn.vararg:
@@ -3057,6 +6900,513 @@ class Compiler:
                 raise CompileError(f"math.{name}() arguments must be numeric", a)
         return MATH_FUNCS[name][0]
 
+    # ---------- standard-library shims ----------
+    def _shim_arg_types(self, mod, name, node, scope, min_args, max_args,
+                        allowed, kwargs_allowed=()):
+        """Validate arity/kwargs; return argument types. `allowed` is a
+        set of acceptable types per argument (unknown always passes)."""
+        if any(isinstance(a, ast.Starred) for a in node.args):
+            raise CompileError(
+                f"* unpacking in {mod}.{name}() is not supported", node)
+        if not (min_args <= len(node.args) <= max_args):
+            want = str(min_args) if min_args == max_args else \
+                f"{min_args} to {max_args}"
+            raise CompileError(
+                f"{mod}.{name}() takes {want} argument(s)", node)
+        for kw in node.keywords:
+            if kw.arg not in kwargs_allowed:
+                raise CompileError(
+                    f"{mod}.{name}() keyword {kw.arg!r} is not supported",
+                    node)
+        types = []
+        for a in node.args:
+            t = self.expr_type(a, scope)
+            if allowed is not None and t != "unknown" and t not in allowed:
+                raise CompileError(
+                    f"{mod}.{name}() argument must be "
+                    f"{'/'.join(sorted(allowed))}, not {t}", a)
+            types.append(t)
+        return types
+
+    def _check_jsonable_type(self, t, node):
+        if t in ("int", "float", "bool", "str", "none", "unknown"):
+            return
+        if is_list(t):
+            self._check_jsonable_type(list_elem_type(t), node)
+            return
+        if is_tuple(t):
+            for e in tuple_elem_types(t):
+                self._check_jsonable_type(e, node)
+            return
+        if is_dict(t) and dict_value_type(t) in DICT_VALUES:
+            return
+        raise CompileError(
+            f"json.dumps() of {t} is not supported (int/float/bool/str/"
+            "None, list, tuple, dict[str, scalar], and nested literals)",
+            node)
+
+    def _check_jsonable_node(self, node, scope):
+        """Literal containers may mix value types (unlike pyaot dict/list
+        variables), so walk them structurally."""
+        if isinstance(node, ast.Dict):
+            for k_node, v_node in zip(node.keys, node.values):
+                if k_node is None:
+                    raise CompileError(
+                        "json.dumps() of a {**d} literal is not supported",
+                        node)
+                if isinstance(k_node, ast.Constant) and (
+                        isinstance(k_node.value, (str, int, float, bool))
+                        or k_node.value is None):
+                    pass  # CPython converts scalar keys to strings
+                elif self.expr_type(k_node, scope) not in ("str", "unknown"):
+                    raise CompileError(
+                        "json.dumps() dict keys must be str (or scalar "
+                        "literals)", k_node)
+                self._check_jsonable_node(v_node, scope)
+            return
+        if isinstance(node, (ast.List, ast.Tuple)):
+            for elt in node.elts:
+                if isinstance(elt, ast.Starred):
+                    raise CompileError(
+                        "json.dumps() of a starred literal is not "
+                        "supported", elt)
+                self._check_jsonable_node(elt, scope)
+            return
+        self._check_jsonable_type(self.expr_type(node, scope), node)
+
+    def _is_json_loads_call(self, node, scope):
+        if not isinstance(node, ast.Call):
+            return False
+        if resolve_shim_chain(node.func, scope.module) == ("json", "loads"):
+            return True
+        return isinstance(node.func, ast.Name) and \
+            scope.module.from_imports.get(node.func.id) == ("json", "loads")
+
+    def _record_json_loads(self, value, target_type, scope):
+        """json.loads needs a known static target type; remember it from
+        an annotation / typed assignment / return / parameter."""
+        if target_type in (None, "unknown", "void"):
+            return
+        if self._is_json_loads_call(value, scope):
+            self.json_loads_targets[id(value)] = target_type
+
+    def _is_shim_call(self, node, module, mod, names):
+        if not isinstance(node, ast.Call):
+            return False
+        if resolve_shim_chain(node.func, module) is not None:
+            m, n = resolve_shim_chain(node.func, module)
+            return m == mod and n in names
+        return isinstance(node.func, ast.Name) and \
+            module.from_imports.get(node.func.id, (None, None))[0] == mod \
+            and module.from_imports[node.func.id][1] in names
+
+    def _literal_str(self, node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        return None
+
+    def _re_info_of_pattern_node(self, node, module):
+        """ngroups if statically known from a literal / compile(literal)
+        / tracked variable, else None. Validates literal patterns."""
+        lit = self._literal_str(node)
+        if lit is not None:
+            return validate_re_pattern(lit, node)[0]
+        if self._is_shim_call(node, module, "re", {"compile"}) and node.args:
+            return self._re_info_of_pattern_node(node.args[0], module)
+        if isinstance(node, ast.Name):
+            vals = getattr(self, "re_var_groups", {}).get(node.id)
+            if vals and len(vals) == 1:
+                return next(iter(vals))
+        if isinstance(node, ast.Attribute):
+            vals = getattr(self, "re_var_groups", {}).get(node.attr)
+            if vals and len(vals) == 1:
+                return next(iter(vals))
+        return None
+
+    def _re_info_of_match_node(self, node, module):
+        if isinstance(node, ast.Name):
+            vals = getattr(self, "re_match_groups", {}).get(node.id)
+            if vals and len(vals) == 1:
+                return next(iter(vals))
+        if isinstance(node, ast.Attribute):
+            vals = getattr(self, "re_match_groups", {}).get(node.attr)
+            if vals and len(vals) == 1:
+                return next(iter(vals))
+        if isinstance(node, ast.Call):
+            if self._is_shim_call(node, module, "re",
+                                  {"search", "match", "fullmatch"}) \
+                    and node.args:
+                return self._re_info_of_pattern_node(node.args[0], module)
+            if isinstance(node.func, ast.Attribute) and \
+                    node.func.attr in ("search", "match", "fullmatch"):
+                return self._re_info_of_pattern_node(node.func.value, module)
+        return None
+
+    def _scan_re_info(self):
+        for module in self.module_order:
+            for node in ast.walk(module.tree):
+                targets = []
+                value = None
+                if isinstance(node, ast.Assign):
+                    targets, value = node.targets, node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    targets, value = [node.target], node.value
+                else:
+                    continue
+                names = []
+                for t in targets:
+                    if isinstance(t, ast.Name):
+                        names.append(t.id)
+                    elif isinstance(t, ast.Attribute):
+                        names.append(t.attr)
+                if not names:
+                    continue
+                try:
+                    ng = self._re_info_of_pattern_node(value, module)
+                except CompileError:
+                    ng = None
+                if ng is not None and (
+                        self._literal_str(value) is not None or
+                        self._is_shim_call(value, module, "re", {"compile"})):
+                    for nm in names:
+                        self.re_var_groups.setdefault(nm, set()).add(ng)
+                try:
+                    mg = self._re_info_of_match_node(value, module)
+                except CompileError:
+                    mg = None
+                if mg is not None:
+                    for nm in names:
+                        self.re_match_groups.setdefault(nm, set()).add(mg)
+
+    def _re_call_args(self, name, node, is_method):
+        """Extract re call arguments as a dict of AST nodes (or None).
+        is_method: pattern object is the receiver, not an argument."""
+        positional = list(node.args)
+        kwargs = {}
+        for kw in node.keywords:
+            if kw.arg is None:
+                raise CompileError("** unpacking in re call is not "
+                                   "supported", node)
+            kwargs[kw.arg] = kw.value
+        if name == "compile":
+            params = ["pattern", "flags"]
+        elif name in ("search", "match", "fullmatch", "findall",
+                      "finditer"):
+            params = (["string", "pos", "endpos"] if is_method
+                      else ["pattern", "string", "flags"])
+        elif name in ("sub", "subn"):
+            params = (["repl", "string", "count"] if is_method
+                      else ["pattern", "repl", "string", "count", "flags"])
+        elif name == "split":
+            params = (["string", "maxsplit"] if is_method
+                      else ["pattern", "string", "maxsplit", "flags"])
+        elif name == "escape":
+            params = ["pattern"]
+        else:
+            raise CompileError(f"re.{name} is not supported", node)
+        if len(positional) > len(params):
+            raise CompileError(
+                f"re.{name}() takes at most {len(params)} arguments", node)
+        out = dict(zip(params, positional))
+        for key, value in kwargs.items():
+            if key not in params:
+                raise CompileError(
+                    f"re.{name}() keyword {key!r} is not supported", node)
+            if key in out:
+                raise CompileError(
+                    f"re.{name}() got multiple values for {key!r}", node)
+            out[key] = value
+        required = {"compile": ["pattern"], "escape": ["pattern"],
+                    "search": ["string"], "match": ["string"],
+                    "fullmatch": ["string"], "findall": ["string"],
+                    "finditer": ["string"], "sub": ["repl", "string"],
+                    "subn": ["repl", "string"], "split": ["string"]}[name]
+        if not is_method and name != "escape":
+            required = ["pattern"] + required
+        for key in required:
+            if key not in out:
+                raise CompileError(
+                    f"re.{name}() missing required argument {key!r}", node)
+        return out
+
+    def _shim_call_type(self, mod, name, node, scope):
+        if mod == "os.environ":
+            if name != "get":
+                raise CompileError(
+                    f"os.environ.{name}() is not supported (only .get(), "
+                    "os.environ[name], and `name in os.environ`)", node)
+            self._shim_arg_types(mod, name, node, scope, 1, 2,
+                                 {"str", "none"})
+            if self.expr_type(node.args[0], scope) not in ("str", "unknown"):
+                raise CompileError(
+                    "os.environ.get() name must be str", node.args[0])
+            return "str"
+        if name not in SHIM_FUNCS.get(mod, set()):
+            supported = sorted(SHIM_FUNCS.get(mod, ()))
+            raise CompileError(
+                f"{mod}.{name} is not in the pyaot {mod} shim"
+                + (f" (supported: {', '.join(supported)})" if supported
+                   else " (annotations/no-ops only)"),
+                node)
+        if mod == "json":
+            if name == "dumps":
+                if len(node.args) != 1:
+                    raise CompileError(
+                        "json.dumps() takes one positional argument "
+                        "(indent=/separators=/ensure_ascii=/sort_keys= "
+                        "as keywords)", node)
+                json_dumps_options(node)
+                self._check_jsonable_node(node.args[0], scope)
+                return "str"
+            # loads: result type comes from the recorded target, if any
+            self._shim_arg_types(mod, name, node, scope, 1, 1, {"str"})
+            self.json_loads_calls[id(node)] = node
+            return self.json_loads_targets.get(id(node), "unknown")
+        if mod == "os":
+            if name == "getenv":
+                self._shim_arg_types(mod, name, node, scope, 1, 2,
+                                     {"str", "none"})
+                if self.expr_type(node.args[0], scope) \
+                        not in ("str", "unknown"):
+                    raise CompileError(
+                        "os.getenv() name must be str", node.args[0])
+                return "str"
+            if name == "getcwd":
+                self._shim_arg_types(mod, name, node, scope, 0, 0, None)
+                return "str"
+            if name == "listdir":
+                self._shim_arg_types(mod, name, node, scope, 0, 1, {"str"})
+                return make_list("str")
+            if name == "cpu_count":
+                self._shim_arg_types(mod, name, node, scope, 0, 0, None)
+                return "int"
+            if name == "makedirs":
+                self._shim_arg_types(mod, name, node, scope, 1, 1, {"str"},
+                                     kwargs_allowed=("exist_ok",))
+                for kw in node.keywords:
+                    t = self.expr_type(kw.value, scope)
+                    if t not in ("bool", "int", "unknown"):
+                        raise CompileError(
+                            "os.makedirs() exist_ok= must be bool", kw.value)
+                return "void"
+            if name == "rename":
+                self._shim_arg_types(mod, name, node, scope, 2, 2, {"str"})
+                return "void"
+            # mkdir / remove / unlink / rmdir
+            self._shim_arg_types(mod, name, node, scope, 1, 1, {"str"})
+            return "void"
+        if mod == "os.path":
+            if name == "join":
+                if not node.args:
+                    raise CompileError(
+                        "os.path.join() takes at least one argument", node)
+                self._shim_arg_types(mod, name, node, scope, 1, 99, {"str"})
+                return "str"
+            self._shim_arg_types(mod, name, node, scope, 1, 1, {"str"})
+            if name in ("splitext", "split"):
+                return make_tuple(["str", "str"])
+            if name in ("exists", "isfile", "isdir"):
+                return "bool"
+            if name == "getsize":
+                return "int"
+            return "str"
+        if mod == "time":
+            if name == "sleep":
+                self._shim_arg_types(mod, name, node, scope, 1, 1, NUMERIC)
+                return "void"
+            self._shim_arg_types(mod, name, node, scope, 0, 0, None)
+            return "int" if name.endswith("_ns") else "float"
+        if mod == "random":
+            if name == "seed":
+                self._shim_arg_types(
+                    mod, name, node, scope, 0, 1,
+                    {"int", "bool", "none"})
+                return "void"
+            if name == "random":
+                self._shim_arg_types(mod, name, node, scope, 0, 0, None)
+                return "float"
+            if name == "randint":
+                self._shim_arg_types(mod, name, node, scope, 2, 2,
+                                     {"int", "bool"})
+                return "int"
+            if name == "uniform":
+                self._shim_arg_types(mod, name, node, scope, 2, 2, NUMERIC)
+                return "float"
+            if name == "randrange":
+                self._shim_arg_types(mod, name, node, scope, 1, 3,
+                                     {"int", "bool"})
+                return "int"
+            if name == "getrandbits":
+                self._shim_arg_types(mod, name, node, scope, 1, 1,
+                                     {"int", "bool"})
+                return "int"
+            if name == "shuffle":
+                types = self._shim_arg_types(mod, name, node, scope, 1, 1,
+                                             None)
+                if not is_list(types[0]) and types[0] != "unknown":
+                    raise CompileError(
+                        f"random.shuffle() needs a list, not {types[0]}",
+                        node)
+                return "void"
+            if name == "choice":
+                types = self._shim_arg_types(mod, name, node, scope, 1, 1,
+                                             None)
+                t = types[0]
+                if t == "str":
+                    return "str"
+                if is_list(t):
+                    return list_elem_type(t)
+                if is_tuple(t):
+                    result = "unknown"
+                    for e in tuple_elem_types(t):
+                        merged = self.promote_type(result, e)
+                        if merged is None:
+                            raise CompileError(
+                                "random.choice() of a heterogeneous tuple "
+                                "is not supported", node)
+                        result = merged
+                    return result
+                if t == "unknown":
+                    return "unknown"
+                raise CompileError(
+                    f"random.choice() needs a list, tuple, or str, not {t}",
+                    node)
+        if mod == "uuid":
+            self._shim_arg_types(mod, name, node, scope, 0, 0, None)
+            return "str"
+        if mod == "sys":  # exit
+            self._shim_arg_types(
+                mod, name, node, scope, 0, 1,
+                {"int", "bool", "str", "none"})
+            return "void"
+        if mod == "base64":
+            kwargs = ("validate",) if name == "b64decode" else ()
+            self._shim_arg_types(mod, name, node, scope, 1, 1, {"str"},
+                                 kwargs_allowed=kwargs)
+            for kw in node.keywords:
+                if not (isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, bool)):
+                    raise CompileError(
+                        "base64.b64decode() validate= must be a "
+                        "True/False literal in pyaot", kw.value)
+            return "str"
+        if mod == "re":
+            return self._re_shim_call_type(name, node, scope)
+        if mod == "hashlib":
+            if name == "new":
+                self._shim_arg_types(mod, name, node, scope, 1, 2, {"str"},
+                                     kwargs_allowed=("usedforsecurity",))
+                return "hash"
+            self._shim_arg_types(mod, name, node, scope, 0, 1, {"str"},
+                                 kwargs_allowed=("usedforsecurity",))
+            return "hash"
+        if mod == "warnings":
+            if name == "warn":
+                if not (1 <= len(node.args) <= 3):
+                    raise CompileError(
+                        "warnings.warn() takes message[, category"
+                        "[, stacklevel]]", node)
+                t = self.expr_type(node.args[0], scope)
+                if t not in ("str", "unknown"):
+                    raise CompileError(
+                        "warnings.warn() message must be str in pyaot",
+                        node.args[0])
+                for a in node.args[1:]:
+                    if not isinstance(a, (ast.Name, ast.Attribute)):
+                        self.expr_type(a, scope)
+                for kw in node.keywords:
+                    if kw.arg not in ("category", "stacklevel",
+                                      "source"):
+                        raise CompileError(
+                            f"warnings.warn() keyword {kw.arg!r} is not "
+                            "supported", node)
+                    if not isinstance(kw.value, (ast.Name, ast.Attribute)):
+                        self.expr_type(kw.value, scope)
+                return "void"
+            if name == "catch_warnings":
+                for a in node.args:
+                    self.expr_type(a, scope)
+                return "warnings_ctx"
+            for a in node.args:
+                if not isinstance(a, (ast.Name, ast.Attribute)):
+                    self.expr_type(a, scope)
+            return "void"
+        raise CompileError(f"{mod}.{name}() is not supported", node)
+
+    def _re_check_repl(self, repl_node, scope, node):
+        """Validate a re.sub replacement: str template or callable."""
+        if isinstance(repl_node, ast.Name):
+            fn = None
+            if scope.function is not None:
+                fn = scope.function.lambdas.get(repl_node.id)
+            if fn is None:
+                fn = scope.module.functions.get(repl_node.id)
+            if fn is not None:
+                if fn.params:
+                    self.set_type(fn.param_types, fn.params[0],
+                                  "re_match", node, what="parameter")
+                if fn.return_type not in ("str", "unknown"):
+                    raise CompileError(
+                        "re.sub() replacement function must return str",
+                        repl_node)
+                return
+        t = self.expr_type(repl_node, scope)
+        if t not in ("str", "unknown"):
+            raise CompileError(
+                "re.sub() repl must be a str template or a function "
+                f"taking a match, not {t}", repl_node)
+
+    def _re_shim_call_type(self, name, node, scope):
+        args = self._re_call_args(name, node, is_method=False)
+        pat_node = args.get("pattern")
+        pat_t = self.expr_type(pat_node, scope) if pat_node is not None \
+            else None
+        if pat_t not in ("str", "re_pattern", "unknown"):
+            raise CompileError(
+                f"re.{name}() pattern must be str or a compiled pattern, "
+                f"not {pat_t}", pat_node)
+        ngroups = self._re_info_of_pattern_node(pat_node, scope.module)
+        for key in ("flags", "count", "maxsplit"):
+            if key in args:
+                t = self.expr_type(args[key], scope)
+                if t not in ("int", "bool", "unknown"):
+                    raise CompileError(
+                        f"re.{name}() {key} must be int", args[key])
+        if name == "compile":
+            if pat_t == "re_pattern":
+                raise CompileError(
+                    "re.compile() of a compiled pattern is not supported",
+                    node)
+            return "re_pattern"
+        if name == "escape":
+            if pat_t not in ("str", "unknown"):
+                raise CompileError("re.escape() needs a str", pat_node)
+            return "str"
+        string_t = self.expr_type(args["string"], scope)
+        if string_t not in ("str", "unknown"):
+            raise CompileError(
+                f"re.{name}() string must be str, not {string_t}",
+                args["string"])
+        if name in ("search", "match", "fullmatch"):
+            return "re_match"
+        if name == "finditer":
+            return make_list("re_match")
+        if name == "findall":
+            if ngroups is None:
+                raise CompileError(
+                    "re.findall() needs a pattern with a statically "
+                    "known group count in pyaot (use a literal pattern "
+                    "or a variable assigned re.compile(literal))", node)
+            if ngroups <= 1:
+                return make_list("str")
+            return make_list(make_tuple(["str"] * ngroups))
+        if name in ("sub", "subn"):
+            self._re_check_repl(args["repl"], scope, node)
+            return "str" if name == "sub" else make_tuple(["str", "int"])
+        if name == "split":
+            return make_list("str")
+        raise CompileError(f"re.{name}() is not supported", node)
+
     def call_type(self, node, scope):
         func = node.func
         if isinstance(func, ast.Attribute):
@@ -3088,6 +7438,8 @@ class Compiler:
                         self.expr_type(a, scope)
                     return "void"
                 raise CompileError(f"asyncio.{orig} is not supported", node)
+            if target in SHIM_MODULES:
+                return self._shim_call_type(target, orig, node, scope)
             dep = self.modules[target]
             if orig in dep.functions:
                 fn = dep.functions[orig]
@@ -3102,6 +7454,9 @@ class Compiler:
         func = node.func
         attr = func.attr
         obj = func.value
+        shim = resolve_shim_chain(func, scope.module)
+        if shim is not None and shim[0] not in ("math", "asyncio"):
+            return self._shim_call_type(shim[0], shim[1], node, scope)
         # super().method(...)
         if isinstance(obj, ast.Call) and isinstance(obj.func, ast.Name) \
                 and obj.func.id == "super":
@@ -3158,6 +7513,8 @@ class Compiler:
                 return self._constructor_type(f"{dep.prefix}.{attr}", node, scope)
             raise CompileError(f"module {mod_name!r} has no function/class {attr!r}", node)
         base = self.expr_type(obj, scope)
+        if base == "environ":
+            return self._shim_call_type("os.environ", attr, node, scope)
         if is_list(base):
             if attr == "append":
                 if len(node.args) != 1 or node.keywords:
@@ -3281,6 +7638,36 @@ class Compiler:
             if attr == "close":
                 return "void"
             raise CompileError(f"unsupported file method .{attr}()", node)
+        if base == "re_pattern":
+            return self._re_pattern_method_type(attr, node, scope, obj)
+        if base == "re_match":
+            return self._re_match_method_type(attr, node, scope, obj)
+        if base == "hash":
+            if attr == "update":
+                self._shim_arg_types("hashlib", "update", node, scope,
+                                     1, 1, {"str"})
+                return "void"
+            if attr in ("hexdigest", "digest"):
+                if node.args or node.keywords:
+                    raise CompileError(
+                        f"hash.{attr}() takes no arguments", node)
+                return "str"
+            if attr == "copy":
+                if node.args or node.keywords:
+                    raise CompileError("hash.copy() takes no arguments",
+                                       node)
+                return "hash"
+            raise CompileError(
+                f"unsupported hash method .{attr}() (update, hexdigest, "
+                "digest, copy)", node)
+        if base == "warnings_ctx":
+            if attr in ("simplefilter", "filterwarnings"):
+                for a in node.args:
+                    if not isinstance(a, (ast.Name, ast.Attribute)):
+                        self.expr_type(a, scope)
+                return "void"
+            raise CompileError(
+                f"unsupported catch_warnings method .{attr}()", node)
         if is_dict(base):
             return self.dict_method_type(base, attr, node, scope)
         if is_class(base):
@@ -3297,6 +7684,115 @@ class Compiler:
                 self.expr_type(a, scope)
             return "unknown"
         raise CompileError(f"{base} has no method .{attr}() in pyaot", node)
+
+    def _re_pattern_method_type(self, attr, node, scope, obj_node):
+        if attr not in ("search", "match", "fullmatch", "findall",
+                        "finditer", "sub", "subn", "split"):
+            raise CompileError(
+                f"unsupported pattern method .{attr}() (search, match, "
+                "fullmatch, findall, finditer, sub, subn, split)", node)
+        args = self._re_call_args(attr, node, is_method=True)
+        string_t = self.expr_type(args["string"], scope)
+        if string_t not in ("str", "unknown"):
+            raise CompileError(
+                f"pattern.{attr}() string must be str, not {string_t}",
+                args["string"])
+        for key in ("pos", "endpos", "count", "maxsplit"):
+            if key in args:
+                t = self.expr_type(args[key], scope)
+                if t not in ("int", "bool", "unknown"):
+                    raise CompileError(
+                        f"pattern.{attr}() {key} must be int", args[key])
+        if attr in ("search", "match", "fullmatch"):
+            return "re_match"
+        if attr == "finditer":
+            return make_list("re_match")
+        if attr == "findall":
+            ngroups = self._re_info_of_pattern_node(obj_node, scope.module)
+            if ngroups is None:
+                raise CompileError(
+                    "pattern.findall() needs a pattern with a statically "
+                    "known group count in pyaot (assign the pattern from "
+                    "re.compile(literal))", node)
+            if ngroups <= 1:
+                return make_list("str")
+            return make_list(make_tuple(["str"] * ngroups))
+        if attr in ("sub", "subn"):
+            self._re_check_repl(args["repl"], scope, node)
+            return "str" if attr == "sub" else make_tuple(["str", "int"])
+        return make_list("str")  # split
+
+    def _re_match_method_type(self, attr, node, scope, obj_node):
+        if attr == "group":
+            if node.keywords:
+                raise CompileError("match.group() takes no keywords", node)
+            ngroups = self._re_info_of_match_node(obj_node, scope.module)
+            for a in node.args:
+                t = self.expr_type(a, scope)
+                if t not in ("int", "bool", "str", "unknown"):
+                    raise CompileError(
+                        "match.group() argument must be int or str", a)
+                if ngroups is not None and isinstance(a, ast.Constant) \
+                        and isinstance(a.value, int) \
+                        and not (0 <= a.value <= ngroups):
+                    raise CompileError(
+                        f"match.group({a.value}): pattern has only "
+                        f"{ngroups} group(s)", a)
+            if len(node.args) <= 1:
+                return "str"
+            return make_tuple(["str"] * len(node.args))
+        if attr == "groups":
+            if len(node.args) > 1 or node.keywords:
+                raise CompileError(
+                    "match.groups() takes at most one default argument",
+                    node)
+            if node.args:
+                t = self.expr_type(node.args[0], scope)
+                if t not in ("str", "none", "unknown"):
+                    raise CompileError(
+                        "match.groups() default must be str or None",
+                        node.args[0])
+            ngroups = self._re_info_of_match_node(obj_node, scope.module)
+            if ngroups is None:
+                raise CompileError(
+                    "match.groups() needs a match with a statically "
+                    "known group count in pyaot (assign it from "
+                    "re.search(literal, ...) or a tracked pattern)", node)
+            return make_tuple(["str"] * ngroups)
+        if attr == "groupdict":
+            if len(node.args) > 1 or node.keywords:
+                raise CompileError(
+                    "match.groupdict() takes at most one default argument",
+                    node)
+            if node.args:
+                self.expr_type(node.args[0], scope)
+            return make_dict("str")
+        if attr in ("start", "end"):
+            if len(node.args) > 1 or node.keywords:
+                raise CompileError(
+                    f"match.{attr}() takes at most one group argument",
+                    node)
+            if node.args:
+                t = self.expr_type(node.args[0], scope)
+                if t not in ("int", "bool", "str", "unknown"):
+                    raise CompileError(
+                        f"match.{attr}() argument must be int or str",
+                        node.args[0])
+            return "int"
+        if attr == "span":
+            if len(node.args) > 1 or node.keywords:
+                raise CompileError(
+                    "match.span() takes at most one group argument", node)
+            if node.args:
+                self.expr_type(node.args[0], scope)
+            return make_tuple(["int", "int"])
+        if attr == "expand":
+            self._shim_arg_types("re", "expand", node, scope, 1, 1,
+                                 {"str"})
+            return "str"
+        raise CompileError(
+            f"unsupported match method .{attr}() (group, groups, "
+            "groupdict, start, end, span, expand)", node)
 
     def str_method_type(self, attr, node, scope):
         args = node.args
@@ -3345,6 +7841,28 @@ class Compiler:
                 raise CompileError(f"str.{attr}() takes width and optional fill", node)
             arg_types()
             return "str"
+        if attr in ("format", "format_map"):
+            arg_types()
+            for kw in node.keywords:
+                self.expr_type(kw.value, scope)
+            return "str"
+        if attr in ("encode", "decode"):
+            # pyaot has no bytes type: str holds UTF-8 bytes, so
+            # encode()/decode() are the identity (documented).
+            if len(args) > 1 or node.keywords:
+                raise CompileError(
+                    f"str.{attr}() takes an optional encoding", node)
+            if args:
+                enc = args[0]
+                if not (isinstance(enc, ast.Constant)
+                        and isinstance(enc.value, str)
+                        and enc.value.lower().replace("_", "-")
+                        in ("utf-8", "utf8")):
+                    raise CompileError(
+                        f"str.{attr}() only supports utf-8 in pyaot "
+                        "(str holds UTF-8 bytes; there is no bytes type)",
+                        enc)
+            return "str"
         if attr == "format":
             raise CompileError(
                 "str.format() is not supported; use an f-string", node)
@@ -3353,23 +7871,32 @@ class Compiler:
     def dict_method_type(self, base, attr, node, scope):
         value_t = dict_value_type(base)
         if attr == "get":
-            if len(node.args) != 2 or node.keywords:
+            if len(node.args) not in (1, 2) or node.keywords:
                 raise CompileError(
-                    "dict.get() needs a key and a default in pyaot "
-                    "(no None return)", node)
+                    "dict.get() takes a key and an optional default", node)
+            if len(node.args) == 1:
+                return value_t
             kt = self.expr_type(node.args[0], scope)
-            if kt not in ("str", "unknown"):
-                raise CompileError("dict key must be str", node.args[0])
+            if kt not in (dict_key_type(base), "unknown") and not (
+                    dict_key_type(base) == "int" and kt == "bool"):
+                raise CompileError(
+                    f"dict key must be {dict_key_type(base)}",
+                    node.args[0])
             dt = self.expr_type(node.args[1], scope)
-            merged = promote(value_t, dt)
+            merged = self.promote_type(value_t, dt)
             if merged is None:
                 raise CompileError(
                     f"dict.get() default type {dt} does not match value type {value_t}",
                     node)
             return merged
         if attr in ("keys", "values", "items"):
-            raise CompileError(
-                f"dict.{attr}() is only supported as a for-loop iterable", node)
+            if node.args or node.keywords:
+                raise CompileError(f"dict.{attr}() takes no arguments", node)
+            if attr == "keys":
+                return make_list(dict_key_type(base))
+            if attr == "values":
+                return make_list(value_t)
+            return make_list(make_tuple([dict_key_type(base), value_t]))
         if attr == "update":
             if len(node.args) != 1 or node.keywords:
                 raise CompileError("dict.update() takes exactly one dict argument", node)
@@ -3388,12 +7915,21 @@ class Compiler:
                 raise CompileError("dict.copy() takes no arguments", node)
             return base
         if attr in ("pop", "setdefault"):
-            if len(node.args) != 2 or node.keywords:
+            if len(node.args) not in (1, 2) or node.keywords:
                 raise CompileError(
-                    f"dict.{attr}() needs a key and a default in pyaot", node)
+                    f"dict.{attr}() takes a key and an optional default",
+                    node)
+            if len(node.args) == 1:
+                if attr == "pop":
+                    return value_t
+                raise CompileError(
+                    "dict.setdefault() needs a default value in pyaot", node)
             kt = self.expr_type(node.args[0], scope)
-            if kt not in ("str", "unknown"):
-                raise CompileError("dict key must be str", node.args[0])
+            if kt not in (dict_key_type(base), "unknown") and not (
+                    dict_key_type(base) == "int" and kt == "bool"):
+                raise CompileError(
+                    f"dict key must be {dict_key_type(base)}",
+                    node.args[0])
             dt = self.expr_type(node.args[1], scope)
             merged = promote(value_t, dt)
             if merged is None:
@@ -3457,21 +7993,80 @@ class Compiler:
             if len(args) != 2:
                 raise CompileError("isinstance() takes exactly two arguments", node)
             self.expr_type(args[0], scope)
-            cls_node = args[1]
-            key = None
-            if isinstance(cls_node, ast.Name):
-                key = self.resolve_class_name(scope.module, cls_node.id)
-            elif isinstance(cls_node, ast.Attribute) \
-                    and isinstance(cls_node.value, ast.Name) \
-                    and cls_node.value.id in scope.module.imports:
-                mod_name = scope.module.imports[cls_node.value.id]
-                if mod_name != "math" and cls_node.attr in self.modules[mod_name].classes:
-                    key = f"{self.modules[mod_name].prefix}.{cls_node.attr}"
-            if key is None:
-                raise CompileError(
-                    "isinstance() second argument must be a class defined in "
-                    "this program", node)
+            cls_nodes = args[1].elts if isinstance(args[1], ast.Tuple) \
+                else [args[1]]
+            for cls_node in cls_nodes:
+                if isinstance(cls_node, ast.Name) and cls_node.id in (
+                        "int", "float", "bool", "str", "list", "dict",
+                        "set", "tuple", "object"):
+                    continue
+                key = None
+                if isinstance(cls_node, ast.Name):
+                    key = self.resolve_class_name(scope.module, cls_node.id)
+                elif isinstance(cls_node, ast.Attribute) \
+                        and isinstance(cls_node.value, ast.Name) \
+                        and cls_node.value.id in scope.module.imports:
+                    mod_name = scope.module.imports[cls_node.value.id]
+                    if mod_name not in SHIM_MODULES and cls_node.attr in self.modules[mod_name].classes:
+                        key = f"{self.modules[mod_name].prefix}.{cls_node.attr}"
+                if key is None:
+                    raise CompileError(
+                        "isinstance() second argument must be a class "
+                        "defined in this program or a builtin type", node)
             return "bool"
+        if name == "type":
+            if len(args) == 3:
+                raise CompileError(
+                    "type(name, bases, dict) dynamic class creation needs "
+                    "a Python runtime; not supported in pyaot", node)
+            if len(args) != 1:
+                raise CompileError("type() takes one argument in pyaot", node)
+            self.expr_type(args[0], scope)
+            return "typeobj"
+        if name == "id":
+            if len(args) != 1:
+                raise CompileError("id() takes one argument", node)
+            self.expr_type(args[0], scope)
+            return "int"
+        if name in ("getattr", "hasattr", "setattr"):
+            need = {"getattr": (2, 3), "hasattr": (2, 2),
+                    "setattr": (3, 3)}[name]
+            if not (need[0] <= len(args) <= need[1]):
+                raise CompileError(f"{name}() argument count", node)
+            obj_t = self.expr_type(args[0], scope)
+            if not (isinstance(args[1], ast.Constant)
+                    and isinstance(args[1].value, str)):
+                raise CompileError(
+                    f"{name}() needs a literal attribute name in pyaot",
+                    args[1])
+            attr = args[1].value
+            if name == "hasattr":
+                return "bool"
+            if not is_class(obj_t):
+                raise CompileError(
+                    f"{name}() is only supported on class instances",
+                    node)
+            if name == "setattr":
+                self.expr_type(args[2], scope)
+                return "void"
+            fields = self.all_fields(class_key(obj_t))
+            if attr in fields:
+                result = fields[attr]
+            else:
+                _, method = self.find_method(class_key(obj_t), attr)
+                if method is not None and method.is_property:
+                    result = method.return_type
+                elif len(args) == 3:
+                    result = self.expr_type(args[2], scope)
+                    return result
+                else:
+                    raise CompileError(
+                        f"class has no attribute {attr!r}", node)
+            if len(args) == 3:
+                dt = self.expr_type(args[2], scope)
+                merged = self.promote_type(result, dt)
+                return merged if merged is not None else result
+            return result
         if name == "list":
             if len(args) == 0:
                 return make_list("unknown")
@@ -3497,7 +8092,7 @@ class Compiler:
                 if t == "str":
                     return make_list("str")
                 if is_dict(t):
-                    return make_list("str")
+                    return make_list(dict_key_type(t))
             raise CompileError(
                 "list() takes no arguments or one list/set/tuple/str/dict", node)
         if name in ("set", "frozenset"):
@@ -3512,7 +8107,7 @@ class Compiler:
                 if t == "str":
                     return make_set("str")
                 if is_dict(t):
-                    return make_set("str")
+                    return make_set(dict_key_type(t))
             raise CompileError("set() takes no arguments or one iterable", node)
         if name == "tuple":
             if len(args) == 0:
@@ -3622,9 +8217,12 @@ class Compiler:
         if name == "len":
             if len(args) != 1 or (types[0] not in ("str", "unknown")
                                   and not is_dict(types[0]) and not is_list(types[0])
-                                  and not is_set(types[0]) and not is_tuple(types[0])):
+                                  and not is_set(types[0]) and not is_tuple(types[0])
+                                  and not (is_class(types[0]) and self.find_method(
+                                      class_key(types[0]), "__len__")[1] is not None)):
                 raise CompileError(
-                    "len() takes one string, list, dict, set, or tuple argument", node)
+                    "len() takes one string, list, dict, set, tuple, or "
+                    "class with __len__ argument", node)
             return "int"
         if name in ("int", "float", "str", "bool"):
             if len(args) != 1:
@@ -3667,6 +8265,20 @@ def _valid_format_spec(spec):
     return bool(re.fullmatch(r"(\d+)?(\.\d+)?[feg%]?", spec)) and spec != ""
 
 
+class _FormatMapArgs(dict):
+    """kw_args stand-in for format_map: any name resolves via lookup."""
+
+    def __init__(self, lookup):
+        super().__init__()
+        self._lookup = lookup
+
+    def __contains__(self, key):
+        return True
+
+    def __getitem__(self, key):
+        return self._lookup(key)
+
+
 class CodeGenerator:
     def __init__(self, compiler):
         self.c = compiler
@@ -3705,10 +8317,10 @@ class CodeGenerator:
     def cast(self, code, from_t, to_t):
         if from_t == "none" and to_t not in (None, "unknown", "none"):
             if is_class(to_t) or is_dict(to_t) or is_list(to_t) \
-                    or is_set(to_t) or is_tuple(to_t):
+                    or is_set(to_t) or is_tuple(to_t) or to_t in (
+                        "str", "re_pattern", "re_match", "hash", "file",
+                        "warnings_ctx"):
                 return f"({c_type(to_t)})NULL"
-            if to_t == "str":
-                return '""'
             return "0"
         if from_t == to_t or to_t in (None, "unknown") or from_t == "unknown":
             return code
@@ -3737,7 +8349,8 @@ class CodeGenerator:
             return f"g_{module.prefix}_{name}"
         if name in module.from_imports:
             target, orig = module.from_imports[name]
-            if target != "math" and orig in c.modules[target].module_vars:
+            if target not in SHIM_MODULES \
+                    and orig in c.modules[target].module_vars:
                 return f"g_{c.modules[target].prefix}_{orig}"
         raise CompileError(f"undefined name {name!r}", node)
 
@@ -3822,7 +8435,8 @@ class CodeGenerator:
         for module in c.module_order:
             self.gen_module_init(module)
             self.lines.append("")
-        self.lines.append("int main(void) {")
+        self.lines.append("int main(int argc, char **argv) {")
+        self.emit(1, "py_argc = argc; py_argv = argv;")
         for module in c.module_order:
             self.emit(1, f"init_{module.prefix}();")
         self.emit(1, "return 0;")
@@ -3859,7 +8473,8 @@ class CodeGenerator:
             elif is_list(ftype):
                 self.emit(1, f"self->f_{fname} = py_list_new();")
             elif is_dict(ftype):
-                self.emit(1, f"self->f_{fname} = py_dict_new();")
+                self.emit(1, f"self->f_{fname} = "
+                         f"py_dict_new_kind({dict_key_kind(dict_key_type(ftype))});")
         if init is not None:
             args = ", ".join(
                 [f"(struct {defining.struct_name} *)self"] +
@@ -3935,7 +8550,7 @@ class CodeGenerator:
             if is_list(t) or is_set(t) or is_tuple(t):
                 init = "py_list_new()"
             elif is_dict(t):
-                init = "py_dict_new()"
+                init = f"py_dict_new_kind({dict_key_kind(dict_key_type(t))})"
             elif t == "str":
                 init = '""'
             else:
@@ -3982,7 +8597,8 @@ class CodeGenerator:
                              f"g_{module.prefix}_{name} = py_list_new();")
             elif is_dict(t):
                 self.emit(1, f"if (!g_{module.prefix}_{name}) "
-                             f"g_{module.prefix}_{name} = py_dict_new();")
+                             f"g_{module.prefix}_{name} = "
+                             f"py_dict_new_kind({dict_key_kind(dict_key_type(t))});")
         for decl in self._extra_decls:
             self.emit(1, decl)
             m = re.search(r"\*?(\w+);$", decl)
@@ -4096,9 +8712,41 @@ class CodeGenerator:
             self.emit(indent, "continue;")
         elif isinstance(node, ast.Delete):
             for target in node.targets:
-                base, _ = self.gen_expr(target.value, scope)
-                idx, _ = self.gen_expr(target.slice, scope)
-                self.emit(indent, f"py_dict_del({base}, {idx});")
+                if isinstance(target, ast.Name):
+                    t = self.declared_type(scope, target.id, target)
+                    self.emit(
+                        indent,
+                        f"{self.c_name(scope, target.id, target)} = "
+                        f"{c_zero(t)};")
+                elif isinstance(target, ast.Attribute):
+                    lvalue, t = self.attribute_lvalue(target, scope)
+                    self.emit(indent, f"{lvalue} = {c_zero(t)};")
+                elif isinstance(target.slice, ast.Slice):
+                    base, _bt = self.gen_expr(target.value, scope)
+                    sl = target.slice
+                    def bound2(part):
+                        if part is None:
+                            return "0", "0"
+                        c0, _t0 = self.gen_expr(part, scope)
+                        return c0, "1"
+                    start, has_start = bound2(sl.lower)
+                    stop, has_stop = bound2(sl.upper)
+                    step = self.gen_expr(sl.step, scope)[0] \
+                        if sl.step else "1"
+                    self.emit(
+                        indent,
+                        f"py_list_del_slice({base}, {start}, {stop}, "
+                        f"{step}, {has_start}, {has_stop});")
+                else:
+                    base, bt = self.gen_expr(target.value, scope)
+                    idx, _ = self.gen_expr(target.slice, scope)
+                    if is_list(bt):
+                        self.emit(indent,
+                                  f"py_list_remove_at({base}, {idx});")
+                    else:
+                        ks = dict_key_suffix(dict_key_type(bt))
+                        self.emit(indent,
+                                  f"py_dict_del_{ks}({base}, {idx});")
         elif isinstance(node, ast.With):
             self.gen_with(node, scope, indent)
         elif isinstance(node, ast.Try):
@@ -4230,7 +8878,11 @@ class CodeGenerator:
                 names = handler.type.elts if isinstance(
                     handler.type, ast.Tuple) else [handler.type]
                 cond = " || ".join(
-                    f'py_exc_matches("{n.id}")' for n in names)
+                    'py_exc_matches("re.error")'
+                    if isinstance(n, ast.Attribute)
+                    or scope.module.from_imports.get(getattr(n, "id", ""))
+                    == ("re", "error")
+                    else f'py_exc_matches("{n.id}")' for n in names)
             keyword = "if" if i == 0 else "else if"
             self.emit(indent + 2, f"{keyword} ({cond}) {{")
             if handler.name:
@@ -4295,7 +8947,7 @@ class CodeGenerator:
             parts = [f"({tmp} = py_dict_new())"]
             for key, arg in kwarg_entries:
                 code, t = self.gen_expr(arg, scope)
-                parts.append(f"py_dict_set_{suffix}({tmp}, {c_escape(key)}, "
+                parts.append(f"py_dict_set_s{suffix}({tmp}, {c_escape(key)}, "
                              f"{self.cast(code, t, value_t)})")
             if kwarg_starred is not None:
                 code, t = self.gen_expr(kwarg_starred, scope)
@@ -4412,13 +9064,18 @@ class CodeGenerator:
                     f"{{ {bind} {inner} }} }}")
         if is_dict(t):
             value_t = dict_value_type(t)
-            field = {"float": "f", "str": "s"}.get(value_t, "i")
+            field = dict_suffix(value_t)
+            key_field = {"str": "key", "float": "kf"}.get(
+                dict_key_type(t), "ki")
+            value_code = f"{tmp}->data[{idx}].{field}"
+            if field == "p":
+                value_code = f"({c_type(value_t)}){value_code}"
             if view == "items":
-                values = [f"{tmp}->data[{idx}].key", f"{tmp}->data[{idx}].{field}"]
+                values = [f"{tmp}->data[{idx}].{key_field}", value_code]
             elif view == "values":
-                values = [f"{tmp}->data[{idx}].{field}"]
+                values = [value_code]
             else:
-                values = [f"{tmp}->data[{idx}].key"]
+                values = [f"{tmp}->data[{idx}].{key_field}"]
             bind = self._bind_target_str(target, types, values, scope, node)
             return (f"{{ Dict *{tmp} = {code}; "
                     f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
@@ -4467,11 +9124,14 @@ class CodeGenerator:
                      f"py_list_append_s({tmp}, py_str_index(_s{tmp}, {idx})); {tmp}; }})")
             return code2, "str"
         if is_dict(t):
+            key_t = dict_key_type(t)
+            field = {"str": "key", "float": "kf"}.get(key_t, "ki")
             tmp, idx = self.temp("list"), self.temp("i")
             code2 = ("({ " + f"Dict *_d{tmp} = {code}; List *{tmp} = py_list_new(); "
                      f"for (long long {idx} = 0; {idx} < _d{tmp}->len; {idx}++) "
-                     f"py_list_append_s({tmp}, _d{tmp}->data[{idx}].key); {tmp}; }})")
-            return code2, "str"
+                     f"py_list_append_{list_suffix(key_t)}"
+                     f"({tmp}, _d{tmp}->data[{idx}].{field}); {tmp}; }})")
+            return code2, key_t
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
                 and node.func.id == "range":
             tmp = self.temp("list")
@@ -4562,22 +9222,68 @@ class CodeGenerator:
         if len(targets) == 1 and isinstance(targets[0], (ast.Tuple, ast.List)) \
                 and not isinstance(value, ast.Tuple):
             code, t = self.gen_expr(value, scope)
+            if t == "str":
+                code, t = f"py_str_to_list({code})", make_list("str")
             if not (is_tuple(t) or is_list(t)):
                 raise CompileError(f"cannot unpack {t}", node)
             tmp = self.temp("unpack")
+            elts = targets[0].elts
+            starred = [i for i, e in enumerate(elts)
+                       if isinstance(e, ast.Starred)]
             self.emit(indent, "{")
             self.emit(indent + 1, f"List *{tmp} = {code};")
-            self.emit(indent + 1,
-                      f'if ({tmp}->len != {len(targets[0].elts)}) '
-                      'py_die("ValueError: unpacking length mismatch");')
-            elems = tuple_elem_types(t) if is_tuple(t) else \
-                [list_elem_type(t)] * len(targets[0].elts)
-            for i, (target, elem_t) in enumerate(zip(targets[0].elts, elems)):
-                suffix = list_suffix(elem_t)
-                elem_code = f"py_list_get_{suffix}({tmp}, {i})"
-                if suffix == "p":
-                    elem_code = f"({c_type(elem_t)}){elem_code}"
-                self.assign_to(target, elem_code, elem_t, scope, indent + 1, node)
+            if starred:
+                si = starred[0]
+                need = len(elts) - 1
+                self.emit(indent + 1,
+                          f'if ({tmp}->len < {need}) '
+                          'py_die("ValueError: not enough values to '
+                          'unpack");')
+                elems = tuple_elem_types(t) if is_tuple(t) else None
+                def elem_at(i, elem_t):
+                    suffix = list_suffix(elem_t)
+                    ec = f"py_list_get_{suffix}({tmp}, {i})"
+                    if suffix == "p":
+                        ec = f"({c_type(elem_t)}){ec}"
+                    return ec
+                for i in range(si):
+                    elem_t = elems[i] if elems else list_elem_type(t)
+                    self.assign_to(elts[i], elem_at(i, elem_t), elem_t,
+                                   scope, indent + 1, node)
+                mid_t = "unknown"
+                if elems:
+                    mid = elems[si:len(elems) - (len(elts) - si - 1)
+                                if len(elts) - si - 1 else len(elems)]
+                    for e in mid:
+                        mid_t = self.c.promote_type(mid_t, e) or e
+                else:
+                    mid_t = list_elem_type(t)
+                after_n = len(elts) - si - 1
+                self.assign_to(
+                    elts[si].value,
+                    f"py_list_slice({tmp}, {si}, {tmp}->len - {after_n}, "
+                    f"1, 1, 1)",
+                    make_list(mid_t), scope, indent + 1, node)
+                for j in range(after_n):
+                    elem_t = elems[len(elems) - after_n + j] if elems \
+                        else list_elem_type(t)
+                    self.assign_to(
+                        elts[si + 1 + j],
+                        elem_at(f"{tmp}->len - {after_n - j}", elem_t),
+                        elem_t, scope, indent + 1, node)
+            else:
+                self.emit(indent + 1,
+                          f'if ({tmp}->len != {len(elts)}) '
+                          'py_die("ValueError: unpacking length mismatch");')
+                elems = tuple_elem_types(t) if is_tuple(t) else \
+                    [list_elem_type(t)] * len(elts)
+                for i, (target, elem_t) in enumerate(zip(elts, elems)):
+                    suffix = list_suffix(elem_t)
+                    elem_code = f"py_list_get_{suffix}({tmp}, {i})"
+                    if suffix == "p":
+                        elem_code = f"({c_type(elem_t)}){elem_code}"
+                    self.assign_to(target, elem_code, elem_t, scope,
+                                   indent + 1, node)
             self.emit(indent, "}")
             return
         if isinstance(value, ast.Tuple) and len(targets) == 1 \
@@ -4612,8 +9318,9 @@ class CodeGenerator:
             module = scope.module
             if obj.id in module.imports:
                 mod_name = module.imports[obj.id]
-                if mod_name == "math":
-                    raise CompileError("cannot assign to math attributes", target)
+                if mod_name in SHIM_MODULES:
+                    raise CompileError(
+                        f"cannot assign to {mod_name} attributes", target)
                 dep = self.c.modules[mod_name]
                 if attr in dep.module_vars:
                     return f"g_{dep.prefix}_{attr}", dep.module_vars[attr]
@@ -4643,7 +9350,21 @@ class CodeGenerator:
         raise CompileError(f"{t} has no attribute {attr!r} in pyaot", target)
 
     def assign_to(self, target, code, t, scope, indent, node):
-        if isinstance(target, ast.Name):
+        if isinstance(target, (ast.Tuple, ast.List)):
+            tmp = self.temp("unpack")
+            self.emit(indent, "{")
+            self.emit(indent + 1, f"List *{tmp} = {code};")
+            elems = tuple_elem_types(t) if is_tuple(t) else \
+                [list_elem_type(t)] * len(target.elts)
+            for i, (elt, elem_t) in enumerate(zip(target.elts, elems)):
+                suffix = list_suffix(elem_t)
+                elem_code = f"py_list_get_{suffix}({tmp}, {i})"
+                if suffix == "p":
+                    elem_code = f"({c_type(elem_t)}){elem_code}"
+                self.assign_to(elt, elem_code, elem_t, scope,
+                               indent + 1, node)
+            self.emit(indent, "}")
+        elif isinstance(target, ast.Name):
             target_t = self.declared_type(scope, target.id, target)
             self.emit(indent, f"{self.c_name(scope, target.id, target)} "
                               f"= {self.cast(code, t, target_t)};")
@@ -4652,6 +9373,29 @@ class CodeGenerator:
             self.emit(indent, f"{lvalue} = {self.cast(code, t, target_t)};")
         elif isinstance(target, ast.Subscript):
             base, bt = self.gen_expr(target.value, scope)
+            if isinstance(target.slice, ast.Slice):
+                if not is_list(bt):
+                    raise CompileError(
+                        f"slice assignment is only supported on lists, "
+                        f"not {bt}", node)
+                sl = target.slice
+                def bound(part):
+                    if part is None:
+                        return "0", "0"
+                    c0, _t0 = self.gen_expr(part, scope)
+                    return c0, "1"
+                start, has_start = bound(sl.lower)
+                stop, has_stop = bound(sl.upper)
+                step = self.gen_expr(sl.step, scope)[0] if sl.step \
+                    else "1"
+                values = code
+                if t == "str":
+                    values = f"py_str_to_list({code})"
+                self.emit(
+                    indent,
+                    f"py_list_slice_assign({base}, {start}, {stop}, "
+                    f"{step}, {has_start}, {has_stop}, {values});")
+                return
             idx, _ = self.gen_expr(target.slice, scope)
             if is_list(bt):
                 elem_t = list_elem_type(bt)
@@ -4662,9 +9406,14 @@ class CodeGenerator:
                 self.emit(indent, f"py_list_set_{suffix}({base}, {idx}, {value});")
             elif is_dict(bt):
                 value_t = dict_value_type(bt)
-                suffix = {"float": "f", "str": "s"}.get(value_t, "i")
-                self.emit(indent, f"py_dict_set_{suffix}({base}, {idx}, "
-                                  f"{self.cast(code, t, value_t)});")
+                suffix = dict_suffix(value_t)
+                ks = dict_key_suffix(dict_key_type(bt))
+                value = self.cast(code, t, value_t)
+                if suffix == "p":
+                    value = f"(void *)({value})"
+                self.emit(indent,
+                          f"py_dict_set_{ks}{suffix}({base}, {idx}, "
+                          f"{value});")
             else:
                 raise CompileError(f"cannot assign items on {bt}", node)
         else:
@@ -4720,16 +9469,25 @@ class CodeGenerator:
                 self.emit(indent, "}")
             elif is_dict(bt):
                 value_t = dict_value_type(bt)
-                suffix = {"float": "f", "str": "s"}.get(value_t, "i")
+                suffix = dict_suffix(value_t)
+                ks = dict_key_suffix(dict_key_type(bt))
                 t_dict, t_key = self.temp("dict"), self.temp("key")
                 self.emit(indent, "{")
                 self.emit(indent + 1, f"Dict *{t_dict} = {base};")
-                self.emit(indent + 1, f"char *{t_key} = {idx};")
-                cur = f"py_dict_get_{suffix}({t_dict}, {t_key})"
-                new = self.binop_code(cur, value_t, node.op, rhs, rt, node)
                 self.emit(indent + 1,
-                          f"py_dict_set_{suffix}({t_dict}, {t_key}, "
-                          f"{self.cast(new, self.c.binop_type(value_t, node.op, rt, node), value_t)});")
+                          f"{c_type(dict_key_type(bt))} {t_key} = {idx};")
+                cur = f"py_dict_get_{ks}{suffix}({t_dict}, {t_key})"
+                if suffix == "p":
+                    cur = f"({c_type(value_t)}){cur}"
+                new = self.binop_code(cur, value_t, node.op, rhs, rt, node)
+                value = self.cast(
+                    new, self.c.binop_type(value_t, node.op, rt, node),
+                    value_t)
+                if suffix == "p":
+                    value = f"(void *)({value})"
+                self.emit(indent + 1,
+                          f"py_dict_set_{ks}{suffix}({t_dict}, {t_key}, "
+                          f"{value});")
                 self.emit(indent, "}")
             else:
                 raise CompileError(f"cannot augmented-assign items on {bt}", node)
@@ -4773,7 +9531,8 @@ class CodeGenerator:
             elif t == "bool":
                 self.emit(indent + 1, f'printf("%s", ({code}) ? "True" : "False");')
             elif t == "str":
-                self.emit(indent + 1, f'printf("%s", {code});')
+                self.emit(indent + 1,
+                          f'printf("%s", py_str_or_none({code}));')
             elif is_list(t):
                 elem_t = list_elem_type(t)
                 if elem_t in ("int", "float", "bool", "str", "unknown"):
@@ -4792,7 +9551,9 @@ class CodeGenerator:
                     self.emit(indent + 1, "}")
                     self.emit(indent + 1, 'printf("]");')
                     self.emit(indent + 1, "}")
-            elif is_dict(t) or is_class(t) or t == "none" or is_set(t) or is_tuple(t):
+            elif is_dict(t) or is_class(t) or t == "none" or is_set(t) \
+                    or is_tuple(t) or t in ("re_pattern", "re_match",
+                                             "hash", "typeobj"):
                 self.emit(indent + 1, f'printf("%s", {self.to_str(code, t, arg)});')
             else:
                 raise CompileError(f"cannot print value of type {t}", arg)
@@ -4801,14 +9562,29 @@ class CodeGenerator:
             self.emit(indent, "}")
 
     def truthy(self, code, t):
+        if t == "environ":
+            return f"(({code}), py_environ_len() != 0)"
         if t in NUMERIC:
             return f"({code} != 0)"
         if t == "str":
-            return f"({code}[0] != '\\0')"
+            return f"py_str_truthy({code})"
         if is_list(t) or is_dict(t) or is_set(t) or is_tuple(t):
             return f"({code}->len != 0)"
-        if is_class(t) or t == "file":
+        if t in ("re_match", "re_pattern", "hash"):
+            return f"(({code}) != NULL)"
+        if is_class(t):
+            _, bool_m = self.c.find_method(class_key(t), "__bool__")
+            if bool_m is not None:
+                return self.method_call_code(code, t, "__bool__", None)
+            _, len_m = self.c.find_method(class_key(t), "__len__")
+            if len_m is not None:
+                return (f"({self.method_call_code(code, t, '__len__', None)}"
+                        f" != 0)")
             return f"(({code}), 1)"
+        if t == "file":
+            return f"(({code}), 1)"
+        if t == "typeobj":
+            return f"(({code}) != NULL)"
         if t == "none":
             return f"(({code}), 0)"
         raise CompileError(f"value of type {t} has no truth value in pyaot")
@@ -4817,7 +9593,15 @@ class CodeGenerator:
         if t == "none":
             return f'(({code}), "None")'
         if t == "str":
-            return code
+            return f"py_str_or_none({code})"
+        if t == "re_pattern":
+            return f"py_re_pattern_repr({code})"
+        if t == "re_match":
+            return f"py_re_match_repr({code})"
+        if t == "hash":
+            return f"py_hash_repr({code})"
+        if t == "typeobj":
+            return f"py_type_repr({code})"
         if t == "int":
             return f"py_int_to_str({code})"
         if t == "float":
@@ -4853,7 +9637,27 @@ class CodeGenerator:
                 result = f"py_str_concat({result}, {part})"
             return f"({parts[0]}, {result})"
         if is_dict(t):
-            return f"py_dict_to_str({code}, {dict_kind(dict_value_type(t))})"
+            value_t = dict_value_type(t)
+            if value_t in ("int", "float", "bool", "str", "unknown"):
+                return (f"py_dict_to_str({code}, "
+                        f"{dict_kind(value_t)})")
+            tmp, idx, out = (self.temp("dict"), self.temp("i"),
+                             self.temp("out"))
+            self.extra_decl(f"Dict *{tmp};")
+            self.extra_decl(f"long long {idx};")
+            self.extra_decl(f"char *{out};")
+            field = dict_suffix(value_t)
+            value_code = f"{tmp}->data[{idx}].{field}"
+            if field == "p":
+                value_code = f"({c_type(value_t)}){value_code}"
+            piece = (f"py_str_concat({idx} ? \", \" : \"\", "
+                     f"py_str_concat(py_dict_key_repr({tmp}, "
+                     f"&{tmp}->data[{idx}]), py_str_concat(\": \", "
+                     f"{self.to_repr(value_code, value_t, node)})))")
+            return (f"({{ {tmp} = {code}; {out} = py_strdup(\"{{\"); "
+                    f"for ({idx} = 0; {idx} < {tmp}->len; {idx}++) "
+                    f"{out} = py_str_concat({out}, {piece}); "
+                    f"py_str_concat({out}, \"}}\"); }})")
         if is_class(t):
             key = class_key(t)
             defining, method = self.c.find_method(key, "__str__")
@@ -4917,12 +9721,20 @@ class CodeGenerator:
             if result == "int":
                 return f"py_pow_ll({lc}, {rc})"
             return f"pow({lc}, {rc})"
+        if result == "int" and isinstance(op, (ast.Add, ast.Sub, ast.Mult)):
+            fn = {ast.Add: "py_int_add", ast.Sub: "py_int_sub",
+                  ast.Mult: "py_int_mul"}[type(op)]
+            return f"{fn}({lc}, {rc})"
         symbol = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*",
                   ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^",
                   ast.LShift: "<<", ast.RShift: ">>"}[type(op)]
         return f"({lc} {symbol} {rc})"
 
     def compare_code(self, lc, lt, op, rc, rt, node):
+        if lt == "typeobj" and rt == "typeobj" \
+                and isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)):
+            eq = f"(strcmp({lc}, {rc}) == 0)"
+            return eq if isinstance(op, (ast.Eq, ast.Is)) else f"(!{eq})"
         if isinstance(op, (ast.In, ast.NotIn)):
             if is_list(rt):
                 suffix = list_suffix(list_elem_type(rt))
@@ -4930,8 +9742,11 @@ class CodeGenerator:
                 code = f"py_list_contains_{suffix}({rc}, {value})"
             elif rt == "str":
                 code = f"(strstr({rc}, {lc}) != NULL)"
+            elif rt == "environ":
+                code = f"(({rc}), py_environ_contains({lc}))"
             elif is_dict(rt):
-                code = f"py_dict_contains({rc}, {lc})"
+                ks = dict_key_suffix(dict_key_type(rt))
+                code = f"py_dict_contains_{ks}({rc}, {lc})"
             elif is_set(rt):
                 suffix = list_suffix(set_elem_type(rt))
                 code = f"py_list_contains_{suffix}({rc}, {lc})"
@@ -4958,7 +9773,8 @@ class CodeGenerator:
         if lt == "none" or rt == "none":
             other_code, other_t = (rc, rt) if lt == "none" else (lc, lt)
             if is_class(other_t) or is_dict(other_t) or is_list(other_t) \
-                    or is_set(other_t) or is_tuple(other_t):
+                    or is_set(other_t) or is_tuple(other_t) or other_t in (
+                        "str", "re_pattern", "re_match", "hash", "file"):
                 code = f"({other_code} == NULL)"
             else:
                 code = f"(({other_code}), 0)"
@@ -5005,14 +9821,20 @@ class CodeGenerator:
             code = f"py_list_eq_kind({lc}, {rc}, {kind})"
             return f"(!{code})" if isinstance(op, ast.NotEq) else code
         if is_dict(lt) and is_dict(rt):
-            kind = dict_kind(dict_value_type(self.c.promote_type(lt, rt)))
+            vt = dict_value_type(self.c.promote_type(lt, rt))
+            kind = dict_kind(vt) if vt in ("int", "float", "str", "bool") \
+                else 4
             code = f"py_dict_eq({lc}, {rc}, {kind})"
             return f"(!{code})" if isinstance(op, ast.NotEq) else code
         symbol = {ast.Eq: "==", ast.NotEq: "!=", ast.Is: "==",
                   ast.IsNot: "!=", ast.Lt: "<",
                   ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}[type(op)]
         if lt == "str" and rt == "str":
-            return f"(strcmp({lc}, {rc}) {symbol} 0)"
+            if isinstance(op, (ast.Eq, ast.Is)):
+                return f"py_str_eq_nullable({lc}, {rc})"
+            if isinstance(op, (ast.NotEq, ast.IsNot)):
+                return f"(!py_str_eq_nullable({lc}, {rc}))"
+            return f"(py_str_cmp_nullable({lc}, {rc}) {symbol} 0)"
         if is_class(lt) and is_class(rt):
             if isinstance(op, (ast.Eq, ast.NotEq)):
                 _, eq = self.c.find_method(class_key(lt), "__eq__")
@@ -5071,21 +9893,90 @@ class CodeGenerator:
             if v is None:
                 return "NULL", "none"
             raise CompileError(f"unsupported literal: {type(v).__name__}", node)
+        if isinstance(node, ast.NamedExpr):
+            code, t = self.gen_expr(node.value, scope)
+            target_t = self.declared_type(scope, node.target.id,
+                                          node.target)
+            name = self.c_name(scope, node.target.id, node.target)
+            return (f"({{ {name} = {self.cast(code, t, target_t)}; "
+                    f"{name}; }})"), target_t
         if isinstance(node, ast.Name):
             module = scope.module
-            if node.id in module.from_imports:
+            shadowed = scope.function is not None and (
+                node.id in scope.function.all_params
+                or (node.id in scope.function.locals
+                    and node.id not in scope.function.declared_globals))
+            if node.id in module.from_imports and not shadowed \
+                    and node.id not in module.module_vars:
                 target, orig = module.from_imports[node.id]
                 if target == "math" and orig in MATH_CONSTS:
                     return MATH_CONSTS[orig], "float"
+                if (target, orig) == ("os", "environ"):
+                    return "NULL", "environ"
+                if orig in SHIM_CONSTS.get(target, {}):
+                    t, code = SHIM_CONSTS[target][orig]
+                    return code, t
             t = self.declared_type(scope, node.id, node)
             return self.c_name(scope, node.id, node), t
         if isinstance(node, ast.Attribute):
-            # math.pi etc. are reads, not lvalues
+            # math.pi / os.sep / sys.argv etc. are reads, not lvalues
             if isinstance(node.value, ast.Name) \
                     and scope.module.imports.get(node.value.id) == "math":
                 if node.attr in MATH_CONSTS:
                     return MATH_CONSTS[node.attr], "float"
                 raise CompileError(f"math.{node.attr} is not a supported constant", node)
+            shim = shim_attr_chain(node, scope.module)
+            if shim is not None:
+                mod, name = shim
+                if (mod, name) == ("os", "environ"):
+                    return "NULL", "environ"
+                if name in SHIM_CONSTS.get(mod, {}):
+                    t, code = SHIM_CONSTS[mod][name]
+                    return code, t
+                raise CompileError(
+                    f"{mod}.{name} used as a value is not supported", node)
+            obj_t0 = None
+            if not (isinstance(node.value, ast.Name)
+                    and (node.value.id in scope.module.imports
+                         or c.resolve_class_name(scope.module,
+                                                 node.value.id))):
+                obj_t0 = c.expr_type(node.value, scope)
+            if obj_t0 in ("re_pattern", "re_match", "hash", "typeobj"):
+                obj_code, _ = self.gen_expr(node.value, scope)
+                if obj_t0 == "re_pattern":
+                    code = {"pattern": f"({obj_code})->pattern",
+                            "flags": f"({obj_code})->flags",
+                            "groups": f"((long long)({obj_code})->ngroups)",
+                            "groupindex":
+                                f"py_re_groupindex({obj_code})"}[node.attr]
+                    t = {"pattern": "str", "flags": "int",
+                         "groups": "int",
+                         "groupindex": make_dict("int")}[node.attr]
+                    return code, t
+                if obj_t0 == "typeobj":
+                    return obj_code, "str"  # __name__ is the stored name
+                if obj_t0 == "re_match":
+                    code = {"re": f"({obj_code})->pat",
+                            "string": f"({obj_code})->string",
+                            "pos": f"({obj_code})->pos",
+                            "endpos": f"({obj_code})->endpos",
+                            "lastindex":
+                                f"py_re_lastindex({obj_code})",
+                            "lastgroup":
+                                f"py_re_lastgroup({obj_code})"}[node.attr]
+                    t = {"re": "re_pattern", "string": "str",
+                         "pos": "int", "endpos": "int",
+                         "lastindex": "int",
+                         "lastgroup": "str"}[node.attr]
+                    return code, t
+                code = {"name": f"py_strdup(py_hash_name(({obj_code})->algo))",
+                        "digest_size":
+                            f"((long long)py_hash_digestsize(({obj_code})->algo))",
+                        "block_size":
+                            f"((long long)py_hash_blocksize(({obj_code})->algo))"
+                        }[node.attr]
+                t = "str" if node.attr == "name" else "int"
+                return code, t
             # @property read: obj.attr calls the getter
             if not (isinstance(node.value, ast.Name)
                     and (node.value.id in scope.module.imports
@@ -5103,6 +9994,8 @@ class CodeGenerator:
             return lvalue, t
         if isinstance(node, ast.BinOp):
             lc, lt = self.gen_expr(node.left, scope)
+            if lt == "str" and isinstance(node.op, ast.Mod):
+                return self.percent_code(lc, node, scope), "str"
             rc, rt = self.gen_expr(node.right, scope)
             return self.binop_code(lc, lt, node.op, rc, rt, node), \
                 c.binop_type(lt, node.op, rt, node)
@@ -5123,7 +10016,9 @@ class CodeGenerator:
             if isinstance(node.op, ast.Not):
                 return f"(!{self.truthy(code, t)})", "bool"
             if isinstance(node.op, ast.USub):
-                return f"(-{code})", ("int" if t == "bool" else t)
+                if t in ("int", "bool"):
+                    return f"py_int_neg({code})", "int"
+                return f"(-{code})", t
             if isinstance(node.op, ast.UAdd):
                 return f"(+{code})", ("int" if t == "bool" else t)
             if isinstance(node.op, ast.Invert):
@@ -5151,6 +10046,24 @@ class CodeGenerator:
             parts = [f"({tmp} = py_list_new())"]
             self.extra_decl(f"List *{tmp};")
             for elt in node.elts:
+                if isinstance(elt, ast.Starred):
+                    code, t = self.gen_expr(elt.value, scope)
+                    if is_list(t) or is_tuple(t) or is_set(t):
+                        parts.append(f"py_list_extend({tmp}, {code})")
+                    elif t == "str":
+                        stmp, idx = self.temp("str"), self.temp("i")
+                        self.extra_decl(f"char *{stmp};")
+                        self.extra_decl(f"long long {idx};")
+                        parts.append(
+                            f"({stmp} = {code}, "
+                            f"py_list_extend({tmp}, py_str_to_list({stmp})))")
+                    elif is_dict(t):
+                        parts.append(
+                            f"py_list_extend({tmp}, py_dict_keys_list({code}))")
+                    else:
+                        raise CompileError(
+                            f"cannot unpack {t} in list literal", elt)
+                    continue
                 code, t = self.gen_expr(elt, scope)
                 value = self.cast(code, t, elem_t)
                 if suffix == "p":
@@ -5166,6 +10079,18 @@ class CodeGenerator:
             self.extra_decl(f"List *{tmp};")
             parts = [f"({tmp} = py_list_new())"]
             for elt in node.elts:
+                if isinstance(elt, ast.Starred):
+                    code, t = self.gen_expr(elt.value, scope)
+                    src = code
+                    if t == "str":
+                        src = f"py_str_to_list({code})"
+                    stmp, idx = self.temp("src"), self.temp("i")
+                    self.extra_decl(f"List *{stmp};")
+                    self.extra_decl(f"long long {idx};")
+                    parts.append(
+                        f"({stmp} = {src}, "
+                        f"py_set_update_from({tmp}, {stmp}, {kind}))")
+                    continue
                 code, t = self.gen_expr(elt, scope)
                 value = self.cast(code, t, elem_t)
                 args = {"int": f"{value}, 0.0, \"\", NULL",
@@ -5181,7 +10106,16 @@ class CodeGenerator:
             tmp = self.temp("tuple")
             self.extra_decl(f"List *{tmp};")
             parts = [f"({tmp} = py_list_new())"]
-            for elt, elem_t in zip(node.elts, tuple_elem_types(result_t)):
+            elem_types = tuple_elem_types(result_t)
+            pos = 0
+            for elt in node.elts:
+                if isinstance(elt, ast.Starred):
+                    code, t = self.gen_expr(elt.value, scope)
+                    parts.append(f"py_list_extend({tmp}, {code})")
+                    pos += len(tuple_elem_types(t))
+                    continue
+                elem_t = elem_types[pos]
+                pos += 1
                 code, t = self.gen_expr(elt, scope)
                 suffix = list_suffix(elem_t)
                 value = self.cast(code, t, elem_t)
@@ -5193,15 +10127,24 @@ class CodeGenerator:
         if isinstance(node, ast.Dict):
             result_t = c.expr_type(node, scope)
             value_t = dict_value_type(result_t)
-            suffix = {"float": "f", "str": "s"}.get(value_t, "i")
+            suffix = dict_suffix(value_t)
+            ks = dict_key_suffix(dict_key_type(result_t))
             tmp = self.temp("dict")
             self.extra_decl(f"Dict *{tmp};")
-            parts = [f"({tmp} = py_dict_new())"]
+            parts = [f"({tmp} = py_dict_new_kind("
+                     f"{dict_key_kind(dict_key_type(result_t))}))"]
             for k_node, v_node in zip(node.keys, node.values):
+                if k_node is None:
+                    vc, _vt = self.gen_expr(v_node, scope)
+                    parts.append(f"py_dict_update({tmp}, {vc})")
+                    continue
                 kc, _ = self.gen_expr(k_node, scope)
                 vc, vt = self.gen_expr(v_node, scope)
-                parts.append(f"py_dict_set_{suffix}({tmp}, {kc}, "
-                             f"{self.cast(vc, vt, value_t)})")
+                value = self.cast(vc, vt, value_t)
+                if suffix == "p":
+                    value = f"(void *)({value})"
+                parts.append(f"py_dict_set_{ks}{suffix}({tmp}, {kc}, "
+                             f"{value})")
             parts.append(tmp)
             return "(" + ", ".join(parts) + ")", result_t
         if isinstance(node, ast.Subscript):
@@ -5223,6 +10166,8 @@ class CodeGenerator:
                 return (f"py_list_slice({base}, {start}, {stop}, {step}, "
                         f"{has_start}, {has_stop})"), result_t
             idx, _ = self.gen_expr(node.slice, scope)
+            if bt == "environ":
+                return f"py_environ_required({idx})", "str"
             if is_tuple(bt):
                 result_t = c.expr_type(node, scope)
                 suffix = list_suffix(result_t)
@@ -5241,8 +10186,18 @@ class CodeGenerator:
                 return f"py_str_index({base}, {idx})", "str"
             if is_dict(bt):
                 value_t = dict_value_type(bt)
-                suffix = {"float": "f", "str": "s"}.get(value_t, "i")
-                return f"py_dict_get_{suffix}({base}, {idx})", value_t
+                suffix = dict_suffix(value_t)
+                ks = dict_key_suffix(dict_key_type(bt))
+                code = f"py_dict_get_{ks}{suffix}({base}, {idx})"
+                if suffix == "p":
+                    code = f"({c_type(value_t)}){code}"
+                return code, value_t
+            if bt == "re_match":
+                idx_t = c.expr_type(node.slice, scope)
+                if idx_t == "str":
+                    return (f"py_re_group_str({base}, "
+                            f"py_re_group_index({base}, {idx}))"), "str"
+                return f"py_re_group_str({base}, {idx})", "str"
             raise CompileError(f"cannot index {bt}", node)
         if isinstance(node, (ast.ListComp, ast.SetComp)):
             result_t = c.expr_type(node, scope)
@@ -5267,14 +10222,19 @@ class CodeGenerator:
         if isinstance(node, ast.DictComp):
             result_t = c.expr_type(node, scope)
             value_t = dict_value_type(result_t)
-            suffix = {"float": "f", "str": "s"}.get(value_t, "i")
+            suffix = dict_suffix(value_t)
+            ks = dict_key_suffix(dict_key_type(result_t))
             tmp = self.temp("comp")
             kc, _kt = self.gen_expr(node.key, scope)
             vc, vt = self.gen_expr(node.value, scope)
-            inner = (f"py_dict_set_{suffix}({tmp}, {kc}, "
-                     f"{self.cast(vc, vt, value_t)});")
+            value = self.cast(vc, vt, value_t)
+            if suffix == "p":
+                value = f"(void *)({value})"
+            inner = f"py_dict_set_{ks}{suffix}({tmp}, {kc}, {value});"
             loop = self.gen_generators_str(node.generators, scope, inner, node)
-            return f"({{ Dict *{tmp} = py_dict_new(); {loop} {tmp}; }})", result_t
+            return (f"({{ Dict *{tmp} = py_dict_new_kind("
+                    f"{dict_key_kind(dict_key_type(result_t))}); "
+                    f"{loop} {tmp}; }})"), result_t
         if isinstance(node, ast.Await):
             return self.gen_expr(node.value, scope)
         if isinstance(node, ast.JoinedStr):
@@ -5285,10 +10245,25 @@ class CodeGenerator:
                         code = f"py_str_concat({code}, {c_escape(part.value)})"
                 else:
                     vc, vt = self.gen_expr(part.value, scope)
+                    if part.conversion in (114, 97):  # !r / !a
+                        vc, vt = self.to_repr(vc, vt, part), "str"
+                    elif part.conversion == 115:  # !s
+                        vc, vt = self.to_str(vc, vt, part), "str"
                     if part.format_spec is not None:
-                        spec = part.format_spec.values[0].value
-                        vc = self.format_value(vc, vt, spec, part)
-                    else:
+                        spec_code = 'py_strdup("")'
+                        for sub in part.format_spec.values:
+                            if isinstance(sub, ast.Constant):
+                                if sub.value:
+                                    spec_code = (
+                                        f"py_str_concat({spec_code}, "
+                                        f"{c_escape(sub.value)})")
+                            else:
+                                sc, st = self.gen_expr(sub.value, scope)
+                                spec_code = (
+                                    f"py_str_concat({spec_code}, "
+                                    f"{self.to_str(sc, st, sub)})")
+                        vc = self.format_value(vc, vt, spec_code, part)
+                    elif part.conversion == -1:
                         vc = self.to_str(vc, vt, part)
                     code = f"py_str_concat({code}, {vc})"
             return code, "str"
@@ -5296,31 +10271,22 @@ class CodeGenerator:
             return self.gen_call(node, scope)
         raise CompileError(f"unsupported construct: {type(node).__name__} expression", node)
 
-    def format_value(self, code, t, spec, node):
-        import re
-        m = re.fullmatch(r"(\d+)?(?:\.(\d+))?([feg%])?", spec)
-        if not m:
-            raise CompileError(f"unsupported f-string format spec {spec!r}", node)
-        width, prec, kind = m.group(1) or "", m.group(2), m.group(3)
-        buf = self.temp("buf")
-        self.extra_decl(f"char {buf}[128];")
-        if kind in ("f", "e", "g", "%") or (prec is not None and t == "float"):
-            if t not in NUMERIC:
-                raise CompileError(f"cannot format {t} with spec {spec!r}", node)
-            c_spec = f"%{width}.{prec if prec is not None else '6'}{kind if kind in ('f','e','g') else 'f'}"
-            if kind == "%":
-                return (f"(snprintf({buf}, sizeof {buf}, \"{c_spec}%%\", "
-                        f"({code}) * 100.0), py_strdup({buf}))")
-            return (f"(snprintf({buf}, sizeof {buf}, \"{c_spec}\", "
-                    f"(double)({code})), py_strdup({buf}))")
-        if t in ("int", "bool"):
-            return (f"(snprintf({buf}, sizeof {buf}, \"%{width}lld\", "
-                    f"(long long)({code})), py_strdup({buf}))")
+    def format_value(self, code, t, spec_code, node):
+        """Format `code` (type t) with a C string expression spec."""
+        if t == "int":
+            return f"py_format_value(0, {code}, 0.0, NULL, {spec_code})"
+        if t == "bool":
+            return f"py_format_value(3, {code}, 0.0, NULL, {spec_code})"
         if t == "float":
-            return self.to_str(code, t, node)
-        # str / list / dict / class: format the string form with width
-        return (f"(snprintf({buf}, sizeof {buf}, \"%{width}s\", "
-                f"{self.to_str(code, t, node)}), py_strdup({buf}))")
+            return f"py_format_value(1, 0, {code}, NULL, {spec_code})"
+        if t == "str":
+            return f"py_format_value(2, 0, 0.0, {code}, {spec_code})"
+        if is_class(t):
+            # object.__format__ default: format str(self) as str
+            return (f"py_format_value(2, 0, 0.0, "
+                    f"{self.to_str(code, t, node)}, {spec_code})")
+        raise CompileError(
+            f"format spec not supported for {t} values in pyaot", node)
 
     def gen_call(self, node, scope):
         c = self.c
@@ -5337,20 +10303,123 @@ class CodeGenerator:
             return f"{fn.c_name}({', '.join(call_args)})", fn.return_type
         if name == "isinstance":
             obj_code, obj_t = self.gen_expr(node.args[0], scope)
-            cls_node = node.args[1]
-            if isinstance(cls_node, ast.Name):
-                key = c.resolve_class_name(module, cls_node.id)
-            else:
-                mod_name = module.imports[cls_node.value.id]
-                key = f"{self.modules[mod_name].prefix}.{cls_node.attr}"
+            cls_nodes = node.args[1].elts \
+                if isinstance(node.args[1], ast.Tuple) else [node.args[1]]
+            checks = []
+            tmp = None
+            for cls_node in cls_nodes:
+                if isinstance(cls_node, ast.Name) and cls_node.id in (
+                        "int", "float", "bool", "str", "list", "dict",
+                        "set", "tuple", "object"):
+                    bn = cls_node.id
+                    match = (
+                        bn == "object"
+                        or (bn == "int" and obj_t in ("int", "bool"))
+                        or (bn == "float" and obj_t == "float")
+                        or (bn == "bool" and obj_t == "bool")
+                        or (bn == "str" and obj_t == "str")
+                        or (bn == "list" and is_list(obj_t))
+                        or (bn == "dict" and is_dict(obj_t))
+                        or (bn == "set" and is_set(obj_t))
+                        or (bn == "tuple" and is_tuple(obj_t)))
+                    checks.append("1" if match else "0")
+                    continue
+                if isinstance(cls_node, ast.Name):
+                    key = c.resolve_class_name(module, cls_node.id)
+                else:
+                    mod_name = module.imports[cls_node.value.id]
+                    key = f"{self.modules[mod_name].prefix}.{cls_node.attr}"
+                if not is_class(obj_t):
+                    checks.append("0")
+                    continue
+                if tmp is None:
+                    tmp = self.temp("obj")
+                    self.extra_decl(f"{c_type(obj_t)} {tmp};")
+                tids = [str(info.tid) for info in c.classes.values()
+                        if c.is_subclass(info.key, key)]
+                checks.append("(" + " || ".join(
+                    f"{tmp}->_tid == {tid}" for tid in tids) + ")"
+                    if tids else "0")
+            joined = " || ".join(checks) or "0"
+            if tmp is not None:
+                return f"({tmp} = {obj_code}, ({joined}))", "bool"
+            return f"(({obj_code}), ({joined}))", "bool"
+        if name == "type":
+            code, t = self.gen_expr(node.args[0], scope)
+            if is_class(t):
+                # dynamic class name via tid
+                tmp = self.temp("obj")
+                self.extra_decl(f"{c_type(t)} {tmp};")
+                cases = []
+                for info in c.classes.values():
+                    if c.is_subclass(info.key, class_key(t)):
+                        cases.append(
+                            f"{tmp}->_tid == {info.tid} ? "
+                            f"{c_escape(info.name)}")
+                expr = " : ".join(cases + [c_escape(
+                    c.classes[class_key(t)].name)])
+                return f"({tmp} = {code}, ({expr}))", "typeobj"
+            type_name = {"int": "int", "float": "float", "bool": "bool",
+                         "str": "str", "none": "NoneType",
+                         "re_pattern": "Pattern", "re_match": "Match",
+                         "hash": "HASH"}.get(t)
+            if type_name is None:
+                if is_list(t):
+                    type_name = "list"
+                elif is_dict(t):
+                    type_name = "dict"
+                elif is_set(t):
+                    type_name = "set"
+                elif is_tuple(t):
+                    type_name = "tuple"
+                elif t == "typeobj":
+                    type_name = "type"
+                else:
+                    type_name = t
+            return f"(({code}), {c_escape(type_name)})", "typeobj"
+        if name == "id":
+            code, t = self.gen_expr(node.args[0], scope)
+            if t in ("int", "bool"):
+                return f"((long long)({code}) * 2 + 1)", "int"
+            if t == "float":
+                tmp = self.temp("id")
+                self.extra_decl(f"double {tmp};")
+                return (f"({tmp} = {code}, "
+                        f"*(long long *)&{tmp})"), "int"
+            return f"((long long)(uintptr_t)({code}))", "int"
+        if name in ("getattr", "hasattr", "setattr"):
+            obj_code, obj_t = self.gen_expr(node.args[0], scope)
+            attr = node.args[1].value
+            if name == "hasattr":
+                exists = is_class(obj_t) and (
+                    attr in c.all_fields(class_key(obj_t))
+                    or c.find_method(class_key(obj_t), attr)[1] is not None
+                    or c.find_class_var(class_key(obj_t), attr) is not None)
+                return f"(({obj_code}), {1 if exists else 0})", "bool"
             if not is_class(obj_t):
-                return f"(({obj_code}), 0)", "bool"
-            tmp = self.temp("obj")
-            self.extra_decl(f"{c_type(obj_t)} {tmp};")
-            tids = [str(info.tid) for info in c.classes.values()
-                    if c.is_subclass(info.key, key)]
-            checks = " || ".join(f"{tmp}->_tid == {tid}" for tid in tids) or "0"
-            return f"({tmp} = {obj_code}, ({checks}))", "bool"
+                raise CompileError(
+                    f"{name}() is only supported on class instances", node)
+            fields = c.all_fields(class_key(obj_t))
+            if name == "setattr":
+                value_code, value_t = self.gen_expr(node.args[2], scope)
+                if attr not in fields:
+                    raise CompileError(
+                        f"setattr() of unknown field {attr!r} (dynamic "
+                        "attributes are not supported)", node)
+                return (f"(({obj_code})->f_{attr} = "
+                        f"{self.cast(value_code, value_t, fields[attr])}, "
+                        f"(void)0)"), "void"
+            # getattr
+            if attr in fields:
+                return f"(({obj_code})->f_{attr})", fields[attr]
+            _, method = c.find_method(class_key(obj_t), attr)
+            if method is not None and method.is_property:
+                return (self.method_call_code(obj_code, obj_t, attr, None),
+                        method.return_type)
+            if len(node.args) == 3:
+                default_code, default_t = self.gen_expr(node.args[2], scope)
+                return f"(({obj_code}), {default_code})", default_t
+            raise CompileError(f"class has no attribute {attr!r}", node)
         if name in module.functions:
             fn = module.functions[name]
             call_args = self.build_call_codes(fn, node, scope)
@@ -5360,7 +10429,9 @@ class CodeGenerator:
             return self.constructor_call(key, node, scope)
         if name in module.from_imports:
             target, orig = module.from_imports[name]
-            if target != "math":
+            if target in SHIM_MODULES and target not in ("math", "asyncio"):
+                return self.shim_call(target, orig, node, scope)
+            if target != "math" and target != "asyncio":
                 dep = c.modules[target]
                 if orig in dep.functions:
                     fn = dep.functions[orig]
@@ -5404,13 +10475,16 @@ class CodeGenerator:
                         f"{tmp}; }})")
                 return code, make_list("str")
             if is_dict(types[0]):
+                key_t = dict_key_type(types[0])
+                field = {"str": "key", "float": "kf"}.get(key_t, "ki")
                 tmp, idx = self.temp("list"), self.temp("i")
                 code = ("({ " + f"Dict *_d{tmp} = {codes[0]}; "
                         f"List *{tmp} = py_list_new(); "
                         f"for (long long {idx} = 0; {idx} < _d{tmp}->len; {idx}++) "
-                        f"py_list_append_s({tmp}, _d{tmp}->data[{idx}].key); "
+                        f"py_list_append_{list_suffix(key_t)}"
+                        f"({tmp}, _d{tmp}->data[{idx}].{field}); "
                         f"{tmp}; }})")
-                return code, make_list("str")
+                return code, make_list(key_t)
             result_t = c.builtin_type(name, node, scope)
             return f"py_list_copy({codes[0]})", result_t
         if name in ("set", "frozenset"):
@@ -5431,7 +10505,8 @@ class CodeGenerator:
                 code = ("({ " + f"Dict *_d{tmp} = {codes[0]}; "
                         f"List *{tmp} = py_list_new(); "
                         f"for (long long {idx} = 0; {idx} < _d{tmp}->len; {idx}++) "
-                        f"py_list_add_unique({tmp}, 2, 0, 0.0, "
+                        f"py_list_add_unique({tmp}, {kind}, "
+                        f"_d{tmp}->data[{idx}].ki, _d{tmp}->data[{idx}].kf, "
                         f"_d{tmp}->data[{idx}].key, NULL); {tmp}; }})")
                 return code, result_t
             code = ("({ " + f"List *_l{tmp} = {codes[0]}; "
@@ -5451,7 +10526,10 @@ class CodeGenerator:
             return f"py_dict_copy({codes[0]})", types[0]
         if name == "len":
             if types[0] == "str":
-                return f"((long long)strlen({codes[0]}))", "int"
+                return f"py_str_len({codes[0]})", "int"
+            if is_class(types[0]):
+                return (self.method_call_code(codes[0], types[0],
+                                              "__len__", None), "int")
             return f"({codes[0]}->len)", "int"
         if name == "int":
             if types[0] == "str":
@@ -5648,11 +10726,651 @@ class CodeGenerator:
             return f"({name}({codes[0]}) != 0)", "bool"
         return f"{c_fn}({', '.join(codes)})", return_t
 
+    def _re_pattern_code(self, pat_node, flags_node, scope, node):
+        code, t = self.gen_expr(pat_node, scope)
+        if t == "re_pattern":
+            if flags_node is not None and not (
+                    isinstance(flags_node, ast.Constant)
+                    and flags_node.value == 0):
+                raise CompileError(
+                    "cannot process flags argument with a compiled "
+                    "pattern", node)
+            return code
+        flags_code = "0"
+        if flags_node is not None:
+            flags_code, _ = self.gen_expr(flags_node, scope)
+        return f"py_re_compile({code}, {flags_code})"
+
+    def _re_repl_fn(self, repl_node, scope):
+        """Function object if repl is a named function/lambda, else None."""
+        if isinstance(repl_node, ast.Name):
+            if scope.function is not None:
+                fn = scope.function.lambdas.get(repl_node.id)
+                if fn is not None:
+                    return fn
+            return scope.module.functions.get(repl_node.id)
+        return None
+
+    def _re_sub_callable_code(self, pat_code, fn, string_code, count_code,
+                              node):
+        pat, string, matches = self.temp("pat"), self.temp("str"), \
+            self.temp("matches")
+        out, last, done, idx, match = (self.temp("out"), self.temp("last"),
+                                       self.temp("done"), self.temp("i"),
+                                       self.temp("match"))
+        code = (
+            "({ "
+            f"PyRePattern *{pat} = {pat_code}; "
+            f"char *{string} = {string_code}; "
+            f"long long _count{done} = {count_code}; "
+            f"List *{matches} = py_re_finditer({pat}, {string}, 0, -1); "
+            f"char *{out} = py_strdup(\"\"); "
+            f"long long {last} = 0; long long {done} = 0; "
+            f"for (long long {idx} = 0; {idx} < {matches}->len && "
+            f"(_count{done} <= 0 || {done} < _count{done}); {idx}++) {{ "
+            f"PyReMatch *{match} = (PyReMatch *){matches}->data[{idx}].p; "
+            f"{out} = py_str_concat({out}, py_str_substring({string}, "
+            f"{last}, {match}->caps[0])); "
+            f"{out} = py_str_concat({out}, {fn.c_name}({match})); "
+            f"{last} = {match}->caps[1]; {done}++; "
+            "} "
+            f"{out} = py_str_concat({out}, {string} + {last}); ")
+        return code, out, done
+
+    def _re_call_code(self, name, args, scope, node, pat_code=None):
+        """Codegen for re module functions (pat_code None) and pattern
+        methods (pat_code given)."""
+        c = self.c
+        if pat_code is None:
+            if name == "escape":
+                code, _ = self.gen_expr(args["pattern"], scope)
+                return f"py_re_escape({code})", "str"
+            pat_code = self._re_pattern_code(
+                args["pattern"], args.get("flags"), scope, node)
+            if name == "compile":
+                return pat_code, "re_pattern"
+        string_code, _ = self.gen_expr(args["string"], scope)
+        pos_code = self.gen_expr(args["pos"], scope)[0] \
+            if "pos" in args else "0"
+        endpos_code = self.gen_expr(args["endpos"], scope)[0] \
+            if "endpos" in args else "-1"
+        if name in ("search", "match", "fullmatch"):
+            fn = {"search": "py_re_search", "match": "py_re_match",
+                  "fullmatch": "py_re_fullmatch"}[name]
+            return (f"{fn}({pat_code}, {string_code}, {pos_code}, "
+                    f"{endpos_code})"), "re_match"
+        if name == "finditer":
+            return (f"py_re_finditer({pat_code}, {string_code}, "
+                    f"{pos_code}, {endpos_code})"), make_list("re_match")
+        if name == "findall":
+            pat_node = args.get("pattern")
+            ngroups = None
+            if pat_node is not None:
+                ngroups = c._re_info_of_pattern_node(pat_node,
+                                                     scope.module)
+            else:
+                ngroups = c._re_info_of_pattern_node(node.func.value,
+                                                     scope.module)
+            if ngroups is None:
+                raise CompileError(
+                    "re.findall() needs a statically known group count",
+                    node)
+            mode = 0 if ngroups == 0 else 1 if ngroups == 1 else 2
+            result_t = make_list("str") if ngroups <= 1 else \
+                make_list(make_tuple(["str"] * ngroups))
+            return (f"py_re_findall({pat_code}, {string_code}, "
+                    f"{pos_code}, {endpos_code}, {mode})"), result_t
+        if name in ("sub", "subn"):
+            count_code = self.gen_expr(args["count"], scope)[0] \
+                if "count" in args else "0"
+            fn = self._re_repl_fn(args["repl"], scope)
+            if fn is not None:
+                code, out, done = self._re_sub_callable_code(
+                    pat_code, fn, string_code, count_code, node)
+                if name == "sub":
+                    return code + f"{out}; }})", "str"
+                tmp = self.temp("subn")
+                return (code + f"List *{tmp} = py_list_new(); "
+                        f"py_list_append_s({tmp}, {out}); "
+                        f"py_list_append_i({tmp}, {done}); "
+                        f"{tmp}; }})"), make_tuple(["str", "int"])
+            repl_code, _ = self.gen_expr(args["repl"], scope)
+            if name == "sub":
+                return (f"py_re_sub({pat_code}, {repl_code}, "
+                        f"{string_code}, {count_code}, NULL)"), "str"
+            return (f"py_re_subn({pat_code}, {repl_code}, {string_code}, "
+                    f"{count_code})"), make_tuple(["str", "int"])
+        if name == "split":
+            maxsplit_code = self.gen_expr(args["maxsplit"], scope)[0] \
+                if "maxsplit" in args else "0"
+            return (f"py_re_split({pat_code}, {string_code}, "
+                    f"{maxsplit_code})"), make_list("str")
+        raise CompileError(f"re.{name}() is not supported", node)
+
+    def shim_call(self, mod, name, node, scope):
+        """Lower a stdlib-shim call (json/os/time/random/uuid/sys/base64,
+        os.path, os.environ.get) to C. Types were checked in inference;
+        re-checking here keeps codegen sound on its own."""
+        if mod == "re":
+            args = self.c._re_call_args(name, node, is_method=False)
+            return self._re_call_code(name, args, scope, node)
+        if mod == "hashlib":
+            if name == "new":
+                name_code, _ = self.gen_expr(node.args[0], scope)
+                data_code = self.gen_expr(node.args[1], scope)[0] \
+                    if len(node.args) > 1 else "NULL"
+                return f"py_hash_named({name_code}, {data_code})", "hash"
+            data_code = self.gen_expr(node.args[0], scope)[0] \
+                if node.args else "NULL"
+            return (f"py_hash_new({HASH_ALGOS[name]}, {data_code})",
+                    "hash")
+        if mod == "warnings":
+            if name == "warn":
+                msg_code, _ = self.gen_expr(node.args[0], scope)
+                category = '"UserWarning"'
+                cat_node = node.args[1] if len(node.args) > 1 else None
+                for kw in node.keywords:
+                    if kw.arg == "category":
+                        cat_node = kw.value
+                if isinstance(cat_node, ast.Name):
+                    category = c_escape(cat_node.id)
+                elif isinstance(cat_node, ast.Attribute):
+                    category = c_escape(cat_node.attr)
+                elif cat_node is not None:
+                    category, _ = self.gen_expr(cat_node, scope)
+                return f"py_warn({msg_code}, {category})", "void"
+            if name == "catch_warnings":
+                return "NULL", "warnings_ctx"
+            return "((void)0)", "void"
+        if mod == "json":
+            if name == "dumps":
+                return self._json_dumps_code(node, scope), "str"
+            return self._json_loads_code(node, scope)
+        args = [self.gen_expr(a, scope) for a in node.args]
+        codes = [a[0] for a in args]
+        types = [a[1] for a in args]
+        if mod == "os.environ":  # .get(name[, default])
+            default = codes[1] if len(codes) == 2 and types[1] == "str" \
+                else c_escape("")
+            return f"py_getenv_or({codes[0]}, {default})", "str"
+        if mod == "os":
+            if name == "getenv":
+                default = codes[1] if len(codes) == 2 and types[1] == "str" \
+                    else c_escape("")
+                return f"py_getenv_or({codes[0]}, {default})", "str"
+            if name == "getcwd":
+                return "py_getcwd_str()", "str"
+            if name == "listdir":
+                path = codes[0] if codes else c_escape(".")
+                return f"py_listdir({path})", make_list("str")
+            if name == "cpu_count":
+                return "py_cpu_count()", "int"
+            if name == "makedirs":
+                exist_ok = "0"
+                for kw in node.keywords:
+                    if kw.arg == "exist_ok":
+                        code, t = self.gen_expr(kw.value, scope)
+                        exist_ok = self.truthy(code, t)
+                return f"py_makedirs({codes[0]}, {exist_ok})", "void"
+            if name == "mkdir":
+                return f"py_mkdir_one({codes[0]})", "void"
+            if name in ("remove", "unlink"):
+                return f"py_remove_file({codes[0]})", "void"
+            if name == "rmdir":
+                return f"py_rmdir_one({codes[0]})", "void"
+            if name == "rename":
+                return f"py_rename_path({codes[0]}, {codes[1]})", "void"
+        if mod == "os.path":
+            if name == "join":
+                code = codes[0]
+                for extra in codes[1:]:
+                    code = f"py_path_join2({code}, {extra})"
+                return code, "str"
+            if name in ("splitext", "split"):
+                tmp, root, ext = self.temp("path"), self.temp("root"), \
+                    self.temp("ext")
+                fn = "py_path_splitext" if name == "splitext" \
+                    else "py_path_split"
+                code = (f"({{ char *{root}; char *{ext}; "
+                        f"{fn}({codes[0]}, &{root}, &{ext}); "
+                        f"List *{tmp} = py_list_new(); "
+                        f"py_list_append_s({tmp}, {root}); "
+                        f"py_list_append_s({tmp}, {ext}); {tmp}; }})")
+                return code, make_tuple(["str", "str"])
+            fn = {"basename": "py_path_basename",
+                  "dirname": "py_path_dirname",
+                  "abspath": "py_path_abspath",
+                  "expanduser": "py_path_expanduser",
+                  "normpath": "py_path_normpath",
+                  "exists": "py_path_exists",
+                  "isfile": "py_path_isfile",
+                  "isdir": "py_path_isdir",
+                  "getsize": "py_path_getsize"}[name]
+            result_t = "bool" if name in ("exists", "isfile", "isdir") \
+                else "int" if name == "getsize" else "str"
+            return f"{fn}({codes[0]})", result_t
+        if mod == "time":
+            if name == "sleep":
+                return f"py_sleep_seconds((double)({codes[0]}))", "void"
+            which = "0" if name == "time" or name == "time_ns" else "1"
+            if name.endswith("_ns"):
+                return f"py_clock_ns({which})", "int"
+            return f"py_clock_seconds({which})", "float"
+        if mod == "random":
+            if name == "seed":
+                if not codes or types[0] == "none":
+                    if codes:
+                        return (f"({{ (void)({codes[0]}); "
+                                "py_random_seed_entropy(); })"), "void"
+                    return "py_random_seed_entropy()", "void"
+                return f"py_random_seed_ll({codes[0]})", "void"
+            if name == "random":
+                return "py_random_random()", "float"
+            if name == "randint":
+                return f"py_random_randint({codes[0]}, {codes[1]})", "int"
+            if name == "uniform":
+                lo, hi = self.temp("lo"), self.temp("hi")
+                return (f"({{ double {lo} = (double)({codes[0]}); "
+                        f"double {hi} = (double)({codes[1]}); "
+                        f"{lo} + ({hi} - {lo}) * py_random_random(); }})"), \
+                    "float"
+            if name == "randrange":
+                if len(codes) == 1:
+                    return (f"py_random_randrange({codes[0]}, 0, 1, 0)",
+                            "int")
+                step = codes[2] if len(codes) == 3 else "1"
+                return (f"py_random_randrange({codes[0]}, {codes[1]}, "
+                        f"{step}, 1)"), "int"
+            if name == "getrandbits":
+                return f"py_random_getrandbits_ll({codes[0]})", "int"
+            if name == "shuffle":
+                return f"py_random_shuffle({codes[0]})", "void"
+            if name == "choice":
+                return self._random_choice_code(codes[0], types[0], node)
+        if mod == "uuid":
+            return "py_uuid4_str()", "str"
+        if mod == "sys":  # exit
+            if not codes:
+                return "exit(0)", "void"
+            if types[0] == "str":
+                tmp = self.temp("msg")
+                return (f"({{ char *{tmp} = {codes[0]}; "
+                        f'fprintf(stderr, "%s\\n", {tmp}); exit(1); }})'), \
+                    "void"
+            if types[0] == "none":
+                return f"({{ (void)({codes[0]}); exit(0); }})", "void"
+            return f"exit((int)({codes[0]}))", "void"
+        if mod == "base64":
+            urlsafe = "1" if name.startswith("urlsafe") else "0"
+            if name.endswith("b64encode"):
+                return f"py_b64encode_str({codes[0]}, {urlsafe})", "str"
+            validate = "0"
+            for kw in node.keywords:
+                if kw.arg == "validate":
+                    validate = "1" if kw.value.value else "0"
+            return (f"py_b64decode_str({codes[0]}, {urlsafe}, {validate})",
+                    "str")
+        raise CompileError(f"{mod}.{name}() is not supported", node)
+
+    def _random_choice_code(self, code, t, node):
+        tmp, idx = self.temp("seq"), self.temp("idx")
+        if t == "str":
+            return (f"({{ char *{tmp} = {code}; "
+                    f"py_str_index({tmp}, "
+                    f"py_random_choice_index((long long)strlen({tmp}))); }})"), \
+                "str"
+        if is_list(t):
+            elem_t = list_elem_type(t)
+            if elem_t == "unknown":
+                raise CompileError(
+                    "cannot infer the element type for random.choice()",
+                    node)
+            suffix = list_suffix(elem_t)
+            elem = f"py_list_get_{suffix}({tmp}, {idx})"
+            if suffix == "p":
+                elem = f"({c_type(elem_t)}){elem}"
+            return (f"({{ List *{tmp} = {code}; "
+                    f"long long {idx} = py_random_choice_index({tmp}->len); "
+                    f"{elem}; }})"), elem_t
+        if is_tuple(t):
+            elems = tuple_elem_types(t)
+            if not elems:
+                raise CompileError(
+                    "random.choice() of an empty tuple", node)
+            merged = "unknown"
+            for e in elems:
+                merged = self.c.promote_type(merged, e)
+            expr = None
+            for i in reversed(range(len(elems))):
+                suffix = list_suffix(elems[i])
+                elem = f"py_list_get_{suffix}({tmp}, {i})"
+                if suffix == "p":
+                    elem = f"({c_type(elems[i])}){elem}"
+                elem = self.cast(elem, elems[i], merged)
+                expr = elem if expr is None else \
+                    f"({idx} == {i} ? {elem} : {expr})"
+            return (f"({{ List *{tmp} = {code}; "
+                    f"long long {idx} = py_random_choice_index({tmp}->len); "
+                    f"{expr}; }})"), merged
+        raise CompileError(
+            f"random.choice() needs a list, tuple, or str, not {t}", node)
+
+    # ---------- json ----------
+    def _json_dumps_code(self, node, scope):
+        opts = json_dumps_options(node)
+        indent = opts["indent"]
+        indent_str = None if indent is None else \
+            " " * indent if isinstance(indent, int) else indent
+        if opts["separators"] is not None:
+            item_sep, key_sep = opts["separators"]
+        elif indent_str is not None:
+            item_sep, key_sep = ",", ": "
+        else:
+            item_sep, key_sep = ", ", ": "
+        ctx = (indent_str, item_sep, key_sep,
+               opts["ensure_ascii"], opts["sort_keys"])
+        return self._json_encode_node(node.args[0], scope, 0, ctx)
+
+    def _json_prefixes(self, level, ctx):
+        """(first-item prefix, later-item separator, closing prefix)."""
+        indent_str, item_sep = ctx[0], ctx[1]
+        if indent_str is None:
+            return "", item_sep, ""
+        return ("\n" + indent_str * (level + 1),
+                item_sep + "\n" + indent_str * (level + 1),
+                "\n" + indent_str * level)
+
+    @staticmethod
+    def _json_concat(pieces):
+        code = pieces[0]
+        for piece in pieces[1:]:
+            code = f"py_str_concat({code}, {piece})"
+        return code
+
+    def _json_key_code(self, key_node, scope, ctx):
+        if isinstance(key_node, ast.Constant):
+            v = key_node.value
+            if isinstance(v, str):
+                return f"py_json_escape({c_escape(v)}, " \
+                       f"{1 if ctx[3] else 0})"
+            if isinstance(v, bool):
+                text = "true" if v else "false"
+            elif v is None:
+                text = "null"
+            elif isinstance(v, float):
+                text = repr(v)
+            else:
+                text = str(v)
+            return c_escape(f'"{text}"')
+        code, _t = self.gen_expr(key_node, scope)
+        return f"py_json_escape({code}, {1 if ctx[3] else 0})"
+
+    def _json_encode_node(self, node, scope, level, ctx):
+        first, sep, close = self._json_prefixes(level, ctx)
+        if isinstance(node, ast.Dict):
+            entries = []  # (key node, value node), CPython dedup rules
+            seen = {}
+            for k_node, v_node in zip(node.keys, node.values):
+                if k_node is None:
+                    raise CompileError(
+                        "json.dumps() of a {**d} literal is not supported",
+                        node)
+                if isinstance(k_node, ast.Constant):
+                    ident = (k_node.value,)
+                    if ident in seen:
+                        entries[seen[ident]] = (entries[seen[ident]][0],
+                                                v_node)
+                        continue
+                    seen[ident] = len(entries)
+                entries.append((k_node, v_node))
+            if ctx[4]:  # sort_keys
+                if not all(isinstance(k, ast.Constant)
+                           for k, _v in entries):
+                    raise CompileError(
+                        "json.dumps(sort_keys=True) of a dict literal "
+                        "needs literal keys in pyaot", node)
+                def sort_key(entry):
+                    v = entry[0].value
+                    if isinstance(v, str):
+                        return v
+                    if isinstance(v, bool):
+                        return "true" if v else "false"
+                    return "null" if v is None else str(v)
+                entries.sort(key=sort_key)
+            if not entries:
+                return c_escape("{}")
+            pieces = [c_escape("{")]
+            for i, (k_node, v_node) in enumerate(entries):
+                pieces.append(c_escape(first if i == 0 else sep))
+                pieces.append(self._json_key_code(k_node, scope, ctx))
+                pieces.append(c_escape(ctx[2]))
+                pieces.append(self._json_encode_node(
+                    v_node, scope, level + 1, ctx))
+            pieces.append(c_escape(close + "}"))
+            return self._json_concat(pieces)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            if not node.elts:
+                return c_escape("[]")
+            pieces = [c_escape("[")]
+            for i, elt in enumerate(node.elts):
+                if isinstance(elt, ast.Starred):
+                    raise CompileError(
+                        "json.dumps() of a starred literal is not "
+                        "supported", elt)
+                pieces.append(c_escape(first if i == 0 else sep))
+                pieces.append(self._json_encode_node(
+                    elt, scope, level + 1, ctx))
+            pieces.append(c_escape(close + "]"))
+            return self._json_concat(pieces)
+        code, t = self.gen_expr(node, scope)
+        return self._json_encode_typed(code, t, level, ctx, node)
+
+    def _json_encode_typed(self, code, t, level, ctx, node):
+        ensure = 1 if ctx[3] else 0
+        if t == "int":
+            return f"py_int_to_str({code})"
+        if t == "bool":
+            return f'(({code}) ? "true" : "false")'
+        if t == "float":
+            return f"py_json_float({code})"
+        if t == "str":
+            return f"py_json_escape({code}, {ensure})"
+        if t == "none":
+            if code == "NULL":
+                return '"null"'
+            return f'({{ (void)({code}); "null"; }})'
+        first, sep, close = self._json_prefixes(level, ctx)
+        if is_list(t):
+            elem_t = list_elem_type(t)
+            tmp, buf, idx = self.temp("list"), self.temp("buf"), \
+                self.temp("i")
+            if elem_t == "unknown":
+                return (f"({{ List *{tmp} = {code}; "
+                        f"if ({tmp}->len) py_die(\"ValueError: json.dumps() "
+                        "element type unknown in pyaot; annotate the list\"); "
+                        f"{c_escape('[]')}; }})")
+            suffix = list_suffix(elem_t)
+            elem = f"py_list_get_{suffix}({tmp}, {idx})"
+            if suffix == "p":
+                elem = f"({c_type(elem_t)}){elem}"
+            encoded = self._json_encode_typed(elem, elem_t, level + 1,
+                                              ctx, node)
+            return (f"({{ List *{tmp} = {code}; "
+                    f"char *{buf} = py_strdup(\"[\"); "
+                    f"for (long long {idx} = 0; {idx} < {tmp}->len; "
+                    f"{idx}++) {{ "
+                    f"{buf} = py_str_concat({buf}, "
+                    f"{idx} ? {c_escape(sep)} : {c_escape(first)}); "
+                    f"{buf} = py_str_concat({buf}, {encoded}); }} "
+                    f"if ({tmp}->len) {buf} = py_str_concat({buf}, "
+                    f"{c_escape(close)}); "
+                    f"{buf} = py_str_concat({buf}, \"]\"); {buf}; }})")
+        if is_dict(t):
+            value_t = dict_value_type(t)
+            tmp, buf, idx, jdx = self.temp("dict"), self.temp("buf"), \
+                self.temp("i"), self.temp("j")
+            if value_t == "unknown":
+                return (f"({{ Dict *{tmp} = {code}; "
+                        f"if ({tmp}->len) py_die(\"ValueError: json.dumps() "
+                        "value type unknown in pyaot; annotate the dict\"); "
+                        f"{c_escape('{}')}; }})")
+            field = {"float": "f", "str": "s"}.get(value_t, "i")
+            encoded = self._json_encode_typed(
+                f"{tmp}->data[{jdx}].{field}", value_t, level + 1, ctx, node)
+            order = ""
+            index_expr = idx
+            if ctx[4]:  # sort_keys: insertion-sort an index array by key
+                order = (f"long long *{jdx}_ord = (long long *)malloc("
+                         f"sizeof(long long) * (size_t)({tmp}->len ? "
+                         f"{tmp}->len : 1)); "
+                         f"for (long long {idx} = 0; {idx} < {tmp}->len; "
+                         f"{idx}++) {jdx}_ord[{idx}] = {idx}; "
+                         f"for (long long {idx} = 1; {idx} < {tmp}->len; "
+                         f"{idx}++) {{ long long _v{idx} = {jdx}_ord[{idx}]; "
+                         f"long long _k{idx} = {idx} - 1; "
+                         f"while (_k{idx} >= 0 && strcmp("
+                         f"{tmp}->data[{jdx}_ord[_k{idx}]].key, "
+                         f"{tmp}->data[_v{idx}].key) > 0) {{ "
+                         f"{jdx}_ord[_k{idx} + 1] = {jdx}_ord[_k{idx}]; "
+                         f"_k{idx}--; }} "
+                         f"{jdx}_ord[_k{idx} + 1] = _v{idx}; }} ")
+                index_expr = f"{jdx}_ord[{idx}]"
+            return (f"({{ Dict *{tmp} = {code}; {order}"
+                    f"char *{buf} = py_strdup(\"{{\"); "
+                    f"for (long long {idx} = 0; {idx} < {tmp}->len; "
+                    f"{idx}++) {{ long long {jdx} = {index_expr}; "
+                    f"{buf} = py_str_concat({buf}, "
+                    f"{idx} ? {c_escape(sep)} : {c_escape(first)}); "
+                    f"{buf} = py_str_concat({buf}, py_json_escape("
+                    f"{tmp}->data[{jdx}].key, {ensure})); "
+                    f"{buf} = py_str_concat({buf}, {c_escape(ctx[2])}); "
+                    f"{buf} = py_str_concat({buf}, {encoded}); }} "
+                    f"if ({tmp}->len) {buf} = py_str_concat({buf}, "
+                    f"{c_escape(close)}); "
+                    f"{buf} = py_str_concat({buf}, \"}}\"); {buf}; }})")
+        if is_tuple(t):
+            elems = tuple_elem_types(t)
+            if not elems:
+                return f"(({code}), {c_escape('[]')})"
+            tmp = self.temp("tuple")
+            pieces = [c_escape("[")]
+            for i, elem_t in enumerate(elems):
+                suffix = list_suffix(elem_t)
+                elem = f"py_list_get_{suffix}({tmp}, {i})"
+                if suffix == "p":
+                    elem = f"({c_type(elem_t)}){elem}"
+                pieces.append(c_escape(first if i == 0 else sep))
+                pieces.append(self._json_encode_typed(
+                    elem, elem_t, level + 1, ctx, node))
+            pieces.append(c_escape(close + "]"))
+            return (f"({{ List *{tmp} = {code}; "
+                    f"{self._json_concat(pieces)}; }})")
+        raise CompileError(
+            f"json.dumps() of {t} is not supported (int/float/bool/str/"
+            "None, list, tuple, dict[str, scalar], and nested literals)",
+            node)
+
+    def _json_decode_typed(self, t, ptr, node):
+        """C expression parsing one JSON value of static type t from
+        char* variable `ptr` (advanced past the value)."""
+        if t == "int":
+            return f"py_json_parse_int(&{ptr})"
+        if t == "float":
+            return f"py_json_parse_float(&{ptr})"
+        if t == "bool":
+            return f"py_json_parse_bool(&{ptr})"
+        if t == "str":
+            return f"py_json_parse_string(&{ptr})"
+        if t == "none":
+            return (f"({{ py_json_parse_literal(&{ptr}, \"null\"); "
+                    "(void *)NULL; })")
+        if is_list(t):
+            elem_t = list_elem_type(t)
+            if elem_t == "unknown":
+                raise CompileError(
+                    "json.loads() target list needs an element type, "
+                    "e.g. list[int] / list[str] / list[dict[str, int]]",
+                    node)
+            tmp = self.temp("list")
+            suffix = list_suffix(elem_t)
+            value = self._json_decode_typed(elem_t, ptr, node)
+            if suffix == "p":
+                value = f"(void *)({value})"
+            return (f"({{ List *{tmp} = py_list_new(); "
+                    f"py_json_expect(&{ptr}, '['); "
+                    f"if (!py_json_try_consume(&{ptr}, ']')) {{ "
+                    f"for (;;) {{ "
+                    f"py_list_append_{suffix}({tmp}, {value}); "
+                    f"if (py_json_try_consume(&{ptr}, ',')) continue; "
+                    f"py_json_expect(&{ptr}, ']'); break; }} }} "
+                    f"{tmp}; }})")
+        if is_dict(t):
+            value_t = dict_value_type(t)
+            if value_t not in ("int", "float", "bool", "str"):
+                raise CompileError(
+                    "json.loads() target dict needs a scalar value type, "
+                    "e.g. dict[str, int] / dict[str, str]", node)
+            tmp, key = self.temp("dict"), self.temp("key")
+            suffix = {"float": "f", "str": "s"}.get(value_t, "i")
+            value = self._json_decode_typed(value_t, ptr, node)
+            return (f"({{ Dict *{tmp} = py_dict_new(); "
+                    f"py_json_expect(&{ptr}, '{{'); "
+                    f"if (!py_json_try_consume(&{ptr}, '}}')) {{ "
+                    f"for (;;) {{ "
+                    f"char *{key} = py_json_parse_string(&{ptr}); "
+                    f"py_json_expect(&{ptr}, ':'); "
+                    f"py_dict_set_s{suffix}({tmp}, {key}, {value}); "
+                    f"if (py_json_try_consume(&{ptr}, ',')) continue; "
+                    f"py_json_expect(&{ptr}, '}}'); break; }} }} "
+                    f"{tmp}; }})")
+        if is_tuple(t):
+            elems = tuple_elem_types(t)
+            tmp = self.temp("tuple")
+            parts = [f"List *{tmp} = py_list_new(); ",
+                     f"py_json_expect(&{ptr}, '['); "]
+            for i, elem_t in enumerate(elems):
+                if elem_t == "unknown":
+                    raise CompileError(
+                        "json.loads() target tuple needs element types, "
+                        "e.g. tuple[int, str]", node)
+                if i:
+                    parts.append(f"py_json_expect(&{ptr}, ','); ")
+                suffix = list_suffix(elem_t)
+                value = self._json_decode_typed(elem_t, ptr, node)
+                if suffix == "p":
+                    value = f"(void *)({value})"
+                parts.append(f"py_list_append_{suffix}({tmp}, {value}); ")
+            parts.append(f"py_json_expect(&{ptr}, ']'); {tmp}; ")
+            return "({ " + "".join(parts) + "})"
+        raise CompileError(
+            f"json.loads() target type {t} is not supported; annotate "
+            "with int/float/bool/str, list[...], dict[str, scalar], or "
+            "tuple[...]", node)
+
+    def _json_loads_code(self, node, scope):
+        target = self.c.json_loads_targets.get(id(node))
+        if target is None:
+            raise CompileError(
+                "json.loads() needs a known target type in pyaot: "
+                "annotate the variable, e.g. "
+                "data: dict[str, int] = json.loads(s), assign to an "
+                "already-typed variable, or return it from a function "
+                "with a return annotation", node)
+        code, _t = self.gen_expr(node.args[0], scope)
+        ptr, result = self.temp("json"), self.temp("parsed")
+        parsed = self._json_decode_typed(target, ptr, node)
+        return (f"({{ char *{ptr} = {code}; "
+                f"{c_type(target)} {result} = {parsed}; "
+                f"py_json_finish(&{ptr}); {result}; }})"), target
+
     def gen_method_call(self, node, scope):
         c = self.c
         func = node.func
         attr = func.attr
         obj = func.value
+        shim = resolve_shim_chain(func, scope.module)
+        if shim is not None and shim[0] not in ("math", "asyncio"):
+            return self.shim_call(shim[0], shim[1], node, scope)
         # super().method(...)
         if isinstance(obj, ast.Call) and isinstance(obj.func, ast.Name) \
                 and obj.func.id == "super":
@@ -5704,10 +11422,15 @@ class CodeGenerator:
                 # unbound: first argument is self
                 call_args = self.build_call_codes(method, node, scope)
                 return f"{method.c_name}({', '.join(call_args)})", method.return_type
+        if attr in ("format", "format_map") \
+                and self.c.expr_type(obj, scope) == "str":
+            return self.gen_str_format(obj, attr, node, scope)
         args = [self.gen_expr(a, scope) for a in node.args]
         codes = [a[0] for a in args]
         types = [a[1] for a in args]
         obj_code, obj_t = self.gen_expr(obj, scope)
+        if obj_t == "environ":
+            return self.shim_call("os.environ", attr, node, scope)
         if is_list(obj_t):
             return self.gen_list_method(obj_code, obj_t, attr, node, scope,
                                         codes, types)
@@ -5757,6 +11480,24 @@ class CodeGenerator:
             if attr == "close":
                 return f"((void)fclose({obj_code}))", "void"
             raise CompileError(f"unsupported file method .{attr}()", node)
+        if obj_t == "re_pattern":
+            args = c._re_call_args(attr, node, is_method=True)
+            return self._re_call_code(attr, args, scope, node,
+                                      pat_code=obj_code)
+        if obj_t == "re_match":
+            return self._re_match_method_code(obj_code, attr, node, scope)
+        if obj_t == "hash":
+            if attr == "update":
+                return f"py_hash_update({obj_code}, {codes[0]})", "void"
+            if attr == "hexdigest":
+                return f"py_hash_hexdigest({obj_code})", "str"
+            if attr == "digest":
+                return f"py_hash_digest_str({obj_code})", "str"
+            if attr == "copy":
+                return f"py_hash_copy({obj_code})", "hash"
+            raise CompileError(f"unsupported hash method .{attr}()", node)
+        if obj_t == "warnings_ctx":
+            return "((void)0)", "void"
         if is_dict(obj_t):
             return self.gen_dict_method(obj_code, obj_t, attr, codes, types, node)
         if is_class(obj_t):
@@ -5778,6 +11519,77 @@ class CodeGenerator:
         if elem_t in ("int", "bool", "unknown"):
             return f"{value}, 0.0, \"\", NULL"
         return f"0, 0.0, \"\", (void *)({value})"
+
+    def _re_group_index_code(self, obj_code, arg_node, scope):
+        code, t = self.gen_expr(arg_node, scope)
+        if t == "str":
+            return f"py_re_group_index({obj_code}, {code})"
+        return code
+
+    def _re_match_method_code(self, obj_code, attr, node, scope):
+        c = self.c
+        if attr == "group":
+            if len(node.args) <= 1:
+                idx = self._re_group_index_code(
+                    obj_code, node.args[0], scope) if node.args else "0"
+                return f"py_re_group_str({obj_code}, {idx})", "str"
+            tmp = self.temp("groups")
+            parts = [f"({tmp} = py_list_new())"]
+            self.extra_decl(f"List *{tmp};")
+            for a in node.args:
+                idx = self._re_group_index_code(obj_code, a, scope)
+                parts.append(
+                    f"py_list_append_s({tmp}, "
+                    f"py_re_group_str({obj_code}, {idx}))")
+            parts.append(tmp)
+            return ("(" + ", ".join(parts) + ")",
+                    make_tuple(["str"] * len(node.args)))
+        if attr == "groups":
+            ngroups = c._re_info_of_match_node(node.func.value,
+                                               scope.module)
+            if ngroups is None:
+                raise CompileError(
+                    "match.groups() needs a statically known group count",
+                    node)
+            if node.args:
+                def_code, def_t = self.gen_expr(node.args[0], scope)
+                has_def = "1" if def_t == "str" else "0"
+                if def_t != "str":
+                    def_code = "NULL"
+            else:
+                def_code, has_def = "NULL", "0"
+            return (f"py_re_groups_list({obj_code}, {def_code}, "
+                    f"{has_def})"), make_tuple(["str"] * ngroups)
+        if attr == "groupdict":
+            if node.args:
+                def_code, def_t = self.gen_expr(node.args[0], scope)
+                has_def = "1" if def_t == "str" else "0"
+                if def_t != "str":
+                    def_code = "NULL"
+            else:
+                def_code, has_def = "NULL", "0"
+            return (f"py_re_groupdict({obj_code}, {def_code}, "
+                    f"{has_def})"), make_dict("str")
+        if attr in ("start", "end"):
+            idx = self._re_group_index_code(
+                obj_code, node.args[0], scope) if node.args else "0"
+            fn = "py_re_group_start" if attr == "start" \
+                else "py_re_group_end"
+            return f"{fn}({obj_code}, {idx})", "int"
+        if attr == "span":
+            idx = self._re_group_index_code(
+                obj_code, node.args[0], scope) if node.args else "0"
+            tmp = self.temp("span")
+            code = (f"({{ List *{tmp} = py_list_new(); "
+                    f"py_list_append_i({tmp}, "
+                    f"py_re_group_start({obj_code}, {idx})); "
+                    f"py_list_append_i({tmp}, "
+                    f"py_re_group_end({obj_code}, {idx})); {tmp}; }})")
+            return code, make_tuple(["int", "int"])
+        if attr == "expand":
+            templ_code, _ = self.gen_expr(node.args[0], scope)
+            return f"py_re_expand({obj_code}, {templ_code})", "str"
+        raise CompileError(f"unsupported match method .{attr}()", node)
 
     def gen_list_method(self, obj_code, obj_t, attr, node, scope, codes, types):
         elem_t = list_elem_type(obj_t)
@@ -5863,6 +11675,322 @@ class CodeGenerator:
             return f"py_list_copy({obj_code})", obj_t
         raise CompileError(f"unsupported list method .{attr}()", node)
 
+    def _format_field_value(self, field, pos_args, kw_args, node):
+        """Resolve a str.format field name to (code, type)."""
+        import re as _re
+        m = _re.match(r"^(\d+|[A-Za-z_]\w*)?", field)
+        head = m.group(1)
+        rest = field[m.end():]
+        if head is None or head == "":
+            raise CompileError("empty format field", node)
+        if head.isdigit():
+            idx = int(head)
+            if idx >= len(pos_args):
+                raise CompileError(
+                    f"format index {idx} out of range", node)
+            code, t = pos_args[idx]
+        else:
+            if head not in kw_args:
+                raise CompileError(
+                    f"format field {head!r} has no matching argument", node)
+            code, t = kw_args[head]
+        while rest:
+            if rest.startswith("."):
+                m2 = _re.match(r"^\.([A-Za-z_]\w*)", rest)
+                if not m2:
+                    raise CompileError(f"bad format field {field!r}", node)
+                attr = m2.group(1)
+                rest = rest[m2.end():]
+                if not is_class(t):
+                    raise CompileError(
+                        f"format field attribute .{attr} on {t}", node)
+                _, method = self.c.find_method(class_key(t), attr)
+                if method is not None and method.is_property:
+                    code = self.method_call_code(code, t, attr, None)
+                    t = method.return_type
+                else:
+                    if attr not in self.c.all_fields(class_key(t)):
+                        raise CompileError(
+                            f"class has no field {attr!r}", node)
+                    t = self.c.all_fields(class_key(t))[attr]
+                    code = f"({code})->f_{attr}"
+            elif rest.startswith("["):
+                close = rest.find("]")
+                if close < 0:
+                    raise CompileError(f"bad format field {field!r}", node)
+                key = rest[1:close]
+                rest = rest[close + 1:]
+                if is_dict(t):
+                    value_t = dict_value_type(t)
+                    ks = dict_key_suffix(dict_key_type(t))
+                    suffix = dict_suffix(value_t)
+                    key_code = c_escape(key) if dict_key_type(t) == "str" \
+                        else key
+                    code = f"py_dict_get_{ks}{suffix}({code}, {key_code})"
+                    if suffix == "p":
+                        code = f"({c_type(value_t)}){code}"
+                    t = value_t
+                elif is_list(t) or is_tuple(t):
+                    elem_t = list_elem_type(t) if is_list(t) else \
+                        tuple_elem_types(t)[int(key)]
+                    suffix = list_suffix(elem_t)
+                    code = f"py_list_get_{suffix}({code}, {int(key)})"
+                    if suffix == "p":
+                        code = f"({c_type(elem_t)}){code}"
+                    t = elem_t
+                else:
+                    raise CompileError(
+                        f"format field index on {t}", node)
+            else:
+                raise CompileError(f"bad format field {field!r}", node)
+        return code, t
+
+    def gen_str_format(self, obj, attr, node, scope):
+        if not (isinstance(obj, ast.Constant)
+                and isinstance(obj.value, str)):
+            raise CompileError(
+                "str.format() needs a literal format string in pyaot",
+                node)
+        fmt = obj.value
+        # evaluate arguments once into temps
+        assigns = []
+        pos_args = []
+        for a in node.args:
+            code, t = self.gen_expr(a, scope)
+            tmp = self.temp("fmt")
+            self.extra_decl(f"{c_type(t)} {tmp};")
+            assigns.append(f"{tmp} = {code}")
+            pos_args.append((tmp, t))
+        kw_args = {}
+        for kw in node.keywords:
+            if kw.arg is None:
+                raise CompileError(
+                    "str.format(**dict) is not supported; use format_map",
+                    node)
+            code, t = self.gen_expr(kw.value, scope)
+            tmp = self.temp("fmt")
+            self.extra_decl(f"{c_type(t)} {tmp};")
+            assigns.append(f"{tmp} = {code}")
+            kw_args[kw.arg] = (tmp, t)
+        if attr == "format_map":
+            if len(pos_args) != 1 or kw_args:
+                raise CompileError(
+                    "format_map() takes one dict argument", node)
+            dict_code, dict_t = pos_args[0]
+            if not is_dict(dict_t):
+                raise CompileError("format_map() argument must be a dict",
+                                   node)
+            value_t = dict_value_type(dict_t)
+            ks = dict_key_suffix(dict_key_type(dict_t))
+            suffix = dict_suffix(value_t)
+
+            def lookup(name):
+                code = (f"py_dict_get_{ks}{suffix}({dict_code}, "
+                        f"{c_escape(name)})")
+                if suffix == "p":
+                    code = f"({c_type(value_t)}){code}"
+                return code, value_t
+            kw_args = _FormatMapArgs(lookup)
+            pos_args = []
+        # parse fields
+        parts = []
+        auto_index = 0
+        saw_auto = saw_manual = False
+        i = 0
+        literal = ""
+        while i < len(fmt):
+            ch = fmt[i]
+            if ch == "{":
+                if fmt[i + 1:i + 2] == "{":
+                    literal += "{"
+                    i += 2
+                    continue
+                # find matching close, tracking nested spec fields
+                depth = 1
+                j = i + 1
+                while j < len(fmt) and depth:
+                    if fmt[j] == "{":
+                        depth += 1
+                    elif fmt[j] == "}":
+                        depth -= 1
+                    j += 1
+                if depth:
+                    raise CompileError(
+                        "single '{' encountered in format string", node)
+                field = fmt[i + 1:j - 1]
+                i = j
+                if literal:
+                    parts.append(c_escape(literal))
+                    literal = ""
+                # split spec (first ':' at depth 0) and conversion
+                spec = None
+                depth = 0
+                for k, cch in enumerate(field):
+                    if cch == "{":
+                        depth += 1
+                    elif cch == "}":
+                        depth -= 1
+                    elif cch == ":" and depth == 0:
+                        spec = field[k + 1:]
+                        field = field[:k]
+                        break
+                conversion = None
+                if "!" in field:
+                    field, conversion = field.split("!", 1)
+                    if conversion not in ("r", "s", "a"):
+                        raise CompileError(
+                            f"bad format conversion !{conversion}", node)
+                if field == "" or field[0] in ".[":
+                    saw_auto = True
+                    field = str(auto_index) + field
+                    auto_index += 1
+                elif field[0].isdigit():
+                    saw_manual = True
+                if saw_auto and saw_manual:
+                    raise CompileError(
+                        "cannot switch from automatic to manual field "
+                        "specification", node)
+                code, t = self._format_field_value(field, pos_args,
+                                                   kw_args, node)
+                if conversion in ("r", "a"):
+                    code, t = self.to_repr(code, t, node), "str"
+                elif conversion == "s":
+                    code, t = self.to_str(code, t, node), "str"
+                if spec is None:
+                    parts.append(self.to_str(code, t, node)
+                                 if conversion is None else code)
+                else:
+                    # nested fields inside spec
+                    spec_code = self._format_spec_code(
+                        spec, pos_args, kw_args, node)
+                    parts.append(self.format_value(code, t, spec_code,
+                                                   node))
+            elif ch == "}":
+                if fmt[i + 1:i + 2] == "}":
+                    literal += "}"
+                    i += 2
+                else:
+                    raise CompileError(
+                        "single '}' encountered in format string", node)
+            else:
+                literal += ch
+                i += 1
+        if literal:
+            parts.append(c_escape(literal))
+        result = 'py_strdup("")'
+        for part in parts:
+            result = f"py_str_concat({result}, {part})"
+        if assigns:
+            result = "(" + ", ".join(assigns + [result]) + ")"
+        return result, "str"
+
+    def _format_spec_code(self, spec, pos_args, kw_args, node):
+        code = 'py_strdup("")'
+        i = 0
+        literal = ""
+        while i < len(spec):
+            if spec[i] == "{":
+                close = spec.find("}", i)
+                if close < 0:
+                    raise CompileError("bad nested format spec", node)
+                if literal:
+                    code = f"py_str_concat({code}, {c_escape(literal)})"
+                    literal = ""
+                field = spec[i + 1:close]
+                vc, vt = self._format_field_value(field, pos_args,
+                                                  kw_args, node)
+                code = (f"py_str_concat({code}, "
+                        f"{self.to_str(vc, vt, node)})")
+                i = close + 1
+            else:
+                literal += spec[i]
+                i += 1
+        if literal:
+            code = f"py_str_concat({code}, {c_escape(literal)})"
+        return code
+
+    def percent_code(self, fmt_code, node, scope):
+        right = node.right
+        if isinstance(right, ast.Tuple):
+            elts = right.elts
+            values = [self.gen_expr(e, scope) for e in elts]
+        else:
+            code, t = self.gen_expr(right, scope)
+            if is_dict(t):
+                value_t = dict_value_type(t)
+                kind = {"int": "i", "bool": "i", "float": "f",
+                        "str": "s"}.get(value_t)
+                if kind is None:
+                    raise CompileError(
+                        "% formatting with a dict needs scalar values",
+                        node)
+                return (f"py_percent_dict({fmt_code}, {code}, "
+                        f"'{kind}')")
+            values = [(code, t)]
+        # If the format string is a literal, find which arguments are
+        # consumed by %r/%a so they can be rendered with repr.
+        repr_args = set()
+        if isinstance(node.left, ast.Constant) \
+                and isinstance(node.left.value, str):
+            fmt = node.left.value
+            argi = 0
+            i = 0
+            while i < len(fmt):
+                if fmt[i] != "%":
+                    i += 1
+                    continue
+                i += 1
+                if i < len(fmt) and fmt[i] == "%":
+                    i += 1
+                    continue
+                if i < len(fmt) and fmt[i] == "(":
+                    close = fmt.find(")", i)
+                    i = close + 1 if close >= 0 else len(fmt)
+                while i < len(fmt) and fmt[i] in "#0- +":
+                    i += 1
+                if i < len(fmt) and fmt[i] == "*":
+                    argi += 1
+                    i += 1
+                while i < len(fmt) and fmt[i].isdigit():
+                    i += 1
+                if i < len(fmt) and fmt[i] == ".":
+                    i += 1
+                    if i < len(fmt) and fmt[i] == "*":
+                        argi += 1
+                        i += 1
+                    while i < len(fmt) and fmt[i].isdigit():
+                        i += 1
+                while i < len(fmt) and fmt[i] in "hlL":
+                    i += 1
+                if i < len(fmt):
+                    if fmt[i] in "ra":
+                        repr_args.add(argi)
+                    argi += 1
+                    i += 1
+        kinds = ""
+        inits = []
+        for vi, (code, t) in enumerate(values):
+            if vi in repr_args and t not in ("int", "bool", "float"):
+                kinds += "s"
+                inits.append(f"{{.s = {self.to_repr(code, t, node)}}}")
+                continue
+            if t in ("int", "bool"):
+                kinds += "i"
+                inits.append(f"{{.i = (long long)({code})}}")
+            elif t == "float":
+                kinds += "f"
+                inits.append(f"{{.f = (double)({code})}}")
+            elif t == "str":
+                kinds += "s"
+                inits.append(f"{{.s = {code}}}")
+            else:
+                # %s/%r of other types: pass rendered string
+                kinds += "s"
+                inits.append(f"{{.s = {self.to_str(code, t, node)}}}")
+        array = "(PyVal[]){" + ", ".join(inits) + "}" if inits else "NULL"
+        return (f"py_percent_format({fmt_code}, {len(values)}, "
+                f"{c_escape(kinds)}, {array})")
+
     def gen_str_method(self, obj_code, attr, node, scope, codes, types):
         if attr in ("upper", "lower", "title", "capitalize"):
             return f"py_str_{attr}({obj_code})", "str"
@@ -5909,6 +12037,8 @@ class CodeGenerator:
             mode = {"ljust": 0, "rjust": 1, "center": 2, "zfill": 1}[attr]
             fill = codes[1] if len(codes) == 2 else ('"0"' if attr == "zfill" else '" "')
             return f"py_str_pad({obj_code}, {codes[0]}, {fill}, {mode})", "str"
+        if attr in ("encode", "decode"):
+            return obj_code, "str"  # identity: str holds UTF-8 bytes
         raise CompileError(f"unsupported str method .{attr}()", node)
 
     def gen_set_method(self, obj_code, obj_t, attr, node, scope, codes, types):
@@ -5957,37 +12087,89 @@ class CodeGenerator:
 
     def gen_dict_method(self, obj_code, obj_t, attr, codes, types, node):
         value_t = dict_value_type(obj_t)
-        suffix = {"float": "f", "str": "s"}.get(value_t, "i")
+        key_t = dict_key_type(obj_t)
+        suffix = dict_suffix(value_t)
+        ks = dict_key_suffix(key_t)
+
+        def wrap(code):
+            return f"({c_type(value_t)}){code}" if suffix == "p" else code
+
+        def store(code, t):
+            value = self.cast(code, t, value_t)
+            return f"(void *)({value})" if suffix == "p" else value
+
         if attr == "get":
-            return (f"py_dict_getdef_{suffix}({obj_code}, {codes[0]}, "
-                    f"{self.cast(codes[1], types[1], value_t)})"), value_t
+            if len(codes) == 1:
+                default = "(void *)0" if suffix == "p" else c_zero(value_t)
+            else:
+                default = store(codes[1], types[1])
+            return wrap(f"py_dict_getdef_{ks}{suffix}({obj_code}, "
+                        f"{codes[0]}, {default})"), value_t
         if attr == "copy":
             return f"py_dict_copy({obj_code})", obj_t
         if attr == "update":
             return f"py_dict_update({obj_code}, {codes[0]})", "void"
         if attr == "clear":
             return f"py_dict_clear({obj_code})", "void"
-        if attr in ("pop", "setdefault"):
-            tmp_d, tmp_k, tmp_r = self.temp("dict"), self.temp("key"), self.temp("res")
+        if attr in ("keys", "values", "items"):
+            tmp_d, tmp_l, idx = (self.temp("dict"), self.temp("list"),
+                                 self.temp("i"))
             self.extra_decl(f"Dict *{tmp_d};")
-            self.extra_decl(f"char *{tmp_k};")
+            self.extra_decl(f"List *{tmp_l};")
+            self.extra_decl(f"long long {idx};")
+            key_field = {"str": "key", "float": "kf"}.get(key_t, "ki")
+            key_code = f"{tmp_d}->data[{idx}].{key_field}"
+            value_code = f"{tmp_d}->data[{idx}].{suffix}"
+            if attr == "keys":
+                body = (f"py_list_append_{list_suffix(key_t)}"
+                        f"({tmp_l}, {key_code});")
+                result_t = make_list(key_t)
+            elif attr == "values":
+                body = f"py_list_append_{suffix}({tmp_l}, {value_code});"
+                result_t = make_list(value_t)
+            else:
+                tmp_t = self.temp("tuple")
+                self.extra_decl(f"List *{tmp_t};")
+                body = (f"{{ {tmp_t} = py_list_new(); "
+                        f"py_list_append_{list_suffix(key_t)}"
+                        f"({tmp_t}, {key_code}); "
+                        f"py_list_append_{suffix}({tmp_t}, {value_code}); "
+                        f"py_list_append_p({tmp_l}, (void *){tmp_t}); }}")
+                result_t = make_list(make_tuple([key_t, value_t]))
+            code = (f"({{ {tmp_d} = {obj_code}; {tmp_l} = py_list_new(); "
+                    f"for ({idx} = 0; {idx} < {tmp_d}->len; {idx}++) "
+                    f"{body} {tmp_l}; }})")
+            return code, result_t
+        if attr in ("pop", "setdefault"):
+            tmp_d, tmp_k, tmp_r = (self.temp("dict"), self.temp("key"),
+                                   self.temp("res"))
+            self.extra_decl(f"Dict *{tmp_d};")
+            self.extra_decl(f"{c_type(key_t)} {tmp_k};")
             if attr == "pop":
                 self.extra_decl(f"{c_type(value_t)} {tmp_r};")
+                if len(codes) == 1:
+                    # No default: missing key raises KeyError via get.
+                    code = (f"({tmp_d} = {obj_code}, {tmp_k} = {codes[0]}, "
+                            f"{tmp_r} = {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {tmp_k})')}, "
+                            f"py_dict_del_{ks}({tmp_d}, {tmp_k}), {tmp_r})")
+                    return code, value_t
             default = self.cast(codes[1], types[1], value_t)
             if attr == "pop":
                 code = (f"({tmp_d} = {obj_code}, {tmp_k} = {codes[0]}, "
-                        f"py_dict_contains({tmp_d}, {tmp_k}) "
-                        f"? ({tmp_r} = py_dict_get_{suffix}({tmp_d}, {tmp_k}), "
-                        f"py_dict_del({tmp_d}, {tmp_k}), {tmp_r}) : {default})")
+                        f"py_dict_contains_{ks}({tmp_d}, {tmp_k}) "
+                        f"? ({tmp_r} = {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {tmp_k})')}, "
+                        f"py_dict_del_{ks}({tmp_d}, {tmp_k}), {tmp_r}) "
+                        f": {default})")
             else:
+                stored = f"(void *)({default})" if suffix == "p" else default
                 code = (f"({tmp_d} = {obj_code}, {tmp_k} = {codes[0]}, "
-                        f"py_dict_contains({tmp_d}, {tmp_k}) "
-                        f"? py_dict_get_{suffix}({tmp_d}, {tmp_k}) "
-                        f": (py_dict_set_{suffix}({tmp_d}, {tmp_k}, {default}), "
-                        f"py_dict_get_{suffix}({tmp_d}, {tmp_k})))")
+                        f"py_dict_contains_{ks}({tmp_d}, {tmp_k}) "
+                        f"? {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {tmp_k})')} "
+                        f": (py_dict_set_{ks}{suffix}({tmp_d}, {tmp_k}, "
+                        f"{stored}), "
+                        f"{wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {tmp_k})')}))")
             return code, value_t
         raise CompileError(f"unsupported dict method .{attr}()", node)
-
 
 
 def compile_source(source: str, filename: str = "<input>") -> str:

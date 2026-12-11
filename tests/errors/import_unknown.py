@@ -1,2 +1,3 @@
-import os
-print(os.getcwd())
+import requests
+
+print(requests.get("https://example.com"))
