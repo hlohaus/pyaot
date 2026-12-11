@@ -23,6 +23,8 @@ def run(cmd, **kw):
 
 def check_program(path, tmp):
     name = os.path.splitext(os.path.basename(path))[0]
+    if name == "main":
+        name = os.path.basename(os.path.dirname(path)) + "-main"
     binary = os.path.join(tmp, name)
     build = run([sys.executable, "-m", "pyaot", path, "-o", binary], cwd=ROOT)
     if build.returncode != 0:
@@ -41,6 +43,8 @@ def check_program(path, tmp):
 
 def check_error(path, tmp):
     name = os.path.splitext(os.path.basename(path))[0]
+    if name == "main":
+        name = os.path.basename(os.path.dirname(path)) + "-main"
     binary = os.path.join(tmp, name)
     build = run([sys.executable, "-m", "pyaot", path, "-o", binary], cwd=ROOT)
     if build.returncode == 0:
@@ -62,9 +66,16 @@ def main():
         ]
         for label, directory, check in groups:
             for filename in sorted(os.listdir(directory)):
-                if not filename.endswith(".py"):
-                    continue
                 path = os.path.join(directory, filename)
+                if os.path.isdir(path):
+                    # Multi-file program: entry point is main.py inside.
+                    main_py = os.path.join(path, "main.py")
+                    if not os.path.isfile(main_py):
+                        continue
+                    path = main_py
+                    filename = filename + "/main.py"
+                elif not filename.endswith(".py"):
+                    continue
                 problem = check(path, tmp)
                 if problem is None:
                     passed += 1
