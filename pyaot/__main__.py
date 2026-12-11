@@ -1,0 +1,50 @@
+"""CLI: python3 -m pyaot input.py -o output [--emit-c [path]]"""
+import argparse
+import os
+import sys
+
+from .compiler import CompileError, compile_file, compile_source
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="pyaot",
+        description="Ahead-of-time compiler for a subset of Python: "
+                    "Python -> C11 -> native executable (via cc/gcc/clang).")
+    parser.add_argument("input", help="input .py file")
+    parser.add_argument("-o", "--output",
+                        help="output executable (default: input name without .py)")
+    parser.add_argument("--emit-c", nargs="?", const="", metavar="PATH",
+                        help="keep the generated C file; with PATH write it there, "
+                             "without PATH write <output>.c, with '-' print to stdout "
+                             "and do not build an executable")
+    parser.add_argument("--cc", help="C compiler to use (default: cc, gcc, or clang)")
+    parser.add_argument("-O", dest="opt", default="2", choices=["0", "1", "2", "3", "s"],
+                        help="C optimization level (default: 2)")
+    args = parser.parse_args(argv)
+
+    output = args.output or os.path.splitext(os.path.basename(args.input))[0]
+    try:
+        if args.emit_c == "-":
+            with open(args.input, "r", encoding="utf-8") as f:
+                sys.stdout.write(compile_source(f.read(), filename=args.input))
+            return 0
+        emit_c = None
+        if args.emit_c is not None:
+            emit_c = args.emit_c or (output + ".c")
+        compile_file(args.input, output, emit_c=emit_c, cc=args.cc,
+                     opt="-O" + args.opt)
+    except CompileError as e:
+        print(f"pyaot: error: {args.input}:{e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"pyaot: error: {e}", file=sys.stderr)
+        return 1
+    if emit_c:
+        print(f"wrote {emit_c}")
+    print(f"wrote {output}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

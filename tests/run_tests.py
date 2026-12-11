@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Compile each test program with pyaot, run the native binary, and diff
+its output against CPython. Error cases must fail to compile with a
+message naming a line number.
+
+Usage: python3 tests/run_tests.py [-v]
+"""
+import os
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CASES = os.path.join(ROOT, "tests", "cases")
+ERRORS = os.path.join(ROOT, "tests", "errors")
+EXAMPLES = os.path.join(ROOT, "examples")
+VERBOSE = "-v" in sys.argv
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=60, **kw)
+
+
+def check_program(path, tmp):
+    name = os.path.splitext(os.path.basename(path))[0]
+    binary = os.path.join(tmp, name)
+    build = run([sys.executable, "-m", "pyaot", path, "-o", binary], cwd=ROOT)
+    if build.returncode != 0:
+        return f"compile failed:\n{build.stdout}{build.stderr}"
+    native = run([binary])
+    cpython = run([sys.executable, path])
+    if native.returncode != 0:
+        return f"native binary exited {native.returncode}:\n{native.stderr}"
+    if native.stdout != cpython.stdout:
+        return (f"output differs from CPython\n--- native ---\n{native.stdout}"
+                f"--- CPython ---\n{cpython.stdout}")
+    if VERBOSE:
+        print(f"--- {name} output ---\n{native.stdout}", end="")
+    return None
+
+
+def check_error(path, tmp):
+    name = os.path.splitext(os.path.basename(path))[0]
+    binary = os.path.join(tmp, name)
+    build = run([sys.executable, "-m", "pyaot", path, "-o", binary], cwd=ROOT)
+    if build.returncode == 0:
+        return "compiled successfully but should have been rejected"
+    if "line " not in build.stderr:
+        return f"error message lacks a line number:\n{build.stderr}"
+    if VERBOSE:
+        print(f"    rejected as expected: {build.stderr.strip()}")
+    return None
+
+
+def main():
+    passed = failed = 0
+    with tempfile.TemporaryDirectory(prefix="pyaot-tests-") as tmp:
+        groups = [
+            ("example", EXAMPLES, check_program),
+            ("case", CASES, check_program),
+            ("error", ERRORS, check_error),
+        ]
+        for label, directory, check in groups:
+            for filename in sorted(os.listdir(directory)):
+                if not filename.endswith(".py"):
+                    continue
+                path = os.path.join(directory, filename)
+                problem = check(path, tmp)
+                if problem is None:
+                    passed += 1
+                    print(f"PASS {label}/{filename}")
+                else:
+                    failed += 1
+                    print(f"FAIL {label}/{filename}: {problem}")
+    print(f"\n{passed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
