@@ -3978,76 +3978,63 @@ def _patch_argparse_source(source: str) -> str:
             "            result._set(argument.dest,\n"
             "                         _NONE if value is None else value)\n"
             "        seen: list[str] = []\n"
-            "        extras: list[str] = []\n"
-            "        extras_at: list[int] = []\n"
-            "        positional_at: list[int] = []\n"
-            "        self._known_extras = extras\n"
-            "        self._known_extras_at = extras_at",
-        ),
-        (
-            "            if token == \"--\":\n"
-            "                positionals.extend(argv[i + 1:])\n"
-            "                break",
-            "            if token == \"--\":\n"
-            "                for _j in range(i + 1, len(argv)):\n"
-            "                    positionals.append(argv[_j])\n"
-            "                    positional_at.append(_j)\n"
-            "                break",
+            "        extras: list[int] = []\n"
+            "        position_indices: list[int] = []\n"
+            "        sub_extras: list[str] = []",
         ),
         (
             "                sub.parse_args(argv[i + 1:], result)\n",
             "                sub.parse_args(argv[i + 1:], result, _known)\n"
             "                if _known:\n"
-            "                    extras.extend(sub._known_extras)\n"
-            "                    for _at in sub._known_extras_at:\n"
-            "                        extras_at.append(_at + i + 1)\n",
+            "                    sub_extras.extend(sub._known_extras)\n",
         ),
         (
             "                if argument is None:\n"
             "                    self.error(\"unrecognized arguments: \" + token)",
             "                if argument is None:\n"
             "                    if _known:\n"
-            "                        extras.append(token)\n"
-            "                        extras_at.append(i)\n"
+            "                        extras.append(i)\n"
             "                        i += 1\n"
             "                        continue\n"
             "                    self.error(\"unrecognized arguments: \" + token)",
         ),
         (
+            "            if token == \"--\":\n"
+            "                positionals.extend(argv[i + 1:])\n"
+            "                break",
+            "            if token == \"--\":\n"
+            "                for position in range(i + 1, len(argv)):\n"
+            "                    positionals.append(argv[position])\n"
+            "                    position_indices.append(position)\n"
+            "                break",
+        ),
+        (
             "            positionals.append(token)\n"
             "            i += 1",
             "            positionals.append(token)\n"
-            "            positional_at.append(i)\n"
+            "            position_indices.append(i)\n"
             "            i += 1",
         ),
         (
             "        if index < len(positionals):\n"
             "            self.error(\"unrecognized arguments: \"\n"
             "                       + \" \".join(positionals[index:]))",
-            # parse_known_args extras keep their original argv
-            # order: unknown optionals and leftover positionals
-            # interleave exactly as given (mode-dispatch CLIs
-            # re-parse the extras, so reordering breaks them).
+            "        if index < len(positionals):\n"
+            "            if _known:\n"
+            "                extras.extend(position_indices[index:])\n"
+            "            else:\n"
+            "                self.error(\"unrecognized arguments: \"\n"
+            "                           + \" \".join(positionals[index:]))",
+        ),
+        (
+            "        return result\n\n"
+            "    def parse_known_args(self, args: list = None,",
             "        if _known:\n"
-            "            merged: list[str] = []\n"
-            "            merged_at: list[int] = []\n"
-            "            _a = 0\n"
-            "            _b = index\n"
-            "            while _a < len(extras) or _b < len(positionals):\n"
-            "                if _b >= len(positionals) or (_a < len(extras)\n"
-            "                        and extras_at[_a] < positional_at[_b]):\n"
-            "                    merged.append(extras[_a])\n"
-            "                    merged_at.append(extras_at[_a])\n"
-            "                    _a += 1\n"
-            "                else:\n"
-            "                    merged.append(positionals[_b])\n"
-            "                    merged_at.append(positional_at[_b])\n"
-            "                    _b += 1\n"
-            "            self._known_extras = merged\n"
-            "            self._known_extras_at = merged_at\n"
-            "        elif index < len(positionals):\n"
-            "            self.error(\"unrecognized arguments: \"\n"
-            "                       + \" \".join(positionals[index:]))",
+            "            extras.sort()\n"
+            "            self._known_extras = [argv[index] for index in extras]\n"
+            "            self._known_extras.extend(sub_extras)\n"
+            "        return result\n\n"
+            "    def parse_known_args(self, args: list = None,",
         ),
         (
             "        return (self.parse_args(args, namespace), [])",
