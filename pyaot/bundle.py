@@ -373,12 +373,67 @@ def distributions_for_modules(module_names, optional_modules=(), exclude=()):
 
 # ---------- archive building ----------
 
-def build_bundle(distributions):
+def _stdlib_files(dynload_suffix=None):
+    """{arcname: source path} for the CPython standard library,
+    under __pyaot_stdlib__/ in the archive (--static-python: the
+    binary must not need a system libpython *or* stdlib).
+    Test suites and other dead weight are skipped; lib-dynload
+    extension modules are included only for dynload_suffix
+    (e.g. ".cpython-312-aarch64-linux-gnu.so" when cross-building;
+    default: the build interpreter's EXT_SUFFIX), since a sysroot
+    may carry several architectures side by side."""
+    import sysconfig
+    # Cross builds where the target stdlib differs from the build
+    # interpreter's (e.g. building for Python 3.15 arm64 with a
+    # 3.12 host): PYAOT_STDLIB_DIR points at the target stdlib
+    # tree, PYAOT_DYNLOAD_DIR at its lib-dynload directory.
+    stdlib = os.environ.get("PYAOT_STDLIB_DIR") or \
+        sysconfig.get_path("stdlib")
+    dynload_dir = os.environ.get("PYAOT_DYNLOAD_DIR")
+    suffix = dynload_suffix or sysconfig.get_config_var("EXT_SUFFIX")
+    skip_dirs = {"test", "tests", "idlelib", "turtledemo",
+                 "__pycache__", "site-packages", "dist-packages",
+                 "ensurepip"}
+    files = {}
+    for dirpath, dirnames, filenames in os.walk(stdlib):
+        rel_dir = os.path.relpath(dirpath, stdlib)
+        parts = [] if rel_dir == "." else rel_dir.split(os.sep)
+        dirnames[:] = [d for d in dirnames
+                       if d not in skip_dirs
+                       and not d.startswith("config-")]
+        if parts and parts[0] == "lib-dynload":
+            dirnames[:] = []
+            if dynload_dir:
+                continue  # handled separately below
+            for name in filenames:
+                if suffix and name.endswith(suffix):
+                    arc = "__pyaot_stdlib__/lib-dynload/" + name
+                    files[arc] = os.path.join(dirpath, name)
+            continue
+        for name in filenames:
+            if name.endswith((".pyc", ".pyo", ".a")):
+                continue
+            if name == "EXTERNALLY-MANAGED":
+                continue
+            arc = "__pyaot_stdlib__/" + "/".join(parts + [name])
+            files[arc] = os.path.join(dirpath, name)
+    if dynload_dir:
+        for name in sorted(os.listdir(dynload_dir)):
+            if suffix and name.endswith(suffix):
+                arc = "__pyaot_stdlib__/lib-dynload/" + name
+                files[arc] = os.path.join(dynload_dir, name)
+    return files
+
+
+def build_bundle(distributions, include_stdlib=False,
+                 dynload_suffix=None):
     """Zip the distributions' files (as recorded in their RECORD,
     relative to site-packages) into an in-memory archive.
     Returns (zip_bytes, info dict).  __pycache__/*.pyc are skipped
     (regenerated at runtime); files recorded outside site-packages
-    (console scripts, data files) are skipped and reported."""
+    (console scripts, data files) are skipped and reported.
+    include_stdlib (--static-python) additionally embeds the
+    CPython standard library under __pyaot_stdlib__/."""
     files = {}       # arcname -> source path
     skipped = []
     for key in sorted(distributions):
@@ -409,8 +464,11 @@ def build_bundle(distributions):
                                "(missing on disk)")
                 continue
             files[arc] = src
+    if include_stdlib:
+        files.update(_stdlib_files(dynload_suffix))
     manifest = {
         "format": 1,
+        "stdlib": bool(include_stdlib),
         "python": f"{sys.version_info.major}.{sys.version_info.minor}",
         "platform": sys.platform,
         "machine": platform.machine(),

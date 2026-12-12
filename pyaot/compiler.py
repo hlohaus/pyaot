@@ -2753,6 +2753,20 @@ struct PyGen {
     void (*cb_close)(void *);
     int step_op;             /* kind 4: 0 anext/asend, 1 athrow,
                                 2 aclose, 3 sleep */
+    /* Suspended at `await <foreign awaitable>` inside a running
+       foreign event loop (--ffi): pending_await is the PyObject*
+       awaitable the resumer must yield to the loop (as a Future);
+       on resume await_result / await_exc_* carry its outcome.
+       This is what lets a native async body await foreign
+       coroutines from inside uvicorn's loop instead of calling
+       asyncio.run() there (RuntimeError). */
+    void *pending_await;
+    void *await_result;
+    int await_has_exc;
+    const char *await_exc_msg;
+    void *await_exc_obj;
+    ListEntry await_exc_value;
+    int await_has_value;
 };
 typedef PyGen PyIter;
 typedef struct {
@@ -2876,6 +2890,49 @@ static int py_gen_resume(PyGen *g) {
     g->state = 1;
     return 1;
 }
+/* Drive a foreign awaitable to completion synchronously
+   (--ffi installs this; NULL standalone).  Used when a native
+   coroutine suspended at a foreign await has no outer native
+   coroutine / foreign-loop resumer to yield the awaitable to. */
+static PYAOT_UNUSED void (*py_foreign_await_hook)(PyGen *) = NULL;
+/* Suspend the running generator/coroutine back to its resumer
+   (foreign-await suspension; py_gen_yield is the yield form). */
+static PYAOT_UNUSED void py_gen_suspend(PyGen *g) {
+    g->handler = py_handler;
+    g->state = 1;
+    swapcontext(&g->ctx, g->caller);
+    py_handler = g->handler;
+}
+/* Inner coroutine suspended at a foreign await: hand the pending
+   awaitable to the outer coroutine's resumer by suspending the
+   outer coroutine the same way, then deliver the outcome back
+   into the inner one.  Returns 1 if propagated. */
+static PYAOT_UNUSED int py_gen_propagate_pending(PyGen *outer,
+                                                 PyGen *inner) {
+    if (!inner->pending_await) return 0;
+    if (outer && outer->caller) {
+        outer->pending_await = inner->pending_await;
+        inner->pending_await = NULL;
+        py_gen_suspend(outer);
+        inner->await_result = outer->await_result;
+        inner->await_has_exc = outer->await_has_exc;
+        inner->await_exc_msg = outer->await_exc_msg;
+        inner->await_exc_obj = outer->await_exc_obj;
+        inner->await_exc_value = outer->await_exc_value;
+        inner->await_has_value = outer->await_has_value;
+        outer->await_result = NULL;
+        outer->await_has_exc = 0;
+        outer->await_exc_msg = NULL;
+        outer->await_exc_obj = NULL;
+        outer->await_has_value = 0;
+        return 1;
+    }
+    if (py_foreign_await_hook) {
+        py_foreign_await_hook(inner);
+        return 1;
+    }
+    return 0;
+}
 /* The yield expression inside a generator body.  Returns the sent
    value; raises the thrown/close exception at the yield point. */
 static PYAOT_UNUSED ListEntry py_gen_yield(PyGen *g, ListEntry value) {
@@ -2962,6 +3019,15 @@ static int py_gen_close_core(PyGen *g) {
     g->closing = 1;
     g->send_value = py_entry_none();
     int yielded = py_gen_resume(g);
+    while (yielded && g->pending_await
+            && py_gen_propagate_pending(NULL, g)) {
+        /* finally/aclose awaited a foreign awaitable: drive it
+           synchronously (no resumer to yield it to here) and
+           keep closing. */
+        g->send_value = py_entry_none();
+        g->send_is_none = 1;
+        yielded = py_gen_resume(g);
+    }
     g->closing = 0;
     if (yielded) return 1;
     if (g->has_exc) {
@@ -3215,7 +3281,8 @@ static PYAOT_UNUSED PyGen *py_sleep_awaitable(void) {
     g->step_op = 3;
     return g;
 }
-static PYAOT_UNUSED ListEntry py_gen_await_entry(PyGen *g) {
+static PYAOT_UNUSED ListEntry py_gen_await_entry_in(PyGen *outer,
+                                                    PyGen *g) {
     if (!g) py_die("TypeError: object NoneType can't be used in "
                    "'await' expression");
     if (g->kind == 3) {  /* coroutine */
@@ -3223,10 +3290,21 @@ static PYAOT_UNUSED ListEntry py_gen_await_entry(PyGen *g) {
             py_die("RuntimeError: cannot reuse already awaited "
                    "coroutine");
         g->send_value = py_entry_none();
-        if (py_gen_resume(g))
-            py_die("RuntimeError: coroutine yielded a value "
-                   "(yield inside async def without async "
-                   "generator protocol)");
+        for (;;) {
+            int yielded = py_gen_resume(g);
+            if (g->pending_await) {
+                if (!py_gen_propagate_pending(outer, g))
+                    py_die("RuntimeError: foreign await inside "
+                           "native coroutine with no event loop "
+                           "resumer in pyaot");
+                continue;
+            }
+            if (yielded)
+                py_die("RuntimeError: coroutine yielded a value "
+                       "(yield inside async def without async "
+                       "generator protocol)");
+            break;
+        }
         if (g->has_exc) py_gen_reraise_exc(g);
         return g->ret_value;
     }
@@ -3255,6 +3333,19 @@ static PYAOT_UNUSED ListEntry py_gen_await_entry(PyGen *g) {
             ListEntry *e = py_gen_throw_entry(
                 t, g->throw_msg, g->throw_obj, g->throw_value,
                 g->throw_has_value);
+            while (t->pending_await) {
+                if (!py_gen_propagate_pending(outer, t))
+                    py_die("RuntimeError: foreign await inside "
+                           "native async generator with no event "
+                           "loop resumer in pyaot");
+                t->send_value = py_entry_none();
+                t->send_is_none = 1;
+                if (!py_gen_resume(t)) {
+                    if (t->has_exc) py_gen_reraise_exc(t);
+                    py_die("StopAsyncIteration");
+                }
+                e = &t->yield_value;
+            }
             ListEntry v = *e;
             py_handler = prev;
             return v;
@@ -3266,7 +3357,20 @@ static PYAOT_UNUSED ListEntry py_gen_await_entry(PyGen *g) {
         if (t->state == 3) py_die("StopAsyncIteration");
         t->send_value = g->send_value;
         t->send_is_none = g->send_is_none;
-        if (py_gen_resume(t)) return t->yield_value;
+        for (;;) {
+            int yielded = py_gen_resume(t);
+            if (t->pending_await) {
+                if (!py_gen_propagate_pending(outer, t))
+                    py_die("RuntimeError: foreign await inside "
+                           "native async generator with no event "
+                           "loop resumer in pyaot");
+                t->send_value = py_entry_none();
+                t->send_is_none = 1;
+                continue;
+            }
+            if (yielded) return t->yield_value;
+            break;
+        }
         if (t->has_exc) py_gen_reraise_exc(t);
         py_die("StopAsyncIteration");
     }
@@ -3275,17 +3379,37 @@ static PYAOT_UNUSED ListEntry py_gen_await_entry(PyGen *g) {
            "foreign awaitables)");
     return py_entry_none();
 }
+static PYAOT_UNUSED ListEntry py_gen_await_entry(PyGen *g) {
+    return py_gen_await_entry_in(NULL, g);
+}
 /* Direct async-generator step for `async for` codegen: returns 1
    and fills *out, or 0 at exhaustion. */
-static PYAOT_UNUSED int py_async_gen_next(PyGen *g, ListEntry *out) {
+static PYAOT_UNUSED int py_async_gen_next_in(PyGen *outer, PyGen *g,
+                                             ListEntry *out) {
     if (g->state == 3) return 0;
     g->send_value = py_entry_none();
-    if (py_gen_resume(g)) {
-        *out = g->yield_value;
-        return 1;
+    for (;;) {
+        int yielded = py_gen_resume(g);
+        if (g->pending_await) {
+            if (!py_gen_propagate_pending(outer, g))
+                py_die("RuntimeError: foreign await inside native "
+                       "async generator with no event loop resumer "
+                       "in pyaot");
+            g->send_value = py_entry_none();
+            g->send_is_none = 1;
+            continue;
+        }
+        if (yielded) {
+            *out = g->yield_value;
+            return 1;
+        }
+        break;
     }
     if (g->has_exc) py_gen_reraise_exc(g);
     return 0;
+}
+static PYAOT_UNUSED int py_async_gen_next(PyGen *g, ListEntry *out) {
+    return py_async_gen_next_in(NULL, g, out);
 }
 static PYAOT_UNUSED long long py_hash_str(const char *s) {
     /* FNV-1a; differs from CPython's salted hash (documented). */
@@ -5827,6 +5951,13 @@ static PYAOT_UNUSED int (*py_any_class_setitem_hook)(void *, PyAny *, PyAny *) =
 static PYAOT_UNUSED int (*py_any_class_contains_hook)(void *, PyAny *, int *) = NULL;
 static PYAOT_UNUSED long long (*py_any_class_hash_hook)(void *, int *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_method_call_hook)(void *, const char *, List *, Dict *, int *) = NULL;
+static PYAOT_UNUSED int (*py_any_is_async_hook)(PyAny *) = NULL;
+static PYAOT_UNUSED int (*py_any_foreign_to_slot_hook)(void *,
+    const char **, ListEntry *) = NULL;
+static PYAOT_UNUSED PyAny *(*py_any_classobj_getattr_hook)(
+    long long, const char *, int *) = NULL;
+static PYAOT_UNUSED int (*py_any_classobj_setattr_hook)(
+    long long, const char *, PyAny *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_construct_hook)(long long, List *, Dict *) = NULL;
 /* FFI hooks for tag PY_ANY_FOREIGN. */
 static PYAOT_UNUSED char *(*py_any_foreign_str_hook)(PyAny *, int) = NULL;
@@ -6112,6 +6243,10 @@ static PYAOT_UNUSED void py_any_to_slot_desc(PyAny *a, const char **desc,
     const char *d = *desc;
     a = py_any_or_none(a);
     out->i = 0; out->f = 0.0; out->s = (char *)""; out->p = NULL;
+    if (a->tag == PY_ANY_FOREIGN && py_any_foreign_to_slot_hook
+            && !py_any_desc_is(d, "any")
+            && py_any_foreign_to_slot_hook(a->p, desc, out))
+        return;
     if (py_any_desc_is(d, "any")) out->p = a;
     else if (py_any_desc_is(d, "int")) {
         if (a->tag == PY_ANY_INT || a->tag == PY_ANY_BOOL) out->i = a->i;
@@ -7593,10 +7728,12 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
         int found2 = 0;
         PyAny *r = py_class_dyn_get(a->i, name, &found2);
         if (found2) return r;
-        /* class vars / methods via dispatch on a NULL instance is
-           not available; generated code handles literal C.attr.
-           Dynamic getattr(C, name) sees monkey patches and
-           __name__ (documented subset). */
+        if (py_any_classobj_getattr_hook) {
+            int handled = 0;
+            PyAny *v = py_any_classobj_getattr_hook(a->i, name,
+                                                    &handled);
+            if (handled) return py_any_or_none(v);
+        }
         break;
     }
     case PY_ANY_TYPEOBJ:
@@ -7666,6 +7803,9 @@ static PYAOT_UNUSED void py_any_setattr(PyAny *a, const char *name,
         py_any_attr_error(a, name);
     }
     if (a->tag == PY_ANY_CLASSOBJ) {
+        if (py_any_classobj_setattr_hook
+                && py_any_classobj_setattr_hook(a->i, name, v))
+            return;
         py_class_dyn_set(a->i, name, v);
         return;
     }
@@ -9277,6 +9417,32 @@ static PYAOT_UNUSED char *py_getenv_or(const char *name, const char *def) {
     if (!v && !def) return NULL;
     return py_strdup(v ? v : def);
 }
+static PYAOT_UNUSED char *py_environ_setdefault(const char *name,
+                                                const char *value) {
+    const char *v = getenv(name);
+    if (v) return py_strdup(v);
+    if (setenv(name, value, 0) != 0) py_os_error(name);
+    return py_strdup(value);
+}
+static PYAOT_UNUSED void py_environ_set(const char *name,
+                                        const char *value) {
+    if (setenv(name, value, 1) != 0) py_os_error(name);
+}
+static PYAOT_UNUSED Dict *py_environ_copy(void) {
+    Dict *d = py_dict_new();
+    if (environ) {
+        for (long long i = 0; environ[i]; i++) {
+            const char *eq = strchr(environ[i], '=');
+            if (!eq) continue;
+            char *name = (char *)malloc((size_t)(eq - environ[i]) + 1);
+            if (!name) py_die("MemoryError");
+            memcpy(name, environ[i], (size_t)(eq - environ[i]));
+            name[eq - environ[i]] = '\0';
+            py_dict_set_ss(d, name, py_strdup(eq + 1));
+        }
+    }
+    return d;
+}
 static PYAOT_UNUSED int py_environ_contains(const char *name) {
     return getenv(name) != NULL;
 }
@@ -9288,32 +9454,6 @@ static PYAOT_UNUSED long long py_environ_len(void) {
 static PYAOT_UNUSED char *py_environ_required(const char *name) {
     const char *v = getenv(name);
     if (!v) py_dict_key_error(name);
-    return py_strdup(v);
-}
-static PYAOT_UNUSED void py_environ_set(const char *name,
-                                        const char *value) {
-    if (setenv(name, value, 1) != 0) py_os_error(name);
-}
-static PYAOT_UNUSED Dict *py_environ_copy(void) {
-    Dict *out = py_dict_new();
-    if (environ) for (char **e = environ; *e; e++) {
-        const char *eq = strchr(*e, '=');
-        if (!eq) continue;
-        char *k = (char *)malloc((size_t)(eq - *e) + 1);
-        if (!k) py_die("MemoryError");
-        memcpy(k, *e, (size_t)(eq - *e));
-        k[eq - *e] = 0;
-        py_dict_set_ss(out, k, py_strdup(eq + 1));
-    }
-    return out;
-}
-static PYAOT_UNUSED char *py_environ_setdefault(const char *name,
-                                                const char *def) {
-    const char *v = getenv(name);
-    if (!v) {
-        if (setenv(name, def, 1) != 0) py_os_error(name);
-        v = def;
-    }
     return py_strdup(v);
 }
 static PYAOT_UNUSED char *py_getcwd_str(void) {
@@ -12578,6 +12718,57 @@ FFI_RUNTIME = r"""
    where that is trivially safe. The GIL is held for the whole
    single-threaded run; callbacks re-acquire it via PyGILState. */
 #include <Python.h>
+#ifdef PYAOT_HACL_SHA2_SHIM
+/* Debian's static libpython omits Hacl_Hash_SHA2.o (the _sha2
+   builtin references it, so static linking fails).  Provide the
+   small HACL SHA-2 API on top of the prelude's own SHA-2 code;
+   the compiler only enables this when the archive really lacks
+   the symbols (checked with nm at build time). */
+void *python_hashlib_Hacl_Hash_SHA2_malloc_224(void) {
+    return py_hash_new(2, NULL);
+}
+void *python_hashlib_Hacl_Hash_SHA2_malloc_256(void) {
+    return py_hash_new(3, NULL);
+}
+void *python_hashlib_Hacl_Hash_SHA2_malloc_384(void) {
+    return py_hash_new(4, NULL);
+}
+void *python_hashlib_Hacl_Hash_SHA2_malloc_512(void) {
+    return py_hash_new(5, NULL);
+}
+void python_hashlib_Hacl_Hash_SHA2_free_256(void *s) { free(s); }
+void python_hashlib_Hacl_Hash_SHA2_free_512(void *s) { free(s); }
+void *python_hashlib_Hacl_Hash_SHA2_copy_256(void *s) {
+    PyHash *out = (PyHash *)malloc(sizeof(PyHash));
+    if (out) *out = *(PyHash *)s;
+    return out;
+}
+void *python_hashlib_Hacl_Hash_SHA2_copy_512(void *s) {
+    return python_hashlib_Hacl_Hash_SHA2_copy_256(s);
+}
+int python_hashlib_Hacl_Hash_SHA2_update_256(void *s,
+                                             unsigned char *data,
+                                             uint32_t len) {
+    PyBytes view;
+    view.len = len; view.cap = len; view.data = data;
+    view.mutable_ = 0;
+    py_hash_update((PyHash *)s, &view);
+    return 1;
+}
+int python_hashlib_Hacl_Hash_SHA2_update_512(void *s,
+                                             unsigned char *data,
+                                             uint32_t len) {
+    return python_hashlib_Hacl_Hash_SHA2_update_256(s, data, len);
+}
+void python_hashlib_Hacl_Hash_SHA2_digest_256(void *s,
+                                              unsigned char *out) {
+    py_hash_final((PyHash *)s, out);
+}
+void python_hashlib_Hacl_Hash_SHA2_digest_512(void *s,
+                                              unsigned char *out) {
+    py_hash_final((PyHash *)s, out);
+}
+#endif /* PYAOT_HACL_SHA2_SHIM */
 static int pyffi_ready = 0;
 static PYAOT_UNUSED void pyffi_die_exc(void) {
     /* Convert the current CPython exception into a pyaot exception:
@@ -12612,10 +12803,259 @@ static PYAOT_UNUSED void pyffi_install_any_hooks(void);
 static PyObject *pyffi_from_any(PyAny *a);
 static PyAny *pyffi_to_any(PyObject *o);
 static PYAOT_UNUSED void pyffi_bundle_bootstrap(void);
+#ifdef PYAOT_STATIC_PYTHON
+/* ---- --static-python: libpython is linked statically and the
+   bundle archive also carries the standard library
+   (__pyaot_stdlib__/), so the binary needs no system
+   libpython/stdlib.  That means the archive must be extracted
+   in C *before* Py_Initialize (there is no interpreter yet to
+   run the Python bootstrap below): parse the appended zip's
+   local headers, inflate with the statically linked zlib,
+   verify the footer SHA-256 with the prelude's own hash code,
+   and extract atomically to the same hash-keyed cache the
+   Python bootstrap uses. ---- */
+#include <zlib.h>
+static void pyffi_bnd_die(const char *msg) {
+    fprintf(stderr, "pyaot bundle: %s\n", msg);
+    exit(1);
+}
+static uint16_t pyffi_rd16(const unsigned char *p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+static uint32_t pyffi_rd32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t pyffi_rd64(const unsigned char *p) {
+    return (uint64_t)pyffi_rd32(p) |
+           ((uint64_t)pyffi_rd32(p + 4) << 32);
+}
+static char *pyffi_join2(const char *a, const char *b) {
+    size_t na = strlen(a), nb = strlen(b);
+    char *out = (char *)malloc(na + nb + 2);
+    if (!out) pyffi_bnd_die("out of memory");
+    memcpy(out, a, na);
+    out[na] = '/';
+    memcpy(out + na + 1, b, nb + 1);
+    return out;
+}
+static void pyffi_mkdir_p(char *path) {
+    /* Create every component of the directory path in place. */
+    for (char *p = path + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(path, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(path, 0755);
+}
+static int pyffi_marker_ok(const char *dest, const char *key) {
+    char *marker = pyffi_join2(dest, ".pyaot-complete");
+    FILE *f = fopen(marker, "r");
+    free(marker);
+    if (!f) return 0;
+    char buf[128];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == ' ' ||
+                     buf[n-1] == '\r' || buf[n-1] == '\t'))
+        buf[--n] = '\0';
+    return strcmp(buf, key) == 0;
+}
+static void pyffi_extract_entry(const unsigned char *data,
+                                uint32_t comp_size, int method,
+                                const char *out_path) {
+    FILE *out = fopen(out_path, "wb");
+    if (!out) pyffi_bnd_die("cannot create extracted file");
+    if (method == 0) {  /* stored */
+        if (comp_size && fwrite(data, 1, comp_size, out) != comp_size)
+            pyffi_bnd_die("cannot write extracted file");
+    } else if (method == 8) {  /* deflate */
+        z_stream zs;
+        memset(&zs, 0, sizeof zs);
+        zs.next_in = (Bytef *)data;
+        zs.avail_in = comp_size;
+        if (inflateInit2(&zs, -15) != Z_OK)
+            pyffi_bnd_die("zlib inflate init failed");
+        unsigned char chunk[65536];
+        int rc;
+        do {
+            zs.next_out = chunk;
+            zs.avail_out = sizeof chunk;
+            rc = inflate(&zs, 0);
+            size_t have = sizeof chunk - zs.avail_out;
+            if (have && fwrite(chunk, 1, have, out) != have)
+                pyffi_bnd_die("cannot write extracted file");
+            if (rc != Z_OK && rc != Z_STREAM_END &&
+                rc != Z_BUF_ERROR)
+                pyffi_bnd_die("corrupt bundle archive (inflate)");
+        } while (rc != Z_STREAM_END);
+        inflateEnd(&zs);
+    } else {
+        pyffi_bnd_die("unsupported zip compression method");
+    }
+    if (fclose(out) != 0)
+        pyffi_bnd_die("cannot write extracted file");
+}
+static char *pyffi_bundle_extract_c(void) {
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (!f) pyffi_bnd_die("cannot open own executable");
+    if (fseek(f, 0, SEEK_END) != 0) pyffi_bnd_die("cannot seek exe");
+    long size = ftell(f);
+    const long foot = 9 + 8 + 32;
+    if (size < foot) pyffi_bnd_die("no bundle footer");
+    unsigned char tail[49];
+    if (fseek(f, size - foot, SEEK_SET) != 0 ||
+        fread(tail, 1, foot, f) != (size_t)foot)
+        pyffi_bnd_die("cannot read bundle footer");
+    if (memcmp(tail, "PYAOTBND1", 9) != 0)
+        pyffi_bnd_die("bad bundle magic");
+    uint64_t zlen = pyffi_rd64(tail + 9);
+    const unsigned char *digest = tail + 17;
+    char key[65];
+    static const char *hexd = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        key[2*i] = hexd[digest[i] >> 4];
+        key[2*i+1] = hexd[digest[i] & 15];
+    }
+    key[64] = '\0';
+    /* Cache base: same rules as the Python bootstrap. */
+    const char *base_env = getenv("PYAOT_BUNDLE_CACHE");
+    char *base;
+    if (base_env && base_env[0]) {
+        base = py_strdup(base_env);
+    } else {
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        const char *home = getenv("HOME");
+        if (xdg && xdg[0]) {
+            char *t = pyffi_join2(xdg, "pyaot");
+            base = pyffi_join2(t, "bundles");
+            free(t);
+        } else if (home && home[0]) {
+            char *t = pyffi_join2(home, ".cache");
+            char *t2 = pyffi_join2(t, "pyaot");
+            base = pyffi_join2(t2, "bundles");
+            free(t); free(t2);
+        } else {
+            const char *tmp = getenv("TMPDIR");
+            if (!tmp || !tmp[0]) tmp = "/tmp";
+            char leaf[64];
+            snprintf(leaf, sizeof leaf, "pyaot-bundles-%d",
+                     (int)getuid());
+            base = pyffi_join2(tmp, leaf);
+        }
+    }
+    char *dest = pyffi_join2(base, key);
+    if (pyffi_marker_ok(dest, key)) {
+        fclose(f);
+        free(base);
+        return dest;
+    }
+    /* Read and verify the archive. */
+    unsigned char *blob = (unsigned char *)malloc(zlen ? zlen : 1);
+    if (!blob) pyffi_bnd_die("out of memory");
+    if (fseek(f, size - foot - (long)zlen, SEEK_SET) != 0 ||
+        fread(blob, 1, zlen, f) != zlen)
+        pyffi_bnd_die("cannot read bundle archive");
+    fclose(f);
+    {
+        PyBytes view;
+        view.len = (long long)zlen;
+        view.cap = (long long)zlen;
+        view.data = blob;
+        view.mutable_ = 0;
+        PyHash *hs = py_hash_new(3, &view);  /* sha256 */
+        unsigned char got[32];
+        py_hash_final(hs, got);
+        free(hs);
+        if (memcmp(got, digest, 32) != 0)
+            pyffi_bnd_die("archive hash mismatch");
+    }
+    pyffi_mkdir_p(base);
+    char *tmp = pyffi_join2(base, ".extract-XXXXXX");
+    if (!mkdtemp(tmp)) pyffi_bnd_die("cannot create extract dir");
+    /* Parse local file headers sequentially (zipfile writes
+       sizes into the local header for seekable archives). */
+    uint64_t off = 0;
+    while (off + 30 <= zlen &&
+           pyffi_rd32(blob + off) == 0x04034b50u) {
+        const unsigned char *h = blob + off;
+        int method = pyffi_rd16(h + 8);
+        uint32_t comp_size = pyffi_rd32(h + 18);
+        uint16_t name_len = pyffi_rd16(h + 26);
+        uint16_t extra_len = pyffi_rd16(h + 28);
+        if (off + 30 + name_len + extra_len + comp_size > zlen)
+            pyffi_bnd_die("corrupt bundle archive (truncated)");
+        char *name = (char *)malloc(name_len + 1);
+        if (!name) pyffi_bnd_die("out of memory");
+        memcpy(name, h + 30, name_len);
+        name[name_len] = '\0';
+        const unsigned char *data =
+            h + 30 + name_len + extra_len;
+        if (name[0] == '/' || strstr(name, "../") ||
+            strcmp(name, "..") == 0)
+            pyffi_bnd_die("unsafe path in bundle archive");
+        int is_dir = name_len > 0 && name[name_len - 1] == '/';
+        char *out_path = pyffi_join2(tmp, name);
+        if (is_dir) {
+            pyffi_mkdir_p(out_path);
+        } else {
+            char *slash = strrchr(out_path, '/');
+            if (slash) {
+                *slash = '\0';
+                pyffi_mkdir_p(out_path);
+                *slash = '/';
+            }
+            pyffi_extract_entry(data, comp_size, method, out_path);
+            chmod(out_path, strstr(name, ".so") ? 0755 : 0644);
+        }
+        free(out_path);
+        free(name);
+        off += 30 + name_len + extra_len + comp_size;
+    }
+    free(blob);
+    {
+        char *marker = pyffi_join2(tmp, ".pyaot-complete");
+        FILE *mf = fopen(marker, "w");
+        if (!mf) pyffi_bnd_die("cannot write bundle marker");
+        fputs(key, mf);
+        fclose(mf);
+        free(marker);
+    }
+    if (rename(tmp, dest) != 0) {
+        /* Lost a race, or a stale partial entry: use dest if it
+           is complete, else fall back to the extracted temp. */
+        if (pyffi_marker_ok(dest, key)) {
+            free(tmp);
+        } else {
+            free(dest);
+            dest = tmp;
+        }
+    } else {
+        free(tmp);
+    }
+    free(base);
+    return dest;
+}
+#endif /* PYAOT_STATIC_PYTHON */
 static PYAOT_UNUSED void pyffi_init(int argc, char **argv,
                                     const char *const *paths, int npaths,
                                     int bundle) {
     if (pyffi_ready) return;
+    char *bundle_dest = NULL;
+    if (bundle == 2) {
+#ifdef PYAOT_STATIC_PYTHON
+        /* --static-python: extract packages + stdlib in C, before
+           the interpreter exists. */
+        bundle_dest = pyffi_bundle_extract_c();
+#else
+        fprintf(stderr, "pyaot ffi: static-python bundle in a "
+                        "non-static binary\n");
+        exit(1);
+#endif
+    }
     PyConfig config;
     PyConfig_InitPythonConfig(&config);
     config.parse_argv = 0;
@@ -12623,9 +13063,9 @@ static PYAOT_UNUSED void pyffi_init(int argc, char **argv,
         /* Bundled binary: ignore PYTHONPATH/user site and do not
            import site, so the build machine's (or any installed)
            site-packages cannot leak in; the extracted bundle is
-           put on sys.path by pyffi_bundle_bootstrap below.  The
-           standard library still comes from the matching CPython
-           installation (module_search_paths, set by the caller). */
+           put on sys.path by pyffi_bundle_bootstrap below (mode 1)
+           or derived from the C extraction (mode 2, where the
+           standard library also comes from the bundle). */
         config.isolated = 1;
         config.site_import = 0;
         config.user_site_directory = 0;
@@ -12635,7 +13075,43 @@ static PYAOT_UNUSED void pyffi_init(int argc, char **argv,
         fprintf(stderr, "pyaot ffi: cannot set argv\n");
         exit(1);
     }
-    if (npaths > 0) {
+#ifdef PYAOT_STATIC_PYTHON
+    if (bundle_dest) {
+        /* Point prefix/home at the extracted bundle so sys.prefix
+           and friends resolve inside it instead of warning about
+           a missing installation: lib/pythonX.Y -> the embedded
+           stdlib directory. */
+        char *libdir = pyffi_join2(bundle_dest, "lib");
+        pyffi_mkdir_p(libdir);
+        char ver[32];
+        snprintf(ver, sizeof ver, "python%d.%d",
+                 PY_MAJOR_VERSION, PY_MINOR_VERSION);
+        char *linkpath = pyffi_join2(libdir, ver);
+        char *stdlib = pyffi_join2(bundle_dest, "__pyaot_stdlib__");
+        symlink(stdlib, linkpath);  /* EEXIST on warm cache: fine */
+        free(libdir);
+        free(linkpath);
+        free(stdlib);
+        PyConfig_SetBytesString(&config, &config.home, bundle_dest);
+    }
+#endif
+    if (bundle_dest) {
+#ifdef PYAOT_STATIC_PYTHON
+        config.module_search_paths_set = 1;
+        char *stdlib = pyffi_join2(bundle_dest, "__pyaot_stdlib__");
+        char *dynload = pyffi_join2(stdlib, "lib-dynload");
+        const char *derived[3] = {bundle_dest, stdlib, dynload};
+        for (int i = 0; i < 3; i++) {
+            wchar_t *w = Py_DecodeLocale(derived[i], NULL);
+            if (w) {
+                PyWideStringList_Append(&config.module_search_paths, w);
+                PyMem_RawFree(w);
+            }
+        }
+        free(stdlib);
+        free(dynload);
+#endif
+    } else if (npaths > 0) {
         config.module_search_paths_set = 1;
         for (int i = 0; i < npaths; i++) {
             wchar_t *w = Py_DecodeLocale(paths[i], NULL);
@@ -12653,7 +13129,7 @@ static PYAOT_UNUSED void pyffi_init(int argc, char **argv,
     }
     pyffi_ready = 1;
     pyffi_install_any_hooks();
-    if (bundle) pyffi_bundle_bootstrap();
+    if (bundle == 1) pyffi_bundle_bootstrap();
 }
 /* ---- FFI bundling (--bundle): the foreign packages are a zip
    archive appended to this executable, followed by a footer
@@ -13524,6 +14000,7 @@ static void pyffi_slot_from_foreign(PyObject *o, const char **desc,
                          : pyffi_desc_is(kd, "bool") ? 3
                          : pyffi_desc_is(kd, "bytes") ? 5
                          : pyffi_desc_is(kd, "complex") ? 6
+                         : pyffi_desc_is(kd, "any") ? 7
                          : pyffi_desc_is(kd, "foreign") ? 4 : 2;
             Dict *dict = py_dict_new_kind(key_kind);
             PyObject *keys = pyffi_check(PyMapping_Keys(o));
@@ -13544,6 +14021,8 @@ static void pyffi_slot_from_foreign(PyObject *o, const char **desc,
                     en = py_dict_slot_f(dict, ke.f);
                 else if (key_kind == 6)
                     en = py_dict_slot_c(dict, ke.p);
+                else if (key_kind == 7)
+                    en = py_dict_slot_a(dict, ke.p);
                 else if (key_kind == 4 || key_kind == 5)
                     en = py_dict_slot_p(dict, ke.p);
                 else
@@ -13710,6 +14189,9 @@ static PYAOT_UNUSED PyObject *pyffi_make_callback(void *fn, void *self,
 static PYAOT_UNUSED void *pyffi_callback_self(PyObject *capsule) {
     return PyCapsule_GetPointer(capsule, NULL);
 }
+static PyObject *pyffi_factory(const char *name, const char *src);
+static void pyffi_exc_msg_obj(PyObject *exc, const char **msg,
+                              void **obj);
 /* asyncio.run bridging: run a foreign coroutine on the embedded
    interpreter's event loop (real concurrency inside CPython). */
 static PYAOT_UNUSED PyObject *pyffi_asyncio_run(PyObject *coro) {
@@ -13719,11 +14201,42 @@ static PYAOT_UNUSED PyObject *pyffi_asyncio_run(PyObject *coro) {
     pyffi_tuple_set(args, 0, coro);
     return pyffi_call(run, args, NULL);
 }
-static PYAOT_UNUSED PyObject *pyffi_await_run(PyObject *coro) {
-    /* await of a foreign coroutine inside sequential pyaot async:
-       drive it to completion on the embedded event loop. Blocks;
-       documented. Coroutines that need a running loop in the same
-       thread as other pyaot code are not supported. */
+static PYAOT_UNUSED int pyffi_running_loop(void) {
+    PyObject *asyncio = pyffi_import("asyncio");
+    PyObject *get = pyffi_getattr(asyncio, "get_running_loop");
+    PyObject *loop = PyObject_CallNoArgs(get);
+    if (!loop) { PyErr_Clear(); return 0; }
+    return loop != Py_None;
+}
+static PYAOT_UNUSED PyObject *pyffi_await_drive_sync(PyObject *coro) {
+    /* Drive a foreign awaitable to completion synchronously.
+       Inside a running foreign loop (uvicorn) asyncio.run() would
+       raise RuntimeError, so bridge through a helper thread with
+       its own loop; that only works for awaitables that do not
+       need the caller's loop (the pyffi_await_run(gen, ...) path
+       handles that case properly by suspending). */
+    if (pyffi_running_loop()) {
+        PyObject *run = pyffi_factory("_pyaot_run_in_thread",
+            "import asyncio, threading\n"
+            "def _pyaot_run_in_thread(awaitable):\n"
+            "    box = {}\n"
+            "    def target():\n"
+            "        async def wrap():\n"
+            "            return await awaitable\n"
+            "        try:\n"
+            "            box['value'] = asyncio.run(wrap())\n"
+            "        except BaseException as exc:\n"
+            "            box['error'] = exc\n"
+            "    thread = threading.Thread(target=target)\n"
+            "    thread.start()\n"
+            "    thread.join()\n"
+            "    if 'error' in box:\n"
+            "        raise box['error']\n"
+            "    return box.get('value')\n");
+        PyObject *args = pyffi_tuple_new(1);
+        pyffi_tuple_set(args, 0, coro);
+        return pyffi_call(run, args, NULL);
+    }
     if (PyCoro_CheckExact(coro))
         return pyffi_asyncio_run(coro);
     if (PyObject_HasAttrString(coro, "__await__")) {
@@ -13756,6 +14269,49 @@ static PYAOT_UNUSED PyObject *pyffi_await_run(PyObject *coro) {
         }
     }
     return coro;
+}
+static PYAOT_UNUSED PyObject *pyffi_await_run(PyGen *gen,
+                                              PyObject *coro) {
+    /* await of a foreign awaitable from native code.  Inside a
+       native coroutine/async-generator (gen) that foreign code is
+       driving from a running event loop, suspend gen with the
+       awaitable pending: the foreign-boundary wrapper yields it
+       to that loop as a Future and resumes gen with the outcome,
+       so native async handlers work under uvicorn.  Otherwise
+       drive synchronously. */
+    if (gen && gen->caller && pyffi_running_loop()) {
+        gen->pending_await = coro;
+        gen->await_result = NULL;
+        gen->await_has_exc = 0;
+        py_gen_suspend(gen);
+        if (gen->await_has_exc)
+            py_die_obj(gen->await_exc_msg, gen->await_exc_obj);
+        return gen->await_result
+            ? (PyObject *)gen->await_result : Py_None;
+    }
+    return pyffi_await_drive_sync(coro);
+}
+/* Synchronous-drive hook for pending foreign awaits when no
+   foreign loop is driving the native coroutine (standalone
+   await/async-for propagation and generator close). */
+static PYAOT_UNUSED void pyffi_foreign_await_hook(PyGen *gen) {
+    PyObject *coro = (PyObject *)gen->pending_await;
+    gen->pending_await = NULL;
+    jmp_buf buf;
+    jmp_buf *prev = py_handler;
+    py_handler = &buf;
+    if (setjmp(buf) != 0) {
+        py_handler = prev;
+        gen->await_has_exc = 1;
+        gen->await_exc_msg = py_exc_msg;
+        gen->await_exc_obj = py_exc_obj;
+        gen->await_exc_value = py_exc_value;
+        gen->await_has_value = py_exc_has_value;
+        return;
+    }
+    gen->await_result = pyffi_await_drive_sync(coro);
+    gen->await_has_exc = 0;
+    py_handler = prev;
 }
 /* yield from a foreign iterator/generator inside a native
    generator: send/throw/close are forwarded when the foreign
@@ -13856,7 +14412,8 @@ static PYAOT_UNUSED ListEntry pyffi_yield_from(PyGen *outer,
 /* Foreign async context manager exit: await __aexit__(t, v, tb)
    on the embedded loop; returns its truthiness (suppression). */
 static PYAOT_UNUSED int pyffi_foreign_aexit(PyObject *ctx,
-                                            int raised) {
+                                            int raised,
+                                            PyGen *gen) {
     PyObject *exit_fn = pyffi_getattr(ctx, "__aexit__");
     PyObject *args = pyffi_tuple_new(3);
     if (raised) {
@@ -13868,7 +14425,7 @@ static PYAOT_UNUSED int pyffi_foreign_aexit(PyObject *ctx,
         pyffi_tuple_set(args, 1, Py_None);
         pyffi_tuple_set(args, 2, Py_None);
     }
-    PyObject *r = pyffi_await_run(pyffi_call(exit_fn, args, NULL));
+    PyObject *r = pyffi_await_run(gen, pyffi_call(exit_fn, args, NULL));
     return pyffi_truthy(r);
 }
 /* Convert a foreign exception instance/class to the pyaot
@@ -14027,7 +14584,7 @@ static PyObject *pyffi_factory(const char *name, const char *src) {
 static PYAOT_UNUSED PyObject *pyffi_wrap_function(
         PyObject *cb, const char *name, const char *qualname,
         const char *module, const char *doc, const char *sig_spec,
-        PyObject *defaults, PyObject *annotations) {
+        PyObject *defaults, PyObject *annotations, int is_async) {
     /* Wrap a callback trampoline (a PyCFunction, which is not a
        descriptor and cannot carry attributes) in a real Python
        function with the right name/qualname/module/doc/signature,
@@ -14038,9 +14595,14 @@ static PYAOT_UNUSED PyObject *pyffi_wrap_function(
     PyObject *make = pyffi_factory("_pyaot_make_function",
         "import inspect as _inspect\n"
         "def _pyaot_make_function(cb, name, qualname, module, doc,\n"
-        "                         sig_spec, defaults, annotations):\n"
-        "    def wrapper(*args, **kwargs):\n"
-        "        return cb(*args, **kwargs)\n"
+        "                         sig_spec, defaults, annotations,\n"
+        "                         is_async):\n"
+        "    if is_async:\n"
+        "        async def wrapper(*args, **kwargs):\n"
+        "            return await cb(*args, **kwargs)\n"
+        "    else:\n"
+        "        def wrapper(*args, **kwargs):\n"
+        "            return cb(*args, **kwargs)\n"
         "    wrapper.__name__ = name\n"
         "    wrapper.__qualname__ = qualname\n"
         "    wrapper.__module__ = module\n"
@@ -14065,7 +14627,7 @@ static PYAOT_UNUSED PyObject *pyffi_wrap_function(
         "            return_annotation=wrapper.__annotations__.get(\n"
         "                'return', _inspect.Parameter.empty))\n"
         "    return wrapper\n");
-    PyObject *args = pyffi_tuple_new(8);
+    PyObject *args = pyffi_tuple_new(9);
     pyffi_tuple_set(args, 0, cb);
     pyffi_tuple_set(args, 1, pyffi_from_str(name));
     pyffi_tuple_set(args, 2, pyffi_from_str(qualname));
@@ -14075,15 +14637,21 @@ static PYAOT_UNUSED PyObject *pyffi_wrap_function(
                                       : Py_None);
     pyffi_tuple_set(args, 6, defaults ? defaults : Py_None);
     pyffi_tuple_set(args, 7, annotations ? annotations : Py_None);
+    pyffi_tuple_set(args, 8, pyffi_from_bool(is_async));
     return pyffi_call(make, args, NULL);
 }
 static PYAOT_UNUSED PyObject *pyffi_bind_function(
         PyObject *fn, PyObject *obj, const char *name,
         const char *qualname) {
     PyObject *make = pyffi_factory("_pyaot_bind_function",
+        "import inspect as _inspect\n"
         "def _pyaot_bind_function(fn, obj, name, qualname):\n"
-        "    def bound(*args, **kwargs):\n"
-        "        return fn(obj, *args, **kwargs)\n"
+        "    if _inspect.iscoroutinefunction(fn):\n"
+        "        async def bound(*args, **kwargs):\n"
+        "            return await fn(obj, *args, **kwargs)\n"
+        "    else:\n"
+        "        def bound(*args, **kwargs):\n"
+        "            return fn(obj, *args, **kwargs)\n"
         "    bound.__name__ = name\n"
         "    bound.__qualname__ = qualname\n"
         "    return bound\n");
@@ -14382,9 +14950,44 @@ typedef struct {
     char *send_desc;
     char *ret_desc;
     int done;
+    int started;
+    int waiting;         /* yielded a Future to the running loop */
+    PyObject *pending_fut;  /* Future yielded while waiting */
 } PyffiAwaitObject;
-static PyObject *pyffi_await_next(PyObject *self_) {
-    PyffiAwaitObject *self = (PyffiAwaitObject *)self_;
+/* Yield the pending foreign awaitable to the running loop as a
+   Future: the asyncio Task awaiting the wrapper coroutine waits
+   on it, then resumes this awaitable.  CPython resumes a custom
+   awaitable iterator with __next__ (not send(result)), so the
+   outcome must be read back from the Future itself on resume,
+   exactly like Future.__await__ does. */
+static PyObject *pyffi_pending_future(PyGen *gen) {
+    PyObject *awaitable = (PyObject *)gen->pending_await;
+    gen->pending_await = NULL;
+    PyObject *asyncio = pyffi_import("asyncio");
+    PyObject *ensure = pyffi_getattr(asyncio, "ensure_future");
+    PyObject *args = pyffi_tuple_new(1);
+    pyffi_tuple_set(args, 0, awaitable);
+    PyObject *fut = PyObject_Call(ensure, args, NULL);
+    if (!fut) {
+        /* No running loop to yield to (synchronous driving):
+           drive it here and let the caller resume the gen. */
+        PyErr_Clear();
+        gen->pending_await = awaitable;
+        pyffi_foreign_await_hook(gen);
+        return NULL;
+    }
+    /* asyncio Task only accepts a yielded Future when this flag
+       is set (Future.__await__ sets it on itself); otherwise it
+       raises "yield was used instead of yield from". */
+    PyObject_SetAttrString(fut, "_asyncio_future_blocking",
+                           Py_True);
+    PyErr_Clear();
+    return fut;
+}
+static PyObject *pyffi_await_drive(PyffiAwaitObject *self,
+                                   PyObject *send_value,
+                                   PyObject *throw_exc) {
+    PyGen *gen = self->gen;
     jmp_buf buf;
     jmp_buf *prev = py_handler;
     py_handler = &buf;
@@ -14408,48 +15011,182 @@ static PyObject *pyffi_await_next(PyObject *self_) {
         pyffi_raise_from_pyaot();
         return NULL;
     }
-    if (self->op == 0) {
-        if (self->done || self->gen->state == 3)
-            py_die("RuntimeError: cannot reuse already awaited "
-                   "coroutine");
-        self->done = 1;
-        self->gen->send_value = py_entry_none();
-        self->gen->send_is_none = 1;
-        if (py_gen_resume(self->gen))
-            py_die("RuntimeError: coroutine yielded a value");
-        if (self->gen->has_exc) py_gen_reraise_exc(self->gen);
-        PyObject *v = pyffi_from_slot(self->gen->ret_value,
-                                      self->ret_desc);
-        py_handler = prev;
-        PyErr_SetObject(PyExc_StopIteration, v);
-        return NULL;
-    }
     if (self->op == 3) {
-        py_gen_close(self->gen);
+        py_gen_close(gen);
         py_handler = prev;
         PyErr_SetObject(PyExc_StopIteration, Py_None);
         return NULL;
     }
-    ListEntry *e;
-    if (self->op == 2) {
+    if (self->waiting) {
+        /* Resuming after the loop completed the pending foreign
+           awaitable we yielded as a Future.  CPython resumes a
+           custom awaitable iterator via __next__, discarding the
+           Future's result, so read the outcome from the Future
+           (send_value is only honoured when a driver explicitly
+           send()s a non-None value). */
+        self->waiting = 0;
+        PyObject *fut = self->pending_fut;
+        self->pending_fut = NULL;
+        if (throw_exc) {
+            const char *msg;
+            void *obj;
+            pyffi_exc_msg_obj(throw_exc, &msg, &obj);
+            gen->await_has_exc = 1;
+            gen->await_exc_msg = msg;
+            gen->await_exc_obj = obj;
+            gen->await_has_value = 0;
+        } else if (send_value && send_value != Py_None) {
+            gen->await_result = send_value;
+            gen->await_has_exc = 0;
+        } else if (fut) {
+            PyObject *result = PyObject_CallMethodNoArgs(
+                fut, PyUnicode_FromString("result"));
+            if (result) {
+                gen->await_result = result;
+                gen->await_has_exc = 0;
+            } else {
+                PyObject *etype, *evalue, *etb;
+                PyErr_Fetch(&etype, &evalue, &etb);
+                PyErr_NormalizeException(&etype, &evalue, &etb);
+                const char *msg;
+                void *obj;
+                pyffi_exc_msg_obj(evalue ? evalue : etype,
+                                  &msg, &obj);
+                gen->await_has_exc = 1;
+                gen->await_exc_msg = msg;
+                gen->await_exc_obj = obj;
+                gen->await_has_value = 0;
+            }
+        } else {
+            gen->await_result = Py_None;
+            gen->await_has_exc = 0;
+        }
+        gen->send_value = py_entry_none();
+        gen->send_is_none = 1;
+    } else if (throw_exc && !self->started) {
+        self->done = 1;
+        py_handler = prev;
+        PyErr_SetObject((PyObject *)Py_TYPE(throw_exc), throw_exc);
+        return NULL;
+    } else if (self->op == 0) {
+        if (self->done || gen->state == 3)
+            py_die("RuntimeError: cannot reuse already awaited "
+                   "coroutine");
+        self->done = 1;
+        gen->send_value = py_entry_none();
+        gen->send_is_none = 1;
+    } else if (self->op == 2) {
         PyObject *exc = PyTuple_Size(self->arg) > 0
             ? PyTuple_GET_ITEM(self->arg, 0) : Py_None;
         const char *msg;
         void *obj;
         pyffi_exc_msg_obj(exc, &msg, &obj);
-        e = py_gen_throw_entry(self->gen, msg, obj,
-                               py_entry_none(), 0);
-    } else if (!self->arg || self->arg == Py_None) {
-        e = py_gen_send_entry(self->gen, py_entry_none(), 1);
+        self->started = 1;
+        ListEntry *e = py_gen_throw_entry(gen, msg, obj,
+                                          py_entry_none(), 0);
+        if (!gen->pending_await) {
+            PyObject *v = pyffi_from_slot(*e, self->yield_desc);
+            py_handler = prev;
+            PyErr_SetObject(PyExc_StopIteration, v);
+            return NULL;
+        }
     } else {
-        ListEntry send = pyffi_to_slot(self->arg, self->send_desc);
-        e = py_gen_send_entry(self->gen, send, 0);
+        self->started = 1;
+        ListEntry send = py_entry_none();
+        int send_is_none = 1;
+        if (self->arg && self->arg != Py_None) {
+            send = pyffi_to_slot(self->arg, self->send_desc);
+            send_is_none = 0;
+        }
+        ListEntry *e = py_gen_send_entry(gen, send, send_is_none);
+        if (!gen->pending_await) {
+            PyObject *v = pyffi_from_slot(*e, self->yield_desc);
+            py_handler = prev;
+            PyErr_SetObject(PyExc_StopIteration, v);
+            return NULL;
+        }
+        /* pending: yield the Future, then continue the async
+           generator to its next yield on resume. */
+        PyObject *fut = pyffi_pending_future(gen);
+        if (fut) {
+            self->waiting = 1;
+            self->pending_fut = fut;
+            py_handler = prev;
+            return fut;
+        }
+        gen->send_value = py_entry_none();
+        gen->send_is_none = 1;
     }
-    PyObject *v = pyffi_from_slot(*e, self->yield_desc);
-    py_handler = prev;
-    PyErr_SetObject(PyExc_StopIteration, v);
-    return NULL;
+    self->started = 1;
+    for (;;) {
+        int yielded = py_gen_resume(gen);
+        if (gen->pending_await) {
+            PyObject *fut = pyffi_pending_future(gen);
+            if (fut) {
+                self->waiting = 1;
+                self->pending_fut = fut;
+                py_handler = prev;
+                return fut;
+            }
+            gen->send_value = py_entry_none();
+            gen->send_is_none = 1;
+            continue;
+        }
+        if (self->op == 0) {
+            if (yielded)
+                py_die("RuntimeError: coroutine yielded a value");
+            if (gen->has_exc) py_gen_reraise_exc(gen);
+            PyObject *v = pyffi_from_slot(gen->ret_value,
+                                          self->ret_desc);
+            py_handler = prev;
+            PyErr_SetObject(PyExc_StopIteration, v);
+            return NULL;
+        }
+        /* anext/athrow step: a yield completes the step. */
+        if (yielded) {
+            PyObject *v = pyffi_from_slot(gen->yield_value,
+                                          self->yield_desc);
+            py_handler = prev;
+            PyErr_SetObject(PyExc_StopIteration, v);
+            return NULL;
+        }
+        if (gen->has_exc) py_gen_reraise_exc(gen);
+        py_handler = prev;
+        PyErr_SetNone(PyExc_StopAsyncIteration);
+        return NULL;
+    }
 }
+static PyObject *pyffi_await_next(PyObject *self_) {
+    return pyffi_await_drive((PyffiAwaitObject *)self_, NULL, NULL);
+}
+static PyObject *pyffi_await_send(PyObject *self_, PyObject *arg) {
+    return pyffi_await_drive((PyffiAwaitObject *)self_, arg, NULL);
+}
+static PyObject *pyffi_await_throw(PyObject *self_, PyObject *args) {
+    PyObject *exc = PyTuple_Size(args) > 0
+        ? PyTuple_GET_ITEM(args, 0) : Py_None;
+    if (PyType_Check(exc)) {
+        PyObject *inst = PyObject_CallNoArgs(exc);
+        if (!inst) return NULL;
+        exc = inst;
+    }
+    return pyffi_await_drive((PyffiAwaitObject *)self_, NULL, exc);
+}
+static PyObject *pyffi_await_close(PyObject *self_,
+                                   PyObject *ignored) {
+    (void)ignored;
+    PyffiAwaitObject *self = (PyffiAwaitObject *)self_;
+    if (self->gen->state != 3 && !self->done)
+        py_gen_close(self->gen);
+    self->done = 1;
+    Py_RETURN_NONE;
+}
+static PyMethodDef pyffi_await_methods[] = {
+    {"send", pyffi_await_send, METH_O, NULL},
+    {"throw", pyffi_await_throw, METH_VARARGS, NULL},
+    {"close", pyffi_await_close, METH_NOARGS, NULL},
+    {NULL, NULL, 0, NULL}
+};
 static PyObject *pyffi_await_await(PyObject *self) {
     Py_INCREF(self);
     return self;
@@ -14458,6 +15195,7 @@ static PyTypeObject *pyffi_await_type(void) {
     static PyTypeObject *type = NULL;
     if (!type) {
         static PyType_Slot slots[] = {
+            {Py_tp_methods, pyffi_await_methods},
             {Py_tp_iter, (void *)pyffi_gen_iter},
             {Py_tp_iternext, (void *)pyffi_await_next},
             {Py_am_await, (void *)pyffi_await_await},
@@ -14487,16 +15225,19 @@ static PyObject *pyffi_make_awaitable(PyGen *gen, int op,
     o->send_desc = py_strdup(send_desc ? send_desc : "foreign");
     o->ret_desc = py_strdup(ret_desc ? ret_desc : "foreign");
     o->done = 0;
+    o->started = 0;
+    o->waiting = 0;
+    o->pending_fut = NULL;
     return (PyObject *)o;
 }
 static PYAOT_UNUSED PyObject *pyffi_wrap_coroutine(
         PyGen *gen, const char *ret_desc) {
     if (!gen) return Py_None;
-    /* A real coroutine object (asyncio.run accepts it); awaiting
-       it drives the native coroutine to completion synchronously,
-       so a native async body that awaits foreign coroutines via
-       the embedded loop cannot run inside an already-running
-       foreign loop (documented). */
+    /* A real coroutine object (asyncio.run accepts it).  Awaiting
+       it inside a running foreign loop suspends the native
+       coroutine at foreign awaits and yields them to that loop
+       as Futures (pyffi_await_drive), so native async handlers
+       work under uvicorn; outside a loop it drives synchronously. */
     PyObject *make = pyffi_factory("_pyaot_coro",
         "async def _pyaot_coro(awaitable):\n"
         "    return await awaitable\n");
@@ -14538,6 +15279,18 @@ static PyObject *pyffi_agen_aclose(PyObject *self, PyObject *ignored) {
     return pyffi_make_awaitable(o->gen, 3, NULL, o->yield_desc,
                                 o->send_desc, "foreign");
 }
+/* tp_as_async slots: without these, aiter()/async for and
+   Starlette lifespan reject the wrapper as "not an async
+   iterator" even though __aiter__/__anext__ methods exist. */
+static PyObject *pyffi_agen_am_aiter(PyObject *self) {
+    Py_INCREF(self);
+    return self;
+}
+static PyObject *pyffi_agen_am_anext(PyObject *self) {
+    PyffiAsyncGenObject *o = (PyffiAsyncGenObject *)self;
+    return pyffi_make_awaitable(o->gen, 1, NULL, o->yield_desc,
+                                o->send_desc, "foreign");
+}
 static PyMethodDef pyffi_agen_methods[] = {
     {"__aiter__", pyffi_agen_aiter, METH_NOARGS, NULL},
     {"__anext__", pyffi_agen_anext, METH_NOARGS, NULL},
@@ -14553,6 +15306,8 @@ static PYAOT_UNUSED PyObject *pyffi_wrap_asyncgen(
     if (!type) {
         static PyType_Slot slots[] = {
             {Py_tp_methods, pyffi_agen_methods},
+            {Py_am_aiter, (void *)pyffi_agen_am_aiter},
+            {Py_am_anext, (void *)pyffi_agen_am_anext},
             {0, NULL}
         };
         static PyType_Spec spec = {
@@ -14572,6 +15327,12 @@ static PYAOT_UNUSED PyObject *pyffi_wrap_asyncgen(
 /* ---- Any <-> foreign bridge ---- */
 static PYAOT_UNUSED PyAny *pyffi_to_any(PyObject *o) {
     if (!o || o == Py_None) return py_any_none();
+    /* Native code stores the raw pointer (fields, Any values)
+       without tracking lifetimes; keep the object alive.  This
+       is the documented leak-mostly refcounting: a middleware
+       instance passed to another middleware's __init__ must not
+       be freed when the foreign caller drops its reference. */
+    Py_INCREF(o);
     PyAny *a = py_any_new(PY_ANY_FOREIGN);
     a->p = o;
     return a;
@@ -14611,6 +15372,291 @@ static PyObject *pyffi_cb_any(PyObject *capsule, PyObject *args,
     py_handler = prev;
     return pyffi_from_any(r);
 }
+static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a);
+/* Native class/instance wrappers for foreign code: a native class
+   passed to foreign code (e.g. app.add_middleware(SomeMiddleware))
+   becomes a real CPython class whose construction runs the native
+   __init__ and whose instances delegate attribute access, calls
+   (including async __call__, which returns a real coroutine) and
+   container protocols back into native code through Any dispatch.
+   The native value is referenced by an integer token in a
+   registry; wrapper instances hold only the token. */
+static PyObject *pyffi_native_registry = NULL;
+static long long pyffi_native_next_token = 1;
+static PyObject *pyffi_native_token(PyAny *a) {
+    if (!pyffi_native_registry)
+        pyffi_native_registry = PyDict_New();
+    PyAny *copy = py_any_new(a->tag);
+    *copy = *a;
+    long long token = pyffi_native_next_token++;
+    PyObject *key = PyLong_FromLongLong(token);
+    PyDict_SetItem(pyffi_native_registry, key,
+                   PyCapsule_New(copy, NULL, NULL));
+    return key;
+}
+static PyAny *pyffi_native_from_token(PyObject *token) {
+    PyObject *cap = pyffi_native_registry
+        ? PyDict_GetItemWithError(pyffi_native_registry, token)
+        : NULL;
+    if (!cap) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "pyaot native wrapper token lost");
+        return NULL;
+    }
+    return (PyAny *)PyCapsule_GetPointer(cap, NULL);
+}
+static void pyffi_args_to_any(PyObject *args, PyObject *kwargs,
+                              List **out_args, Dict **out_kwargs) {
+    List *a = py_list_new();
+    Py_ssize_t n = args ? PyTuple_Size(args) : 0;
+    for (Py_ssize_t i = 0; i < n; i++)
+        py_list_append_p(a, (void *)pyffi_to_any(
+            PyTuple_GET_ITEM(args, i)));
+    Dict *kw = NULL;
+    if (kwargs && PyDict_Size(kwargs) > 0) {
+        kw = py_dict_new();
+        PyObject *k = NULL, *v = NULL;
+        Py_ssize_t pos = 0;
+        while (PyDict_Next(kwargs, &pos, &k, &v)) {
+            const char *ks = PyUnicode_AsUTF8(k);
+            if (!ks) { PyErr_Clear(); continue; }
+            py_dict_set_sp(kw, ks, (void *)pyffi_to_any(v));
+        }
+    }
+    *out_args = a;
+    *out_kwargs = kw;
+}
+static PyObject *pyffi_cb_native_construct(PyObject *capsule,
+                                           PyObject *args,
+                                           PyObject *kwargs) {
+    PyAny *cls = (PyAny *)PyCapsule_GetPointer(capsule, NULL);
+    List *a;
+    Dict *kw;
+    pyffi_args_to_any(args, kwargs, &a, &kw);
+    jmp_buf buf;
+    jmp_buf *prev = py_handler;
+    py_handler = &buf;
+    if (setjmp(buf) != 0) {
+        py_handler = prev;
+        pyffi_raise_from_pyaot();
+        return NULL;
+    }
+    PyAny *inst = py_any_call(cls, a, kw);
+    py_handler = prev;
+    return pyffi_native_token(inst);
+}
+static PyObject *pyffi_cb_native_op(PyObject *capsule,
+                                    PyObject *args,
+                                    PyObject *kwargs) {
+    const char *op = (const char *)PyCapsule_GetPointer(capsule,
+                                                        NULL);
+    PyObject *token = PyTuple_Size(args) > 0
+        ? PyTuple_GET_ITEM(args, 0) : Py_None;
+    PyAny *self = pyffi_native_from_token(token);
+    if (!self) return NULL;
+    jmp_buf buf;
+    jmp_buf *prev = py_handler;
+    py_handler = &buf;
+    if (setjmp(buf) != 0) {
+        py_handler = prev;
+        pyffi_raise_from_pyaot();
+        return NULL;
+    }
+    PyObject *result = NULL;
+    if (strcmp(op, "getattr") == 0) {
+        const char *name = PyUnicode_AsUTF8(
+            PyTuple_GET_ITEM(args, 1));
+        int found = 0;
+        PyAny *v = py_any_getattr_opt(self, name, &found);
+        if (!found || !v) {
+            py_handler = prev;
+            PyErr_SetString(PyExc_AttributeError, name);
+            return NULL;
+        }
+        result = pyffi_from_any(v);
+    } else if (strcmp(op, "setattr") == 0) {
+        const char *name = PyUnicode_AsUTF8(
+            PyTuple_GET_ITEM(args, 1));
+        py_any_setattr(self, name,
+                       pyffi_to_any(PyTuple_GET_ITEM(args, 2)));
+        result = Py_None;
+    } else if (strcmp(op, "delattr") == 0) {
+        const char *name = PyUnicode_AsUTF8(
+            PyTuple_GET_ITEM(args, 1));
+        py_any_delattr(self, name);
+        result = Py_None;
+    } else if (strcmp(op, "call") == 0) {
+        List *a;
+        Dict *kw;
+        pyffi_args_to_any(PyTuple_GET_ITEM(args, 1),
+                          PyTuple_GET_ITEM(args, 2), &a, &kw);
+        result = pyffi_from_any(py_any_call(self, a, kw));
+    } else if (strcmp(op, "bool") == 0) {
+        result = pyffi_from_bool(py_any_truthy(self));
+    } else if (strcmp(op, "len") == 0) {
+        result = pyffi_from_int(py_any_len(self));
+    } else if (strcmp(op, "iter") == 0) {
+        PyAny *lst = py_any_new(PY_ANY_LIST);
+        lst->p = py_any_iter_list(self);
+        result = pyffi_from_any(lst);
+        result = PyObject_GetIter(result);
+        if (!result) pyffi_die_exc();
+    } else if (strcmp(op, "getitem") == 0) {
+        result = pyffi_from_any(py_any_getitem(
+            self, pyffi_to_any(PyTuple_GET_ITEM(args, 1))));
+    } else if (strcmp(op, "setitem") == 0) {
+        py_any_setitem(self,
+                       pyffi_to_any(PyTuple_GET_ITEM(args, 1)),
+                       pyffi_to_any(PyTuple_GET_ITEM(args, 2)));
+        result = Py_None;
+    } else if (strcmp(op, "contains") == 0) {
+        result = pyffi_from_bool(py_any_contains(
+            self, pyffi_to_any(PyTuple_GET_ITEM(args, 1))));
+    } else if (strcmp(op, "repr") == 0) {
+        result = pyffi_from_str(py_any_repr(self));
+    } else if (strcmp(op, "str") == 0) {
+        result = pyffi_from_str(py_any_str(self));
+    } else {
+        py_handler = prev;
+        PyErr_SetString(PyExc_RuntimeError, "unknown native op");
+        return NULL;
+    }
+    (void)kwargs;
+    py_handler = prev;
+    return result;
+}
+static PyObject *pyffi_native_class(PyAny *a) {
+    static PyObject *cache = NULL;
+    if (!cache) cache = PyDict_New();
+    PyObject *key = PyLong_FromLongLong(a->i);
+    PyObject *cls = PyDict_GetItemWithError(cache, key);
+    if (cls) return cls;
+    PyObject *make = pyffi_factory("_pyaot_make_native_class",
+        "def _pyaot_make_native_class(name, construct, ops,\n"
+        "                             class_token):\n"
+        "    class _PyaotNativeMeta(type):\n"
+        "        def __getattr__(cls, attr):\n"
+        "            return ops['getattr'](class_token, attr)\n"
+        "        def __setattr__(cls, attr, value):\n"
+        "            if attr in ('__name__', '__qualname__',\n"
+        "                        '__module__', '__doc__'):\n"
+        "                type.__setattr__(cls, attr, value)\n"
+        "                return\n"
+        "            ops['setattr'](class_token, attr, value)\n"
+        "        def __delattr__(cls, attr):\n"
+        "            ops['delattr'](class_token, attr)\n"
+        "    class _PyaotNative(metaclass=_PyaotNativeMeta):\n"
+        "        __slots__ = ('_token', '__name__', '__qualname__')\n"
+        "        def __init__(self, *args, **kwargs):\n"
+        "            object.__setattr__(self, '_token',\n"
+        "                               construct(*args, **kwargs))\n"
+        "        @classmethod\n"
+        "        def _wrap(cls, token):\n"
+        "            self = object.__new__(cls)\n"
+        "            object.__setattr__(self, '_token', token)\n"
+        "            return self\n"
+        "        def __getattr__(self, name):\n"
+        "            if name == '_token':\n"
+        "                raise AttributeError(name)\n"
+        "            return ops['getattr'](\n"
+        "                object.__getattribute__(self, '_token'), name)\n"
+        "        def __setattr__(self, name, value):\n"
+        "            if name in ('_token', '__name__',\n"
+        "                        '__qualname__'):\n"
+        "                object.__setattr__(self, name, value)\n"
+        "                return\n"
+        "            ops['setattr'](\n"
+        "                object.__getattribute__(self, '_token'),\n"
+        "                name, value)\n"
+        "        def __delattr__(self, name):\n"
+        "            ops['delattr'](\n"
+        "                object.__getattribute__(self, '_token'), name)\n"
+        "        def __call__(self, *args, **kwargs):\n"
+        "            return ops['call'](\n"
+        "                object.__getattribute__(self, '_token'),\n"
+        "                args, kwargs)\n"
+        "        def __bool__(self):\n"
+        "            return ops['bool'](\n"
+        "                object.__getattribute__(self, '_token'))\n"
+        "        def __len__(self):\n"
+        "            return ops['len'](\n"
+        "                object.__getattribute__(self, '_token'))\n"
+        "        def __iter__(self):\n"
+        "            return ops['iter'](\n"
+        "                object.__getattribute__(self, '_token'))\n"
+        "        def __getitem__(self, key):\n"
+        "            return ops['getitem'](\n"
+        "                object.__getattribute__(self, '_token'), key)\n"
+        "        def __setitem__(self, key, value):\n"
+        "            ops['setitem'](\n"
+        "                object.__getattribute__(self, '_token'),\n"
+        "                key, value)\n"
+        "        def __contains__(self, key):\n"
+        "            return ops['contains'](\n"
+        "                object.__getattribute__(self, '_token'), key)\n"
+        "        def __repr__(self):\n"
+        "            return ops['repr'](\n"
+        "                object.__getattribute__(self, '_token'))\n"
+        "        def __str__(self):\n"
+        "            return ops['str'](\n"
+        "                object.__getattribute__(self, '_token'))\n"
+        "        def __aiter__(self):\n"
+        "            return self.__getattr__('__aiter__')()\n"
+        "        def __anext__(self):\n"
+        "            return self.__getattr__('__anext__')()\n"
+        "    _PyaotNative.__name__ = name\n"
+        "    _PyaotNative.__qualname__ = name\n"
+        "    return _PyaotNative\n");
+    static const char *const op_names[] = {
+        "getattr", "setattr", "delattr", "call", "bool", "len",
+        "iter", "getitem", "setitem", "contains", "repr", "str",
+        NULL};
+    PyObject *ops = PyDict_New();
+    for (int i = 0; op_names[i]; i++)
+        PyDict_SetItemString(ops, op_names[i],
+            pyffi_make_callback((void *)pyffi_cb_native_op,
+                                (void *)op_names[i], op_names[i]));
+    PyAny *cls_copy = py_any_new(a->tag);
+    *cls_copy = *a;
+    PyObject *construct = pyffi_make_callback(
+        (void *)pyffi_cb_native_construct, (void *)cls_copy,
+        a->s && a->s[0] ? a->s : "object");
+    PyObject *args = PyTuple_Pack(4,
+        pyffi_from_str(a->s && a->s[0] ? a->s : "object"),
+        construct, ops, pyffi_native_token(a));
+    cls = pyffi_check(PyObject_CallObject(make, args));
+    PyDict_SetItem(cache, key, cls);
+    return cls;
+}
+/* Any(foreign) -> typed slot: convert the foreign value with the
+   FFI descriptor conversion (str/int/containers/...), and unwrap
+   native wrapper instances back to the native instance.  Returns
+   0 to fall through to the Any check failure. */
+static int pyffi_foreign_to_slot_hook(void *obj, const char **desc,
+                                      ListEntry *out) {
+    PyObject *o = (PyObject *)obj;
+    const char *d = *desc;
+    if (strncmp(d, "class:", 6) == 0) {
+        PyObject *token = PyObject_GetAttrString(o, "_token");
+        if (!token) { PyErr_Clear(); return 0; }
+        PyAny *any = pyffi_native_from_token(token);
+        if (!any || any->tag != PY_ANY_CLASS) {
+            PyErr_Clear();
+            return 0;
+        }
+        out->p = any->p;
+        *desc = pyffi_desc_skip(d);
+        return 1;
+    }
+    if (strncmp(d, "generator(", 10) == 0
+            || strncmp(d, "coroutine(", 10) == 0
+            || strncmp(d, "async_generator(", 16) == 0
+            || strncmp(d, "iterator:", 9) == 0)
+        return 0;
+    *out = pyffi_to_slot(o, d);
+    *desc = pyffi_desc_skip(d);
+    return 1;
+}
 static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a) {
     a = py_any_or_none(a);
     switch (a->tag) {
@@ -14621,7 +15667,9 @@ static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a) {
     case PY_ANY_STR: return pyffi_from_str(a->s);
     case PY_ANY_BYTES: return pyffi_from_bytes((PyBytes *)a->p, 0);
     case PY_ANY_BYTEARRAY: return pyffi_from_bytes((PyBytes *)a->p, 1);
-    case PY_ANY_FOREIGN: return (PyObject *)a->p;
+    case PY_ANY_FOREIGN:
+        Py_INCREF((PyObject *)a->p);
+        return (PyObject *)a->p;
     case PY_ANY_LIST: case PY_ANY_TUPLE: case PY_ANY_SET: {
         List *items = py_any_iter_list(a);
         PyObject *l = PyList_New(items->len);
@@ -14661,32 +15709,15 @@ static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a) {
         return pyffi_slot_to_foreign(&e, &d);
     }
     case PY_ANY_TYPEOBJ: return pyffi_builtin_type(a->s);
-    case PY_ANY_CLASSOBJ: {
-        /* Placeholder CPython type for a native class passed to
-           foreign code (e.g. as a TypedDict annotation value):
-           identity-stable per tid, named like the class. It does
-           not construct native instances. */
-        static PyObject *cache = NULL;
-        if (!cache) cache = PyDict_New();
-        PyObject *key = PyLong_FromLongLong(a->i);
-        PyObject *cls = PyDict_GetItemWithError(cache, key);
-        if (!cls) {
-            PyObject *type_fn = pyffi_builtin_fn("type");
-            PyObject *args = PyTuple_Pack(3,
-                pyffi_from_str(a->s && a->s[0] ? a->s : "object"),
-                PyTuple_New(0), PyDict_New());
-            cls = pyffi_check(PyObject_CallObject(type_fn, args));
-            PyDict_SetItem(cache, key, cls);
-        }
-        return cls;
-    }
+    case PY_ANY_CLASSOBJ:
+        /* Real wrapper class: foreign construction runs the
+           native __init__ (middleware classes etc.), identity-
+           stable per tid. */
+        return pyffi_native_class(a);
     case PY_ANY_CLASS: {
-        /* Placeholder instance of the placeholder type for a native
-           instance stored in a foreign-typed slot (e.g. a provider
-           instance in a dataclass field typed as a foreign alias).
-           Identity-stable per native pointer; native fields are
-           copied onto it (refreshed on each conversion), native
-           methods are not visible through it. */
+        /* Wrapper instance delegating live to the native instance
+           (fields, methods, async __call__), identity-stable per
+           native pointer. */
         static PyObject *cache = NULL;
         if (!cache) cache = PyDict_New();
         PyObject *key = PyLong_FromVoidPtr(a->p);
@@ -14702,40 +15733,19 @@ static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a) {
             cls_any.f = 0.0;
             cls_any.s = (char *)name;
             cls_any.p = NULL;
-            PyObject *cls = pyffi_from_any(&cls_any);
-            inst = pyffi_check(PyObject_CallObject(
-                cls, PyTuple_New(0)));
+            PyObject *cls = pyffi_native_class(&cls_any);
+            PyObject *wrap = pyffi_getattr(cls, "_wrap");
+            PyObject *args = PyTuple_Pack(1, pyffi_native_token(a));
+            inst = pyffi_check(PyObject_CallObject(wrap, args));
             /* Callable native values (closures) reaching foreign
-               code as placeholders still need a __name__: Flask's
-               after_request etc. read it during registration. */
+               code still need a __name__: Flask's after_request
+               etc. read it during registration. */
             PyObject_SetAttrString(inst, "__name__",
                 pyffi_from_str(name ? name : "object"));
             PyObject_SetAttrString(inst, "__qualname__",
                 pyffi_from_str(name ? name : "object"));
             PyErr_Clear();
             PyDict_SetItem(cache, key, inst);
-        }
-        static PyObject *copying = NULL;
-        if (!copying) copying = PyDict_New();
-        if (py_any_class_getattr_hook
-                && !PyDict_GetItemWithError(copying, key)) {
-            PyDict_SetItem(copying, key, Py_True);
-            int handled = 0;
-            PyAny *d = py_any_class_getattr_hook(a->p, "__dict__",
-                                                 &handled);
-            if (handled && d && d->tag == PY_ANY_DICT) {
-                List *keys = py_any_iter_list(d);
-                for (long long i = 0; i < keys->len; i++) {
-                    PyAny *k = (PyAny *)keys->data[i].p;
-                    if (!k || k->tag != PY_ANY_STR || !k->s)
-                        continue;
-                    PyObject_SetAttrString(inst, k->s,
-                        pyffi_from_any(py_any_getitem(d, k)));
-                    PyErr_Clear();
-                }
-            }
-            PyDict_DelItem(copying, key);
-            PyErr_Clear();
         }
         return inst;
     }
@@ -14756,6 +15766,19 @@ static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a) {
             cb = pyffi_make_callback((void *)pyffi_cb_any,
                                      (void *)a,
                                      a->s ? a->s : "__call__");
+            if (py_any_is_async_hook && py_any_is_async_hook(a)) {
+                PyObject *make = pyffi_factory(
+                    "_pyaot_make_async_cb",
+                    "import functools\n"
+                    "def _pyaot_make_async_cb(cb):\n"
+                    "    @functools.wraps(cb)\n"
+                    "    async def _pyaot_async_cb(*args, **kwargs):\n"
+                    "        return await cb(*args, **kwargs)\n"
+                    "    return _pyaot_async_cb\n");
+                PyObject *args = pyffi_tuple_new(1);
+                pyffi_tuple_set(args, 0, cb);
+                cb = pyffi_call(make, args, NULL);
+            }
             PyDict_SetItem(cache, key, cb);
         }
         return cb;
@@ -14910,6 +15933,8 @@ static PYAOT_UNUSED void pyffi_install_any_hooks(void) {
     py_any_foreign_iter_hook = pyffi_any_iter_hook;
     py_any_foreign_json_hook = pyffi_any_json_hook;
     py_any_to_foreign_hook = pyffi_any_to_foreign_hook;
+    py_foreign_await_hook = pyffi_foreign_await_hook;
+    py_any_foreign_to_slot_hook = pyffi_foreign_to_slot_hook;
 }
 """
 
@@ -16640,14 +17665,19 @@ class Compiler:
     """A whole program: the entry module plus imported local modules."""
 
     def __init__(self, source, filename="<input>", ffi=False,
-                 bundle=False, exclude_modules=()):
+                 bundle=False, exclude_modules=(),
+                 static_python=False):
         self.filename = filename
         # --ffi: imports that are neither local modules nor shims
         # become foreign imports backed by an embedded CPython.
         # --bundle implies --ffi and embeds the foreign packages
         # into the executable (see pyaot/bundle.py).
-        self.bundle = bundle
-        self.ffi = ffi or bundle
+        # --static-python implies --bundle, links libpython
+        # statically and embeds the standard library too, so the
+        # binary needs no system libpython/stdlib at runtime.
+        self.static_python = static_python
+        self.bundle = bundle or static_python
+        self.ffi = ffi or self.bundle
         self.foreign_modules = set()  # dotted names imported via FFI
         self.exclude_modules = tuple(exclude_modules)
         self.modules = {}        # module name -> Module ("__main__" = entry)
@@ -19846,6 +20876,22 @@ class Compiler:
 
     def exc_match_names(self, module, name_node):
         """Runtime exception names that an except clause matches."""
+        if isinstance(name_node, ast.Attribute):
+            chain = resolve_module_attr(name_node, module,
+                                        self.modules)
+            if chain is not None:
+                mod_name, attr = chain
+                dep = self.modules.get(mod_name)
+                key = self.resolve_class_name(dep, attr) \
+                    if dep is not None else None
+                if key and self.classes[key].is_exception:
+                    names = [self.classes[key].name]
+                    for info in self.classes.values():
+                        if info.key != key and info.is_exception \
+                                and self.is_subclass(info.key, key):
+                            names.append(info.name)
+                    return names
+            return None
         if isinstance(name_node, ast.Name):
             key = self.resolve_exception_name(module, name_node.id)
             if key:
@@ -25718,6 +26764,16 @@ class CodeGenerator:
                     f"{self.c.classes[key].name}")
         return None
 
+    def _gen_code(self, scope):
+        """C expression for the enclosing native coroutine /
+        async-generator object, or NULL outside one.  Foreign
+        awaits suspend it so a running foreign event loop can
+        drive the awaitable (see pyffi_await_run)."""
+        if scope is not None and scope.function is not None \
+                and scope.function.is_lazy:
+            return "_pyaot_gen"
+        return "NULL"
+
     def cast(self, code, from_t, to_t):
         if from_t == "void" and to_t not in (None, "unknown", "void"):
             # A void-typed call used as a value (e.g. set.add()
@@ -26249,10 +27305,11 @@ class CodeGenerator:
         else:
             annotations_code = "NULL"
         doc = ast.get_docstring(fnode)
+        is_async = 1 if fn.is_async and not fn.is_generator else 0
         return (f"pyffi_wrap_function({cb_code}, {c_escape(display)}, "
                 f"{c_escape(qualname)}, {c_escape(fn.module.name)}, "
                 f"{c_escape(doc) if doc else 'NULL'}, {sig_code}, "
-                f"{defaults_code}, {annotations_code})")
+                f"{defaults_code}, {annotations_code}, {is_async})")
 
     def gen_trampolines(self):
         """Emit callback trampolines for everything registered
@@ -26638,7 +27695,19 @@ class CodeGenerator:
                              f"{npos}, {c_escape(consumed_s)}, "
                              f"{c_escape(fn.name)}), ")
             rt = fn.return_type
-            if fn.is_lazy and not getattr(fn, "_any_no_lazy", False):
+            if fn.is_lazy and c.ffi \
+                    and not getattr(fn, "_any_no_lazy", False):
+                # CPython semantics: calling an async/generator
+                # function returns a coroutine/async-generator/
+                # generator object without running the body.  Wrap
+                # it as a foreign Any value so foreign code (and
+                # native `await` on Any) drives it in the running
+                # loop instead of Any dispatch driving/draining it
+                # synchronously here (which called asyncio.run()
+                # inside uvicorn's loop for async methods).
+                result = (f"pyffi_to_any("
+                          f"{self.ffi_from_native(call, rt)})")
+            elif fn.is_lazy and not getattr(fn, "_any_no_lazy", False):
                 if fn.is_async and not fn.is_generator:
                     vt = fn.value_return_type
                     if vt in ("unknown", "void", "none"):
@@ -27151,6 +28220,101 @@ class CodeGenerator:
                  "\"__call__\", _args, _kwargs, &_handled);")
         L.append("    return _handled ? _r : NULL;")
         L.append("}")
+        # --- is-async (foreign callback wrapping) ---
+        L.append("static PYAOT_UNUSED int py_hook_is_async"
+                 "(PyAny *_fn) {")
+        L.append("    if (!_fn) return 0;")
+        L.append("    if (_fn->tag == PY_ANY_FUNCTION) {")
+        for module in c.module_order:
+            for fn in module.functions.values():
+                if fn.is_async and not fn.is_generator:
+                    L.append(
+                        f"        if (_fn->p == (void *)"
+                        f"anytramp_{fn.c_name}) return 1;")
+            for info in module.classes.values():
+                for m in info.methods.values():
+                    if m.is_static and m.is_async and not m.is_generator:
+                        L.append(
+                            f"        if (_fn->p == (void *)"
+                            f"anytramp_method_{m.c_name}) "
+                            f"return 1;")
+        L.append("        return 0;")
+        L.append("    }")
+        L.append("    if (_fn->tag == PY_ANY_BOUND_METHOD "
+                 "&& _fn->p && _fn->s) {")
+        L.append("        switch (*(int *)_fn->p) {")
+        for info in infos:
+            names = []
+            seen = set()
+            for klass in c.class_hierarchy(info.key):
+                for mname, m in klass.methods.items():
+                    if mname in seen:
+                        continue
+                    seen.add(mname)
+                    _d, impl = c.find_method(info.key, mname)
+                    if impl.is_async and not impl.is_generator \
+                            and not impl.is_property:
+                        names.append(mname)
+            if names:
+                cond = " || ".join(
+                    f"strcmp(_fn->s, {c_escape(n)}) == 0"
+                    for n in names)
+                L.append(f"        case {info.tid}: "
+                         f"return {cond};")
+        L.append("        default: return 0;")
+        L.append("        }")
+        L.append("    }")
+        L.append("    return 0;")
+        L.append("}")
+        # --- class-object getattr/setattr (class vars) ---
+        for hook_name, sig, ret in (
+                ("py_hook_classobj_getattr",
+                 "long long _tid, const char *_name, int *_handled",
+                 "PyAny *"),
+                ("py_hook_classobj_setattr",
+                 "long long _tid, const char *_name, PyAny *_value",
+                 "int")):
+            L.append(f"static PYAOT_UNUSED {ret} {hook_name}({sig}) {{")
+            if "getattr" in hook_name:
+                L.append("    *_handled = 1;")
+            L.append("    switch (_tid) {")
+            for info in infos:
+                L.append(f"    case {info.tid}: {{")
+                seen = set()
+                for klass in c.class_hierarchy(info.key):
+                    for vname, vtype in klass.class_vars.items():
+                        if vname in seen:
+                            continue
+                        seen.add(vname)
+                        owner = c.find_class_var(info.key, vname) \
+                            or klass
+                        gname = (f"g_{owner.module.prefix}_"
+                                 f"{owner.name}_{vname}")
+                        try:
+                            if "getattr" in hook_name:
+                                val = self.cast(gname, vtype, "any")
+                                L.append(
+                                    f"        if (strcmp(_name, "
+                                    f"{c_escape(vname)}) == 0) "
+                                    f"return {val};")
+                            else:
+                                val = self.cast("_value", "any",
+                                                vtype)
+                                L.append(
+                                    f"        if (strcmp(_name, "
+                                    f"{c_escape(vname)}) == 0) "
+                                    f"{{ {gname} = {val}; "
+                                    f"return 1; }}")
+                        except CompileError:
+                            continue
+                L.append("        break; }")
+            L.append("    default: break;")
+            L.append("    }")
+            if "getattr" in hook_name:
+                L.append("    *_handled = 0; return NULL;")
+            else:
+                L.append("    return 0;")
+            L.append("}")
         # --- binop / compare / getitem / setitem / contains ---
         binop_names = ["__add__", "__sub__", "__mul__", "__truediv__",
                        "__floordiv__", "__mod__", "__pow__", "__and__",
@@ -27523,9 +28687,24 @@ class CodeGenerator:
                              f"py_hook_class_{hook};")
             self.emit(1, "py_any_method_call_hook = "
                          "py_hook_method_call;")
+            self.emit(1, "py_any_is_async_hook = "
+                         "py_hook_is_async;")
+            self.emit(1, "py_any_classobj_getattr_hook = "
+                         "py_hook_classobj_getattr;")
+            self.emit(1, "py_any_classobj_setattr_hook = "
+                         "py_hook_classobj_setattr;")
             self.emit(1, "py_any_construct_hook = py_hook_construct;")
         if c.ffi:
-            if c.bundle:
+            if c.static_python:
+                # libpython is linked statically and the bundle
+                # carries the standard library: the runtime
+                # extracts the bundle in C before initializing
+                # CPython and derives sys.path from the extracted
+                # directory (bundle mode 2), so no build-machine
+                # paths are embedded at all.
+                paths = []
+                bundle_mode = 2
+            elif c.bundle:
                 # Only the standard library of the matching CPython:
                 # foreign packages come from the embedded bundle,
                 # never from the build machine's site-packages.
@@ -27536,13 +28715,15 @@ class CodeGenerator:
                                           "lib-dynload")):
                     if cand and os.path.isdir(cand) and cand not in paths:
                         paths.append(cand)
+                bundle_mode = 1
             else:
                 paths = [p for p in sys.path if p and os.path.isdir(p)]
+                bundle_mode = 0
             path_list = ", ".join(c_escape(p) for p in paths) or "NULL"
             self.emit(1, "static const char *const _pyffi_paths[] = {"
                       + path_list + "};")
             self.emit(1, f"pyffi_init(argc, argv, _pyffi_paths, "
-                      f"{len(paths)}, {1 if c.bundle else 0});")
+                      f"{len(paths)}, {bundle_mode});")
             # Pre-register every compiled module (with placeholder
             # types for conditional/foreign definitions) so foreign
             # code importing from a compiled module before its init
@@ -28567,7 +29748,7 @@ class CodeGenerator:
                     else:
                         ks = dict_key_suffix(dict_key_type(bt))
                         self.emit(indent,
-                                  f"py_dict_del_{ks}({base}, {key_arg(idx, dict_key_type(bt))});")
+                                  f"py_dict_del_{ks}({base}, {key_arg(self.cast(idx, idx_t, dict_key_type(bt)), dict_key_type(bt))});")
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             self.gen_with(node, scope, indent)
         elif isinstance(node, ast.Try):
@@ -29056,7 +30237,8 @@ class CodeGenerator:
         self._gen_with_items(node, list(node.items), scope, indent,
                              is_async)
 
-    def _exit_call_code(self, tmp, t, exit_m, is_async, raised):
+    def _exit_call_code(self, tmp, t, exit_m, is_async, raised,
+                        scope=None):
         """(call code, suppressible) for __exit__/__aexit__ with
         exception arguments built from the current py_exc_* state
         (raised=1) or Nones (raised=0)."""
@@ -29101,9 +30283,11 @@ class CodeGenerator:
             else exit_m.return_type
         if is_async:
             call = self.entry_extract(
-                f"py_gen_await_entry({call})", result_t) \
+                f"py_gen_await_entry_in({self._gen_code(scope)}, "
+                f"{call})", result_t) \
                 if result_t not in ("void", "none") else \
-                f"((void)py_gen_await_entry({call}), 0)"
+                (f"((void)py_gen_await_entry_in("
+                 f"{self._gen_code(scope)}, {call}), 0)")
         suppressible = result_t in ("bool", "int")
         return call, suppressible
 
@@ -29131,12 +30315,19 @@ class CodeGenerator:
                           f"{c_escape(enter_name)}), "
                           f"pyffi_tuple_new(0), NULL)")
             if is_async:
-                enter_code = f"pyffi_await_run({enter_code})"
+                enter_code = (f"pyffi_await_run({self._gen_code(scope)}, "
+                          f"{enter_code})")
             value_code, value_t = enter_code, "foreign"
             exit_fn = "pyffi_foreign_aexit" if is_async \
                 else "pyffi_foreign_exit"
-            normal_closer = f"(void){exit_fn}({tmp}, 0);"
-            exc_suppress = f"{exit_fn}({tmp}, 1)"
+            if is_async:
+                normal_closer = (f"(void){exit_fn}({tmp}, 0, "
+                                 f"{self._gen_code(scope)});")
+                exc_suppress = (f"{exit_fn}({tmp}, 1, "
+                                f"{self._gen_code(scope)})")
+            else:
+                normal_closer = f"(void){exit_fn}({tmp}, 0);"
+                exc_suppress = f"{exit_fn}({tmp}, 1)"
         elif is_class(t):
             enter_name = "__aenter__" if is_async else "__enter__"
             exit_name = "__aexit__" if is_async else "__exit__"
@@ -29151,17 +30342,18 @@ class CodeGenerator:
                 if is_async:
                     value_t = enter.value_return_type
                     value_code = self.entry_extract(
-                        f"py_gen_await_entry({call})", value_t)
+                        f"py_gen_await_entry_in("
+                        f"{self._gen_code(scope)}, {call})", value_t)
                 else:
                     value_code, value_t = call, enter.return_type
             else:
                 value_code, value_t = tmp, t
             if exit_m is not None:
                 call0, _s = self._exit_call_code(
-                    tmp, t, exit_m, is_async, raised=False)
+                    tmp, t, exit_m, is_async, raised=False, scope=scope)
                 normal_closer = f"(void)({call0});"
                 call1, suppressible = self._exit_call_code(
-                    tmp, t, exit_m, is_async, raised=True)
+                    tmp, t, exit_m, is_async, raised=True, scope=scope)
                 if suppressible:
                     exc_suppress = f"({call1})"
                 else:
@@ -29314,9 +30506,22 @@ class CodeGenerator:
                         attr = n.attr if isinstance(n, ast.Attribute) \
                             else n.id
                         parts.append(f'py_exc_matches("{attr}")')
-                    elif isinstance(n, ast.Attribute) or \
-                            scope.module.from_imports.get(
-                                getattr(n, "id", "")) == ("re", "error"):
+                    elif isinstance(n, ast.Attribute):
+                        match_names = self.c.exc_match_names(
+                            scope.module, n)
+                        if match_names:
+                            parts.extend(
+                                f'py_exc_matches("{m}")'
+                                for m in match_names)
+                        elif resolve_module_attr(
+                                n, scope.module,
+                                self.c.modules) == ("re", "error"):
+                            parts.append('py_exc_matches("re.error")')
+                        else:
+                            parts.append(
+                                f'py_exc_matches("{n.attr}")')
+                    elif scope.module.from_imports.get(
+                            getattr(n, "id", "")) == ("re", "error"):
                         parts.append('py_exc_matches("re.error")')
                     else:
                         match_names = self.c.exc_match_names(
@@ -29719,7 +30924,8 @@ class CodeGenerator:
                 target, [elem_t],
                 [self.entry_extract(entry, elem_t)], scope, node)
             return (f"{{ PyGen *{tmp} = {code}; ListEntry {entry}; "
-                    f"while (py_async_gen_next({tmp}, &{entry})) "
+                    f"while (py_async_gen_next_in({self._gen_code(scope)}, "
+                        f"{tmp}, &{entry})) "
                     f"{{ {bind} {inner} }} }}")
         if t == "any" and c.ffi:
             code = self.cast(code, "any", "foreign")
@@ -29740,7 +30946,8 @@ class CodeGenerator:
                     f"if (py_exc_matches(\"StopAsyncIteration\")) break; "
                     f"py_reraise(py_exc_msg, py_exc_obj, py_exc_value, "
                     f"py_exc_has_value); }} "
-                    f"{elem} = pyffi_await_run(pyffi_call("
+                    f"{elem} = pyffi_await_run({self._gen_code(scope)}, "
+                    f"pyffi_call("
                     f"pyffi_getattr({tmp}, \"__anext__\"), "
                     f"pyffi_tuple_new(0), NULL)); "
                     f"{bind} py_handler = _prev{tmp}; {inner} }} }}")
@@ -29759,7 +30966,8 @@ class CodeGenerator:
                     [self.entry_extract(entry, elem_t)], scope, node)
                 return (f"{{ PyGen *{tmp} = {iter_code}; "
                         f"ListEntry {entry}; "
-                        f"while (py_async_gen_next({tmp}, &{entry})) "
+                        f"while (py_async_gen_next_in({self._gen_code(scope)}, "
+                        f"{tmp}, &{entry})) "
                         f"{{ {bind} {inner} }} }}")
             if rt == "foreign":
                 elem = self.temp("elem")
@@ -29776,7 +30984,8 @@ class CodeGenerator:
                         f"break; "
                         f"py_reraise(py_exc_msg, py_exc_obj, "
                         f"py_exc_value, py_exc_has_value); }} "
-                        f"{elem} = pyffi_await_run(pyffi_call("
+                        f"{elem} = pyffi_await_run({self._gen_code(scope)}, "
+                    f"pyffi_call("
                         f"pyffi_getattr({tmp}, \"__anext__\"), "
                         f"pyffi_tuple_new(0), NULL)); "
                         f"{bind} py_handler = _prev{tmp}; "
@@ -29789,7 +30998,8 @@ class CodeGenerator:
                         "an object with __anext__", node)
                 call = self.method_call_code(tmp, rt, "__anext__", None)
                 value = self.entry_extract(
-                    f"py_gen_await_entry({call})", elem_t)
+                    f"py_gen_await_entry_in({self._gen_code(scope)}, "
+                    f"{call})", elem_t)
                 bind = self._bind_target_str(target, [elem_t], [value],
                                              scope, node)
                 return (f"{{ {c_type(rt)} {tmp} = {iter_code}; "
@@ -30849,8 +32059,10 @@ class CodeGenerator:
             elif is_list(bt):
                 elem_t = list_elem_type(bt)
                 suffix = list_suffix(elem_t)
-                value = self.cast(code, t,
-                                  "any" if elem_t == "unknown" else elem_t)
+                value = self.cast(
+                    code, t,
+                    ("foreign" if self.c.ffi else "any")
+                    if elem_t == "unknown" else elem_t)
                 if suffix == "p":
                     value = f"(void *)({value})"
                 self.emit(indent, f"py_list_set_{suffix}({base}, {idx}, {value});")
@@ -30858,13 +32070,15 @@ class CodeGenerator:
                 value_t = dict_value_type(bt)
                 suffix = dict_suffix(value_t)
                 ks = dict_key_suffix(dict_key_type(bt))
-                value = self.cast(code, t,
-                                  "any" if value_t == "unknown" else value_t)
+                value = self.cast(
+                    code, t,
+                    ("foreign" if self.c.ffi else "any")
+                    if value_t == "unknown" else value_t)
                 if suffix == "p":
                     value = f"(void *)({value})"
                 self.emit(indent,
                           f"py_dict_set_{ks}{suffix}({base}, "
-                          f"{key_arg(idx, dict_key_type(bt))}, {value});")
+                          f"{key_arg(self.cast(idx, idx_t, dict_key_type(bt)), dict_key_type(bt))}, {value});")
             elif bt == "any":
                 self.emit(indent,
                           f"py_any_setitem({base}, "
@@ -31875,7 +33089,7 @@ class CodeGenerator:
                 code = f"(({rc}), py_environ_contains({lc}))"
             elif is_dict(rt):
                 ks = dict_key_suffix(dict_key_type(rt))
-                code = f"py_dict_contains_{ks}({rc}, {key_arg(lc, dict_key_type(rt))})"
+                code = f"py_dict_contains_{ks}({rc}, {key_arg(self.cast(lc, lt, dict_key_type(rt)), dict_key_type(rt))})"
             elif is_set(rt):
                 if set_elem_type(rt) == "bytes" and lt == "bytes":
                     code = (f"py_list_contains_kind({rc}, 5, 0, 0.0, "
@@ -32365,14 +33579,17 @@ class CodeGenerator:
             if t == "any":
                 if c.ffi:
                     return (f"pyffi_to_any(pyffi_await_run("
+                            f"{self._gen_code(scope)}, "
                             f"{self.cast(code, 'any', 'foreign')}))"), "any"
                 return code, "any"
             if t == "foreign":
-                return f"pyffi_await_run({code})", "foreign"
+                return (f"pyffi_await_run({self._gen_code(scope)}, "
+                        f"{code})"), "foreign"
             if is_coroutine_type(t):
                 result_t = coroutine_result_type(t)
                 return (self.entry_extract(
-                    f"py_gen_await_entry({code})", result_t),
+                    f"py_gen_await_entry_in({self._gen_code(scope)}, "
+                    f"{code})", result_t),
                     result_t)
             return self.cast(code, t, "any"), "any"
         if isinstance(node, ast.GeneratorExp):
@@ -33223,10 +34440,10 @@ class CodeGenerator:
                 return (f"py_list_slice({base}, {start}, {stop}, {step}, "
                         f"{has_start}, {has_stop})"), result_t
             idx, _it = self.gen_expr(node.slice, scope)
-            if _it == "any" and bt != "environ":
-                if is_dict(bt):
-                    idx = self.cast(idx, "any", dict_key_type(bt))
-                elif is_class(bt):
+            if is_dict(bt) and _it != "unknown":
+                idx = self.cast(idx, _it, dict_key_type(bt))
+            elif _it == "any" and bt != "environ":
+                if is_class(bt):
                     pass  # __getitem__ param conversion handles it
                 else:
                     idx = self.cast(idx, "any", "int")
@@ -33244,6 +34461,8 @@ class CodeGenerator:
                 suffix = list_suffix(elem_t)
                 code = f"py_list_get_{suffix}({base}, {idx})"
                 if elem_t == "unknown":
+                    if self.c.ffi:
+                        return f"pyffi_to_any((PyObject *){code})", "any"
                     return f"(PyAny *){code}", "any"
                 if suffix == "p":
                     code = f"({c_type(elem_t)}){code}"
@@ -33258,6 +34477,8 @@ class CodeGenerator:
                 ks = dict_key_suffix(dict_key_type(bt))
                 code = f"py_dict_get_{ks}{suffix}({base}, {key_arg(idx, dict_key_type(bt))})"
                 if value_t == "unknown":
+                    if self.c.ffi:
+                        return f"pyffi_to_any((PyObject *){code})", "any"
                     return f"(PyAny *){code}", "any"
                 if suffix == "p":
                     code = f"({c_type(value_t)}){code}"
@@ -33330,7 +34551,8 @@ class CodeGenerator:
         if isinstance(node, ast.Await):
             code, t = self.gen_expr(node.value, scope)
             if t == "foreign":
-                return f"pyffi_await_run({code})", "foreign"
+                return (f"pyffi_await_run({self._gen_code(scope)}, "
+                        f"{code})"), "foreign"
             return code, t
         if isinstance(node, ast.JoinedStr):
             code = 'py_strdup("")'
@@ -34097,7 +35319,14 @@ class CodeGenerator:
                     return code, "any"
                 return self.cast(code, "any", result_t), result_t
             # Any / builtin-typed / class-object values
-            any_code = self.cast(obj_code, obj_t, "any")
+            cls_key = c.cls_owner_key(scope, node.args[0].id) \
+                if isinstance(node.args[0], ast.Name) else None
+            if cls_key:
+                _info = c.classes[cls_key]
+                any_code = (f"py_any_classobj({_info.tid}, "
+                            f"{c_escape(_info.name)})")
+            else:
+                any_code = self.cast(obj_code, obj_t, "any")
             if name == "hasattr":
                 return f"py_any_hasattr({any_code}, {attr_code})", "bool"
             if name == "setattr":
@@ -34494,11 +35723,6 @@ class CodeGenerator:
         if name == "repr":
             return self.to_repr(codes[0], types[0], node), "str"
         if name == "open":
-            path = codes[0]
-            if is_class(types[0]):
-                _, fspath = c.find_method(class_key(types[0]), "__fspath__")
-                if fspath is not None:
-                    path = self.method_call_code(path, types[0], "__fspath__", None)
             mode = codes[1] if len(codes) == 2 else c_escape("r")
             binary = len(node.args) > 1 and isinstance(
                 node.args[1], ast.Constant) and isinstance(
@@ -34509,7 +35733,7 @@ class CodeGenerator:
                     binary = isinstance(kw.value, ast.Constant) and \
                         isinstance(kw.value.value, str) and \
                         "b" in kw.value.value
-            return (f"py_open_file({path}, {mode})",
+            return (f"py_open_file({codes[0]}, {mode})",
                     "file_bytes" if binary else "file")
         if name == "input":
             prompt = codes[0] if codes else c_escape("")
@@ -36372,12 +37596,14 @@ class CodeGenerator:
                 if binary:
                     tmp = self.temp("bytes")
                     self.extra_decl(f"PyBytes *{tmp};")
-                    return (f"({tmp} = {codes[0]}, (long long)fwrite"
+                    value = self.cast(codes[0], types[0], "bytes")
+                    return (f"({tmp} = {value}, (long long)fwrite"
                             f"({tmp}->data, 1, (size_t){tmp}->len, "
                             f"{obj_code}))"), "int"
                 tmp = self.temp("str")
                 self.extra_decl(f"char *{tmp};")
-                return (f"({tmp} = {codes[0]}, "
+                value = self.cast(codes[0], types[0], "str")
+                return (f"({tmp} = {value}, "
                         f"(long long)fwrite({tmp}, 1, strlen({tmp}), {obj_code}))"), "int"
             if attr == "close":
                 return (f"(({obj_code}) != stdout && ({obj_code}) != stderr"
@@ -36388,13 +37614,17 @@ class CodeGenerator:
             if attr == "writelines":
                 tmp, idx = self.temp("lines"), self.temp("i")
                 if binary:
-                    code = ("({ " + f"List *{tmp} = {codes[0]}; "
+                    lines = self.cast(codes[0], types[0],
+                                      make_list("bytes"))
+                    code = ("({ " + f"List *{tmp} = {lines}; "
                             f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
                             f"fwrite(((PyBytes *){tmp}->data[{idx}].p)->data, 1, "
                             f"(size_t)((PyBytes *){tmp}->data[{idx}].p)->len, "
                             f"{obj_code}); }})")
                 else:
-                    code = ("({ " + f"List *{tmp} = {codes[0]}; "
+                    lines = self.cast(codes[0], types[0],
+                                      make_list("str"))
+                    code = ("({ " + f"List *{tmp} = {lines}; "
                             f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
                             f"fwrite({tmp}->data[{idx}].s, 1, "
                             f"strlen({tmp}->data[{idx}].s), {obj_code}); }})")
@@ -36464,12 +37694,16 @@ class CodeGenerator:
         return self.any_call_code(fn_code, node, scope), "any"
 
     def _kind_args(self, code, t, elem_t):
+        if elem_t == "unknown":
+            # Unconstrained container elements hold foreign objects
+            # under --ffi (see any_descriptor), Any standalone.
+            elem_t = "foreign" if self.c.ffi else "any"
         value = self.cast(code, t, elem_t)
         if elem_t == "float":
             return f"0, {value}, \"\", NULL"
         if elem_t == "str":
             return f"0, 0.0, {value}, NULL"
-        if elem_t in ("int", "bool", "unknown"):
+        if elem_t in ("int", "bool"):
             return f"{value}, 0.0, \"\", NULL"
         return f"0, 0.0, \"\", (void *)({value})"
 
@@ -36569,8 +37803,16 @@ class CodeGenerator:
         suffix = list_suffix(elem_t)
         kind = dict_kind(elem_t) if elem_t in ("int", "float", "str", "bool") else 3
         if attr == "append":
-            value = self.cast(codes[0], types[0],
-                              "any" if elem_t == "unknown" else elem_t)
+            # list:unknown elements are foreign objects under --ffi
+            # (any_descriptor maps unknown -> foreign), Any
+            # standalone; storing the other representation here
+            # segfaults when the list later crosses a descriptor
+            # conversion (e.g. captured tags list returned as
+            # list:foreign / list:str).
+            value = self.cast(
+                codes[0], types[0],
+                ("foreign" if self.c.ffi else "any")
+                if elem_t == "unknown" else elem_t)
             if suffix == "p":
                 value = f"(void *)({value})"
             return f"py_list_append_{suffix}({obj_code}, {value})", "void"
@@ -36587,7 +37829,8 @@ class CodeGenerator:
             tmp, tidx, res = self.temp("list"), self.temp("idx"), self.temp("res")
             self.extra_decl(f"List *{tmp};")
             self.extra_decl(f"long long {tidx};")
-            res_t = "any" if elem_t == "unknown" else elem_t
+            res_t = (("foreign" if self.c.ffi else "any")
+                     if elem_t == "unknown" else elem_t)
             self.extra_decl(f"{c_type(res_t)} {res};")
             get = f"py_list_get_{suffix}({tmp}, {tidx})"
             if suffix == "p":
@@ -36613,8 +37856,10 @@ class CodeGenerator:
         if attr == "insert":
             tmp = self.temp("list")
             self.extra_decl(f"List *{tmp};")
-            value = self.cast(codes[1], types[1],
-                              "any" if elem_t == "unknown" else elem_t)
+            value = self.cast(
+                codes[1], types[1],
+                ("foreign" if self.c.ffi else "any")
+                if elem_t == "unknown" else elem_t)
             if suffix == "p":
                 value = f"(void *)({value})"
             return (f"({tmp} = {obj_code}, "
@@ -37454,7 +38699,7 @@ class CodeGenerator:
             else:
                 default = store(codes[1], types[1])
             return wrap(f"py_dict_getdef_{ks}{suffix}({obj_code}, "
-                        f"{key_arg(codes[0], key_t)}, {default})"), value_t
+                        f"{key_arg(self.cast(codes[0], types[0], key_t), key_t)}, {default})"), value_t
         if attr == "copy":
             return f"py_dict_copy({obj_code})", obj_t
         if attr == "update":
@@ -37479,7 +38724,7 @@ class CodeGenerator:
                         val = store(vc, vt)
                         parts.append(
                             f"py_dict_set_{ks}{suffix}({tmp}, "
-                            f"{key_arg(c_escape(kw.arg), key_t)}, {val})")
+                            f"{key_arg(self.cast(c_escape(kw.arg), 'str', key_t), key_t)}, {val})")
                 parts.append("((void)0)")
                 return "(" + ", ".join(parts) + ")", "void"
             if not codes:
@@ -37531,20 +38776,20 @@ class CodeGenerator:
                 self.extra_decl(f"{c_type(value_t)} {tmp_r};")
                 if len(codes) == 1:
                     # No default: missing key raises KeyError via get.
-                    code = (f"({tmp_d} = {obj_code}, {tmp_k} = {codes[0]}, "
+                    code = (f"({tmp_d} = {obj_code}, {tmp_k} = {self.cast(codes[0], types[0], key_t)}, "
                             f"{tmp_r} = {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {key_arg(tmp_k, key_t)})')}, "
                             f"py_dict_del_{ks}({tmp_d}, {key_arg(tmp_k, key_t)}), {tmp_r})")
                     return code, value_t
             default = self.cast(codes[1], types[1], value_t)
             if attr == "pop":
-                code = (f"({tmp_d} = {obj_code}, {tmp_k} = {codes[0]}, "
+                code = (f"({tmp_d} = {obj_code}, {tmp_k} = {self.cast(codes[0], types[0], key_t)}, "
                         f"py_dict_contains_{ks}({tmp_d}, {key_arg(tmp_k, key_t)}) "
                         f"? ({tmp_r} = {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {key_arg(tmp_k, key_t)})')}, "
                         f"py_dict_del_{ks}({tmp_d}, {key_arg(tmp_k, key_t)}), {tmp_r}) "
                         f": {default})")
             else:
                 stored = f"(void *)({default})" if suffix == "p" else default
-                code = (f"({tmp_d} = {obj_code}, {tmp_k} = {codes[0]}, "
+                code = (f"({tmp_d} = {obj_code}, {tmp_k} = {self.cast(codes[0], types[0], key_t)}, "
                         f"py_dict_contains_{ks}({tmp_d}, {key_arg(tmp_k, key_t)}) "
                         f"? {wrap(f'py_dict_get_{ks}{suffix}({tmp_d}, {key_arg(tmp_k, key_t)})')} "
                         f": (py_dict_set_{ks}{suffix}({tmp_d}, {key_arg(tmp_k, key_t)}, "
@@ -37631,6 +38876,109 @@ def python_config_flags(explicit=None):
         "install python3-dev or set PYAOT_PYTHON_CONFIG")
 
 
+def static_python_ldflags(ldflags, target=None):
+    """Rewrite python-config --embed ldflags for --static-python:
+    link libpythonX.Y.a (and libz.a, for the C bundle extractor)
+    instead of the shared libpython, so the binary does not need
+    a system libpython at runtime.  --export-dynamic is essential:
+    bundled extension modules resolve Python symbols from the
+    executable.  Clear error if the static archives are missing."""
+    lib_dirs = [f[2:] for f in ldflags if f.startswith("-L")]
+    if target:
+        lib_dirs += [f"/usr/lib/{target}", f"/usr/{target}/lib"]
+    else:
+        import sysconfig
+        multiarch = sysconfig.get_config_var("MULTIARCH")
+        if multiarch:
+            lib_dirs.append(f"/usr/lib/{multiarch}")
+    out = []
+    found = []
+    for flag in ldflags:
+        m = re.match(r"-l(python\d+\.\d+)$", flag)
+        if m:
+            archive = None
+            # Prefer the PIC archive (Debian ships
+            # libpythonX.Y-pic.a in the config dir): the plain .a
+            # is not position-independent and cannot link into
+            # the PIE executables pyaot produces.
+            for name in (f"lib{m.group(1)}-pic.a",
+                         f"lib{m.group(1)}.a"):
+                for d in lib_dirs:
+                    cand = os.path.join(d, name)
+                    if os.path.isfile(cand):
+                        archive = cand
+                        break
+                if archive:
+                    break
+            if archive is None:
+                raise CompileError(
+                    f"--static-python: lib{m.group(1)}.a not found "
+                    f"in {lib_dirs or 'python-config paths'}; "
+                    "install the static libpython development "
+                    "package for the target (e.g. "
+                    "libpython3.12-dev:arm64)")
+            out.append(archive)
+            found.append(os.path.dirname(archive))
+        elif flag.startswith("-lpython"):
+            continue  # e.g. -lpython3.12 already handled / dupes
+        else:
+            out.append(flag)
+    if not found:
+        raise CompileError(
+            "--static-python: python-config did not report "
+            "-lpythonX.Y to replace with the static archive")
+    def find_archive(name):
+        for d in found + lib_dirs:
+            cand = os.path.join(d, name)
+            if os.path.isfile(cand):
+                return cand
+        return None
+
+    libz = find_archive("libz.a")
+    if libz is None:
+        raise CompileError(
+            "--static-python: libz.a not found next to the static "
+            "libpython; install zlib1g-dev for the target (the "
+            "bundle extractor inflates in C before the interpreter "
+            "starts)")
+    out += ["-Wl,--export-dynamic", libz]
+    # Static libpython's builtin modules may need their own
+    # libraries (pyexpat -> libexpat on Debian).  Link the static
+    # archive when available so no new shared dependency appears.
+    for dep in ("libexpat.a", "libmpdec.a"):
+        archive = find_archive(dep)
+        if archive:
+            out.append(archive)
+    # python-build-standalone-style libpython has _ssl/_hashlib
+    # builtin against static OpenSSL shipped next to the archive;
+    # only take libssl/libcrypto from that same directory, so a
+    # distro libssl-dev does not get linked unnecessarily.
+    for dep in ("libssl.a", "libcrypto.a"):
+        for d in found:
+            cand = os.path.join(d, dep)
+            if os.path.isfile(cand):
+                out.append(cand)
+                break
+    out += ["-lpthread", "-ldl", "-lutil"]
+    # Debian's static libpython omits Hacl_Hash_SHA2.o; if the
+    # archive lacks those symbols, the FFI runtime provides them
+    # (PYAOT_HACL_SHA2_SHIM).  Detect via nm when available.
+    needs_shim = False
+    nm = shutil.which(f"{target}-nm") if target else None
+    nm = nm or shutil.which("nm")
+    archive = next((f for f in out if f.endswith(".a")
+                    and "libpython" in os.path.basename(f)), None)
+    if nm and archive:
+        try:
+            syms = subprocess.run([nm, archive], capture_output=True,
+                                  text=True, timeout=120).stdout
+            needs_shim = (" T python_hashlib_Hacl_Hash_SHA2_"
+                          "malloc_256" not in syms)
+        except OSError:
+            pass
+    return out, needs_shim
+
+
 def _strip_executable(path, target=None):
     """Strip symbols from the built executable (before any bundle
     archive is appended).  Best-effort: no strip tool, no change.
@@ -37682,7 +39030,7 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
                  ffi=False, bundle=False, bundle_requirements=None,
                  use_cache=True, bundle_exclude=(), strip=True,
                  exclude_modules=(), target=None, sysroot=None,
-                 target_python_config=None):
+                 target_python_config=None, static_python=False):
     """Compile a .py file to a native executable. Returns the C source path
     if emit_c was given, else None.
 
@@ -37690,12 +39038,17 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
     executable: those named by bundle_requirements (a requirements
     file) plus transitive dependencies, or -- without a file --
     the distributions providing the program's foreign imports.
-    The archive is appended to the binary; see pyaot.bundle."""
+    The archive is appended to the binary; see pyaot.bundle.
+    static_python=True (implies bundle) additionally links
+    libpython statically and embeds the standard library, so the
+    binary needs no system libpython/stdlib at runtime."""
     with open(input_path, "r", encoding="utf-8") as f:
         source = f.read()
+    bundle = bundle or static_python
     compiler = Compiler(source, filename=input_path, ffi=ffi,
                         bundle=bundle,
-                        exclude_modules=exclude_modules)
+                        exclude_modules=exclude_modules,
+                        static_python=static_python)
     compiler.collect()
     compiler.infer()
     c_source = CodeGenerator(compiler).generate()
@@ -37716,10 +39069,17 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
                     compiler.foreign_modules,
                     compiler.optional_foreign_modules(),
                     exclude=bundle_exclude)
-            bundle_zip, bundle_info = _bundle.build_bundle(dists)
+            dynload_suffix = None
+            if static_python and target:
+                dynload_suffix = (
+                    f".cpython-{sys.version_info.major}"
+                    f"{sys.version_info.minor}-{target}.so")
+            bundle_zip, bundle_info = _bundle.build_bundle(
+                dists, include_stdlib=static_python,
+                dynload_suffix=dynload_suffix)
         except _bundle.BundleError as e:
             raise CompileError(str(e))
-        if not dists:
+        if not dists and not static_python:
             raise CompileError(
                 "--bundle: no foreign packages to bundle (the "
                 "program imports no foreign modules"
@@ -37739,6 +39099,12 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
             "cross cc + target libc sysroot.")
     ffi_cflags, ffi_ldflags = (python_config_flags(target_python_config)
                                if ffi else ([], []))
+    if static_python:
+        ffi_cflags = ffi_cflags + ["-DPYAOT_STATIC_PYTHON"]
+        ffi_ldflags, hacl_shim = static_python_ldflags(
+            ffi_ldflags, target=target)
+        if hacl_shim:
+            ffi_cflags = ffi_cflags + ["-DPYAOT_HACL_SHA2_SHIM"]
     c_compiler = find_c_compiler(cc)
     xflags = cross_flags(c_compiler, target, sysroot)
     if emit_c:
@@ -37784,13 +39150,23 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         # -w: warnings on generated C are not user-actionable, and
         # -Wall's unused analysis is pathological on large programs
         # (157k lines of g4f: >8 min vs ~8 s). Errors still report.
+        # clang >= 16 makes some legacy-C diagnostics errors by
+        # default (generated code relies on gcc-style permissive
+        # pointer conversions); demote them back to warnings,
+        # which -w then silences.  gcc ignores unknown -Wno-error
+        # forms unless the diagnostic actually fires.
+        permissive = ["-Wno-error=incompatible-pointer-types",
+                      "-Wno-error=implicit-function-declaration",
+                      "-Wno-error=int-conversion"]
         cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
+               *permissive,
                "-ffunction-sections", "-fdata-sections",
                *ffi_cflags, "-o", output_path, c_path, "-lm",
                "-Wl,--gc-sections", *ffi_ldflags]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
+                   *permissive,
                    *ffi_cflags, "-o", output_path, c_path, "-lm",
                    *ffi_ldflags]
             result = subprocess.run(cmd, capture_output=True, text=True)

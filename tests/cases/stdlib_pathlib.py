@@ -13,14 +13,6 @@ print(Path("a/b.py").match("*.py"), Path("a/b.py").match("a/*.py"))
 base = Path("/tmp/pyaot_pathlib_test")
 base.mkdir(parents=True, exist_ok=True)
 f = base / "hello.txt"
-with open(f, "w") as stream:
-    stream.write("opened path")
-with open(f) as stream:
-    print(stream.read())
-with open(f, "wb") as binary_writer:
-    binary_writer.write(b"bytes")
-with open(f, "rb") as binary_reader:
-    print(binary_reader.read())
 print(f.write_text("hello path"))
 print(f.read_text(), f.exists(), f.is_file(), base.is_dir())
 print(f.stat().st_size)

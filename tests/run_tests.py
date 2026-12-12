@@ -89,13 +89,14 @@ def check_program(path, tmp):
 def check_ffi_program(path, tmp):
     """--ffi case: build with --ffi, diff against CPython. Cases
     needing third-party packages (aiohttp/requests/fastapi/flask/
-    pydantic) use the gpt4free test venv interpreter when present
-    (its sys.path is embedded in the binary), and are skipped when
-    those packages are not importable offline."""
+    pydantic/cryptography) use the gpt4free test venv interpreter
+    when present (its sys.path is embedded in the binary), and are
+    skipped when those packages are not importable offline."""
     source = open(path).read()
     interp = sys.executable
     if any(pkg in source for pkg in
-           ("aiohttp", "requests", "fastapi", "flask", "pydantic")):
+           ("aiohttp", "requests", "fastapi", "flask", "pydantic",
+            "cryptography")):
         venv = os.path.expanduser(
             "~/workspace/gpt4free-test/.venv/bin/python")
         if os.path.isfile(venv):
@@ -107,6 +108,7 @@ def check_ffi_program(path, tmp):
                 import fastapi  # noqa: F401
                 import flask  # noqa: F401
                 import pydantic  # noqa: F401
+                import cryptography  # noqa: F401
             except ImportError:
                 return ("SKIP: third-party packages not importable "
                         "offline")
@@ -152,10 +154,21 @@ def check_bundle_program(path, tmp):
                 os.path.join(ROOT, "requirements-g4f-min.txt")]
     if name == "bundle_exclude":
         cmd += ["--bundle-exclude", "brotli"]
+    if name == "bundle_static_python":
+        cmd += ["--static-python"]
     cmd += [path, "-o", binary]
     build = run(cmd, cwd=ROOT)
     if build.returncode != 0:
         return f"bundle compile failed:\n{build.stdout}{build.stderr}"
+    if name == "bundle_static_python":
+        # The whole point: no shared libpython dependency.
+        import shutil
+        readelf = shutil.which("readelf")
+        if readelf:
+            needed = run([readelf, "-d", binary]).stdout
+            if "libpython" in needed:
+                return ("static-python binary still needs "
+                        f"libpython:\n{needed}")
     home = os.path.join(tmp, name + "-home")
     os.makedirs(home, exist_ok=True)
     env = {"HOME": home, "PATH": "/usr/bin:/bin",

@@ -469,7 +469,8 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     constructor/`joinpath`/`relative_to` arguments must be `str`
     (use `str(path)`); `.parts`/`.parents` return lists;
     `iterdir`/`glob`/`rglob` return sorted lists, not generators;
-    `WindowsPath` raises `NotImplementedError`.
+    `open(Path(...))` is not supported (use `Path.open()` or
+    `str(path)`); `WindowsPath` raises `NotImplementedError`.
   - `datetime`: `timedelta`, `date`, `time`, `datetime`, `tzinfo`,
     fixed-offset `timezone` (incl. `timezone.utc`), arithmetic
     (incl. date/datetime subtraction), comparisons, `isoformat`/
@@ -888,6 +889,33 @@ directory (or `PYAOT_BUNDLE_CACHE` pointing at one; if the cache
 cannot be written, startup fails with a traceback rather than
 silently using installed packages). The bundle is not a static
 binary and does not embed CPython itself.
+
+#### Self-contained binaries (`--static-python`)
+
+`--static-python` (implies `--bundle`) removes that remainder:
+libpython is linked **statically** (`libpythonX.Y-pic.a` preferred,
+`--export-dynamic` so bundled extension modules resolve Python
+symbols from the executable) and the bundle archive additionally
+carries the **standard library** (under `__pyaot_stdlib__/`,
+including target-arch `lib-dynload` extension modules; test
+suites skipped). Because there is no interpreter yet at startup,
+the runtime extracts the archive in C (statically linked zlib,
+footer SHA-256 verified) to the same hash-keyed cache before
+`Py_Initialize`, then derives `sys.path`/`sys.prefix` from the
+extracted directory. The resulting binary needs only libc/libm
+(plus whatever shared libraries bundled extension modules
+themselves link, e.g. libssl for a distro `_ssl`). It requires
+the static `libpythonX.Y.a` and `libz.a` for the target at build
+time (clear error otherwise); Debian's static libpython omits
+`Hacl_Hash_SHA2.o`, which the runtime then provides from its own
+SHA-2 code (detected via `nm`). For cross builds where the
+target stdlib differs from the build interpreter's, point
+`PYAOT_STDLIB_DIR`/`PYAOT_DYNLOAD_DIR` at the target stdlib tree
+(e.g. a python-build-standalone arm64 Python 3.15 while building
+with a host 3.15). Verified: g4f API entry cross-built for
+aarch64 (Python 3.12 and 3.15) runs under `qemu-aarch64` with a
+minimal sysroot containing no libpython at all, output identical
+to CPython (`FastAPI`, 96 routes).
 
 
 

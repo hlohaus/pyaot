@@ -42,6 +42,14 @@ def main(argv=None):
                              "dependencies) instead of only those "
                              "providing the program's foreign imports; "
                              "implies --bundle and --ffi")
+    parser.add_argument("--static-python", action="store_true",
+                        help="link libpython statically and embed "
+                             "the standard library in the bundle "
+                             "(implies --bundle), so the binary "
+                             "needs no system libpython/stdlib at "
+                             "runtime; requires the static "
+                             "libpythonX.Y.a and libz.a for the "
+                             "target")
     parser.add_argument("--bundle-exclude", metavar="NAME",
                         action="append", default=[],
                         help="exclude this distribution from the "
@@ -85,7 +93,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     output = args.output or os.path.splitext(os.path.basename(args.input))[0]
-    bundle = args.bundle or bool(args.bundle_requirements)
+    bundle = (args.bundle or bool(args.bundle_requirements)
+              or args.static_python)
     try:
         if args.emit_c == "-":
             if bundle:
@@ -108,7 +117,8 @@ def main(argv=None):
                      strip=not args.no_strip,
                      exclude_modules=args.exclude_module,
                      target=args.target, sysroot=args.sysroot,
-                     target_python_config=args.target_python_config)
+                     target_python_config=args.target_python_config,
+                     static_python=args.static_python)
     except CompileError as e:
         print(f"pyaot: error: {args.input}:{e}", file=sys.stderr)
         return 1
