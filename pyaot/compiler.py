@@ -9277,6 +9277,13 @@ static PYAOT_UNUSED char *py_getenv_or(const char *name, const char *def) {
     if (!v && !def) return NULL;
     return py_strdup(v ? v : def);
 }
+static PYAOT_UNUSED char *py_environ_setdefault(const char *name,
+                                                const char *value) {
+    const char *v = getenv(name);
+    if (v) return py_strdup(v);
+    if (setenv(name, value, 0) != 0) py_os_error(name);
+    return py_strdup(value);
+}
 static PYAOT_UNUSED int py_environ_contains(const char *name) {
     return getenv(name) != NULL;
 }
@@ -16643,6 +16650,7 @@ class Compiler:
         self.entry = self._load_module("__main__", source, filename)
         self._collect_all()
         self.re_var_groups = {}   # var/attr name -> {ngroups} for patterns
+        self.re_iter_groups = {}  # iterable name -> {ngroups} for patterns
         self.re_match_groups = {} # var/attr name -> {ngroups} for matches
         self._scan_re_info()
 
@@ -20441,7 +20449,7 @@ class Compiler:
             if target == "cmath":
                 return CMATH_CONSTS[orig][0] if orig in CMATH_CONSTS else "unknown"
             if (target, orig) == ("os", "environ"):
-                return "environ"
+                return "any" if self.ffi else "environ"
             if orig in SHIM_CONSTS.get(target, {}):
                 return SHIM_CONSTS[target][orig][0]
             if target in SHIM_MODULES:
@@ -21915,7 +21923,7 @@ class Compiler:
         if shim is not None and shim[0] not in ("math", "cmath"):
             mod, name = shim
             if (mod, name) == ("os", "environ"):
-                return "environ"
+                return "any" if self.ffi else "environ"
             if name in SHIM_CONSTS.get(mod, {}):
                 return SHIM_CONSTS[mod][name][0]
             if name in SHIM_SUBMODULES.get(mod, {}):
@@ -23167,7 +23175,48 @@ class Compiler:
 
     def _scan_re_info(self):
         for module in self.module_order:
+            def pattern_group_count(item):
+                if isinstance(item, ast.Call) and self._is_shim_call(
+                        item, module, "re", {"compile"}):
+                    return self._re_info_of_pattern_node(item, module)
+                if isinstance(item, ast.Name):
+                    groups = self.re_var_groups.get(item.id)
+                    if groups and len(groups) == 1:
+                        return next(iter(groups))
+                return None
+
             for node in ast.walk(module.tree):
+                targets = []
+                value = None
+                if isinstance(node, ast.Assign):
+                    targets, value = node.targets, node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    targets, value = [node.target], node.value
+                if not isinstance(value, (ast.Tuple, ast.List)):
+                    continue
+                groups = [pattern_group_count(item) for item in value.elts]
+                if not groups or any(count is None for count in groups):
+                    continue
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        self.re_iter_groups.setdefault(target.id, set()).update(
+                            groups)
+
+            for node in ast.walk(module.tree):
+                if isinstance(node, ast.For):
+                    if isinstance(node.iter, ast.Name):
+                        groups = self.re_iter_groups.get(node.iter.id)
+                    elif isinstance(node.iter, (ast.Tuple, ast.List)):
+                        counts = [pattern_group_count(item)
+                                  for item in node.iter.elts]
+                        groups = set(counts) if all(
+                            count is not None for count in counts) else None
+                    else:
+                        groups = None
+                    if groups and isinstance(node.target, ast.Name):
+                        self.re_var_groups.setdefault(
+                            node.target.id, set()).update(groups)
+
                 targets = []
                 value = None
                 if isinstance(node, ast.Assign):
@@ -23296,10 +23345,19 @@ class Compiler:
                 self._foreign_arg_type(kw.value, scope)
             return "foreign"
         if mod == "os.environ":
+            if name == "setdefault":
+                types = self._shim_arg_types(mod, name, node, scope, 2, 2,
+                                             None)
+                if any(t not in ("str", "unknown") for t in types):
+                    raise CompileError(
+                        "os.environ.setdefault() key and value must be str",
+                        node)
+                return "str"
             if name != "get":
                 raise CompileError(
                     f"os.environ.{name}() is not supported (only .get(), "
-                    "os.environ[name], and `name in os.environ`)", node)
+                    ".setdefault(), os.environ[name], and `name in "
+                    "os.environ`)", node)
             types = self._shim_arg_types(mod, name, node, scope, 1, 2,
                                          None)
             if types[0] not in ("str", "unknown"):
@@ -32357,6 +32415,9 @@ class CodeGenerator:
                     t, code = CMATH_CONSTS[orig]
                     return code, t
                 if (target, orig) == ("os", "environ"):
+                    if c.ffi:
+                        return ('pyffi_to_any(pyffi_import_attr("os", '
+                                '"environ"))', "any")
                     return "NULL", "environ"
                 if orig in SHIM_CONSTS.get(target, {}):
                     t, code = SHIM_CONSTS[target][orig]
@@ -32505,6 +32566,9 @@ class CodeGenerator:
             if shim is not None:
                 mod, name = shim
                 if (mod, name) == ("os", "environ"):
+                    if c.ffi:
+                        return ('pyffi_to_any(pyffi_import_attr("os", '
+                                '"environ"))', "any")
                     return "NULL", "environ"
                 if name in SHIM_CONSTS.get(mod, {}):
                     t, code = SHIM_CONSTS[mod][name]
@@ -35075,6 +35139,9 @@ class CodeGenerator:
         args = [self.gen_expr(a, scope) for a in node.args]
         codes = [a[0] for a in args]
         types = [a[1] for a in args]
+        if mod == "os.environ" and name == "setdefault":
+            return (f"py_environ_setdefault({codes[0]}, {codes[1]})",
+                    "str")
         if mod == "os.environ" or (mod == "os" and name == "getenv"):
             if len(codes) == 2 and types[1] not in (
                     "str", "none", "unknown"):

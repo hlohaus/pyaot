@@ -3926,6 +3926,109 @@ def move(src: str, dst: str) -> str:
     return dst
 '''
 
+def _patch_argparse_source(source: str) -> str:
+    replacements = [
+        (
+            "    def parse_args(self, args: list = None, "
+            "namespace: Namespace = None):",
+            "    def parse_args(self, args: list = None, "
+            "namespace: Namespace = None, _known: bool = False):",
+        ),
+        (
+            "        if name in self._values:\n"
+            "            return self._values[name]\n"
+            "        raise AttributeError(\n"
+            "            \"'Namespace' object has no attribute \" + repr(name))",
+            "        if name in self._values:\n"
+            "            value = self._values[name]\n"
+            "            if value == _NONE:\n"
+            "                return None\n"
+            "            return value\n"
+            "        raise AttributeError(\n"
+            "            \"'Namespace' object has no attribute \" + repr(name))",
+        ),
+        (
+            "        return self._values.get(name, default)",
+            "        value = self._values.get(name, default)\n"
+            "        return default if value == _NONE else value",
+        ),
+        (
+            "            parts.append(key + \"=\" + repr(self._values[key]))",
+            "            value = self._values[key]\n"
+            "            parts.append(key + \"=\" + repr(\n"
+            "                None if value == _NONE else value))",
+        ),
+        (
+            "        result = namespace if namespace is not None else Namespace()\n"
+            "        for argument in self._arguments:\n"
+            "            if argument.default is not None:\n"
+            "                result._set(argument.dest, argument.default)\n"
+            "        seen: list[str] = []",
+            "        result = namespace if namespace is not None else Namespace()\n"
+            "        for argument in self._arguments:\n"
+            "            value = argument.default\n"
+            "            result._set(argument.dest,\n"
+            "                         _NONE if value is None else value)\n"
+            "        seen: list[str] = []\n"
+            "        extras: list[str] = []\n"
+            "        self._known_extras = extras",
+        ),
+        (
+            "                sub.parse_args(argv[i + 1:], result)\n",
+            "                sub.parse_args(argv[i + 1:], result, _known)\n"
+            "                if _known:\n"
+            "                    extras.extend(sub._known_extras)\n",
+        ),
+        (
+            "                if argument is None:\n"
+            "                    self.error(\"unrecognized arguments: \" + token)",
+            "                if argument is None:\n"
+            "                    if _known:\n"
+            "                        extras.append(token)\n"
+            "                        i += 1\n"
+            "                        continue\n"
+            "                    self.error(\"unrecognized arguments: \" + token)",
+        ),
+        (
+            "        if index < len(positionals):\n"
+            "            self.error(\"unrecognized arguments: \"\n"
+            "                       + \" \".join(positionals[index:]))",
+            "        if index < len(positionals):\n"
+            "            if _known:\n"
+            "                extras.extend(positionals[index:])\n"
+            "            else:\n"
+            "                self.error(\"unrecognized arguments: \"\n"
+            "                           + \" \".join(positionals[index:]))",
+        ),
+        (
+            "        return (self.parse_args(args, namespace), [])",
+            "        result = self.parse_args(args, namespace, True)\n"
+            "        return result, self._known_extras",
+        ),
+        (
+            "        # Known-args parsing is approximated by parse_args (unknown\n"
+            "        # arguments still error); documented limitation.\n",
+            "",
+        ),
+        (
+            "import os\nimport sys\n\n\nclass Namespace:",
+            "import os\nimport sys\n\n\n_NONE = chr(0) + \"pyaot-none\" + chr(0)\n\n\nclass Namespace:",
+        ),
+    ]
+    for old, new in replacements:
+        if old not in source:
+            raise RuntimeError(
+                "pyaot: failed to patch argparse shim source: "
+                + repr(old[:80])
+            )
+        source = source.replace(old, new, 1)
+    return source
+
+
+_ARGPARSE = _patch_argparse_source(_ARGPARSE)
+del _patch_argparse_source
+
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,

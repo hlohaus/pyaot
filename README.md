@@ -491,11 +491,11 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `store_true`/`store_false`/`store_const`, `append`, `count`,
     `default`, `type=int`/`float`/`str`, `choices`, `required`,
     `help`, `dest`, `nargs`, `const`, `metavar`), positionals,
-    `add_subparsers`/`add_parser`, `parse_args`, `format_help`
-    (approximate layout). Limits: `Namespace` values are all `str`
-    (`store_true` is `"1"`/`""`, so truthiness works; `type=int`
-    values are decimal strings — wrap with `int()`);
-    `parse_known_args` still errors on unknown arguments.
+    `add_subparsers`/`add_parser`, `parse_args`/`parse_known_args`,
+    `format_help` (approximate layout). Limits: string values are
+    represented as `str` (`store_true` is `"1"`/`""`, so truthiness
+    works; `type=int` values are decimal strings — wrap with `int()`);
+    `parse_known_args` returns unrecognized options and extra positionals.
   - `inspect`: `isclass` for builtin type values and the
     `Parameter`/`Signature` containers only; `signature`,
     `getfullargspec`, `getsource`, `currentframe`, `stack`,
@@ -1216,7 +1216,9 @@ exact limits rather than faked.
   truncate strings (C strings); `bytes`/`bytearray` are exact.
   `os.getenv(name)` / `os.environ.get(name)` return `""` instead of
   `None` when the variable is unset and no default is given (pass a
-  default, or test `name in os.environ`). The `re` engine is
+  default, or test `name in os.environ`). `os.environ.setdefault()`
+  supports string keys and values. With `--ffi`, passing `os.environ`
+  as a value preserves its mapping behavior. The `re` engine is
   byte-oriented/ASCII (see the shim limits above); `warnings`
   filters are no-ops
   and `warn` always prints to stderr. `os.path.expanduser`
