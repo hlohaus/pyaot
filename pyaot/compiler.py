@@ -34494,6 +34494,11 @@ class CodeGenerator:
         if name == "repr":
             return self.to_repr(codes[0], types[0], node), "str"
         if name == "open":
+            path = codes[0]
+            if is_class(types[0]):
+                _, fspath = c.find_method(class_key(types[0]), "__fspath__")
+                if fspath is not None:
+                    path = self.method_call_code(path, types[0], "__fspath__", None)
             mode = codes[1] if len(codes) == 2 else c_escape("r")
             binary = len(node.args) > 1 and isinstance(
                 node.args[1], ast.Constant) and isinstance(
@@ -34504,7 +34509,7 @@ class CodeGenerator:
                     binary = isinstance(kw.value, ast.Constant) and \
                         isinstance(kw.value.value, str) and \
                         "b" in kw.value.value
-            return (f"py_open_file({codes[0]}, {mode})",
+            return (f"py_open_file({path}, {mode})",
                     "file_bytes" if binary else "file")
         if name == "input":
             prompt = codes[0] if codes else c_escape("")

@@ -469,8 +469,7 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     constructor/`joinpath`/`relative_to` arguments must be `str`
     (use `str(path)`); `.parts`/`.parents` return lists;
     `iterdir`/`glob`/`rglob` return sorted lists, not generators;
-    `open(Path(...))` is not supported (use `Path.open()` or
-    `str(path)`); `WindowsPath` raises `NotImplementedError`.
+    `WindowsPath` raises `NotImplementedError`.
   - `datetime`: `timedelta`, `date`, `time`, `datetime`, `tzinfo`,
     fixed-offset `timezone` (incl. `timezone.utc`), arithmetic
     (incl. date/datetime subtraction), comparisons, `isoformat`/

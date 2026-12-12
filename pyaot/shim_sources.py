@@ -4025,6 +4025,12 @@ def _patch_argparse_source(source: str) -> str:
     return source
 
 
+_PATHLIB = _PATHLIB.replace(
+    "# NotImplementedError. open(Path(...)) is not supported by the\n"
+    "# compiler -- use Path.open()/read_text() or str(path).\n",
+    "# NotImplementedError.\n",
+)
+
 _ARGPARSE = _patch_argparse_source(_ARGPARSE)
 del _patch_argparse_source
 
