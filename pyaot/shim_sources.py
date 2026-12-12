@@ -3941,7 +3941,7 @@ def _patch_argparse_source(source: str) -> str:
             "            \"'Namespace' object has no attribute \" + repr(name))",
             "        if name in self._values:\n"
             "            value = self._values[name]\n"
-            "            if value == _NONE:\n"
+            "            if isinstance(value, str) and value == _NONE:\n"
             "                return None\n"
             "            return value\n"
             "        raise AttributeError(\n"
@@ -3950,13 +3950,35 @@ def _patch_argparse_source(source: str) -> str:
         (
             "        return self._values.get(name, default)",
             "        value = self._values.get(name, default)\n"
-            "        return default if value == _NONE else value",
+            "        return default if isinstance(value, str) and "
+            "value == _NONE else value",
         ),
         (
             "            parts.append(key + \"=\" + repr(self._values[key]))",
             "            value = self._values[key]\n"
             "            parts.append(key + \"=\" + repr(\n"
-            "                None if value == _NONE else value))",
+            "                None if isinstance(value, str) and "
+            "value == _NONE else value))",
+        ),
+        (
+            "        if type_name not in (\"int\", \"float\", \"str\"):",
+            "        if type_name not in (\"int\", \"float\", \"str\", "
+            "\"Path\"):",
+        ),
+        (
+            "# append/count, default, type=int/float/str, choices, required,",
+            "# append/count, default, type=int/float/str/Path, "
+            "choices, required,",
+        ),
+        (
+            "# add_subparsers/add_parser; parse_args(list or sys.argv);",
+            "# add_subparsers/add_parser; parse_args/parse_known_args;",
+        ),
+        (
+            "        if argument.type_name == \"int\":",
+            "        if argument.type_name == \"Path\":\n"
+            "            return value\n"
+            "        if argument.type_name == \"int\":",
         ),
         (
             "        result = namespace if namespace is not None else Namespace()\n"
@@ -3967,27 +3989,46 @@ def _patch_argparse_source(source: str) -> str:
             "        result = namespace if namespace is not None else Namespace()\n"
             "        for argument in self._arguments:\n"
             "            value = argument.default\n"
-            "            result._set(argument.dest,\n"
-            "                         _NONE if value is None else value)\n"
+            "            if value is None:\n"
+            "                value = _NONE\n"
+            "            result._set(argument.dest, value)\n"
             "        seen: list[str] = []\n"
-            "        extras: list[str] = []\n"
-            "        self._known_extras = extras",
+            "        extras: list[int] = []\n"
+            "        position_indices: list[int] = []\n"
+            "        sub_extras: list[str] = []",
         ),
         (
             "                sub.parse_args(argv[i + 1:], result)\n",
             "                sub.parse_args(argv[i + 1:], result, _known)\n"
             "                if _known:\n"
-            "                    extras.extend(sub._known_extras)\n",
+            "                    sub_extras.extend(sub._known_extras)\n",
         ),
         (
             "                if argument is None:\n"
             "                    self.error(\"unrecognized arguments: \" + token)",
             "                if argument is None:\n"
             "                    if _known:\n"
-            "                        extras.append(token)\n"
+            "                        extras.append(i)\n"
             "                        i += 1\n"
             "                        continue\n"
             "                    self.error(\"unrecognized arguments: \" + token)",
+        ),
+        (
+            "            if token == \"--\":\n"
+            "                positionals.extend(argv[i + 1:])\n"
+            "                break",
+            "            if token == \"--\":\n"
+            "                for position in range(i + 1, len(argv)):\n"
+            "                    positionals.append(argv[position])\n"
+            "                    position_indices.append(position)\n"
+            "                break",
+        ),
+        (
+            "            positionals.append(token)\n"
+            "            i += 1",
+            "            positionals.append(token)\n"
+            "            position_indices.append(i)\n"
+            "            i += 1",
         ),
         (
             "        if index < len(positionals):\n"
@@ -3995,10 +4036,20 @@ def _patch_argparse_source(source: str) -> str:
             "                       + \" \".join(positionals[index:]))",
             "        if index < len(positionals):\n"
             "            if _known:\n"
-            "                extras.extend(positionals[index:])\n"
+            "                extras.extend(position_indices[index:])\n"
             "            else:\n"
             "                self.error(\"unrecognized arguments: \"\n"
             "                           + \" \".join(positionals[index:]))",
+        ),
+        (
+            "        return result\n\n"
+            "    def parse_known_args(self, args: list = None,",
+            "        if _known:\n"
+            "            extras.sort()\n"
+            "            self._known_extras = [argv[index] for index in extras]\n"
+            "            self._known_extras.extend(sub_extras)\n"
+            "        return result\n\n"
+            "    def parse_known_args(self, args: list = None,",
         ),
         (
             "        return (self.parse_args(args, namespace), [])",
@@ -4012,7 +4063,8 @@ def _patch_argparse_source(source: str) -> str:
         ),
         (
             "import os\nimport sys\n\n\nclass Namespace:",
-            "import os\nimport sys\n\n\n_NONE = chr(0) + \"pyaot-none\" + chr(0)\n\n\nclass Namespace:",
+            "import os\nimport sys\n\n\n"
+            "_NONE = chr(0) + \"pyaot-none\" + chr(0)\n\n\nclass Namespace:",
         ),
     ]
     for old, new in replacements:

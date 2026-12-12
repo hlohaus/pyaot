@@ -489,13 +489,15 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `TypeError` (no virtual subclassing).
   - `argparse`: `ArgumentParser`, `add_argument` (`store`,
     `store_true`/`store_false`/`store_const`, `append`, `count`,
-    `default`, `type=int`/`float`/`str`, `choices`, `required`,
+    `default`, `type=int`/`float`/`str`/`Path`, `choices`, `required`,
     `help`, `dest`, `nargs`, `const`, `metavar`), positionals,
     `add_subparsers`/`add_parser`, `parse_args`/`parse_known_args`,
     `format_help` (approximate layout). Limits: string values are
     represented as `str` (`store_true` is `"1"`/`""`, so truthiness
-    works; `type=int` values are decimal strings — wrap with `int()`);
-    `parse_known_args` returns unrecognized options and extra positionals.
+    works; `type=int` values are decimal strings — wrap with `int()`;
+    `type=Path` retains path text — wrap with `Path()` before using
+    path methods); `parse_known_args` returns unrecognized options
+    and extra positionals.
   - `inspect`: `isclass` for builtin type values and the
     `Parameter`/`Signature` containers only; `signature`,
     `getfullargspec`, `getsource`, `currentframe`, `stack`,
