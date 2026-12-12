@@ -5,3 +5,4 @@ class Model:
 
 default = Model("")
 gpt_4o = Model("gpt-4o")
+logging = False

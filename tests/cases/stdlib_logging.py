@@ -24,3 +24,11 @@ g.propagate = False
 g.error("oops")
 g.info("hidden")
 print(logging.getLevelName(30), logging.getLogger().name)
+
+
+class Message:
+    def __str__(self):
+        return "custom message"
+
+
+g.error(Message())

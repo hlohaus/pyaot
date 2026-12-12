@@ -114,7 +114,8 @@ compiled with `-std=c11 -Wall -Wextra -lm`
   hash objects, type objects from `type()`, and file handles from
   `open()`. Annotations are honoured, including
   `typing` forms (`Optional[X]`, `Union[...]`, `List[X]`, `Dict[K, V]`,
-  `X | None`; `Any` = tagged dynamic value standalone, foreign under `--ffi`) and `from __future__ import annotations`
+  `X | None`; `Any` and `type[T]` = tagged dynamic value standalone,
+  foreign under `--ffi`) and `from __future__ import annotations`
   (a no-op).
 - **Literals & variables:** int/float/bool/string literals, assignment,
   chained assignment (`a = b = 5`), multiple assignment, tuple/list
@@ -436,6 +437,7 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `Formatter` (`%`-style and basic `{`-style), `Handler`/
     `StreamHandler`/`FileHandler`/`NullHandler`, `Filter`,
     `LoggerAdapter`, `disable`, `getLevelName`/`addLevelName`.
+    Log messages may be non-string objects and are stringified when enabled.
     Limits: `%-args` to one `Logger` method must have one consistent
     static type across calls; `StreamHandler` stream must be a real
     file (`sys.stdout`/`sys.stderr`/`open(...)`, not `io.StringIO`);
@@ -511,7 +513,9 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `Parameter`/`Signature` containers only; `signature`,
     `getfullargspec`, `getsource`, `currentframe`, `stack`,
     `getmembers` raise clear errors (no runtime function/frame
-    objects exist in compiled programs).
+    objects exist in compiled programs). Under `--ffi`, imports use
+    CPython's `inspect` instead; support for native callable
+    introspection remains limited.
   - `threading`: `Lock`/`RLock`/`Event`/`Semaphore`/
     `BoundedSemaphore` with exact single-threaded semantics,
     `current_thread`/`main_thread`/`active_count`/`get_ident`.
@@ -694,7 +698,9 @@ foreign base; overridden methods are dispatched from foreign code
 back into pyaot (e.g. `requests` calling an `AuthBase.__call__`
 override, `unittest` running `TestCase` methods); instances are
 typed `foreign` in pyaot and `isinstance(x, ForeignBase)` is true
-on both sides. Builtin bases (`object`, `type`, builtin exceptions,
+on both sides. Native class wrappers retain their native base
+hierarchy for foreign `isinstance` and `issubclass` checks.
+Builtin bases (`object`, `type`, builtin exceptions,
 `dict`/`list`/`str`/...), `abc.ABCMeta`, and typing special bases
 also become real foreign subclasses under `--ffi` (`abc.ABC` alone
 stays native); an optional-dependency fallback class colliding with

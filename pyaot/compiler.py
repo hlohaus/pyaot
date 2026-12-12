@@ -5952,6 +5952,7 @@ struct PyAny {
 #define PY_ANY_DELETED 20        /* dynamic-attr deletion sentinel */
 #define PY_ANY_FILE 21           /* p = FILE* */
 static PYAOT_UNUSED const char *const *py_any_class_names = NULL;
+static PYAOT_UNUSED const char *const *py_any_class_bases = NULL;
 static PYAOT_UNUSED const int *py_any_class_has_dict = NULL;
 static PYAOT_UNUSED int py_any_class_count = 0;
 const char *const *py_any_subclass_tids = NULL;
@@ -6241,9 +6242,13 @@ static PYAOT_UNUSED PyAny *py_any_from_slot_desc(ListEntry e,
     } else if (py_any_desc_is(d, "foreign")) {
         r = e.p ? py_any_new(PY_ANY_FOREIGN) : py_any_none();
         if (e.p) r->p = e.p;
-    } else if (py_any_desc_is(d, "file")) {
+    } else if (py_any_desc_is(d, "file") ||
+               py_any_desc_is(d, "file_bytes")) {
         r = e.p ? py_any_new(PY_ANY_FILE) : py_any_none();
-        if (e.p) r->p = e.p;
+        if (e.p) {
+            r->p = e.p;
+            r->i = py_any_desc_is(d, "file_bytes");
+        }
     } else {
         r = py_any_none();
     }
@@ -6309,7 +6314,8 @@ static PYAOT_UNUSED void py_any_to_slot_desc(PyAny *a, const char **desc,
         else if (a->tag == PY_ANY_CLASSOBJ) out->s = a->s;
         else if (a->tag == PY_ANY_NONE) out->s = NULL;
         else py_any_check_fail(a, "type");
-    } else if (py_any_desc_is(d, "file")) {
+    } else if (py_any_desc_is(d, "file") ||
+               py_any_desc_is(d, "file_bytes")) {
         if (a->tag == PY_ANY_FILE) out->p = a->p;
         else if (a->tag == PY_ANY_NONE) out->p = NULL;
         else py_any_check_fail(a, "file");
@@ -7705,6 +7711,10 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
         if (py_any_name_in(name, bytes_methods))
             return py_any_bound_builtin(a, name);
         break;
+    case PY_ANY_FILE:
+        if (strcmp(name, "write") == 0 || strcmp(name, "read") == 0)
+            return py_any_bound_builtin(a, name);
+        break;
     case PY_ANY_INT: case PY_ANY_BOOL:
         if (strcmp(name, "real") == 0 || strcmp(name, "numerator") == 0)
             return py_any_int(a->i);
@@ -7960,6 +7970,41 @@ static PYAOT_UNUSED PyAny *py_any_list_of_bytes(List *parts, int mutable_) {
 static PYAOT_UNUSED PyAny *py_any_call_builtin_method(PyAny *recv,
     const char *name, List *args, Dict *kwargs) {
     long long nargs = args ? args->len : 0;
+    if (recv->tag == PY_ANY_FILE) {
+        FILE *file = (FILE *)recv->p;
+        if (strcmp(name, "write") == 0) {
+            if (nargs != 1) py_die("TypeError: write() takes one argument");
+            PyAny *value = py_any_or_none(py_any_arg(args, 0));
+            if (recv->i) {
+                if (value->tag != PY_ANY_FOREIGN &&
+                        value->tag != PY_ANY_BYTES &&
+                        value->tag != PY_ANY_BYTEARRAY)
+                    py_die("TypeError: a bytes-like object is required");
+                PyBytes *b = value->tag == PY_ANY_FOREIGN
+                    ? (PyBytes *)py_any_to_slot(value, "bytes").p
+                    : (PyBytes *)value->p;
+                return py_any_int((long long)fwrite(
+                    b->data, 1, (size_t)b->len, file));
+            }
+            if (value->tag != PY_ANY_STR && value->tag != PY_ANY_FOREIGN)
+                py_die("TypeError: write() argument must be str");
+            const char *s = value->tag == PY_ANY_FOREIGN
+                ? py_any_to_slot(value, "str").s : value->s;
+            size_t len = strlen(s);
+            if (fwrite(s, 1, len, file) != len)
+                py_die("OSError: file write failed");
+            return py_any_int(py_str_len(s));
+        }
+        if (strcmp(name, "read") == 0) {
+            if (nargs > 1) py_die("TypeError: read() takes at most one argument");
+            long long size = py_any_arg_int(args, 0, -1);
+            if (recv->i)
+                return py_any_bytesval(py_file_read_bytes(file, size), 0);
+            if (size >= 0)
+                py_die("NotImplementedError: sized text read is not supported");
+            return py_any_strval(py_file_read_all(file));
+        }
+    }
     if (recv->tag == PY_ANY_STR) {
         const char *s = recv->s;
         if (strcmp(name, "upper") == 0) return py_any_strval(py_str_upper(s));
@@ -13696,6 +13741,20 @@ static PYAOT_UNUSED void pyffi_module_set(const char *mod,
     PyObject *dict = PyModule_GetDict(m);
     if (dict) PyDict_SetItemString(dict, attr, value);
 }
+static PYAOT_UNUSED void pyffi_attach_submodule(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot) return;
+    PyObject *modules = PyImport_GetModuleDict();
+    PyObject *child = PyDict_GetItemString(modules, name);
+    PyObject *parent_name = PyUnicode_FromStringAndSize(name, dot - name);
+    if (!parent_name) pyffi_die_exc();
+    PyObject *parent = PyDict_GetItemWithError(modules, parent_name);
+    Py_DECREF(parent_name);
+    if (!parent && PyErr_Occurred()) pyffi_die_exc();
+    if (parent && child &&
+            PyObject_SetAttrString(parent, dot + 1, child) < 0)
+        pyffi_die_exc();
+}
 static PYAOT_UNUSED PyObject *pyffi_module_dict(const char *mod) {
     PyObject *modules = PyImport_GetModuleDict();
     PyObject *m = modules ? PyDict_GetItemString(modules, mod)
@@ -16003,8 +16062,8 @@ static PyObject *pyffi_native_class(PyAny *a) {
         "            return\n"
         "        raise AttributeError(attr)\n"
         "def _pyaot_make_native_class(name, construct, ops,\n"
-        "                             class_token):\n"
-        "    class _PyaotNative(metaclass=_PyaotNativeMeta):\n"
+        "                             class_token, bases):\n"
+        "    class _PyaotNative(*bases, metaclass=_PyaotNativeMeta):\n"
         /* No __slots__ on the wrapper: subclassing two native
            wrappers from foreign code (provider pattern) would
            otherwise hit an instance lay-out conflict. */
@@ -16114,9 +16173,24 @@ static PyObject *pyffi_native_class(PyAny *a) {
     PyObject *construct = pyffi_make_callback(
         (void *)pyffi_cb_native_construct, (void *)cls_copy,
         a->s && a->s[0] ? a->s : "object");
-    PyObject *args = PyTuple_Pack(4,
+    PyObject *bases = pyffi_check(PyList_New(0));
+    const char *base_ids = py_any_class_bases && a->i >= 0
+        && a->i < py_any_class_count ? py_any_class_bases[a->i] : NULL;
+    while (base_ids && *base_ids) {
+        long long tid = strtoll(base_ids, (char **)&base_ids, 10);
+        PyAny base = {0};
+        base.tag = PY_ANY_CLASSOBJ;
+        base.i = tid;
+        base.s = (char *)py_any_class_names[tid];
+        PyObject *base_cls = pyffi_native_class(&base);
+        if (PyList_Append(bases, base_cls) < 0) pyffi_die_exc();
+        if (*base_ids == ',') base_ids++;
+    }
+    PyObject *base_tuple = pyffi_check(PyList_AsTuple(bases));
+    Py_DECREF(bases);
+    PyObject *args = PyTuple_Pack(5,
         pyffi_from_str(a->s && a->s[0] ? a->s : "object"),
-        construct, ops, pyffi_native_token(a));
+        construct, ops, pyffi_native_token(a), base_tuple);
     cls = pyffi_check(PyObject_CallObject(make, args));
     PyDict_SetItem(cache, key, cls);
     return cls;
@@ -16597,7 +16671,9 @@ def annotation_type(node, owner, compiler=None, module=None):
             kind = "bytes" if inner in ("bytes", "bytearray") else "str"
             return (re_pattern_type(kind) if head_name == "Pattern"
                     else re_match_type(kind))
-        if head_name in ("Callable", "Literal", "Any", "Type", "ClassVar", "Final"):
+        if head_name in ("type", "Type"):
+            return "foreign" if compiler is not None and compiler.ffi else "any"
+        if head_name in ("Callable", "Literal", "Any", "ClassVar", "Final"):
             if head_name in ("ClassVar", "Final"):
                 return annotation_type(node.slice, owner, compiler, module)
             return "unknown"
@@ -20710,6 +20786,9 @@ class Compiler:
         A module that is already loaded (including one still being
         discovered further up a circular import chain) is returned
         as-is, mirroring CPython's partially-initialized modules."""
+        if self.ffi and mod_name == "inspect":
+            self.foreign_modules.add(mod_name)
+            return "ffi:" + mod_name
         if mod_name in SHIM_SOURCES:
             if mod_name in self.modules:
                 return mod_name
@@ -27373,7 +27452,7 @@ class CodeGenerator:
             # trampoline hold foreign objects under --ffi.
             return "foreign" if self.c.ffi else "any"
         if t in ("file", "file_bytes"):
-            return "file"
+            return t
         if is_list(t):
             e = self.any_descriptor(list_elem_type(t))
             return "list:" + e if e else None
@@ -29275,6 +29354,16 @@ class CodeGenerator:
             self.lines.append(
                 f"static const char *const _py_any_subclass_tids"
                 f"[{max_tid + 1}] = {{{', '.join(subtids)}}};")
+            if c.ffi:
+                bases = [
+                    c_escape(",".join(str(c.classes[key].tid)
+                                      for key in by_tid[tid].base_keys))
+                    if tid in by_tid else "NULL"
+                    for tid in range(max_tid + 1)
+                ]
+                self.lines.append(
+                    f"static const char *const _py_any_class_bases"
+                    f"[{max_tid + 1}] = {{{', '.join(bases)}}};")
         for module in c.module_order:
             for fn in module.functions.values():
                 self.lines.append(
@@ -29359,6 +29448,8 @@ class CodeGenerator:
             self.emit(1, f"py_any_class_count = {max_tid + 1};")
             self.emit(1, "py_any_subclass_tids = "
                          "_py_any_subclass_tids;")
+            if c.ffi:
+                self.emit(1, "py_any_class_bases = _py_any_class_bases;")
             self.emit(1, f"py_class_dyn_table = (Dict **)calloc("
                          f"{max_tid + 1}, sizeof(Dict *));")
             for hook in ("str", "truthy", "len", "call", "getattr",
@@ -30121,6 +30212,11 @@ class CodeGenerator:
             self.lines.append("    " + line if line else line)
         if self.c.ffi:
             self.emit(2, f"sync_{module.prefix}(0);")
+            if module.name != "__main__" \
+                    and module.name not in SHIM_SOURCES \
+                    and module.name.split(".")[0] not in SHIM_SOURCES:
+                self.emit(2, f"pyffi_attach_submodule("
+                             f"{c_escape(module.name)});")
         self.emit(2, "py_handler = _init_prev;")
         self.emit(1, "}")
         self.emit(1, f"g_init_state_{module.prefix} = 2;")
@@ -32549,7 +32645,8 @@ class CodeGenerator:
                     self.emit(indent, "}")
                     return
             # property setter?
-            if not (isinstance(target.value, ast.Name) and (
+            chain = resolve_module_attr(target, scope.module, self.c.modules)
+            if chain is None and not (isinstance(target.value, ast.Name) and (
                     target.value.id in scope.module.imports
                     or self.c.resolve_class_name(scope.module,
                                                  target.value.id))):
@@ -39102,7 +39199,8 @@ class CodeGenerator:
                         f"{has_end}, {is_prefix})")
                 return (f"({tmp} = {codes[0]}, "
                         f"({' || '.join(checks) if checks else '0'}))"), "bool"
-            return (f"py_str_affix_range({obj_code}, {codes[0]}, {start}, "
+            affix = self.cast(codes[0], types[0], "str")
+            return (f"py_str_affix_range({obj_code}, {affix}, {start}, "
                     f"{end}, {has_end}, {is_prefix})"), "bool"
         if attr in ("isdigit", "isalpha", "isalnum", "isspace"):
             return f"py_str_{attr}({obj_code})", "bool"
@@ -39257,11 +39355,10 @@ class CodeGenerator:
             return (f"py_bytes_splitlines({obj_code}, {keepends}, "
                     f"{mutable})"), make_list(obj_t)
         if attr == "join":
-            if is_tuple(types[0]):
-                # materialise tuple (already a List) directly
-                return (f"py_bytes_join({obj_code}, {codes[0]}, "
-                        f"{mutable})"), obj_t
-            return (f"py_bytes_join({obj_code}, {codes[0]}, "
+            parts = self.cast(codes[0], types[0], "list:bytes") \
+                if is_list(types[0]) and list_elem_type(types[0]) != "bytes" \
+                else codes[0]
+            return (f"py_bytes_join({obj_code}, {parts}, "
                     f"{mutable})"), obj_t
         if attr in ("find", "rfind", "index", "rindex", "count"):
             start = opt_int(1, "0")
@@ -39319,10 +39416,12 @@ class CodeGenerator:
                     f"{from_right}, {mutable})"), \
                 make_tuple([obj_t, obj_t, obj_t])
         if attr == "append":
-            return f"py_bytes_append_byte({obj_code}, {codes[0]})", "void"
+            value = self.cast(codes[0], types[0], "int")
+            return f"py_bytes_append_byte({obj_code}, {value})", "void"
         if attr == "insert":
-            return (f"py_bytes_insert({obj_code}, {codes[0]}, "
-                    f"{codes[1]})"), "void"
+            index = self.cast(codes[0], types[0], "int")
+            value = self.cast(codes[1], types[1], "int")
+            return f"py_bytes_insert({obj_code}, {index}, {value})", "void"
         if attr == "extend":
             if is_list(types[0]):
                 value = f"py_bytes_from_list({codes[0]}, 0)"
