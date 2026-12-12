@@ -4056,7 +4056,415 @@ def _patch_argparse_source(source: str) -> str:
             "    pass\n"
             "\n"
             "\n"
+            "class BooleanOptionalAction:\n"
+            "    pass\n"
+            "\n"
+            "\n"
             "class Namespace:",
+        ),
+        # Typed Namespace values: type=int/float -> int/float,
+        # store_true/store_false/BooleanOptionalAction -> bool.
+        (
+            "# Limits (documented deviations): Namespace values are all str\n"
+            "# (store_true -> \"1\"/\"\" so truthiness works; type=int values are\n"
+            "# decimal strings -- wrap with int()); default values must be str\n"
+            "# (or bool/int converted via str()); help layout approximates\n"
+            "# CPython; formatter_class is accepted and ignored.\n",
+            "# Namespace values are typed as in CPython: type=int/float\n"
+            "# gives int/float, store_true/store_false and\n"
+            "# BooleanOptionalAction give bool (default None for the\n"
+            "# latter), count defaults to None, choices are checked\n"
+            "# after type conversion, string defaults are converted\n"
+            "# with type=. Limits: help layout approximates CPython;\n"
+            "# formatter_class is accepted and ignored.\n",
+        ),
+        # type=Path / arbitrary callable type= (g4f client):
+        # Namespace values may then be real objects, not str.
+        (
+            "    def __init__(self, **kwargs: str):\n"
+            "        self._values: dict[str, str] = {}",
+            "    def __init__(self, **kwargs):\n"
+            "        self._values = {}",
+        ),
+        (
+            "    def _set(self, name: str, value: str):",
+            "    def _set(self, name: str, value: Any):",
+        ),
+        (
+            "    def _get(self, name: str, default: str = \"\"):",
+            "    def _get(self, name: str, default: Any = \"\"):",
+        ),
+        (
+            "            if value == _NONE:\n"
+            "                return None",
+            "            if isinstance(value, str) and value == _NONE:\n"
+            "                return None",
+        ),
+        (
+            "        return default if value == _NONE else value",
+            "        if isinstance(value, str) and value == _NONE:\n"
+            "            return default\n"
+            "        return value",
+        ),
+        (
+            "                None if value == _NONE else value))",
+            "                None if isinstance(value, str)\n"
+            "                and value == _NONE else value))",
+        ),
+        (
+            "                 default: str, type_name: str, choices: list[str],\n"
+            "                 required: bool, help_text: str, nargs: str,\n"
+            "                 const: str, metavar: str):",
+            "                 default: Any, type_name: str, choices: Any,\n"
+            "                 required: bool, help_text: str, nargs: str,\n"
+            "                 const: Any, metavar: str, type_callable: Any = None,\n"
+            "                 neg_names: list = None):",
+        ),
+        (
+            "        self.const = const\n"
+            "        self.metavar = metavar",
+            "        self.const = const\n"
+            "        self.metavar = metavar\n"
+            "        self.type_callable = type_callable\n"
+            "        self.neg_names = neg_names if neg_names is not None else []",
+        ),
+        (
+            "    def add_argument(self, *names: str, action: str = None,\n",
+            "    def add_argument(self, *names: str, action: Any = None,\n",
+        ),
+        (
+            "                     type=None, choices: list[str] = None,\n",
+            "                     type=None, choices: Any = None,\n",
+        ),
+        (
+            "                     nargs: str = None, const: str = None, "
+            "default: str = None,",
+            "                     nargs: Any = None, const: Any = None,\n"
+            "                     default: Any = None,",
+        ),
+        (
+            "        type_name = \"str\"\n"
+            "        if type is not None:\n"
+            "            type_name = type.__name__\n"
+            "            if type_name not in (\"int\", \"float\", \"str\"):\n"
+            "                raise ValueError(\n"
+            "                    \"pyaot: argparse type= only supports "
+            "int/float/str\")",
+            "        type_name = \"str\"\n"
+            "        type_callable = None\n"
+            "        if type is not None:\n"
+            "            type_name = getattr(type, \"__name__\", \"callable\")\n"
+            "            if type_name not in (\"int\", \"float\", \"str\"):\n"
+            "                # e.g. type=Path: call it, store real object\n"
+            "                type_callable = type",
+        ),
+        (
+            "        default_text: str = None\n"
+            "        if default is not None:\n"
+            "            if action in (\"store_true\", \"store_false\"):\n"
+            "                default_text = \"1\" if default in "
+            "(\"1\", \"True\", \"true\") else \"\"\n"
+            "            else:\n"
+            "                default_text = str(default)",
+            "        default_text = None\n"
+            "        if default is not None:\n"
+            "            # Stored as given; string defaults are converted\n"
+            "            # with type= at parse time (see parse_args).\n"
+            "            default_text = default",
+        ),
+        (
+            "            nargs_text, const if const is not None else \"\",\n"
+            "            metavar if metavar is not None else \"\")",
+            "            nargs_text, const if const is not None else \"\",\n"
+            "            metavar if metavar is not None else \"\",\n"
+            "            type_callable)",
+        ),
+        (
+            "    def _convert(self, argument: _Argument, value: str):\n"
+            "        if len(argument.choices) > 0 and value not in "
+            "argument.choices:",
+            "    def _convert(self, argument: _Argument, value: Any):\n"
+            "        if not isinstance(value, str):\n"
+            "            return value\n"
+            "        if len(argument.choices) > 0 and value not in "
+            "argument.choices:",
+        ),
+        (
+            "        if argument.type_name == \"int\":",
+            "        if argument.type_callable is not None:\n"
+            "            try:\n"
+            "                return argument.type_callable(value)\n"
+            "            except (TypeError, ValueError):\n"
+            "                self.error(\"argument \" + argument.names[0]\n"
+            "                           + \": invalid \" + argument.type_name\n"
+            "                           + \" value: \" + repr(value))\n"
+            "        if argument.type_name == \"int\":",
+        ),
+        (
+            "                    if argument.action == \"append\":\n"
+            "                        existing = result._get(argument.dest, \"\")\n"
+            "                        joined = \",\".join(converted)\n"
+            "                        result._set(argument.dest,\n"
+            "                                    existing + \",\" + joined\n"
+            "                                    if existing else joined)\n"
+            "                    elif len(converted) == 1:\n"
+            "                        result._set(argument.dest, converted[0])\n"
+            "                    else:\n"
+            "                        result._set(argument.dest, "
+            "\",\".join(converted))",
+            "                    if argument.action == \"append\":\n"
+            "                        existing = result._get(\n"
+            "                            argument.dest, [])\n"
+            "                        if not isinstance(existing, list):\n"
+            "                            existing = []\n"
+            "                        existing.extend(converted)\n"
+            "                        result._set(argument.dest, existing)\n"
+            "                    elif (len(converted) == 1 and\n"
+            "                            argument.nargs in (\"\", \"?\")):\n"
+            "                        result._set(argument.dest, converted[0])\n"
+            "                    else:\n"
+            "                        result._set(argument.dest, converted)",
+        ),
+        (
+            "        elif action == \"append\":\n"
+            "            default_text = \"\"",
+            "        elif action == \"append\":\n"
+            "            default_text = None",
+        ),
+        (
+            "                converted = [self._convert(argument, v) "
+            "for v in values]\n"
+            "                result._set(argument.dest, \",\".join(converted))",
+            "                converted = [self._convert(argument, v) "
+            "for v in values]\n"
+            "                result._set(argument.dest, converted)",
+        ),
+        # --- typed values (int/float/bool) ---
+        (
+            "        if action is None:\n"
+            "            action = \"store\"\n"
+            "        if action not in (\"store\", \"store_true\", \"store_false\",\n"
+            "                          \"store_const\", \"append\", \"count\", \"help\",\n"
+            "                          \"version\"):\n"
+            "            raise ValueError(\"unknown action \" + repr(action))",
+            "        boolean_optional = False\n"
+            "        if action is not None and not isinstance(action, str):\n"
+            "            if getattr(action, \"__name__\", \"\") == \\\n"
+            "                    \"BooleanOptionalAction\":\n"
+            "                boolean_optional = True\n"
+            "                action = \"boolean_optional\"\n"
+            "            else:\n"
+            "                raise ValueError(\"unknown action \" + repr(action))\n"
+            "        if action is None:\n"
+            "            action = \"store\"\n"
+            "        if action == \"boolean_optional\":\n"
+            "            boolean_optional = True\n"
+            "        if action not in (\"store\", \"store_true\", \"store_false\",\n"
+            "                          \"store_const\", \"append\", \"count\", \"help\",\n"
+            "                          \"version\", \"boolean_optional\"):\n"
+            "            raise ValueError(\"unknown action \" + repr(action))",
+        ),
+        (
+            "        elif action == \"store_true\":\n"
+            "            default_text = \"\"\n"
+            "        elif action == \"store_false\":\n"
+            "            default_text = \"1\"\n"
+            "        elif action == \"count\":\n"
+            "            default_text = \"0\"",
+            "        elif action == \"store_true\":\n"
+            "            default_text = False\n"
+            "        elif action == \"store_false\":\n"
+            "            default_text = True\n"
+            "        elif action == \"boolean_optional\":\n"
+            "            default_text = None\n"
+            "        elif action == \"count\":\n"
+            "            default_text = None",
+        ),
+        (
+            "        choice_list: list[str] = []\n"
+            "        if choices is not None:\n"
+            "            for choice in choices:\n"
+            "                choice_list.append(str(choice))",
+            "        choice_list = []\n"
+            "        if choices is not None:\n"
+            "            choice_list = list(choices)",
+        ),
+        (
+            "        argument = _Argument(\n",
+            "        neg_names: list[str] = []\n"
+            "        if boolean_optional:\n"
+            "            for name in name_list:\n"
+            "                if name.startswith(\"--\"):\n"
+            "                    neg_names.append(\"--no-\" + name[2:])\n"
+            "        argument = _Argument(\n",
+        ),
+        (
+            "            nargs_text, const if const is not None else \"\",\n"
+            "            metavar if metavar is not None else \"\",\n"
+            "            type_callable)",
+            "            nargs_text, const,\n"
+            "            metavar if metavar is not None else \"\",\n"
+            "            type_callable, neg_names)",
+        ),
+        (
+            "            if argument.is_optional() and name in argument.names:",
+            "            if argument.is_optional() and (name in argument.names\n"
+            "                                           or name in argument.neg_names):",
+        ),
+        (
+            "            label = \", \".join(argument.names)",
+            "            label = \", \".join(argument.names + argument.neg_names)",
+        ),
+        # _convert: type conversion first, choices checked on the
+        # converted value; _convert_typed skips the choices check
+        # (used for defaults, which CPython does not validate).
+        (
+            "    def _convert(self, argument: _Argument, value: Any):\n"
+            "        if not isinstance(value, str):\n"
+            "            return value\n"
+            "        if len(argument.choices) > 0 and value not in "
+            "argument.choices:\n"
+            "            self.error(\"argument \" + argument.names[0]\n"
+            "                       + \": invalid choice: \" + repr(value)\n"
+            "                       + \" (choose from \"\n"
+            "                       + \", \".join([repr(c) for c in argument.choices])\n"
+            "                       + \")\")",
+            "    def _convert(self, argument: _Argument, value: Any):\n"
+            "        converted = self._convert_typed(argument, value)\n"
+            "        if len(argument.choices) > 0 and converted not in \\\n"
+            "                argument.choices:\n"
+            "            self.error(\"argument \" + argument.names[0]\n"
+            "                       + \": invalid choice: \" + repr(converted)\n"
+            "                       + \" (choose from \"\n"
+            "                       + \", \".join([repr(c) for c in argument.choices])\n"
+            "                       + \")\")\n"
+            "        return converted\n"
+            "\n"
+            "    def _convert_typed(self, argument: _Argument, value: Any):\n"
+            "        if not isinstance(value, str):\n"
+            "            return value",
+        ),
+        (
+            "                return str(int(value))",
+            "                return int(value)",
+        ),
+        (
+            "                return str(float(value))",
+            "                return float(value)",
+        ),
+        # String defaults converted with type= at parse time.
+        (
+            "        for argument in self._arguments:\n"
+            "            value = argument.default\n"
+            "            result._set(argument.dest,\n"
+            "                         _NONE if value is None else value)",
+            "        for argument in self._arguments:\n"
+            "            value = argument.default\n"
+            "            if isinstance(value, str) and (\n"
+            "                    argument.type_callable is not None\n"
+            "                    or argument.type_name in (\"int\", \"float\")):\n"
+            "                value = self._convert_typed(argument, value)\n"
+            "            result._set(argument.dest,\n"
+            "                         _NONE if value is None else value)",
+        ),
+        (
+            "                if argument.action == \"store_true\":\n"
+            "                    result._set(argument.dest, \"1\")\n"
+            "                    i += 1\n"
+            "                elif argument.action == \"store_false\":\n"
+            "                    result._set(argument.dest, \"\")\n"
+            "                    i += 1",
+            "                if argument.action == \"boolean_optional\":\n"
+            "                    if \"=\" in token:\n"
+            "                        self.error(\n"
+            "                            \"argument \" + argument.names[0]\n"
+            "                            + \"/\" + argument.neg_names[0]\n"
+            "                            + \": ignored explicit argument \"\n"
+            "                            + repr(token.split(\"=\", 1)[1]))\n"
+            "                    result._set(argument.dest,\n"
+            "                                token not in argument.neg_names)\n"
+            "                    i += 1\n"
+            "                elif argument.action == \"store_true\":\n"
+            "                    result._set(argument.dest, True)\n"
+            "                    i += 1\n"
+            "                elif argument.action == \"store_false\":\n"
+            "                    result._set(argument.dest, False)\n"
+            "                    i += 1",
+        ),
+        (
+            "                elif argument.action == \"count\":\n"
+            "                    current = result._get(argument.dest, \"0\")\n"
+            "                    result._set(argument.dest,\n"
+            "                                str(int(current if current else \"0\") + 1))\n"
+            "                    i += 1",
+            "                elif argument.action == \"count\":\n"
+            "                    current = result._get(argument.dest, None)\n"
+            "                    result._set(argument.dest,\n"
+            "                                (current if isinstance(current, int)\n"
+            "                                 and not isinstance(current, bool)\n"
+            "                                 else 0) + 1)\n"
+            "                    i += 1",
+        ),
+        # append: copy the default list; multi-value nargs appends
+        # the whole list as one element (CPython), single-value
+        # nargs appends the value.
+        (
+            "                    if argument.action == \"append\":\n"
+            "                        existing = result._get(\n"
+            "                            argument.dest, [])\n"
+            "                        if not isinstance(existing, list):\n"
+            "                            existing = []\n"
+            "                        existing.extend(converted)\n"
+            "                        result._set(argument.dest, existing)",
+            "                    if argument.action == \"append\":\n"
+            "                        existing = result._get(\n"
+            "                            argument.dest, [])\n"
+            "                        if not isinstance(existing, list):\n"
+            "                            existing = []\n"
+            "                        else:\n"
+            "                            existing = list(existing)\n"
+            "                        if argument.nargs in (\"\", \"?\"):\n"
+            "                            existing.append(\n"
+            "                                converted[0] if converted else None)\n"
+            "                        else:\n"
+            "                            existing.append(converted)\n"
+            "                        result._set(argument.dest, existing)",
+        ),
+        # Positional nargs='*'/'+' with an explicit default and no
+        # values keeps the default; nargs=<int> takes that many.
+        (
+            "                converted = [self._convert(argument, v) "
+            "for v in values]\n"
+            "                result._set(argument.dest, converted)",
+            "                converted = [self._convert(argument, v) "
+            "for v in values]\n"
+            "                if converted or argument.default is None:\n"
+            "                    result._set(argument.dest, converted)",
+        ),
+        (
+            "            elif argument.nargs == \"?\":\n"
+            "                if index < len(positionals):\n"
+            "                    result._set(argument.dest, self._convert(\n"
+            "                        argument, positionals[index]))\n"
+            "                    index += 1\n"
+            "                elif argument.default is not None:\n"
+            "                    result._set(argument.dest, argument.default)",
+            "            elif argument.nargs.isdigit():\n"
+            "                count = int(argument.nargs)\n"
+            "                if index + count > len(positionals):\n"
+            "                    self.error(\"the following arguments are \"\n"
+            "                               \"required: \" + argument.dest)\n"
+            "                values = positionals[index:index + count]\n"
+            "                index += count\n"
+            "                result._set(argument.dest,\n"
+            "                            [self._convert(argument, v)\n"
+            "                             for v in values])\n"
+            "            elif argument.nargs == \"?\":\n"
+            "                if index < len(positionals):\n"
+            "                    result._set(argument.dest, self._convert(\n"
+            "                        argument, positionals[index]))\n"
+            "                    index += 1\n"
+            "                # else: default already set (converted) above",
         ),
     ]
     for old, new in replacements:
@@ -4071,6 +4479,310 @@ def _patch_argparse_source(source: str) -> str:
 
 _ARGPARSE = _patch_argparse_source(_ARGPARSE)
 del _patch_argparse_source
+
+
+
+# Synthetic bases for subclassing builtin containers
+# (class MyDict(dict), optional-import fallback class D(dict)).
+# Storage is a real container in _data; protocol methods
+# delegate.  isinstance(x, dict) for such subclasses and
+# C-level dict operations on them are not modelled.
+_BUILTIN_BASES = '''
+class _DictBase:
+    def __init__(self, *args, **kwargs):
+        self._data = {}
+        if args:
+            self.update(args[0])
+        if kwargs:
+            self.update(kwargs)
+
+    def update(self, other=None, **kwargs):
+        if other is not None:
+            if hasattr(other, "keys"):
+                for key in other.keys():
+                    self._data[key] = other[key]
+            else:
+                for key, value in other:
+                    self._data[key] = value
+        for key, value in kwargs.items():
+            self._data[key] = value
+
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __setitem__(self, key, value):
+        self._data[key] = value
+
+    def __delitem__(self, key):
+        del self._data[key]
+
+    def __contains__(self, key):
+        return key in self._data
+
+    def __len__(self):
+        return len(self._data)
+
+    def __iter__(self):
+        return iter(list(self._data.keys()))
+
+    def __bool__(self):
+        return len(self._data) > 0
+
+    def __eq__(self, other):
+        if isinstance(other, _DictBase):
+            other = other._data
+        if isinstance(other, dict):
+            if len(self._data) != len(other):
+                return False
+            for key in self._data:
+                if key not in other or self._data[key] != other[key]:
+                    return False
+            return True
+        return NotImplemented
+
+    def __repr__(self):
+        return repr(self._data)
+
+    def __str__(self):
+        return repr(self._data)
+
+    def get(self, key, default=None):
+        return self._data.get(key, default)
+
+    def keys(self):
+        return list(self._data.keys())
+
+    def values(self):
+        return list(self._data.values())
+
+    def items(self):
+        return list(self._data.items())
+
+    def pop(self, key, *args):
+        if key in self._data:
+            return self._data.pop(key)
+        if args:
+            return args[0]
+        raise KeyError(key)
+
+    def popitem(self):
+        key = list(self._data.keys())[-1]
+        return key, self._data.pop(key)
+
+    def setdefault(self, key, default=None):
+        if key not in self._data:
+            self._data[key] = default
+        return self._data[key]
+
+    def clear(self):
+        self._data.clear()
+
+    def copy(self):
+        return dict(self._data)
+
+
+class _ListBase:
+    def __init__(self, *args):
+        self._data = list(args[0]) if args else []
+
+    def __getitem__(self, index):
+        return self._data[index]
+
+    def __setitem__(self, index, value):
+        self._data[index] = value
+
+    def __delitem__(self, index):
+        del self._data[index]
+
+    def __contains__(self, value):
+        return value in self._data
+
+    def __len__(self):
+        return len(self._data)
+
+    def __iter__(self):
+        return iter(list(self._data))
+
+    def __bool__(self):
+        return len(self._data) > 0
+
+    def __eq__(self, other):
+        if isinstance(other, _ListBase):
+            other = other._data
+        if isinstance(other, list):
+            if len(self._data) != len(other):
+                return False
+            for i in range(len(self._data)):
+                if self._data[i] != other[i]:
+                    return False
+            return True
+        return NotImplemented
+
+    def __repr__(self):
+        return repr(self._data)
+
+    def __str__(self):
+        return repr(self._data)
+
+    def append(self, value):
+        self._data.append(value)
+
+    def extend(self, values):
+        self._data.extend(values)
+
+    def insert(self, index, value):
+        self._data.insert(index, value)
+
+    def remove(self, value):
+        self._data.remove(value)
+
+    def pop(self, index=-1):
+        return self._data.pop(index)
+
+    def clear(self):
+        self._data.clear()
+
+    def index(self, value, *args):
+        return self._data.index(value, *args)
+
+    def count(self, value):
+        return self._data.count(value)
+
+    def sort(self, reverse=False):
+        self._data.sort(reverse=reverse)
+
+    def reverse(self):
+        self._data.reverse()
+
+    def copy(self):
+        return list(self._data)
+
+
+class _StrBase:
+    def __new__(cls, *args, **kwargs):
+        return object.__new__(cls)
+
+    def __init__(self, *args, **kwargs):
+        self._data = str(args[0]) if args else ""
+
+    def __str__(self):
+        return self._data
+
+    def __repr__(self):
+        return repr(self._data)
+
+    def __len__(self):
+        return len(self._data)
+
+    def __getitem__(self, index):
+        return self._data[index]
+
+    def __contains__(self, value):
+        return value in self._data
+
+    def __iter__(self):
+        return iter(list(self._data))
+
+    def __bool__(self):
+        return len(self._data) > 0
+
+    def __eq__(self, other):
+        if isinstance(other, _StrBase):
+            return self._data == other._data
+        if isinstance(other, str):
+            return self._data == other
+        return NotImplemented
+
+    def __lt__(self, other):
+        return self._data < str(other)
+
+    def __hash__(self):
+        return hash(self._data)
+
+    def __add__(self, other):
+        return self._data + str(other)
+
+    def upper(self):
+        return self._data.upper()
+
+    def lower(self):
+        return self._data.lower()
+
+    def strip(self, *args):
+        return self._data.strip(*args)
+
+    def split(self, *args):
+        return self._data.split(*args)
+
+    def join(self, values):
+        return self._data.join(values)
+
+    def startswith(self, prefix):
+        return self._data.startswith(prefix)
+
+    def endswith(self, suffix):
+        return self._data.endswith(suffix)
+
+    def replace(self, old, new, *args):
+        return self._data.replace(old, new, *args)
+
+    def format(self, *args, **kwargs):
+        return self._data.format(*args, **kwargs)
+
+
+class _SetBase:
+    def __init__(self, *args):
+        self._data = set(args[0]) if args else set()
+
+    def __contains__(self, value):
+        return value in self._data
+
+    def __len__(self):
+        return len(self._data)
+
+    def __iter__(self):
+        return iter(list(self._data))
+
+    def __bool__(self):
+        return len(self._data) > 0
+
+    def __eq__(self, other):
+        if isinstance(other, _SetBase):
+            return self._data == other._data
+        if isinstance(other, (set, frozenset)):
+            return self._data == other
+        return NotImplemented
+
+    def __repr__(self):
+        return repr(self._data)
+
+    def __str__(self):
+        return repr(self._data)
+
+    def add(self, value):
+        self._data.add(value)
+
+    def discard(self, value):
+        self._data.discard(value)
+
+    def remove(self, value):
+        self._data.remove(value)
+
+    def clear(self):
+        self._data.clear()
+
+    def copy(self):
+        return set(self._data)
+
+    def union(self, other):
+        return self._data.union(other)
+
+    def intersection(self, other):
+        return self._data.intersection(other)
+
+    def difference(self, other):
+        return self._data.difference(other)
+'''
 
 
 SHIM_SOURCES = {
@@ -4091,4 +4803,5 @@ SHIM_SOURCES = {
     "inspect": _INSPECT,
     "threading": _THREADING,
     "shutil": _SHUTIL,
+    "_pyaot_builtin_bases": _BUILTIN_BASES,
 }

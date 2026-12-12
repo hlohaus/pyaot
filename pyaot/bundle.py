@@ -425,12 +425,36 @@ def _stdlib_files(dynload_suffix=None):
     return files
 
 
+def _pyc_bytes(source, arc):
+    """Unchecked-hash .pyc for a bundled .py (PEP 552 flags=0x1:
+    hash-based, check_source off, so extraction mtimes do not
+    matter).  Returns None if the source does not compile with
+    the build interpreter (e.g. newer syntax); the runtime then
+    compiles from source as before."""
+    import importlib.util
+    import marshal
+    import struct
+    try:
+        code = compile(source, arc, "exec", dont_inherit=True)
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return None
+    header = importlib.util.MAGIC_NUMBER + struct.pack(
+        "<I", 0x1) + importlib.util.source_hash(source)
+    return header + marshal.dumps(code)
+
+
 def build_bundle(distributions, include_stdlib=False,
                  dynload_suffix=None):
     """Zip the distributions' files (as recorded in their RECORD,
     relative to site-packages) into an in-memory archive.
-    Returns (zip_bytes, info dict).  __pycache__/*.pyc are skipped
-    (regenerated at runtime); files recorded outside site-packages
+    Returns (zip_bytes, info dict).  Pre-existing __pycache__/*.pyc
+    are skipped; instead every bundled .py gets a freshly compiled
+    unchecked-hash .pyc alongside it (PYAOT_NO_PYC=1 disables), so
+    first run does not pay bytecode compilation for thousands of
+    files (~2s on the g4f bundle).  A .pyc whose magic does not
+    match the runtime interpreter is ignored by CPython, which
+    recompiles from the bundled .py, so cross-version bundles stay
+    correct.  Files recorded outside site-packages
     (console scripts, data files) are skipped and reported.
     include_stdlib (--static-python) additionally embeds the
     CPython standard library under __pyaot_stdlib__/."""
@@ -488,6 +512,20 @@ def build_bundle(distributions, include_stdlib=False,
             if arc.endswith(".so") or ".so." in arc:
                 data = _stripped(data)
             zf.writestr(info, data)
+            if arc.endswith(".py") and not os.environ.get(
+                    "PYAOT_NO_PYC"):
+                pyc = _pyc_bytes(data, arc)
+                if pyc is not None:
+                    parts = arc.split("/")
+                    tag = sys.implementation.cache_tag
+                    stem = parts[-1][:-3]
+                    parc = "/".join(parts[:-1] + [
+                        "__pycache__", f"{stem}.{tag}.pyc"])
+                    pinfo = zipfile.ZipInfo(
+                        parc, date_time=(1980, 1, 1, 0, 0, 0))
+                    pinfo.compress_type = zipfile.ZIP_DEFLATED
+                    pinfo.external_attr = 0o644 << 16
+                    zf.writestr(pinfo, pyc)
         info = zipfile.ZipInfo(".pyaot-bundle.json",
                                date_time=(1980, 1, 1, 0, 0, 0))
         info.compress_type = zipfile.ZIP_DEFLATED

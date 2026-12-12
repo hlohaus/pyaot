@@ -199,6 +199,8 @@ SHIM_CONSTS = {
     "sys": {"platform": ("str", "PYAOT_PLATFORM"),
             "maxsize": ("int", "9223372036854775807LL"),
             "byteorder": ("str", "py_sys_byteorder()"),
+            "version_info": ("any", "py_sys_version_info(%d, %d, %d)"
+                             % sys.version_info[:3]),
             "argv": ("list:str", "py_sys_argv()"),
             "stdout": ("file", "stdout"),
             "stderr": ("file", "stderr"),
@@ -5966,6 +5968,8 @@ static PYAOT_UNUSED PyAny *(*py_any_foreign_binop_hook)(PyAny *, PyAny *, int) =
 static PYAOT_UNUSED int (*py_any_foreign_compare_hook)(PyAny *, PyAny *, int) = NULL;
 static PYAOT_UNUSED long long (*py_any_foreign_len_hook)(PyAny *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_foreign_getitem_hook)(PyAny *, PyAny *) = NULL;
+static PYAOT_UNUSED PyAny *(*py_any_foreign_slice_hook)(
+    PyAny *, PyAny *, PyAny *, PyAny *) = NULL;
 static PYAOT_UNUSED void (*py_any_foreign_setitem_hook)(PyAny *, PyAny *, PyAny *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_foreign_call_hook)(PyAny *, List *, Dict *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_foreign_getattr_hook)(PyAny *, const char *, int *) = NULL;
@@ -6293,7 +6297,12 @@ static PYAOT_UNUSED void py_any_to_slot_desc(PyAny *a, const char **desc,
         else py_any_check_fail(a, "file");
     } else if (strncmp(d, "list:", 5) == 0) {
         if (a->tag == PY_ANY_NONE) { out->p = NULL; }
-        else if (a->tag != PY_ANY_LIST) py_any_check_fail(a, "list");
+        /* Any-calls pack *args as a tuple; native varargs params
+           are list[T] internally (argparse type=Path calls the
+           Path class through Any).  Accept tuple elementwise,
+           mirroring the tuple branch accepting list. */
+        else if (a->tag != PY_ANY_LIST && a->tag != PY_ANY_TUPLE)
+            py_any_check_fail(a, "list");
         else {
             List *r = py_list_new();
             long long n = py_any_container_len(a);
@@ -7277,6 +7286,8 @@ static PYAOT_UNUSED PyAny *py_any_getitem(PyAny *a, PyAny *key) {
 static PYAOT_UNUSED PyAny *py_any_slice(PyAny *a, PyAny *lo, PyAny *hi,
                                         PyAny *step) {
     a = py_any_or_none(a);
+    if (a->tag == PY_ANY_FOREIGN && py_any_foreign_slice_hook)
+        return py_any_foreign_slice_hook(a, lo, hi, step);
     long long n;
     if (a->tag == PY_ANY_STR) n = (long long)strlen(a->s);
     else if (a->tag == PY_ANY_BYTES || a->tag == PY_ANY_BYTEARRAY)
@@ -7604,6 +7615,7 @@ static PYAOT_UNUSED void py_any_attr_error(PyAny *a, const char *name) {
                 py_str_concat(name, "'"))));
     py_die(msg);
 }
+static PyAny *py_version_info_singleton;
 static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
                                               int *found) {
     a = py_any_or_none(a);
@@ -7660,6 +7672,14 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
             return py_any_bound_builtin(a, name);
         break;
     case PY_ANY_TUPLE:
+        if (a == py_version_info_singleton) {
+            static const char *const fields[] = {
+                "major", "minor", "micro", "releaselevel",
+                "serial", NULL};
+            for (int i = 0; fields[i]; i++)
+                if (strcmp(name, fields[i]) == 0)
+                    return py_any_elem_at(a, i);
+        }
         if (py_any_name_in(name, tuple_methods))
             return py_any_bound_builtin(a, name);
         break;
@@ -8669,6 +8689,10 @@ static PYAOT_UNUSED PyAny *py_any_call_typeobj(const char *name,
     return NULL;
 }
 static PYAOT_UNUSED PyAny *py_any_call_builtin_fn(const char *name, List *args, Dict *kwargs);
+static PYAOT_UNUSED PyAny *py_json_parse_any(char *text);
+static PYAOT_UNUSED char *py_any_json_encode(PyAny *a, int ensure,
+        int sort_keys, const char *indent, const char *item_sep,
+        const char *key_sep, long long level);
 static PYAOT_UNUSED PyAny *py_any_call(PyAny *fn, List *args, Dict *kwargs) {
     fn = py_any_or_none(fn);
     if (!args) args = py_list_new();
@@ -9079,6 +9103,55 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_fn(const char *name,
     long long nargs = args ? args->len : 0;
     PyAny *a0 = nargs > 0 ? py_any_or_none((PyAny *)args->data[0].p)
                           : NULL;
+    if (strcmp(name, "__pyaot_json_dumps") == 0) {
+        int ensure = 1, sort_keys = 0;
+        const char *indent = NULL;
+        if (kwargs) {
+            PyAny *v;
+            if ((v = (PyAny *)py_dict_get_sp(kwargs, "ensure_ascii")))
+                ensure = py_any_truthy(v);
+            if ((v = (PyAny *)py_dict_get_sp(kwargs, "sort_keys")))
+                sort_keys = py_any_truthy(v);
+            if ((v = (PyAny *)py_dict_get_sp(kwargs, "indent"))
+                    && v->tag == PY_ANY_STR)
+                indent = v->s;
+        }
+        return py_any_strval(py_any_json_encode(
+            a0, ensure, sort_keys, indent, ", ", ": ", 0));
+    }
+    if (strcmp(name, "__pyaot_json_loads") == 0)
+        return py_json_parse_any(
+            py_any_to_slot(a0, "str").s);
+    if (strncmp(name, "__pyaot_math_", 13) == 0) {
+        const char *fn = name + 13;
+        double x = a0 && a0->tag == PY_ANY_FLOAT ? a0->f
+            : (double)py_any_to_slot(a0, "int").i;
+        if (strcmp(fn, "floor") == 0)
+            return py_any_int((long long)floor(x));
+        if (strcmp(fn, "ceil") == 0)
+            return py_any_int((long long)ceil(x));
+        if (strcmp(fn, "trunc") == 0)
+            return py_any_int((long long)trunc(x));
+        if (strcmp(fn, "isinf") == 0)
+            return py_any_bool(isinf(x));
+        if (strcmp(fn, "isnan") == 0)
+            return py_any_bool(isnan(x));
+        double r;
+        if (strcmp(fn, "sqrt") == 0) r = sqrt(x);
+        else if (strcmp(fn, "sin") == 0) r = sin(x);
+        else if (strcmp(fn, "cos") == 0) r = cos(x);
+        else if (strcmp(fn, "tan") == 0) r = tan(x);
+        else if (strcmp(fn, "asin") == 0) r = asin(x);
+        else if (strcmp(fn, "acos") == 0) r = acos(x);
+        else if (strcmp(fn, "atan") == 0) r = atan(x);
+        else if (strcmp(fn, "exp") == 0) r = exp(x);
+        else if (strcmp(fn, "log") == 0) r = log(x);
+        else if (strcmp(fn, "log10") == 0) r = log10(x);
+        else if (strcmp(fn, "fabs") == 0) r = fabs(x);
+        else py_die("TypeError: math function value not supported "
+                    "in pyaot Any");
+        return py_any_float(r);
+    }
     static const char *const type_names[] = {
         "int", "float", "str", "bool", "list", "dict", "set",
         "tuple", "bytes", "bytearray", "complex", "object", "type",
@@ -9381,6 +9454,21 @@ static PYAOT_UNUSED List *py_sys_argv(void) {
 static PYAOT_UNUSED const char *py_sys_byteorder(void) {
     unsigned short one = 1;
     return *(unsigned char *)&one ? "little" : "big";
+}
+static PYAOT_UNUSED PyAny *py_sys_version_info(long long major,
+        long long minor, long long micro) {
+    /* Compiler-host version (standalone has no interpreter). */
+    if (!py_version_info_singleton) {
+        List *l = py_list_new();
+        py_list_append_p(l, py_any_int(major));
+        py_list_append_p(l, py_any_int(minor));
+        py_list_append_p(l, py_any_int(micro));
+        py_list_append_p(l, py_any_strval("final"));
+        py_list_append_p(l, py_any_int(0));
+        py_version_info_singleton =
+            py_any_container(PY_ANY_TUPLE, l, NULL);
+    }
+    return py_version_info_singleton;
 }
 typedef struct { char *buf; size_t len; size_t cap; } PyBuf;
 static PYAOT_UNUSED void py_buf_init(PyBuf *b) {
@@ -12718,6 +12806,8 @@ FFI_RUNTIME = r"""
    where that is trivially safe. The GIL is held for the whole
    single-threaded run; callbacks re-acquire it via PyGILState. */
 #include <Python.h>
+#include <pthread.h>
+#include <sched.h>
 #ifdef PYAOT_HACL_SHA2_SHIM
 /* Debian's static libpython omits Hacl_Hash_SHA2.o (the _sha2
    builtin references it, so static linking fails).  Provide the
@@ -12803,6 +12893,7 @@ static PYAOT_UNUSED void pyffi_install_any_hooks(void);
 static PyObject *pyffi_from_any(PyAny *a);
 static PyAny *pyffi_to_any(PyObject *o);
 static PYAOT_UNUSED void pyffi_bundle_bootstrap(void);
+static PYAOT_UNUSED void pyffi_start_prewarm(void);
 #ifdef PYAOT_STATIC_PYTHON
 /* ---- --static-python: libpython is linked statically and the
    bundle archive also carries the standard library
@@ -12899,6 +12990,31 @@ static void pyffi_extract_entry(const unsigned char *data,
     if (fclose(out) != 0)
         pyffi_bnd_die("cannot write extracted file");
 }
+typedef struct {
+    const unsigned char *data;
+    uint32_t comp_size;
+    int method;
+    char *out_path;
+    int is_so;
+} PyffiBndEntry;
+typedef struct {
+    PyffiBndEntry *entries;
+    size_t nentries;
+    volatile size_t next;
+} PyffiBndWork;
+static void pyffi_bnd_extract_one(PyffiBndEntry *e) {
+    pyffi_extract_entry(e->data, e->comp_size, e->method,
+                        e->out_path);
+    chmod(e->out_path, e->is_so ? 0755 : 0644);
+}
+static void *pyffi_bnd_worker(void *arg) {
+    PyffiBndWork *work = (PyffiBndWork *)arg;
+    for (;;) {
+        size_t i = __sync_fetch_and_add(&work->next, 1);
+        if (i >= work->nentries) return NULL;
+        pyffi_bnd_extract_one(&work->entries[i]);
+    }
+}
 static char *pyffi_bundle_extract_c(void) {
     FILE *f = fopen("/proc/self/exe", "rb");
     if (!f) pyffi_bnd_die("cannot open own executable");
@@ -12977,7 +13093,16 @@ static char *pyffi_bundle_extract_c(void) {
     char *tmp = pyffi_join2(base, ".extract-XXXXXX");
     if (!mkdtemp(tmp)) pyffi_bnd_die("cannot create extract dir");
     /* Parse local file headers sequentially (zipfile writes
-       sizes into the local header for seekable archives). */
+       sizes into the local header for seekable archives), create
+       every directory up front, then inflate the files with a
+       small worker pool: first-run extraction of a full bundle
+       (thousands of files) is inflate+write bound and was the
+       largest single first-run cost.  Workers only touch their
+       own entry; pyffi_extract_entry exits the process on error,
+       which is the same failure the serial loop had.
+       PYAOT_EXTRACT_JOBS overrides the worker count (1 = serial). */
+    PyffiBndEntry *entries = NULL;
+    size_t nentries = 0, cap = 0;
     uint64_t off = 0;
     while (off + 30 <= zlen &&
            pyffi_rd32(blob + off) == 0x04034b50u) {
@@ -12992,8 +13117,6 @@ static char *pyffi_bundle_extract_c(void) {
         if (!name) pyffi_bnd_die("out of memory");
         memcpy(name, h + 30, name_len);
         name[name_len] = '\0';
-        const unsigned char *data =
-            h + 30 + name_len + extra_len;
         if (name[0] == '/' || strstr(name, "../") ||
             strcmp(name, "..") == 0)
             pyffi_bnd_die("unsafe path in bundle archive");
@@ -13001,6 +13124,7 @@ static char *pyffi_bundle_extract_c(void) {
         char *out_path = pyffi_join2(tmp, name);
         if (is_dir) {
             pyffi_mkdir_p(out_path);
+            free(out_path);
         } else {
             char *slash = strrchr(out_path, '/');
             if (slash) {
@@ -13008,13 +13132,62 @@ static char *pyffi_bundle_extract_c(void) {
                 pyffi_mkdir_p(out_path);
                 *slash = '/';
             }
-            pyffi_extract_entry(data, comp_size, method, out_path);
-            chmod(out_path, strstr(name, ".so") ? 0755 : 0644);
+            if (nentries == cap) {
+                cap = cap ? cap * 2 : 1024;
+                entries = (PyffiBndEntry *)realloc(
+                    entries, cap * sizeof *entries);
+                if (!entries) pyffi_bnd_die("out of memory");
+            }
+            entries[nentries].data =
+                h + 30 + name_len + extra_len;
+            entries[nentries].comp_size = comp_size;
+            entries[nentries].method = method;
+            entries[nentries].out_path = out_path;
+            entries[nentries].is_so = strstr(name, ".so") != NULL;
+            nentries++;
         }
-        free(out_path);
         free(name);
         off += 30 + name_len + extra_len + comp_size;
     }
+    {
+        int jobs = 4;
+        const char *jobs_env = getenv("PYAOT_EXTRACT_JOBS");
+        if (jobs_env && jobs_env[0]) jobs = atoi(jobs_env);
+        long online = sysconf(_SC_NPROCESSORS_ONLN);
+        if (online > 0 && jobs > online) jobs = (int)online;
+        if (jobs < 1) jobs = 1;
+        if ((size_t)jobs > nentries) jobs = (int)nentries;
+        if (jobs <= 1) {
+            for (size_t i = 0; i < nentries; i++)
+                pyffi_bnd_extract_one(&entries[i]);
+        } else {
+            PyffiBndWork work;
+            work.entries = entries;
+            work.nentries = nentries;
+            work.next = 0;
+            pthread_t *ths = (pthread_t *)malloc(
+                sizeof(pthread_t) * (size_t)jobs);
+            if (!ths) pyffi_bnd_die("out of memory");
+            int started = 0;
+            for (int i = 0; i < jobs; i++) {
+                if (pthread_create(&ths[i], NULL,
+                                   pyffi_bnd_worker, &work) != 0)
+                    break;
+                started++;
+            }
+            if (started == 0) {
+                for (size_t i = 0; i < nentries; i++)
+                    pyffi_bnd_extract_one(&entries[i]);
+            } else {
+                for (int i = 0; i < started; i++)
+                    pthread_join(ths[i], NULL);
+            }
+            free(ths);
+        }
+    }
+    for (size_t i = 0; i < nentries; i++)
+        free(entries[i].out_path);
+    free(entries);
     free(blob);
     {
         char *marker = pyffi_join2(tmp, ".pyaot-complete");
@@ -13044,6 +13217,17 @@ static PYAOT_UNUSED void pyffi_init(int argc, char **argv,
                                     const char *const *paths, int npaths,
                                     int bundle) {
     if (pyffi_ready) return;
+    /* CPython 3.15+ builds may ship the experimental JIT; in an
+       embedded/static binary (especially cross-linked) its
+       unwind registration can segfault on real hardware while
+       passing under qemu.  Default it off unless the user set
+       PYTHON_JIT explicitly. */
+    if (!getenv("PYTHON_JIT")) setenv("PYTHON_JIT", "0", 1);
+#ifdef PYAOT_DEBUG_DEFAULT
+    if (!getenv("PYAOT_DEBUG")) setenv("PYAOT_DEBUG", "1", 1);
+#endif
+    if (getenv("PYAOT_DEBUG"))
+        fprintf(stderr, "pyaot: init bundle=%d\n", bundle);
     char *bundle_dest = NULL;
     if (bundle == 2) {
 #ifdef PYAOT_STATIC_PYTHON
@@ -13121,15 +13305,23 @@ static PYAOT_UNUSED void pyffi_init(int argc, char **argv,
             }
         }
     }
+    if (getenv("PYAOT_DEBUG"))
+        fprintf(stderr, "pyaot: extracting done, initializing CPython\n");
     status = Py_InitializeFromConfig(&config);
     PyConfig_Clear(&config);
     if (PyStatus_Exception(status)) {
         fprintf(stderr, "pyaot ffi: cannot initialize embedded CPython\n");
         exit(1);
     }
+    if (getenv("PYAOT_DEBUG"))
+        fprintf(stderr, "pyaot: CPython ready\n");
     pyffi_ready = 1;
     pyffi_install_any_hooks();
     if (bundle == 1) pyffi_bundle_bootstrap();
+    /* Start --prewarm-code last: bundle paths are on sys.path, so
+       the snippet can import bundled packages, and it overlaps
+       the native module init that follows pyffi_init. */
+    pyffi_start_prewarm();
 }
 /* ---- FFI bundling (--bundle): the foreign packages are a zip
    archive appended to this executable, followed by a footer
@@ -13202,9 +13394,135 @@ static const char *pyffi_bundle_py =
 static PYAOT_UNUSED void pyffi_bundle_bootstrap(void) {
     if (PyRun_SimpleString(pyffi_bundle_py) != 0) {
         fprintf(stderr, "pyaot bundle: failed to extract bundled "
-                        "packages (see traceback above)\\n");
+                        "packages (see traceback above)\n");
         exit(1);
     }
+}
+/* ---- --prewarm-code: run a Python snippet in a background
+   thread of the embedded interpreter, started from pyffi_init
+   so GIL-releasing startup work (RSA key generation, native
+   extension loading, hashing) overlaps native module init and
+   foreign imports on the main thread.  The snippet runs with
+   globals {prewarm, result}: `prewarm` is the _pyaot_prewarm
+   module (also in sys.modules) with .done (threading.Event,
+   set when the snippet finishes), .result (dict the snippet
+   fills, also bound as `result`) and .error (None, or
+   "TypeName: message" if the snippet raised -- prewarm failure
+   never kills the program; the main thread decides).  Main
+   code waits with prewarm.done.wait() before using results.
+   Caveats, by design: the main thread holds the GIL between
+   foreign calls, so a snippet doing pure-Python CPU work only
+   progresses while the main thread executes Python bytecode
+   (switch interval) or releases the GIL; and concurrent imports
+   of the same package from both threads can hit circular-import
+   partial-init errors in some packages, so prewarm imports
+   should be leaf/native packages.  PYAOT_NO_PREWARM=1 disables
+   it at runtime. ---- */
+static PyObject *pyffi_prewarm_module = NULL;
+static PyObject *pyffi_prewarm_globals = NULL;
+static void *pyffi_prewarm_thread(void *unused) {
+    (void)unused;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *done = PyObject_GetAttrString(
+        pyffi_prewarm_module, "done");
+    PyObject *r = PyRun_String(pyffi_prewarm_code, Py_file_input,
+                               pyffi_prewarm_globals,
+                               pyffi_prewarm_globals);
+    if (!r) {
+        PyObject *etype = NULL, *evalue = NULL, *etb = NULL;
+        PyErr_Fetch(&etype, &evalue, &etb);
+        PyObject *msg = NULL;
+        if (etype && evalue)
+            msg = PyUnicode_FromFormat("%S: %S", etype, evalue);
+        if (!msg) { PyErr_Clear(); msg = PyUnicode_FromString(
+            "prewarm failed"); }
+        if (getenv("PYAOT_DEBUG")) {
+            const char *u = PyUnicode_AsUTF8(msg);
+            fprintf(stderr, "pyaot: prewarm error: %s\n",
+                    u ? u : "?");
+        }
+        PyObject_SetAttrString(pyffi_prewarm_module, "error", msg);
+        Py_XDECREF(etype); Py_XDECREF(evalue); Py_XDECREF(etb);
+        PyErr_Clear();
+    } else {
+        Py_DECREF(r);
+    }
+    if (done) {
+        PyObject *set = PyObject_GetAttrString(done, "set");
+        if (set) {
+            PyObject *res = PyObject_CallNoArgs(set);
+            Py_XDECREF(res);
+            Py_DECREF(set);
+        }
+        Py_DECREF(done);
+        PyErr_Clear();
+    }
+    if (getenv("PYAOT_DEBUG"))
+        fprintf(stderr, "pyaot: prewarm done\n");
+    PyGILState_Release(gil);
+    return NULL;
+}
+static PYAOT_UNUSED void pyffi_start_prewarm(void) {
+    if (!pyffi_prewarm_code || getenv("PYAOT_NO_PREWARM")) return;
+    PyObject *mod = PyImport_AddModule("_pyaot_prewarm");
+    PyObject *threading = PyImport_ImportModule("threading");
+    PyObject *event = NULL;
+    if (threading) {
+        PyObject *cls = PyObject_GetAttrString(threading, "Event");
+        if (cls) { event = PyObject_CallNoArgs(cls); Py_DECREF(cls); }
+    }
+    if (!mod || !event) {
+        PyErr_Clear();
+        if (getenv("PYAOT_DEBUG"))
+            fprintf(stderr, "pyaot: prewarm setup failed\n");
+        return;
+    }
+    PyObject *result = PyDict_New();
+    PyObject_SetAttrString(mod, "done", event);
+    PyObject_SetAttrString(mod, "result", result);
+    PyObject_SetAttrString(mod, "error", Py_None);
+    PyObject *globals = PyDict_New();
+    PyDict_SetItemString(globals, "__builtins__",
+                         PyEval_GetBuiltins());
+    PyDict_SetItemString(globals, "prewarm", mod);
+    PyDict_SetItemString(globals, "result", result);
+    /* Leaked on purpose (leak-mostly bridge): the thread and
+       later main-thread readers use these for the whole run. */
+    pyffi_prewarm_module = mod;
+    pyffi_prewarm_globals = globals;
+    /* Shorter switch interval so the prewarm thread gets GIL
+       slices to start its imports while the main thread runs
+       foreign bytecode.  Best-effort. */
+    {
+        PyObject *sysmod = PyImport_ImportModule("sys");
+        if (sysmod) {
+            PyObject *fn = PyObject_GetAttrString(
+                sysmod, "setswitchinterval");
+            if (fn) {
+                PyObject *arg = PyFloat_FromDouble(0.001);
+                PyObject *res = PyObject_CallOneArg(fn, arg);
+                Py_XDECREF(res); Py_XDECREF(arg); Py_DECREF(fn);
+            }
+            Py_DECREF(sysmod);
+            PyErr_Clear();
+        }
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, pyffi_prewarm_thread, NULL) != 0) {
+        if (getenv("PYAOT_DEBUG"))
+            fprintf(stderr, "pyaot: prewarm thread failed\n");
+        PyObject *set = PyObject_GetAttrString(event, "set");
+        if (set) {
+            PyObject *res = PyObject_CallNoArgs(set);
+            Py_XDECREF(res);
+            Py_DECREF(set);
+        }
+        PyErr_Clear();
+        return;
+    }
+    pthread_detach(th);
+    if (getenv("PYAOT_DEBUG"))
+        fprintf(stderr, "pyaot: prewarm started\n");
 }
 static PYAOT_UNUSED PyObject *pyffi_import(const char *name) {
     /* --exclude-module: pretend these top-level foreign modules
@@ -13220,6 +13538,13 @@ static PYAOT_UNUSED PyObject *pyffi_import(const char *name) {
             return pyffi_check(NULL);
         }
     }
+#ifdef PYAOT_DEBUG_DEFAULT
+    fprintf(stderr, "pyaot: import %s\n", name); fflush(stderr);
+#else
+    if (getenv("PYAOT_DEBUG")) {
+        fprintf(stderr, "pyaot: import %s\n", name); fflush(stderr);
+    }
+#endif
     return pyffi_check(PyImport_ImportModule(name));
 }
 static PYAOT_UNUSED void pyffi_register_module(const char *name,
@@ -15532,24 +15857,119 @@ static PyObject *pyffi_native_class(PyAny *a) {
     PyObject *cls = PyDict_GetItemWithError(cache, key);
     if (cls) return cls;
     PyObject *make = pyffi_factory("_pyaot_make_native_class",
+        "import abc as _abc\n"
+        "class _PyaotNativeMeta(_abc.ABCMeta):\n"
+        "    # ONE shared metaclass for every native wrapper class:\n"
+        "    # a fresh metaclass per wrapper made subclassing two\n"
+        "    # native classes from foreign code (the g4f provider\n"
+        "    # pattern: class P(AsyncGeneratorProvider,\n"
+        "    # ProviderModelMixin)) a metaclass conflict, since\n"
+        "    # sibling metaclasses are unrelated.  Deriving from\n"
+        "    # ABCMeta also allows mixing a native wrapper with\n"
+        "    # foreign ABC bases.  Per-class ops/token live in\n"
+        "    # the class __dict__ (_pyaot_ops/_pyaot_class_token).\n"
+        "    def _pyaot_lookup(cls, key):\n"
+        "        for klass in cls.__mro__:\n"
+        "            if key in klass.__dict__:\n"
+        "                return klass.__dict__[key]\n"
+        "        return None\n"
+        "    def _pyaot_bases(cls):\n"
+        "        out = []\n"
+        "        for klass in cls.__mro__:\n"
+        "            ops = klass.__dict__.get('_pyaot_ops')\n"
+        "            token = klass.__dict__.get(\n"
+        "                '_pyaot_class_token')\n"
+        "            if ops is not None and token is not None:\n"
+        "                out.append((ops, token))\n"
+        "        return out\n"
+        "    def __getattr__(cls, attr):\n"
+        "        # Multiple native bases: try each wrapper in MRO\n"
+        "        # order (kind from base A, extra from mixin B).\n"
+        "        for ops, token in cls._pyaot_bases():\n"
+        "            try:\n"
+        "                return ops['getattr'](token, attr)\n"
+        "            except AttributeError:\n"
+        "                continue\n"
+        "        raise AttributeError(attr)\n"
+        "    def __setattr__(cls, attr, value):\n"
+        "        if attr in ('__name__', '__qualname__',\n"
+        "                    '__module__', '__doc__',\n"
+        "                    '_pyaot_ops', '_pyaot_class_token'):\n"
+        "            type.__setattr__(cls, attr, value)\n"
+        "            return\n"
+        "        if '_pyaot_class_token' not in cls.__dict__:\n"
+        "            # Foreign subclass of a wrapper: assignment\n"
+        "            # shadows on the subclass (CPython semantics),\n"
+        "            # it must not mutate the native base class.\n"
+        "            type.__setattr__(cls, attr, value)\n"
+        "            return\n"
+        "        bases = cls._pyaot_bases()\n"
+        "        if not bases:\n"
+        "            type.__setattr__(cls, attr, value)\n"
+        "            return\n"
+        "        for ops, token in bases:\n"
+        "            try:\n"
+        "                ops['getattr'](token, attr)\n"
+        "            except AttributeError:\n"
+        "                continue\n"
+        "            ops['setattr'](token, attr, value)\n"
+        "            return\n"
+        "        bases[0][0]['setattr'](bases[0][1], attr, value)\n"
+        "    def __delattr__(cls, attr):\n"
+        "        if '_pyaot_class_token' not in cls.__dict__:\n"
+        "            type.__delattr__(cls, attr)\n"
+        "            return\n"
+        "        bases = cls._pyaot_bases()\n"
+        "        if not bases:\n"
+        "            type.__delattr__(cls, attr)\n"
+        "            return\n"
+        "        for ops, token in bases:\n"
+        "            try:\n"
+        "                ops['getattr'](token, attr)\n"
+        "            except AttributeError:\n"
+        "                continue\n"
+        "            ops['delattr'](token, attr)\n"
+        "            return\n"
+        "        raise AttributeError(attr)\n"
         "def _pyaot_make_native_class(name, construct, ops,\n"
         "                             class_token):\n"
-        "    class _PyaotNativeMeta(type):\n"
-        "        def __getattr__(cls, attr):\n"
-        "            return ops['getattr'](class_token, attr)\n"
-        "        def __setattr__(cls, attr, value):\n"
-        "            if attr in ('__name__', '__qualname__',\n"
-        "                        '__module__', '__doc__'):\n"
-        "                type.__setattr__(cls, attr, value)\n"
-        "                return\n"
-        "            ops['setattr'](class_token, attr, value)\n"
-        "        def __delattr__(cls, attr):\n"
-        "            ops['delattr'](class_token, attr)\n"
         "    class _PyaotNative(metaclass=_PyaotNativeMeta):\n"
-        "        __slots__ = ('_token', '__name__', '__qualname__')\n"
+        /* No __slots__ on the wrapper: subclassing two native
+           wrappers from foreign code (provider pattern) would
+           otherwise hit an instance lay-out conflict. */
+
         "        def __init__(self, *args, **kwargs):\n"
-        "            object.__setattr__(self, '_token',\n"
-        "                               construct(*args, **kwargs))\n"
+        "            try:\n"
+        "                token = object.__getattribute__(\n"
+        "                    self, '_token')\n"
+        "            except AttributeError:\n"
+        "                object.__setattr__(\n"
+        "                    self, '_token',\n"
+        "                    construct(*args, **kwargs))\n"
+        "                return\n"
+        "            if args or kwargs:\n"
+        "                # Token was lazily created (foreign subclass\n"
+        "                # __init__ ran before super().__init__()):\n"
+        "                # run native __init__ on it in place so\n"
+        "                # attributes already set are preserved.\n"
+        "                try:\n"
+        "                    init = ops['getattr'](token, '__init__')\n"
+        "                except AttributeError:\n"
+        "                    init = None\n"
+        "                if init is not None:\n"
+        "                    init(*args, **kwargs)\n"
+        "        def _pyaot_token(self):\n"
+        "            # Foreign subclass overriding __init__ without\n"
+        "            # calling super().__init__() never runs the\n"
+        "            # wrapper __init__ (g4f SharedTokenManager):\n"
+        "            # create the native instance lazily instead\n"
+        "            # of failing with missing '_token'.\n"
+        "            try:\n"
+        "                return object.__getattribute__(self, '_token')\n"
+        "            except AttributeError:\n"
+        "                token = construct()\n"
+        "                object.__setattr__(self, '_token', token)\n"
+        "                return token\n"
         "        @classmethod\n"
         "        def _wrap(cls, token):\n"
         "            self = object.__new__(cls)\n"
@@ -15559,51 +15979,53 @@ static PyObject *pyffi_native_class(PyAny *a) {
         "            if name == '_token':\n"
         "                raise AttributeError(name)\n"
         "            return ops['getattr'](\n"
-        "                object.__getattribute__(self, '_token'), name)\n"
+        "                self._pyaot_token(), name)\n"
         "        def __setattr__(self, name, value):\n"
         "            if name in ('_token', '__name__',\n"
         "                        '__qualname__'):\n"
         "                object.__setattr__(self, name, value)\n"
         "                return\n"
         "            ops['setattr'](\n"
-        "                object.__getattribute__(self, '_token'),\n"
+        "                self._pyaot_token(),\n"
         "                name, value)\n"
         "        def __delattr__(self, name):\n"
         "            ops['delattr'](\n"
-        "                object.__getattribute__(self, '_token'), name)\n"
+        "                self._pyaot_token(), name)\n"
         "        def __call__(self, *args, **kwargs):\n"
         "            return ops['call'](\n"
-        "                object.__getattribute__(self, '_token'),\n"
+        "                self._pyaot_token(),\n"
         "                args, kwargs)\n"
         "        def __bool__(self):\n"
         "            return ops['bool'](\n"
-        "                object.__getattribute__(self, '_token'))\n"
+        "                self._pyaot_token())\n"
         "        def __len__(self):\n"
         "            return ops['len'](\n"
-        "                object.__getattribute__(self, '_token'))\n"
+        "                self._pyaot_token())\n"
         "        def __iter__(self):\n"
         "            return ops['iter'](\n"
-        "                object.__getattribute__(self, '_token'))\n"
+        "                self._pyaot_token())\n"
         "        def __getitem__(self, key):\n"
         "            return ops['getitem'](\n"
-        "                object.__getattribute__(self, '_token'), key)\n"
+        "                self._pyaot_token(), key)\n"
         "        def __setitem__(self, key, value):\n"
         "            ops['setitem'](\n"
-        "                object.__getattribute__(self, '_token'),\n"
+        "                self._pyaot_token(),\n"
         "                key, value)\n"
         "        def __contains__(self, key):\n"
         "            return ops['contains'](\n"
-        "                object.__getattribute__(self, '_token'), key)\n"
+        "                self._pyaot_token(), key)\n"
         "        def __repr__(self):\n"
         "            return ops['repr'](\n"
-        "                object.__getattribute__(self, '_token'))\n"
+        "                self._pyaot_token())\n"
         "        def __str__(self):\n"
         "            return ops['str'](\n"
-        "                object.__getattribute__(self, '_token'))\n"
+        "                self._pyaot_token())\n"
         "        def __aiter__(self):\n"
         "            return self.__getattr__('__aiter__')()\n"
         "        def __anext__(self):\n"
         "            return self.__getattr__('__anext__')()\n"
+        "    _PyaotNative._pyaot_ops = ops\n"
+        "    _PyaotNative._pyaot_class_token = class_token\n"
         "    _PyaotNative.__name__ = name\n"
         "    _PyaotNative.__qualname__ = name\n"
         "    return _PyaotNative\n");
@@ -15843,6 +16265,17 @@ static PyAny *pyffi_any_getitem_hook(PyAny *a, PyAny *k) {
     return pyffi_to_any(pyffi_getitem((PyObject *)a->p,
                                       pyffi_from_any(k)));
 }
+static PyAny *pyffi_any_slice_hook(PyAny *a, PyAny *lo, PyAny *hi,
+                                   PyAny *step) {
+    PyObject *slice = PySlice_New(
+        lo ? pyffi_from_any(lo) : Py_None,
+        hi ? pyffi_from_any(hi) : Py_None,
+        step ? pyffi_from_any(step) : Py_None);
+    if (!slice) pyffi_die_exc();
+    PyObject *r = pyffi_getitem((PyObject *)a->p, slice);
+    Py_DECREF(slice);
+    return pyffi_to_any(r);
+}
 static void pyffi_any_setitem_hook(PyAny *a, PyAny *k, PyAny *v) {
     pyffi_setitem((PyObject *)a->p, pyffi_from_any(k),
                   pyffi_from_any(v));
@@ -15924,6 +16357,7 @@ static PYAOT_UNUSED void pyffi_install_any_hooks(void) {
     py_any_foreign_compare_hook = pyffi_any_compare_hook;
     py_any_foreign_len_hook = pyffi_any_len_hook;
     py_any_foreign_getitem_hook = pyffi_any_getitem_hook;
+    py_any_foreign_slice_hook = pyffi_any_slice_hook;
     py_any_foreign_setitem_hook = pyffi_any_setitem_hook;
     py_any_foreign_call_hook = pyffi_any_call_hook;
     py_any_foreign_getattr_hook = pyffi_any_getattr_hook;
@@ -17666,7 +18100,7 @@ class Compiler:
 
     def __init__(self, source, filename="<input>", ffi=False,
                  bundle=False, exclude_modules=(),
-                 static_python=False):
+                 static_python=False, prewarm_code=None):
         self.filename = filename
         # --ffi: imports that are neither local modules nor shims
         # become foreign imports backed by an embedded CPython.
@@ -17680,6 +18114,13 @@ class Compiler:
         self.ffi = ffi or self.bundle
         self.foreign_modules = set()  # dotted names imported via FFI
         self.exclude_modules = tuple(exclude_modules)
+        # --prewarm-code: Python snippet run in a background thread
+        # of the embedded interpreter as soon as it is ready, so
+        # GIL-releasing startup work (e.g. RSA key generation,
+        # native-extension loading) overlaps native module init.
+        # Results are shared via the _pyaot_prewarm module (see
+        # pyffi_start_prewarm in FFI_RUNTIME).  --ffi only.
+        self.prewarm_code = prewarm_code
         self.modules = {}        # module name -> Module ("__main__" = entry)
         self.module_order = []   # Module objects, dependencies first
         self.classes = {}        # class key -> ClassInfo
@@ -17898,13 +18339,35 @@ class Compiler:
                                      ast.ClassDef))
                 and not stmt.name.startswith("__pyaot_")]
         counts = {}
-        for stmt, _cond in defs:
+        conditional = set()
+        for stmt, cond in defs:
             counts[stmt.name] = counts.get(stmt.name, 0) + 1
+            if cond:
+                conditional.add(stmt.name)
         duplicates = {n for n, c in counts.items() if c > 1}
+        # Optional-import fallback: an import binding competing
+        # with a conditional def/class (try: from json import
+        # dumps / except ImportError: def dumps(...)) is a
+        # duplicate too; both sides get renamed + alias-assigned
+        # so runtime branch selection picks the binding.
+        import_binds = set(module.imports) | set(module.from_imports) \
+            | set(module.lazy_from_imports)
+        duplicates |= {n for n in conditional if n in import_binds}
         for stmt, _cond in defs:
             stmt._pyaot_module_def = True
         if not duplicates:
             return
+        saved_imports = {n: module.imports[n] for n in duplicates
+                         if n in module.imports}
+        saved_from = {n: module.from_imports[n] for n in duplicates
+                      if n in module.from_imports}
+        saved_lazy = {n: module.lazy_from_imports[n]
+                      for n in duplicates
+                      if n in module.lazy_from_imports}
+        for n in duplicates:
+            module.imports.pop(n, None)
+            module.from_imports.pop(n, None)
+            module.lazy_from_imports.pop(n, None)
 
         def transform(stmts):
             out = []
@@ -17923,6 +18386,53 @@ class Compiler:
                             module, "any_value",
                             [self._ast_name(stmt.name, stmt)], stmt),
                         stmt))
+                    continue
+                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    renamed = []
+                    for alias in stmt.names:
+                        if isinstance(stmt, ast.Import):
+                            public = alias.asname or \
+                                alias.name.split(".")[0]
+                        else:
+                            public = alias.asname or alias.name
+                        if public not in duplicates:
+                            continue
+                        synthetic = self._synthetic_name(
+                            module, public)
+                        alias.asname = synthetic
+                        if public in saved_imports:
+                            module.imports[synthetic] = \
+                                saved_imports[public]
+                        if public in saved_from:
+                            module.from_imports[synthetic] = \
+                                saved_from[public]
+                        if public in saved_lazy:
+                            module.lazy_from_imports[synthetic] = \
+                                saved_lazy[public]
+                        # Foreign binds assign through module_vars
+                        # in gen_import; preset so the synthetic
+                        # name materializes as an Any value.
+                        # Native/shim binds resolve statically
+                        # through imports/from_imports instead.
+                        if (public in saved_imports and
+                                is_foreign_module(
+                                    saved_imports[public])) or \
+                                (public in saved_from and
+                                 is_foreign_module(
+                                     saved_from[public][0])):
+                            module.module_vars.setdefault(
+                                synthetic, "any")
+                        renamed.append((public, synthetic))
+                    out.append(stmt)
+                    for public, synthetic in renamed:
+                        out.append(self._ast_assign(
+                            self._ast_name(public, stmt,
+                                           ast.Store()),
+                            self._helper_call(
+                                module, "any_value",
+                                [self._ast_name(synthetic, stmt)],
+                                stmt),
+                            stmt))
                     continue
                 if isinstance(stmt, (ast.If, ast.Try, ast.For,
                                      ast.AsyncFor, ast.While,
@@ -18141,6 +18651,20 @@ class Compiler:
                 break
         for module in self.module_order:
             self._lift_nested_classes(module)
+        # Builtin container bases (class MyDict(dict)): load the
+        # synthetic base classes so _resolve_bases can map to them.
+        for module in list(self.module_order) if not self.ffi else []:
+            for stmt in ast.walk(module.tree):
+                if isinstance(stmt, ast.ClassDef) and any(
+                        isinstance(b, ast.Name) and b.id in
+                        ("dict", "list", "str", "set")
+                        and b.id not in module.classes
+                        and b.id not in module.from_imports
+                        and b.id not in module.imports
+                        for b in stmt.bases):
+                    self._import_module("_pyaot_builtin_bases",
+                                        stmt, module)
+                    break
         for module in self.module_order:
             self._prepare_conditional_defs(module)
         for module in self.module_order:
@@ -20158,35 +20682,66 @@ class Compiler:
         statement, i.e. at call time."""
         stmts = list(module.tree.body)
         seen = {id(s) for s in stmts}
+
+        def handler_catches_import(handler):
+            names = ("ImportError", "ModuleNotFoundError", "Exception")
+            if handler.type is None:
+                return True
+            if isinstance(handler.type, ast.Name):
+                return handler.type.id in names
+            if isinstance(handler.type, ast.Tuple):
+                return any(isinstance(e, ast.Name) and e.id in names
+                           for e in handler.type.elts)
+            return False
+
+        # Imports under try/except ImportError (incl. tuple
+        # handlers, nested, and function-level) are optional:
+        # unavailable standalone, binding is skipped and the
+        # except fallback runs (gen_import raises ImportError).
+        optional_ids = set()
+
+        def visit_optional(node, optional):
+            if isinstance(node, ast.Try) and any(
+                    handler_catches_import(h) for h in node.handlers):
+                for stmt in node.body:
+                    visit_optional(stmt, True)
+                for handler in node.handlers:
+                    visit_optional(handler, True)
+                for stmt in node.orelse + node.finalbody:
+                    visit_optional(stmt, optional)
+                return
+            if optional and isinstance(
+                    node, (ast.Import, ast.ImportFrom)):
+                optional_ids.add(id(node))
+            for child in ast.iter_child_nodes(node):
+                visit_optional(child, optional)
+
+        visit_optional(module.tree, False)
+
+        def unavailable_optional(sub):
+            if id(sub) not in optional_ids or self.ffi:
+                return False
+            names = []
+            if isinstance(sub, ast.Import):
+                names = [a.name for a in sub.names]
+            elif not sub.level and sub.module:
+                names = [sub.module]
+            return bool(names) and not all(
+                n in SHIM_MODULES or n in SHIM_SOURCES
+                or n in self.modules
+                or self._find_module_file(n, module)
+                for n in names)
+
         # Imports inside top-level try/if (optional-dependency
         # pattern) are discovered too; they execute in place.
         for stmt in module.tree.body:
             if isinstance(stmt, (ast.Try, ast.If)):
-                optional = isinstance(stmt, ast.Try) and any(
-                    h.type is None or (isinstance(h.type, ast.Name) and
-                                       h.type.id in ("ImportError",
-                                                     "ModuleNotFoundError",
-                                                     "Exception"))
-                    for h in stmt.handlers)
                 for sub in ast.walk(stmt):
                     if isinstance(sub, (ast.Import, ast.ImportFrom)) \
                             and id(sub) not in seen:
                         seen.add(id(sub))
-                        if optional and not self.ffi:
-                            # Optional dependency unavailable
-                            # standalone: skip binding; the except
-                            # branch provides the fallback names.
-                            names = []
-                            if isinstance(sub, ast.Import):
-                                names = [a.name for a in sub.names]
-                            elif not sub.level and sub.module:
-                                names = [sub.module]
-                            if names and not all(
-                                    n in SHIM_MODULES or n in SHIM_SOURCES
-                                    or n in self.modules
-                                    or self._find_module_file(n, module)
-                                    for n in names):
-                                continue
+                        if unavailable_optional(sub):
+                            continue
                         stmts.append(sub)
         for stmt in module.tree.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef,
@@ -20195,6 +20750,8 @@ class Compiler:
                     if isinstance(sub, (ast.Import, ast.ImportFrom)) \
                             and id(sub) not in seen:
                         seen.add(id(sub))
+                        if unavailable_optional(sub):
+                            continue
                         for alias in sub.names:
                             bind = (alias.asname or alias.name).split(".")[0]
                             module.function_imports.setdefault(
@@ -20500,6 +21057,13 @@ class Compiler:
                         mod_name, base_attr = chain
                         if base_attr in self.modules[mod_name].classes:
                             base_key = f"{self.modules[mod_name].prefix}.{base_attr}"
+                if base_key is None and isinstance(base, ast.Name) \
+                        and base.id in ("dict", "list", "str", "set") \
+                        and not self.ffi \
+                        and "_pyaot_builtin_bases" in self.modules:
+                    dep = self.modules["_pyaot_builtin_bases"]
+                    base_key = (f"{dep.prefix}."
+                                f"_{base.id.capitalize()}Base")
                 if base_key is None and isinstance(base, ast.Name) \
                         and base.id in EXCEPTIONS:
                     info.is_exception = True
@@ -28309,6 +28873,46 @@ class CodeGenerator:
                                     f"return 1; }}")
                         except CompileError:
                             continue
+                if "getattr" in hook_name:
+                    # Methods accessed on the class object itself
+                    # (foreign code subclassing native bases, e.g.
+                    # dynamically loaded g4f providers calling
+                    # Provider.get_models()): staticmethods as
+                    # plain functions, classmethods bound to a
+                    # dummy instance carrying the tid (the
+                    # method-call hook passes the class name),
+                    # plain methods bound likewise so
+                    # Sub.method() dispatch reaches the impl.
+                    seen_m = set()
+                    for klass in c.class_hierarchy(info.key):
+                        for mname, m in klass.methods.items():
+                            if mname in seen_m or \
+                                    mname.startswith("__pyaot_") or \
+                                    m.is_property:
+                                continue
+                            seen_m.add(mname)
+                            _defining, impl = c.find_method(
+                                info.key, mname)
+                            if impl.is_static:
+                                L.append(
+                                    f"        if (strcmp(_name, "
+                                    f"{c_escape(mname)}) == 0) "
+                                    f"return py_any_function("
+                                    f"(void *)anytramp_method_"
+                                    f"{impl.c_name}, "
+                                    f"{c_escape(mname)});")
+                            else:
+                                L.append(
+                                    f"        if (strcmp(_name, "
+                                    f"{c_escape(mname)}) == 0) {{ "
+                                    f"struct {info.struct_name} "
+                                    f"*_dummy = (struct "
+                                    f"{info.struct_name} *)calloc(1, "
+                                    f"sizeof(struct "
+                                    f"{info.struct_name})); "
+                                    f"_dummy->_tid = {info.tid}; "
+                                    f"return py_any_bound_method("
+                                    f"_dummy, {c_escape(mname)}); }}")
                 L.append("        break; }")
             L.append("    default: break;")
             L.append("    }")
@@ -28483,6 +29087,10 @@ class CodeGenerator:
             self.lines.append(
                 "static const char *const pyffi_excluded_modules[]"
                 f" = {{{excl + ', ' if excl else ''}NULL}};")
+            self.lines.append(
+                "static const char *const pyffi_prewarm_code = "
+                + (c_escape(c.prewarm_code)
+                   if c.prewarm_code else "NULL") + ";")
             self.lines.append(FFI_RUNTIME)
         # Class structs, bases first (fields are a common prefix, so a
         # derived pointer can be cast to a base pointer).
@@ -30197,6 +30805,27 @@ class CodeGenerator:
                 if bind in module.module_vars:
                     self.emit(indent,
                               f"g_def_{module.prefix}_{bind} = 1;")
+            elif bind in module.module_vars and \
+                    orig in dep.functions:
+                # Renamed optional-import bind materialized as
+                # an Any function value (fallback def competes).
+                fn = dep.functions[orig]
+                self.emit(indent,
+                          f"g_{module.prefix}_{bind} = "
+                          f"py_any_function((void *)"
+                          f"anytramp_{fn.c_name}, "
+                          f"{c_escape(orig)});")
+                self.emit(indent,
+                          f"g_def_{module.prefix}_{bind} = 1;")
+            elif bind in module.module_vars and \
+                    orig in dep.classes:
+                info = dep.classes[orig]
+                self.emit(indent,
+                          f"g_{module.prefix}_{bind} = "
+                          f"py_any_classobj({info.tid}, "
+                          f"{c_escape(info.name)});")
+                self.emit(indent,
+                          f"g_def_{module.prefix}_{bind} = 1;")
 
     def emit_exit_frames(self, indent, break_loop=False):
         """Emit finally/with-exit actions for return (all frames) or
@@ -34766,9 +35395,28 @@ class CodeGenerator:
                     return (f"({check}, py_any_function((void *)"
                             f"anytramp_{fn.c_name}, "
                             f"{c_escape(target.id)}))"), "any"
-                raise CompileError(
-                    "conditional definition alias target is not a "
-                    "pyaot class/function", node)
+                # Import binding renamed by optional-import
+                # fallback handling: materialize whatever the
+                # import bound (function/class/module/foreign
+                # value) as Any.
+                if isinstance(target, ast.Name) and \
+                        target.id in module.from_imports:
+                    dep_name, orig = module.from_imports[target.id]
+                    if is_foreign_module(dep_name):
+                        return (f"pyffi_to_any(pyffi_import_attr("
+                                f"{c_escape(dep_name[4:])}, "
+                                f"{c_escape(orig)}))"), "any"
+                    if dep_name == "json" and orig in \
+                            ("dumps", "loads"):
+                        return (f"py_any_builtin_fn("
+                                f"{c_escape('__pyaot_json_' + orig)})"
+                                ), "any"
+                    if dep_name == "math" and orig in MATH_FUNCS:
+                        return (f"py_any_builtin_fn("
+                                f"{c_escape('__pyaot_math_' + orig)})"
+                                ), "any"
+                code, t = self.gen_expr(target, scope)
+                return self.cast(code, t, "any"), "any"
             if kind == "wrap_function":
                 return self.wrap_function_code(node, scope), "foreign"
             if kind == "wrap_bound":
@@ -38838,13 +39486,14 @@ class CodeGenerator:
 
 def compile_source(source: str, filename: str = "<input>",
                    ffi: bool = False, bundle: bool = False,
-                   exclude_modules=()) -> str:
+                   exclude_modules=(), prewarm_code=None) -> str:
     """Compile Python-subset source to C11 source code.  With
     bundle=True the C expects a package archive appended to the
     executable (see compile_file / pyaot.bundle); the C alone is
     not a runnable bundled binary."""
     compiler = Compiler(source, filename, ffi=ffi, bundle=bundle,
-                        exclude_modules=exclude_modules)
+                        exclude_modules=exclude_modules,
+                        prewarm_code=prewarm_code)
     compiler.collect()
     compiler.infer()
     return CodeGenerator(compiler).generate()
@@ -39038,6 +39687,15 @@ def cross_flags(cc, target, sysroot):
     instead of a confusing cc failure."""
     flags = []
     if target:
+        # Explicit PIE for Linux cross builds: some linkers
+        # (zig cc) default to a non-PIE ET_EXEC layout whose TLS
+        # segment lands outside its LOAD range; that segfaults on
+        # real aarch64 hardware (Debian 12) while passing under
+        # qemu.  gcc + target sysroot (PIE by default) was the
+        # verified fix; -fPIE/-pie makes the layout explicit for
+        # every cross linker instead of relying on its default.
+        if "linux" in target:
+            flags += ["-fPIE", "-pie"]
         base = os.path.basename(cc)
         if "clang" in base:
             flags.append(f"--target={target}")
@@ -39060,7 +39718,8 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
                  ffi=False, bundle=False, bundle_requirements=None,
                  use_cache=True, bundle_exclude=(), strip=True,
                  exclude_modules=(), target=None, sysroot=None,
-                 target_python_config=None, static_python=False):
+                 target_python_config=None, static_python=False,
+                 prewarm_code=None):
     """Compile a .py file to a native executable. Returns the C source path
     if emit_c was given, else None.
 
@@ -39075,10 +39734,15 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
     with open(input_path, "r", encoding="utf-8") as f:
         source = f.read()
     bundle = bundle or static_python
+    if prewarm_code and not (ffi or bundle or static_python):
+        raise CompileError(
+            "--prewarm-code needs --ffi/--bundle/--static-python "
+            "(the snippet runs in the embedded CPython)")
     compiler = Compiler(source, filename=input_path, ffi=ffi,
                         bundle=bundle,
                         exclude_modules=exclude_modules,
-                        static_python=static_python)
+                        static_python=static_python,
+                        prewarm_code=prewarm_code)
     compiler.collect()
     compiler.infer()
     c_source = CodeGenerator(compiler).generate()
@@ -39158,7 +39822,7 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         h = hashlib.sha256()
         h.update(c_source.encode("utf-8"))
         h.update(repr((opt, ffi_cflags, ffi_ldflags, c_compiler, strip,
-                       target, sysroot)).encode())
+                       target, sysroot, xflags)).encode())
         try:
             h.update(str(os.stat(shutil.which(c_compiler) or c_compiler).st_mtime_ns).encode())
         except OSError:
@@ -39188,15 +39852,18 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         permissive = ["-Wno-error=incompatible-pointer-types",
                       "-Wno-error=implicit-function-declaration",
                       "-Wno-error=int-conversion"]
+        # -pthread: the FFI runtime spawns the --prewarm-code
+        # thread and parallel bundle-extraction workers.
+        thread_flags = ["-pthread"] if ffi else []
         cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
-               *permissive,
+               *permissive, *thread_flags,
                "-ffunction-sections", "-fdata-sections",
                *ffi_cflags, "-o", output_path, c_path, "-lm",
                "-Wl,--gc-sections", *ffi_ldflags]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
-                   *permissive,
+                   *permissive, *thread_flags,
                    *ffi_cflags, "-o", output_path, c_path, "-lm",
                    *ffi_ldflags]
             result = subprocess.run(cmd, capture_output=True, text=True)

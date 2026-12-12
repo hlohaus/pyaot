@@ -8,7 +8,5 @@ args = get_api_parser().parse_args(["--workers", "1"])
 print("workers", args.workers)
 print("port", args.port)
 print("bind", args.bind)
-# bool(): pyaot's argparse shim stores store_true as "1"/"" (documented
-# deviation); CPython stores True/False. Truthiness matches.
-print("no_gui", bool(args.no_gui))
-print("debug", bool(args.debug))
+print("no_gui", args.no_gui)
+print("debug", args.debug)

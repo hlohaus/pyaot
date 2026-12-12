@@ -66,6 +66,21 @@ def main(argv=None):
                              "dependency fallbacks run and heavy "
                              "packages are never imported "
                              "(repeatable, --ffi only)")
+    parser.add_argument("--prewarm-code", metavar="CODE",
+                        help="Python snippet run in a background "
+                             "thread of the embedded CPython as "
+                             "soon as it is ready (--ffi/--bundle/"
+                             "--static-python), so GIL-releasing "
+                             "startup work (key generation, native "
+                             "extension loading) overlaps native "
+                             "module init. The snippet gets globals "
+                             "{prewarm, result}; main code waits via "
+                             "sys.modules['_pyaot_prewarm'].done."
+                             "wait() and reads .result/.error. "
+                             "PYAOT_NO_PREWARM=1 disables at runtime")
+    parser.add_argument("--prewarm-file", metavar="FILE",
+                        help="like --prewarm-code, read the snippet "
+                             "from FILE")
     parser.add_argument("--no-strip", action="store_true",
                         help="keep symbols in the built executable "
                              "(default: strip, for size)")
@@ -95,6 +110,14 @@ def main(argv=None):
     output = args.output or os.path.splitext(os.path.basename(args.input))[0]
     bundle = (args.bundle or bool(args.bundle_requirements)
               or args.static_python)
+    prewarm_code = args.prewarm_code
+    if args.prewarm_file:
+        if prewarm_code:
+            print("pyaot: error: --prewarm-code and --prewarm-file "
+                  "are mutually exclusive", file=sys.stderr)
+            return 1
+        with open(args.prewarm_file, "r", encoding="utf-8") as f:
+            prewarm_code = f.read()
     try:
         if args.emit_c == "-":
             if bundle:
@@ -105,7 +128,8 @@ def main(argv=None):
                 return 1
             with open(args.input, "r", encoding="utf-8") as f:
                 sys.stdout.write(compile_source(f.read(), filename=args.input, ffi=args.ffi,
-                                   exclude_modules=args.exclude_module))
+                                   exclude_modules=args.exclude_module,
+                                   prewarm_code=prewarm_code))
             return 0
         emit_c = None
         if args.emit_c is not None:
@@ -118,7 +142,8 @@ def main(argv=None):
                      exclude_modules=args.exclude_module,
                      target=args.target, sysroot=args.sysroot,
                      target_python_config=args.target_python_config,
-                     static_python=args.static_python)
+                     static_python=args.static_python,
+                     prewarm_code=prewarm_code)
     except CompileError as e:
         print(f"pyaot: error: {args.input}:{e}", file=sys.stderr)
         return 1

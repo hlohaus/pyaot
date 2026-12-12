@@ -200,3 +200,49 @@ cannot run on the x86_64 host.
 | linux arm64 | cross | standalone verified by `file`; ffi/bundle experimental |
 | macos arm64 | native | bundled, smoke-run |
 | windows x86_64 | — | experimental, expected fail |
+
+## API startup (integrative, 2026-12-12)
+
+Profile (bundle-faithful: markitdown/pandas absent): import
+self-time ~1.0 s over 988 modules — g4f 133 ms, aiohttp 113 ms,
+fastapi 112 ms, pydantic 76 ms, soupsieve 57 ms, flask stack
+(werkzeug/jinja2/flask) ~70 ms; `create_app()` adds route
+registration/pydantic schema generation (~0.34 s) and a
+synchronous 4096-bit RSA session-key generation in
+`register_authorization()` (0.27 s typical, >3 s outliers,
+~0.9 s CPU on the quota test box). Provider submodules already
+load lazily on first use. The GUI/flask stack cannot be deferred
+from the entry: `g4f.api` imports `g4f.gui`/`a2wsgi` at top
+level even with `--no-gui` (needs an upstream lazy import).
+
+Implemented:
+
+- `--prewarm-file prewarm_rsa.py` + `main_cli.py`/`serve_api.py`:
+  RSA key generated in a background thread from interpreter
+  start, installed via callback whenever ready; main thread
+  never waits, late install is a no-op (g4f generates inline as
+  before). `--version`/`--help`/non-serving modes skip it.
+  Honest measurement on the 1.5-core quota box (interleaved,
+  15 rounds, ready = GET /v1 200): prewarm median 2.25 s vs
+  2.06 s with `PYAOT_NO_PREWARM=1` vs 1.86 s previous full
+  build — keygen thread contention costs more than it saves
+  under a tight CPU quota; it is expected to win where idle
+  cores exist, and can be disabled at runtime. Parallel
+  package pre-imports were tried and rejected: concurrent
+  flask/werkzeug imports hit circular-import partial-init
+  failures.
+- Parallel first-run bundle extraction (worker pool, default
+  up to 4, `PYAOT_EXTRACT_JOBS=1` serial): fresh-cache
+  `--version` median 2.08 s vs 2.49 s serial (-0.41 s).
+- API bundle can drop the tray stack:
+  `--bundle-exclude pystray --bundle-exclude python-xlib`
+  (only `g4f/tray.py`, lazily imported; ~2 MB extracted).
+  Everything else bundled is used dynamically by providers/API
+  (primp, ddgs, lxml, websockets, multipart, pillow, ...).
+- `serve_api.py` pins uvicorn `loop="asyncio" http="h11"
+  ws="websockets"` instead of auto-probing for unbundled
+  uvloop/httptools/wsproto.
+
+Final CLI binary (x86_64, -O3/LTO portable, static, prewarm,
+tray excluded): 72 MB, RSS 111 MB, `--version` median 0.58 s,
+serving `GET /v1` 200 every round.

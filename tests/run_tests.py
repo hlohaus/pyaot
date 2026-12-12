@@ -114,8 +114,11 @@ def check_ffi_program(path, tmp):
                         "offline")
     name = os.path.splitext(os.path.basename(path))[0]
     binary = os.path.join(tmp, name)
-    build = run([interp, "-m", "pyaot", "--ffi", path, "-o", binary],
-                cwd=ROOT)
+    cmd = [interp, "-m", "pyaot", "--ffi"]
+    if name == "ffi_prewarm":
+        cmd += ["--prewarm-code", "result['answer'] = 6 * 7"]
+    cmd += [path, "-o", binary]
+    build = run(cmd, cwd=ROOT)
     if build.returncode != 0:
         return f"compile failed:\n{build.stdout}{build.stderr}"
     native = run([binary])

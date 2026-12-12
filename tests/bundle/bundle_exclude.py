@@ -20,3 +20,13 @@ prepared = session.prepare_request(
                      params={"q": "1"}))
 print(prepared.method, prepared.url)
 session.close()
+
+# From-import competing with a fallback def: with brotli
+# excluded from the bundle the fallback definition must run.
+try:
+    from brotli import compress
+except ImportError:
+    def compress(data):
+        return b"fallback:" + data
+
+print(compress(b"abc"))

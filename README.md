@@ -492,13 +492,19 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     raises `TypeError` as in CPython). `ABCMeta.register` raises
     `TypeError` (no virtual subclassing).
   - `argparse`: `ArgumentParser`, `add_argument` (`store`,
-    `store_true`/`store_false`/`store_const`, `append`, `count`,
-    `default`, `type=int`/`float`/`str`, `choices`, `required`,
-    `help`, `dest`, `nargs`, `const`, `metavar`), positionals,
-    `add_subparsers`/`add_parser`, `parse_args`/`parse_known_args`,
-    `format_help` (approximate layout). Limits: string values are
-    represented as `str` (`store_true` is `"1"`/`""`, so truthiness
-    works; `type=int` values are decimal strings — wrap with `int()`);
+    `store_true`/`store_false`/`store_const`,
+    `BooleanOptionalAction` (`--flag`/`--no-flag`, default `None`),
+    `append`, `count` (default `None`),
+    `default`, `type=int`/`float`/`str` or any callable such as
+    `type=Path` (called, real object stored; string defaults are
+    converted too), `choices` (checked after type conversion, so
+    typed choices work), `required`, `help`, `dest`, `nargs`
+    (multi-value/append results are lists of converted values),
+    `const`, `metavar`),
+    positionals, `add_subparsers`/`add_parser`,
+    `parse_args`/`parse_known_args`, `format_help` (approximate
+    layout). Namespace values are typed as in CPython (`int`,
+    `float`, `bool`, …). Limits: help layout is approximate;
     `parse_known_args` returns unrecognized options and extra positionals.
   - `inspect`: `isclass` for builtin type values and the
     `Parameter`/`Signature` containers only; `signature`,
@@ -915,7 +921,64 @@ target stdlib differs from the build interpreter's, point
 with a host 3.15). Verified: g4f API entry cross-built for
 aarch64 (Python 3.12 and 3.15) runs under `qemu-aarch64` with a
 minimal sysroot containing no libpython at all, output identical
-to CPython (`FastAPI`, 96 routes).
+to CPython (`FastAPI`, 96 routes), and the gcc+sysroot build
+(below) runs on real Debian 12 aarch64 hardware.
+
+**Cross aarch64 recipe (learned the hard way).** Link with the
+target's gcc against a target sysroot, e.g.
+`--cc aarch64-linux-gnu-gcc --target aarch64-linux-gnu
+--sysroot <debian-bookworm-arm64-sysroot>
+--target-python-config <target python3.X-config>
+--static-python`, with target-arch wheels on `PYTHONPATH` and
+`PYAOT_STDLIB_DIR` pointing at the target stdlib. Do **not** use
+`zig cc -target aarch64-linux-gnu.<glibc>` for this: its default
+non-PIE `ET_EXEC` layout puts the TLS segment outside its LOAD
+range (and requests a 16 MB stack), which segfaults on real
+aarch64 hardware after `Py_Initialize`, during imports — while
+passing under qemu, for both Python 3.12 and 3.15. gcc with the
+bookworm sysroot (glibc 2.36; resulting max symbol version
+`GLIBC_2.35`) produces a normal PIE with TLS inside its LOAD and
+runs on the hardware. pyaot now passes `-fPIE -pie` explicitly
+for Linux cross targets so the layout does not depend on the
+linker's default, but the sysroot gcc remains the verified
+recipe. Note the bundle archive is appended after stripping
+(pyaot strips before appending): never strip the finished
+bundled binary, that truncates the archive. The embedded runtime defaults
+`PYTHON_JIT=0` (unless already set) as a precaution for CPython
+3.15 static/cross binaries. `PYAOT_DEBUG=1` prints startup
+progress markers to stderr for field diagnosis. First-run bundle
+extraction inflates with a small worker pool (default up to 4,
+`PYAOT_EXTRACT_JOBS=1` for serial); warm runs only check the
+cache marker.
+
+#### Startup prewarm (`--prewarm-code` / `--prewarm-file`)
+
+`--prewarm-code CODE` (or `--prewarm-file FILE`; `--ffi` and
+above) runs a Python snippet in a background thread of the
+embedded CPython, started as soon as the interpreter and bundle
+paths are ready, so GIL-releasing startup work overlaps native
+module init and foreign imports on the main thread. The snippet
+gets globals `{prewarm, result}`; `prewarm` is also
+`sys.modules["_pyaot_prewarm"]` with `.done` (a
+`threading.Event` set when the snippet finishes), `.result`
+(the dict the snippet fills) and `.error` (`None`, or
+`"TypeName: message"` — prewarm failure never kills the program;
+main code decides whether to fall back). Main code waits with
+`prewarm.done.wait()` before using results; `PYAOT_NO_PREWARM=1`
+disables it at runtime. Caveats: pure-Python CPU work in the
+snippet only progresses while the main thread executes Python
+bytecode or releases the GIL, and concurrent imports of the same
+package from both threads can hit circular-import partial-init
+errors in some packages (observed with flask/werkzeug), so
+prewarm imports should be leaf/native packages. The g4f entries
+use this to generate the 4096-bit RSA session key
+`create_app()` otherwise generates synchronously on every
+startup (`examples/g4f_e2e/prewarm_rsa.py`); the entry registers
+an install callback and never waits for the thread (waiting
+exposed the keygen tail and measured slower on a core-quota
+machine), so if `create_app()` reaches the key first it
+generates inline as before and the late install is a no-op.
+`--version`/`--help` and non-serving modes skip it.
 
 
 
