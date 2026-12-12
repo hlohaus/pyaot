@@ -117,10 +117,31 @@ def check_ffi_program(path, tmp):
     cmd = [interp, "-m", "pyaot", "--ffi"]
     if name == "ffi_prewarm":
         cmd += ["--prewarm-code", "result['answer'] = 6 * 7"]
+    if name == "ffi_only_entry":
+        cmd += ["--ffi-only", "--exclude-module", "colorsys"]
+    if name == "ffi_only_exit":
+        cmd += ["--ffi-only"]
     cmd += [path, "-o", binary]
     build = run(cmd, cwd=ROOT)
     if build.returncode != 0:
         return f"compile failed:\n{build.stdout}{build.stderr}"
+    if name == "ffi_only_entry":
+        native = run([binary, "x", "y"])
+        expected = ("name __main__\nargv ['x', 'y']\n"
+                    "json {\"a\": [1, 2]}\ncolorsys excluded\n")
+        if native.returncode != 0 or native.stdout != expected:
+            return (f"ffi-only entry: rc={native.returncode} "
+                    f"stdout={native.stdout!r} "
+                    f"stderr={native.stderr!r}")
+        return None
+    if name == "ffi_only_exit":
+        native = run([binary])
+        if native.returncode != 3 or \
+                native.stdout != "before exit\n":
+            return (f"ffi-only exit: rc={native.returncode} "
+                    f"stdout={native.stdout!r} "
+                    f"stderr={native.stderr!r}")
+        return None
     native = run([binary])
     cpython = run([interp, path])
     if native.returncode != 0:
@@ -152,6 +173,8 @@ def check_bundle_program(path, tmp):
     name = os.path.splitext(os.path.basename(path))[0]
     binary = os.path.join(tmp, name)
     cmd = [venv, "-m", "pyaot", "--bundle"]
+    if name == "bundle_ffi_only":
+        cmd += ["--ffi-only"]
     if name == "bundle_g4f_min":
         cmd += ["--bundle-requirements",
                 os.path.join(ROOT, "requirements-g4f-min.txt")]

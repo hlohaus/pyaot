@@ -1028,21 +1028,40 @@ static PYAOT_UNUSED char *py_any_repr(PyAny *a);
    "value is None" (s == NULL) from "no value recorded". */
 static PYAOT_UNUSED ListEntry py_exc_value;
 static PYAOT_UNUSED int py_exc_has_value = 0;
+/* Unhandled exception reaching the top: CPython semantics for
+   SystemExit (e.g. sys.exit(0) in foreign/embedded code, which
+   arrives here as "SystemExit: 0") are exit with its code and
+   no message -- not a traceback-style print + exit(1).  A
+   non-integer code is printed to stderr with exit 1, as
+   CPython does.  Everything else prints "Type: message". */
+static PYAOT_UNUSED void py_unhandled(const char *msg) {
+    fflush(stdout);
+    if (strcmp(msg, "SystemExit") == 0) exit(0);
+    if (strncmp(msg, "SystemExit: ", 12) == 0) {
+        const char *code = msg + 12;
+        if (strcmp(code, "None") == 0) exit(0);
+        char *end = NULL;
+        long v = strtol(code, &end, 10);
+        if (end && *end == '\0') exit((int)v);
+        fprintf(stderr, "%s\n", code);
+        exit(1);
+    }
+    fprintf(stderr, "%s\n", msg);
+    exit(1);
+}
 static PYAOT_UNUSED void py_die(const char *msg) {
     py_exc_msg = msg;
     py_exc_obj = NULL;
     py_exc_has_value = 0;
     if (py_handler) longjmp(*py_handler, 1);
-    fprintf(stderr, "%s\n", msg);
-    exit(1);
+    py_unhandled(msg);
 }
 static PYAOT_UNUSED void py_die_obj(const char *msg, void *obj) {
     py_exc_msg = msg;
     py_exc_obj = obj;
     py_exc_has_value = 0;
     if (py_handler) longjmp(*py_handler, 1);
-    fprintf(stderr, "%s\n", msg);
-    exit(1);
+    py_unhandled(msg);
 }
 static PYAOT_UNUSED void py_reraise(const char *msg, void *obj,
                                     ListEntry value, int has_value) {
@@ -1051,8 +1070,7 @@ static PYAOT_UNUSED void py_reraise(const char *msg, void *obj,
     py_exc_value = value;
     py_exc_has_value = has_value;
     if (py_handler) longjmp(*py_handler, 1);
-    fprintf(stderr, "%s\n", msg);
-    exit(1);
+    py_unhandled(msg);
 }
 static PYAOT_UNUSED void py_die_stop(ListEntry value) {
     py_reraise("StopIteration", NULL, value, 1);
@@ -12860,6 +12878,22 @@ void python_hashlib_Hacl_Hash_SHA2_digest_512(void *s,
 }
 #endif /* PYAOT_HACL_SHA2_SHIM */
 static int pyffi_ready = 0;
+/* Flush the embedded interpreter's buffered stdout/stderr at
+   process exit: native exit paths (sys.exit in foreign code,
+   unhandled SystemExit, plain return from main) bypass
+   CPython's own shutdown, which would otherwise lose buffered
+   print() output when stdout is a pipe. */
+static PYAOT_UNUSED void pyffi_flush_stdio(void) {
+    if (!pyffi_ready || !Py_IsInitialized()) return;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyRun_SimpleString(
+        "import sys\n"
+        "for _s in (sys.stdout, sys.stderr):\n"
+        "    try: _s.flush()\n"
+        "    except Exception: pass\n");
+    PyErr_Clear();
+    PyGILState_Release(gil);
+}
 static PYAOT_UNUSED void pyffi_die_exc(void) {
     /* Convert the current CPython exception into a pyaot exception:
        py_exc_msg = "TypeName: message", py_exc_obj = the foreign
@@ -12894,6 +12928,7 @@ static PyObject *pyffi_from_any(PyAny *a);
 static PyAny *pyffi_to_any(PyObject *o);
 static PYAOT_UNUSED void pyffi_bundle_bootstrap(void);
 static PYAOT_UNUSED void pyffi_start_prewarm(void);
+static PYAOT_UNUSED void pyffi_install_excluded(void);
 #ifdef PYAOT_STATIC_PYTHON
 /* ---- --static-python: libpython is linked statically and the
    bundle archive also carries the standard library
@@ -13316,8 +13351,10 @@ static PYAOT_UNUSED void pyffi_init(int argc, char **argv,
     if (getenv("PYAOT_DEBUG"))
         fprintf(stderr, "pyaot: CPython ready\n");
     pyffi_ready = 1;
+    atexit(pyffi_flush_stdio);
     pyffi_install_any_hooks();
     if (bundle == 1) pyffi_bundle_bootstrap();
+    pyffi_install_excluded();
     /* Start --prewarm-code last: bundle paths are on sys.path, so
        the snippet can import bundled packages, and it overlaps
        the native module init that follows pyffi_init. */
@@ -13523,6 +13560,40 @@ static PYAOT_UNUSED void pyffi_start_prewarm(void) {
     pthread_detach(th);
     if (getenv("PYAOT_DEBUG"))
         fprintf(stderr, "pyaot: prewarm started\n");
+}
+static PYAOT_UNUSED void pyffi_install_excluded(void) {
+    /* --exclude-module for imports that happen inside foreign
+       Python code (which never goes through pyffi_import -- in
+       --ffi-only mode that is every import): a meta_path finder
+       that raises ImportError for excluded top-level modules, so
+       optional-dependency fallbacks run exactly as if the module
+       were not installed, even when it is present/bundled. */
+    if (!pyffi_excluded_modules[0]) return;
+    PyObject *names = PyList_New(0);
+    if (!names) { PyErr_Clear(); return; }
+    for (int i = 0; pyffi_excluded_modules[i]; i++) {
+        PyObject *s = PyUnicode_FromString(pyffi_excluded_modules[i]);
+        if (s) { PyList_Append(names, s); Py_DECREF(s); }
+    }
+    PyObject *globals = PyDict_New();
+    if (!globals) { Py_DECREF(names); PyErr_Clear(); return; }
+    PyDict_SetItemString(globals, "__builtins__",
+                         PyEval_GetBuiltins());
+    PyDict_SetItemString(globals, "_pyaot_excluded_names", names);
+    Py_DECREF(names);
+    PyObject *r = PyRun_String(
+        "import sys\n"
+        "class _PyaotExcludedFinder:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name.split('.')[0] in _pyaot_excluded_names:\n"
+        "            raise ImportError(\n"
+        "                \"No module named '%s'\" % name)\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _PyaotExcludedFinder())\n",
+        Py_file_input, globals, globals);
+    Py_XDECREF(r);
+    Py_DECREF(globals);
+    PyErr_Clear();
 }
 static PYAOT_UNUSED PyObject *pyffi_import(const char *name) {
     /* --exclude-module: pretend these top-level foreign modules
@@ -29305,30 +29376,8 @@ class CodeGenerator:
                          "py_hook_classobj_setattr;")
             self.emit(1, "py_any_construct_hook = py_hook_construct;")
         if c.ffi:
-            if c.static_python:
-                # libpython is linked statically and the bundle
-                # carries the standard library: the runtime
-                # extracts the bundle in C before initializing
-                # CPython and derives sys.path from the extracted
-                # directory (bundle mode 2), so no build-machine
-                # paths are embedded at all.
-                paths = []
-                bundle_mode = 2
-            elif c.bundle:
-                # Only the standard library of the matching CPython:
-                # foreign packages come from the embedded bundle,
-                # never from the build machine's site-packages.
-                import sysconfig
-                paths = []
-                for cand in (sysconfig.get_path("stdlib"),
-                             os.path.join(sysconfig.get_path("stdlib"),
-                                          "lib-dynload")):
-                    if cand and os.path.isdir(cand) and cand not in paths:
-                        paths.append(cand)
-                bundle_mode = 1
-            else:
-                paths = [p for p in sys.path if p and os.path.isdir(p)]
-                bundle_mode = 0
+            paths, bundle_mode = _ffi_search_paths(c.bundle,
+                                                   c.static_python)
             path_list = ", ".join(c_escape(p) for p in paths) or "NULL"
             self.emit(1, "static const char *const _pyffi_paths[] = {"
                       + path_list + "};")
@@ -39484,13 +39533,177 @@ class CodeGenerator:
         return "(" + ", ".join(parts) + ")", "any"
 
 
+def _ffi_search_paths(bundle, static_python):
+    """(sys.path entries, bundle mode) embedded in generated main.
+
+    static_python: libpython is linked statically and the bundle
+    carries the standard library: the runtime extracts the bundle
+    in C before initializing CPython and derives sys.path from
+    the extracted directory (bundle mode 2), so no build-machine
+    paths are embedded at all.
+    bundle: only the standard library of the matching CPython;
+    foreign packages come from the embedded bundle, never from
+    the build machine's site-packages (mode 1).
+    plain --ffi: the build interpreter's sys.path (mode 0)."""
+    if static_python:
+        return [], 2
+    if bundle:
+        import sysconfig
+        paths = []
+        for cand in (sysconfig.get_path("stdlib"),
+                     os.path.join(sysconfig.get_path("stdlib"),
+                                  "lib-dynload")):
+            if cand and os.path.isdir(cand) and cand not in paths:
+                paths.append(cand)
+        return paths, 1
+    return [p for p in sys.path if p and os.path.isdir(p)], 0
+
+
+def ffi_only_c_source(source: str, filename: str = "<input>",
+                      exclude_modules=(), prewarm_code=None,
+                      bundle: bool = False,
+                      static_python: bool = False) -> str:
+    """C source for --ffi-only: a tiny native stub that initializes
+    the embedded CPython (bundle extraction, --exclude-module
+    blocker and --prewarm-code included, exactly as in compiled
+    mode) and then executes the entry source as __main__ in the
+    embedded interpreter.  Nothing is compiled natively: every
+    import in the entry resolves through CPython's import system
+    (bundled packages / installed packages / stdlib), sys.argv is
+    the process argv, and SystemExit codes propagate.  The entry
+    must therefore only import modules available at runtime;
+    sibling local modules are not compiled or bundled unless a
+    bundle requirements file includes them."""
+    try:
+        ast.parse(source, filename=filename)
+    except SyntaxError as e:
+        raise CompileError(f"line {e.lineno}: {e.msg}")
+    paths, bundle_mode = _ffi_search_paths(bundle, static_python)
+    path_list = ", ".join(c_escape(p) for p in paths) or "NULL"
+    excl = ", ".join(c_escape(m) for m in exclude_modules)
+    lines = [
+        "/* Generated by pyaot (--ffi-only) from Python source. */",
+        C_RUNTIME,
+        "static const char *const pyffi_excluded_modules[]"
+        f" = {{{excl + ', ' if excl else ''}NULL}};",
+        "static const char *const pyffi_prewarm_code = "
+        + (c_escape(prewarm_code) if prewarm_code else "NULL") + ";",
+        FFI_RUNTIME,
+        "static const char *const pyffi_entry_source = "
+        + c_escape(source) + ";",
+        "static const char *const pyffi_entry_filename = "
+        + c_escape(filename) + ";",
+        r"""
+static int pyffi_run_entry(void) {
+    PyObject *mod = PyImport_AddModule("__main__");
+    PyObject *dict = mod ? PyModule_GetDict(mod) : NULL;
+    if (!dict) { PyErr_Print(); return 1; }
+    PyDict_SetItemString(dict, "__file__",
+                         PyUnicode_FromString(pyffi_entry_filename));
+    PyDict_SetItemString(dict, "__package__", Py_None);
+    PyObject *code = Py_CompileString(pyffi_entry_source,
+                                      pyffi_entry_filename,
+                                      Py_file_input);
+    if (!code) { PyErr_Print(); return 1; }
+    PyObject *r = PyEval_EvalCode(code, dict, dict);
+    Py_DECREF(code);
+    if (r) { Py_DECREF(r); return 0; }
+    PyObject *etype = NULL, *evalue = NULL, *etb = NULL;
+    PyErr_Fetch(&etype, &evalue, &etb);
+    PyErr_NormalizeException(&etype, &evalue, &etb);
+    if (etype && PyErr_GivenExceptionMatches(etype,
+                                             PyExc_SystemExit)) {
+        /* Mirror CPython script exit semantics: None -> 0, int ->
+           that code, anything else printed to stderr -> 1. */
+        PyObject *code_attr = evalue
+            ? PyObject_GetAttrString(evalue, "code") : NULL;
+        PyErr_Clear();
+        if (!code_attr || code_attr == Py_None) return 0;
+        if (PyLong_Check(code_attr))
+            return (int)PyLong_AsLong(code_attr);
+        PyObject *s = PyObject_Str(code_attr);
+        if (s) {
+            const char *u = PyUnicode_AsUTF8(s);
+            if (u) fprintf(stderr, "%s\n", u);
+            Py_DECREF(s);
+        }
+        PyErr_Clear();
+        return 1;
+    }
+    PyErr_Restore(etype, evalue, etb);
+    PyErr_Print();
+    return 1;
+}
+""",
+        "int main(int argc, char **argv) {",
+        "    py_argc = argc; py_argv = argv;",
+        "    static const char *const _pyffi_paths[] = {"
+        + path_list + "};",
+        f"    pyffi_init(argc, argv, _pyffi_paths, {len(paths)}, "
+        f"{bundle_mode});",
+        "    return pyffi_run_entry();",
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _entry_import_roots(source):
+    """(required, optional) top-level import names in entry source,
+    for --ffi-only --bundle auto-discovery: imports under
+    try/except ImportError are optional, mirroring the compiled
+    graph's optional_foreign_modules."""
+    required, optional = set(), set()
+
+    def record(node, is_optional):
+        names = []
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and not node.level \
+                and node.module:
+            names = [node.module]
+        for name in names:
+            (optional if is_optional else required).add(name)
+
+    def visit(node, is_optional):
+        if isinstance(node, ast.Try) and any(
+                h.type is None
+                or (isinstance(h.type, ast.Name) and h.type.id in
+                    ("ImportError", "ModuleNotFoundError", "Exception"))
+                or (isinstance(h.type, ast.Tuple) and any(
+                    isinstance(e, ast.Name) and e.id in
+                    ("ImportError", "ModuleNotFoundError")
+                    for e in h.type.elts))
+                for h in node.handlers):
+            for child in node.body:
+                visit(child, True)
+            for child in node.handlers + node.orelse + node.finalbody:
+                visit(child, is_optional)
+            return
+        record(node, is_optional)
+        for child in ast.iter_child_nodes(node):
+            visit(child, is_optional)
+
+    visit(ast.parse(source), False)
+    return required, optional - required
+
+
 def compile_source(source: str, filename: str = "<input>",
                    ffi: bool = False, bundle: bool = False,
-                   exclude_modules=(), prewarm_code=None) -> str:
+                   exclude_modules=(), prewarm_code=None,
+                   ffi_only: bool = False,
+                   static_python: bool = False) -> str:
     """Compile Python-subset source to C11 source code.  With
     bundle=True the C expects a package archive appended to the
     executable (see compile_file / pyaot.bundle); the C alone is
-    not a runnable bundled binary."""
+    not a runnable bundled binary.  With ffi_only=True the C is
+    the --ffi-only stub (see ffi_only_c_source)."""
+    if ffi_only:
+        return ffi_only_c_source(
+            source, filename=filename,
+            exclude_modules=exclude_modules,
+            prewarm_code=prewarm_code,
+            bundle=bundle or static_python,
+            static_python=static_python)
     compiler = Compiler(source, filename, ffi=ffi, bundle=bundle,
                         exclude_modules=exclude_modules,
                         prewarm_code=prewarm_code)
@@ -39719,7 +39932,7 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
                  use_cache=True, bundle_exclude=(), strip=True,
                  exclude_modules=(), target=None, sysroot=None,
                  target_python_config=None, static_python=False,
-                 prewarm_code=None):
+                 prewarm_code=None, ffi_only=False):
     """Compile a .py file to a native executable. Returns the C source path
     if emit_c was given, else None.
 
@@ -39730,23 +39943,41 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
     The archive is appended to the binary; see pyaot.bundle.
     static_python=True (implies bundle) additionally links
     libpython statically and embeds the standard library, so the
-    binary needs no system libpython/stdlib at runtime."""
+    binary needs no system libpython/stdlib at runtime.
+    ffi_only=True (implies ffi) compiles nothing natively: the
+    binary is a stub that runs the entry source as __main__ in
+    the embedded CPython (see ffi_only_c_source).  Without a
+    bundle requirements file, auto-bundling then sees only the
+    entry's own imports, so dynamically loaded submodules need
+    --bundle-requirements, as in compiled mode."""
     with open(input_path, "r", encoding="utf-8") as f:
         source = f.read()
     bundle = bundle or static_python
-    if prewarm_code and not (ffi or bundle or static_python):
+    if prewarm_code and not (ffi or bundle or static_python
+                             or ffi_only):
         raise CompileError(
             "--prewarm-code needs --ffi/--bundle/--static-python "
             "(the snippet runs in the embedded CPython)")
-    compiler = Compiler(source, filename=input_path, ffi=ffi,
-                        bundle=bundle,
-                        exclude_modules=exclude_modules,
-                        static_python=static_python,
-                        prewarm_code=prewarm_code)
-    compiler.collect()
-    compiler.infer()
-    c_source = CodeGenerator(compiler).generate()
-    ffi = ffi or bundle
+    if ffi_only:
+        c_source = ffi_only_c_source(
+            source, filename=input_path,
+            exclude_modules=exclude_modules,
+            prewarm_code=prewarm_code, bundle=bundle,
+            static_python=static_python)
+        foreign_modules, optional_modules = \
+            _entry_import_roots(source)
+    else:
+        compiler = Compiler(source, filename=input_path, ffi=ffi,
+                            bundle=bundle,
+                            exclude_modules=exclude_modules,
+                            static_python=static_python,
+                            prewarm_code=prewarm_code)
+        compiler.collect()
+        compiler.infer()
+        c_source = CodeGenerator(compiler).generate()
+        foreign_modules = compiler.foreign_modules
+        optional_modules = compiler.optional_foreign_modules()
+    ffi = ffi or bundle or ffi_only
     bundle_zip = bundle_info = None
     if bundle:
         try:
@@ -39760,8 +39991,7 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
                 dists = _bundle.resolve_distributions(reqs, exclude=bundle_exclude)
             else:
                 dists = _bundle.distributions_for_modules(
-                    compiler.foreign_modules,
-                    compiler.optional_foreign_modules(),
+                    foreign_modules, optional_modules,
                     exclude=bundle_exclude)
             dynload_suffix = None
             if static_python and target:

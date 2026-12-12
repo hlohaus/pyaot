@@ -25,6 +25,20 @@ def main(argv=None):
                              "shims become foreign imports and the binary "
                              "links libpython (python3-config --embed). "
                              "Without --ffi binaries are standalone.")
+    parser.add_argument("--ffi-only", action="store_true",
+                        help="compile nothing natively (implies "
+                             "--ffi): the binary is a tiny stub "
+                             "that initializes the embedded "
+                             "CPython and runs the entry source "
+                             "as __main__ in it, so all imports "
+                             "resolve at runtime (bundled or "
+                             "installed packages). Smaller and "
+                             "much faster to build than compiling "
+                             "the import graph; no native-code "
+                             "speedup. Combine with --bundle/"
+                             "--static-python for a self-contained "
+                             "binary (pass --bundle-requirements "
+                             "for dynamically loaded submodules)")
     parser.add_argument("--bundle", action="store_true",
                         help="embed the foreign packages into the "
                              "executable (implies --ffi): the "
@@ -129,7 +143,10 @@ def main(argv=None):
             with open(args.input, "r", encoding="utf-8") as f:
                 sys.stdout.write(compile_source(f.read(), filename=args.input, ffi=args.ffi,
                                    exclude_modules=args.exclude_module,
-                                   prewarm_code=prewarm_code))
+                                   prewarm_code=prewarm_code,
+                                   ffi_only=args.ffi_only,
+                                   bundle=bundle,
+                                   static_python=args.static_python))
             return 0
         emit_c = None
         if args.emit_c is not None:
@@ -143,7 +160,8 @@ def main(argv=None):
                      target=args.target, sysroot=args.sysroot,
                      target_python_config=args.target_python_config,
                      static_python=args.static_python,
-                     prewarm_code=prewarm_code)
+                     prewarm_code=prewarm_code,
+                     ffi_only=args.ffi_only)
     except CompileError as e:
         print(f"pyaot: error: {args.input}:{e}", file=sys.stderr)
         return 1

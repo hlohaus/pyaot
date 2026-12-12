@@ -56,7 +56,8 @@ Options: `-o/--output` (default: input name without `.py`),
 `--emit-c [PATH]` (keep the generated C; `-` prints it and skips the
 build), `--cc` (choose the C compiler), `-O{0,1,2,3,s}` (default `-O2`),
 and `--ffi` (foreign imports via embedded CPython, see below; off by
-default), `--bundle` (embed the foreign packages into the
+default), `--ffi-only` (compile nothing natively; run the entry
+in the embedded CPython), `--bundle` (embed the foreign packages into the
 executable; implies `--ffi`), and `--bundle-requirements FILE`
 (bundle the distributions named in a requirements file;
 `!name` lines and `--bundle-exclude NAME` drop a distribution
@@ -980,7 +981,56 @@ machine), so if `create_app()` reaches the key first it
 generates inline as before and the late install is a no-op.
 `--version`/`--help` and non-serving modes skip it.
 
+#### FFI-only mode (`--ffi-only`)
 
+`--ffi-only` (implies `--ffi`) compiles nothing natively: the
+binary is a tiny stub that initializes the embedded CPython
+(bundle extraction, `--exclude-module` blocker and
+`--prewarm-code` included, exactly as in compiled mode) and then
+executes the entry source as `__main__` in the embedded
+interpreter. Every import resolves through CPython's import
+system at runtime (bundled packages with `--bundle`/
+`--static-python`, otherwise installed packages), `sys.argv` is
+the process argv, unhandled exceptions print a traceback and
+exit 1, and `SystemExit` codes propagate (None → 0, int → that
+code, anything else printed to stderr → 1). The entry must only
+import modules available at runtime: sibling local modules are
+not compiled or bundled unless a bundle requirements file
+includes them, and without `--bundle-requirements` auto-bundling
+sees only the entry's own imports, so dynamically loaded
+submodules need the explicit file, as in compiled mode.
+`--exclude-module` also blocks imports that happen inside
+foreign Python code (a `sys.meta_path` finder raising
+`ImportError`), in both modes.
+
+Measured on the g4f CLI entry (`examples/g4f_e2e/main_cli.py`,
+`--static-python -O3 -flto`, prewarm, same 53-distribution
+53.8 MB bundle, markitdown/pandas/pystray/python-xlib excluded;
+x86_64, interleaved 15 rounds, ready = start → `GET /v1` 200,
+workers=1):
+
+| variant | size | ready median | RSS | `--version` | build |
+|---|---|---|---|---|---|
+| full-compiled | 75.5 MB | 2.49 s | 111 MB | 0.55 s | 348 s |
+| `--ffi-only` | 63.3 MB | 2.28 s | 97 MB | 0.53 s | 31 s |
+
+First run (fresh bundle cache): `--version` ~1.8 s both
+(extraction-bound), ready ~3.2–3.7 s both. So for a
+network-bound program whose hot code is already foreign
+(fastapi/aiohttp/providers), ffi-only is smaller (−12 MB),
+leaner (−14 MB RSS, no native module placeholders/duplicated
+module state), at least as fast to start, and ~11× faster to
+build. The tradeoff is real: no native-code speedup for
+CPU-bound Python in the compiled graph (the sieve/fib class of
+workloads), and the entry source ships in the binary. Prefer
+full compilation when the program's own Python is the hot path;
+prefer `--ffi-only` when it mostly orchestrates foreign
+packages. Note the aarch64 CLI build above was already
+effectively ffi-only except for the entry (built from
+`examples/g4f_e2e/`, where `g4f` is not a local module, so it
+stayed foreign): the `--ffi-only` aarch64 Python 3.15 binary is
+the same size (92.2 MB, same 56-distribution bundle) and serves
+200 under qemu with the same timings.
 
 ### Conditional definitions, optional dependencies, dynamic names
 
