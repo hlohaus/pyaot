@@ -134,3 +134,69 @@ unavailable. Bundled API: 168.6 MB -> 44.8 MB, warm 3.35 s ->
 Unbundled API with `--exclude-module markitdown
 --exclude-module pandas`: warm 3.45 s -> 2.27 s, RSS 203 MB ->
 116 MB, binary 9.8 MB stripped.
+
+## Stage 4: CLI entry + one worker
+
+`stage4_cli.py` parses the real g4f API/GUI CLI arguments offline
+with `--workers 1` and prints the effective config (no server, no
+provider calls):
+
+```
+workers 1
+port None
+bind None
+no_gui False
+debug False
+```
+
+One worker is the measured best serving configuration (providers
+are network-bound; extra uvicorn workers are fresh interpreters
+multiplying import cost + memory). `serve_api.py` is the serving
+launcher pinning `uvicorn.run(..., workers=1)`; it is not run by
+the offline smoke tests.
+
+Local binary builds (2026-12-12, `-O0`, unbundled with
+`--exclude-module markitdown --exclude-module pandas`, bundled
+with `requirements-bundle.txt` isolated fresh HOME with generated
+`~/.g4f/cookies` key files; warm = median of 3):
+
+| entry | variant | compile | binary | first | warm | RSS | output |
+|---|---|---|---|---|---|---|---|
+| api | unbundled | 51.1 s | 9.8 MB | 4.71 s | 2.76 s | 116 MB | = CPython |
+| api | bundled | 61.6 s | 44.8 MB | 4.59 s | 2.01 s | 104 MB | = CPython |
+| gui | unbundled | 43.9 s | 8.4 MB | 3.00 s | 1.67 s | 99 MB | = CPython |
+| gui | bundled | 53.9 s | 43.4 MB | 4.37 s | 2.01 s | 89 MB | = CPython |
+| cli | unbundled | 83.0 s | 11.5 MB | 1.94 s | 0.70 s | 72 MB | = CPython |
+| cli | bundled | 76.4 s | 46.5 MB | 2.59 s | 0.63 s | 63 MB | = CPython |
+
+Note: bundled api/gui segfault with a bare fresh HOME lacking
+`~/.g4f/cookies/{private,public}_key.pem` (CPython creates them);
+seed/generated keys fix it — the workflow does this.
+
+## Cross-compilation + CI workflow
+
+`.github/workflows/build.yml` (no matrix strategy): explicit
+jobs — Linux x86_64 native + arm64 cross from the same host,
+macOS arm64 native, Windows experimental (`continue-on-error`,
+POSIX `ucontext`/`python3-config` — expected to fail).
+
+pyaot cross options: `--target TRIPLE --sysroot PATH
+[--target-python-config PATH]`, with `--cc clang` (passes
+`--target=`) or a cross gcc (`--cc aarch64-linux-gnu-gcc`).
+Standalone programs cross-compile with just a cross cc + target
+libc sysroot (generated C is portable C11/POSIX). `--ffi`/`--bundle`
+cross additionally needs target libpython
+(`--target-python-config`, clear error without it) and
+target-arch wheels/.so in the bundle; the workflow attempts that
+via multiarch apt + `pip download --platform`, continue-on-error.
+Locally no aarch64 sysroot/cross-gcc is installed (clang is, but
+target libc headers are not), so the arm64 binary itself is
+produced/verified (`file` = ARM aarch64) in CI, not here; it
+cannot run on the x86_64 host.
+
+| OS/arch | mode | api/gui/cli |
+|---|---|---|
+| linux x86_64 | native | bundled, smoke-run |
+| linux arm64 | cross | standalone verified by `file`; ffi/bundle experimental |
+| macos arm64 | native | bundled, smoke-run |
+| windows x86_64 | — | experimental, expected fail |

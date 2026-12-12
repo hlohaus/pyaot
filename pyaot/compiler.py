@@ -9277,13 +9277,6 @@ static PYAOT_UNUSED char *py_getenv_or(const char *name, const char *def) {
     if (!v && !def) return NULL;
     return py_strdup(v ? v : def);
 }
-static PYAOT_UNUSED char *py_environ_setdefault(const char *name,
-                                                const char *value) {
-    const char *v = getenv(name);
-    if (v) return py_strdup(v);
-    if (setenv(name, value, 0) != 0) py_os_error(name);
-    return py_strdup(value);
-}
 static PYAOT_UNUSED int py_environ_contains(const char *name) {
     return getenv(name) != NULL;
 }
@@ -9295,6 +9288,32 @@ static PYAOT_UNUSED long long py_environ_len(void) {
 static PYAOT_UNUSED char *py_environ_required(const char *name) {
     const char *v = getenv(name);
     if (!v) py_dict_key_error(name);
+    return py_strdup(v);
+}
+static PYAOT_UNUSED void py_environ_set(const char *name,
+                                        const char *value) {
+    if (setenv(name, value, 1) != 0) py_os_error(name);
+}
+static PYAOT_UNUSED Dict *py_environ_copy(void) {
+    Dict *out = py_dict_new();
+    if (environ) for (char **e = environ; *e; e++) {
+        const char *eq = strchr(*e, '=');
+        if (!eq) continue;
+        char *k = (char *)malloc((size_t)(eq - *e) + 1);
+        if (!k) py_die("MemoryError");
+        memcpy(k, *e, (size_t)(eq - *e));
+        k[eq - *e] = 0;
+        py_dict_set_ss(out, k, py_strdup(eq + 1));
+    }
+    return out;
+}
+static PYAOT_UNUSED char *py_environ_setdefault(const char *name,
+                                                const char *def) {
+    const char *v = getenv(name);
+    if (!v) {
+        if (setenv(name, def, 1) != 0) py_os_error(name);
+        v = def;
+    }
     return py_strdup(v);
 }
 static PYAOT_UNUSED char *py_getcwd_str(void) {
@@ -23345,19 +23364,14 @@ class Compiler:
                 self._foreign_arg_type(kw.value, scope)
             return "foreign"
         if mod == "os.environ":
-            if name == "setdefault":
-                types = self._shim_arg_types(mod, name, node, scope, 2, 2,
-                                             None)
-                if any(t not in ("str", "unknown") for t in types):
-                    raise CompileError(
-                        "os.environ.setdefault() key and value must be str",
-                        node)
-                return "str"
-            if name != "get":
+            if name == "copy":
+                self._shim_arg_types(mod, name, node, scope, 0, 0, None)
+                return make_dict("str", "str")
+            if name not in ("get", "setdefault"):
                 raise CompileError(
                     f"os.environ.{name}() is not supported (only .get(), "
-                    ".setdefault(), os.environ[name], and `name in "
-                    "os.environ`)", node)
+                    ".setdefault(), .copy(), os.environ[name] = value, "
+                    "os.environ[name], and `name in os.environ`)", node)
             types = self._shim_arg_types(mod, name, node, scope, 1, 2,
                                          None)
             if types[0] not in ("str", "unknown"):
@@ -23869,6 +23883,15 @@ class Compiler:
             return self.method_call_type(node, scope)
         if not isinstance(func, ast.Name):
             func_t = self.expr_type(func, scope)
+            if isinstance(func, ast.Subscript) and isinstance(
+                    func.value, ast.Attribute) and func.value.attr.startswith(
+                    "__pyaot_cell_"):
+                # Closure-cell variable called directly: its static
+                # type may be the non-callable branch of a union
+                # (e.g. `base_env() if callable(base_env) else
+                # base_env`, base_env: dict | Callable). Treat as
+                # Any; py_any_call raises TypeError if not callable.
+                func_t = "any"
             if func_t == "any":
                 for a in node.args:
                     self.expr_type(a.value if isinstance(
@@ -23892,7 +23915,8 @@ class Compiler:
                 return method.return_type
             raise CompileError(
                 "unsupported call target (only functions, methods, "
-                "classes, and instances with __call__ are callable)",
+                "classes, and instances with __call__ are callable): "
+                f"{ast.dump(func)[:120]} of type {func_t}",
                 node)
         name = func.id
         module = scope.module
@@ -30801,7 +30825,16 @@ class CodeGenerator:
                 self.emit(indent, "}")
                 return
             idx, idx_t = self.gen_expr(target.slice, scope)
-            if bt == "bytearray":
+            if bt == "environ":
+                self.emit(indent,
+                          f"py_environ_set({idx}, {code});")
+                if self.c.ffi:
+                    self.emit(
+                        indent,
+                        "pyffi_setitem(pyffi_import_attr(\"os\", "
+                        f"\"environ\"), pyffi_from_str({idx}), "
+                        f"pyffi_from_str({code}));")
+            elif bt == "bytearray":
                 self.emit(indent,
                           f"py_bytes_set({base}, {idx}, {code});")
             elif is_class(bt):
@@ -33448,6 +33481,13 @@ class CodeGenerator:
             return self.gen_method_call(node, scope)
         if not isinstance(func, ast.Name):
             func_code, func_t = self.gen_expr(func, scope)
+            if isinstance(func, ast.Subscript) and isinstance(
+                    func.value, ast.Attribute) and func.value.attr.startswith(
+                    "__pyaot_cell_") and func_t not in ("any", "foreign"):
+                # See call_type: closure-cell union call via Any.
+                return (self.any_call_code(
+                    self.cast(func_code, func_t, "any"), node, scope),
+                    "any")
             if func_t == "foreign":
                 return self.foreign_call_code(func_code, node, scope), "foreign"
             if func_t == "any":
@@ -35064,7 +35104,7 @@ class CodeGenerator:
         if self.c._shim_delegates(mod, name, node, scope):
             if mod == "os.environ":
                 fn_code = ('pyffi_getattr(pyffi_import_attr("os", '
-                           '"environ"), "get")')
+                           f'"environ"), {c_escape(name)})')
             else:
                 fn_code = (f"pyffi_import_attr({c_escape(mod)}, "
                            f"{c_escape(name)})")
@@ -35139,8 +35179,22 @@ class CodeGenerator:
         args = [self.gen_expr(a, scope) for a in node.args]
         codes = [a[0] for a in args]
         types = [a[1] for a in args]
+        if mod == "os.environ" and name == "copy":
+            return "py_environ_copy()", make_dict("str", "str")
         if mod == "os.environ" and name == "setdefault":
-            return (f"py_environ_setdefault({codes[0]}, {codes[1]})",
+            default = codes[1] if len(codes) == 2 and types[1] == "str" \
+                else c_escape("")
+            if self.c.ffi:
+                # Keep embedded CPython's os.environ in sync: its
+                # mapping is cached separately from libc environ.
+                tmp = self.temp("env")
+                self.extra_decl(f"char *{tmp};")
+                return (f"({{ {tmp} = py_environ_setdefault("
+                        f"{codes[0]}, {default}); "
+                        f"pyffi_setitem(pyffi_import_attr(\"os\", "
+                        f"\"environ\"), pyffi_from_str({codes[0]}), "
+                        f"pyffi_from_str({tmp})); {tmp}; }})"), "str"
+            return (f"py_environ_setdefault({codes[0]}, {default})",
                     "str")
         if mod == "os.environ" or (mod == "os" and name == "getenv"):
             if len(codes) == 2 and types[1] not in (
@@ -35348,8 +35402,13 @@ class CodeGenerator:
                 return (f"({{ char *{tmp} = {codes[0]}; "
                         f'fprintf(stderr, "%s\\n", {tmp}); exit(1); }})'), \
                     "void"
-            if types[0] == "none":
-                return f"({{ (void)({codes[0]}); exit(0); }})", "void"
+            if types[0] in ("none", "void"):
+                # sys.exit(fn()) where fn returns None/void: run it,
+                # then exit 0 (CPython: SystemExit(None) -> 0).
+                return f"({{ {codes[0]}; exit(0); }})", "void"
+            if types[0] in ("any", "foreign", "unknown"):
+                return (f"exit(py_exit_code("
+                        f"{self.cast(codes[0], types[0], 'int')}))"), "void"
             return f"exit(py_exit_code({codes[0]}))", "void"
         if mod == "base64":
             urlsafe = "1" if name.startswith("urlsafe") else "0"
@@ -37523,11 +37582,14 @@ def find_c_compiler(explicit=None):
     raise CompileError("no C compiler found (looked for cc, gcc, clang)")
 
 
-def python_config_flags():
+def python_config_flags(explicit=None):
     """(cflags, ldflags) for embedding CPython via python3-config
-    --embed, discovered at compile time. Clear error if unavailable."""
+    --embed, discovered at compile time. Clear error if unavailable.
+    explicit (cross-compile): path to the TARGET's python3-config
+    inside the target sysroot; its --embed flags must describe the
+    target libpython, not the host's."""
     candidates = []
-    env = os.environ.get("PYAOT_PYTHON_CONFIG")
+    env = explicit or os.environ.get("PYAOT_PYTHON_CONFIG")
     if env:
         candidates.append(env)
     ver = f"python{sys.version_info.major}.{sys.version_info.minor}-config"
@@ -37564,18 +37626,58 @@ def python_config_flags():
         "install python3-dev or set PYAOT_PYTHON_CONFIG")
 
 
-def _strip_executable(path):
+def _strip_executable(path, target=None):
     """Strip symbols from the built executable (before any bundle
-    archive is appended).  Best-effort: no strip tool, no change."""
-    strip = shutil.which("strip")
-    if strip:
-        subprocess.run([strip, path], capture_output=True)
+    archive is appended).  Best-effort: no strip tool, no change.
+    Cross-compiled output needs the target's strip
+    (<triple>-strip, or llvm-strip); the host strip cannot read a
+    foreign-arch ELF, so it is skipped rather than risking damage."""
+    candidates = []
+    if target:
+        candidates += [f"{target}-strip", "llvm-strip"]
+    else:
+        candidates.append("strip")
+    for cand in candidates:
+        strip = shutil.which(cand)
+        if strip:
+            subprocess.run([strip, path], capture_output=True)
+            return
+
+
+def cross_flags(cc, target, sysroot):
+    """C-compiler flags for cross-compilation.
+
+    Generated C is portable C11 + POSIX, so standalone programs
+    cross-compile with any cross cc + target libc sysroot:
+      --cc clang --target aarch64-linux-gnu --sysroot /path
+      --cc aarch64-linux-gnu-gcc [--sysroot /path]
+    Plain host gcc cannot take --target; that is a clear error
+    instead of a confusing cc failure."""
+    flags = []
+    if target:
+        base = os.path.basename(cc)
+        if "clang" in base:
+            flags.append(f"--target={target}")
+        elif target.split("-")[0] in base:
+            pass  # cross gcc already targets it, e.g. aarch64-linux-gnu-gcc
+        else:
+            raise CompileError(
+                f"--target {target} needs a cross compiler: use "
+                f"--cc clang (with --target) or --cc "
+                f"{target}-gcc; {cc!r} is a host compiler and "
+                "cannot retarget")
+    if sysroot:
+        if not os.path.isdir(sysroot):
+            raise CompileError(f"--sysroot {sysroot}: not a directory")
+        flags.append(f"--sysroot={sysroot}")
+    return flags
 
 
 def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
                  ffi=False, bundle=False, bundle_requirements=None,
                  use_cache=True, bundle_exclude=(), strip=True,
-                 exclude_modules=()):
+                 exclude_modules=(), target=None, sysroot=None,
+                 target_python_config=None):
     """Compile a .py file to a native executable. Returns the C source path
     if emit_c was given, else None.
 
@@ -37619,8 +37721,21 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
                 + ("" if bundle_requirements else
                    "; pass --bundle-requirements FILE to name some")
                 + ")")
-    ffi_cflags, ffi_ldflags = python_config_flags() if ffi else ([], [])
+    if target and ffi and not (target_python_config
+                               or os.environ.get("PYAOT_PYTHON_CONFIG")):
+        raise CompileError(
+            f"--target {target} with --ffi/--bundle needs the "
+            "target's libpython: pass --target-python-config "
+            "PATH (the target sysroot's python3-config) so the "
+            "binary links target-arch libpython, not the host's. "
+            "Bundled wheels/.so must likewise be target-arch "
+            "builds installed for the build interpreter. "
+            "Standalone (no --ffi) cross-compiles with just a "
+            "cross cc + target libc sysroot.")
+    ffi_cflags, ffi_ldflags = (python_config_flags(target_python_config)
+                               if ffi else ([], []))
     c_compiler = find_c_compiler(cc)
+    xflags = cross_flags(c_compiler, target, sysroot)
     if emit_c:
         c_path = emit_c
         with open(c_path, "w", encoding="utf-8") as f:
@@ -37641,7 +37756,8 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         import hashlib
         h = hashlib.sha256()
         h.update(c_source.encode("utf-8"))
-        h.update(repr((opt, ffi_cflags, ffi_ldflags, c_compiler, strip)).encode())
+        h.update(repr((opt, ffi_cflags, ffi_ldflags, c_compiler, strip,
+                       target, sysroot)).encode())
         try:
             h.update(str(os.stat(shutil.which(c_compiler) or c_compiler).st_mtime_ns).encode())
         except OSError:
@@ -37663,13 +37779,13 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         # -w: warnings on generated C are not user-actionable, and
         # -Wall's unused analysis is pathological on large programs
         # (157k lines of g4f: >8 min vs ~8 s). Errors still report.
-        cmd = [c_compiler, "-std=c11", opt, "-w",
+        cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
                "-ffunction-sections", "-fdata-sections",
                *ffi_cflags, "-o", output_path, c_path, "-lm",
                "-Wl,--gc-sections", *ffi_ldflags]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
-            cmd = [c_compiler, "-std=c11", opt, "-w",
+            cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
                    *ffi_cflags, "-o", output_path, c_path, "-lm",
                    *ffi_ldflags]
             result = subprocess.run(cmd, capture_output=True, text=True)
@@ -37679,7 +37795,7 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         if result.stderr.strip():
             print(result.stderr, end="")
         if strip:
-            _strip_executable(output_path)
+            _strip_executable(output_path, target=target)
         if cache_path:
             try:
                 os.makedirs(os.path.dirname(cache_path), exist_ok=True)

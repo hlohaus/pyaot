@@ -14,7 +14,9 @@ parser.add_argument("--mode", choices=["fast", "slow"],
 args = parser.parse_args(["in.txt", "-v", "--count", "5"])
 print(args.input, bool(args.verbose), args.output,
       int(args.count), args.mode)
+parser.add_argument("--no-gui", default=False, action="store_true")
 args2 = parser.parse_args(["--output=result.txt", "data.csv"])
+print(bool(args2.no_gui))
 print(args2.input, bool(args2.verbose), args2.output,
       int(args2.count))
 

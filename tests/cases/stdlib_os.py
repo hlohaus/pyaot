@@ -28,6 +28,13 @@ print(environ.get("PYAOT_TEST_MISSING_XYZ", "dflt2"))
 print("PYAOT_TEST_MISSING_XYZ" in os.environ)
 print("PATH" in os.environ, os.environ.get("PATH", "") != "")
 print(os.environ["PATH"] != "")
+os.environ["PYAOT_TEST_SET_XYZ"] = "set-value"
+print(os.environ.get("PYAOT_TEST_SET_XYZ"))
+print(os.environ.setdefault("PYAOT_TEST_SET_XYZ", "other"))
+print(os.environ.setdefault("PYAOT_TEST_NEW_XYZ", "new-value"))
+print(os.environ["PYAOT_TEST_NEW_XYZ"])
+env_copy = os.environ.copy()
+print(env_copy.get("PYAOT_TEST_SET_XYZ"), "PATH" in env_copy)
 try:
     print(os.environ["PYAOT_TEST_MISSING_XYZ"])
 except KeyError:

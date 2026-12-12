@@ -62,7 +62,11 @@ executable; implies `--ffi`), and `--bundle-requirements FILE`
 `!name` lines and `--bundle-exclude NAME` drop a distribution
 even if an extra pulls it in), `--exclude-module NAME` (pretend
 a foreign module is not installed, so optional-dependency
-fallbacks run), and `--no-strip` (keep symbols; executables are
+fallbacks run), `--target TRIPLE --sysroot PATH
+--target-python-config PATH` (cross-compile: standalone needs a
+cross cc + target libc sysroot; `--ffi`/`--bundle` additionally
+needs target libpython + target-arch wheels, clear error
+without), and `--no-strip` (keep symbols; executables are
 stripped by default). The C is
 compiled with `-std=c11 -Wall -Wextra -lm`
 (plus `python3-config --embed` flags with `--ffi`).
@@ -489,15 +493,13 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `TypeError` (no virtual subclassing).
   - `argparse`: `ArgumentParser`, `add_argument` (`store`,
     `store_true`/`store_false`/`store_const`, `append`, `count`,
-    `default`, `type=int`/`float`/`str`/`Path`, `choices`, `required`,
+    `default`, `type=int`/`float`/`str`, `choices`, `required`,
     `help`, `dest`, `nargs`, `const`, `metavar`), positionals,
     `add_subparsers`/`add_parser`, `parse_args`/`parse_known_args`,
     `format_help` (approximate layout). Limits: string values are
     represented as `str` (`store_true` is `"1"`/`""`, so truthiness
-    works; `type=int` values are decimal strings — wrap with `int()`;
-    `type=Path` retains path text — wrap with `Path()` before using
-    path methods); `parse_known_args` returns unrecognized options
-    and extra positionals.
+    works; `type=int` values are decimal strings — wrap with `int()`);
+    `parse_known_args` returns unrecognized options and extra positionals.
   - `inspect`: `isclass` for builtin type values and the
     `Parameter`/`Signature` containers only; `signature`,
     `getfullargspec`, `getsource`, `currentframe`, `stack`,
@@ -1294,7 +1296,7 @@ imports, each bundled
 with the test venv interpreter and run isolated (fresh `HOME`,
 no `PYTHONPATH`) against CPython output, plus an unbundled
 counter-proof for the min set. The suite
-currently runs 108 tests (examples + cases + error cases + ffi
+currently runs 114 tests (examples + cases + error cases + ffi
 cases + ffi error cases + bundle cases), all passing.
 
 ```sh

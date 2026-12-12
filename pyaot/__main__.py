@@ -62,6 +62,24 @@ def main(argv=None):
                         help="keep symbols in the built executable "
                              "(default: strip, for size)")
     parser.add_argument("--no-cache", action="store_true", help="disable the content-hash cc cache (~/.cache/pyaot, PYAOT_CACHE_DIR)")
+    parser.add_argument("--target", metavar="TRIPLE",
+                        help="cross-compile for this target triple "
+                             "(e.g. aarch64-linux-gnu): with --cc clang "
+                             "passes --target=TRIPLE; with a cross gcc "
+                             "(--cc aarch64-linux-gnu-gcc) the triple "
+                             "must match the compiler. Standalone "
+                             "binaries need only a target libc sysroot; "
+                             "--ffi/--bundle additionally need "
+                             "--target-python-config and target-arch "
+                             "wheels")
+    parser.add_argument("--sysroot", metavar="PATH",
+                        help="target sysroot for cross-compilation "
+                             "(passed as --sysroot=PATH to cc)")
+    parser.add_argument("--target-python-config", metavar="PATH",
+                        help="path to the TARGET sysroot's "
+                             "python3-config for --ffi/--bundle "
+                             "cross builds (its --embed flags must "
+                             "describe target libpython)")
     parser.add_argument("-O", dest="opt", default="2", choices=["0", "1", "2", "3", "s"],
                         help="C optimization level (default: 2)")
     args = parser.parse_args(argv)
@@ -88,7 +106,9 @@ def main(argv=None):
                      bundle_requirements=args.bundle_requirements, use_cache=not args.no_cache,
                      bundle_exclude=args.bundle_exclude,
                      strip=not args.no_strip,
-                     exclude_modules=args.exclude_module)
+                     exclude_modules=args.exclude_module,
+                     target=args.target, sysroot=args.sysroot,
+                     target_python_config=args.target_python_config)
     except CompileError as e:
         print(f"pyaot: error: {args.input}:{e}", file=sys.stderr)
         return 1

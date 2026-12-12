@@ -1,0 +1,26 @@
+# CI build environment: g4f 9.2.2 + the slim stack WITHOUT
+# markitdown (see requirements-bundle.txt for why: markitdown[all]
+# drags in pandas/azure/onnxruntime, most of the bundle size and
+# much of API startup; every g4f use is optional).
+g4f==9.2.2
+requests
+pycryptodome
+curl_cffi>=0.6.2
+aiohttp
+certifi
+nest-asyncio2
+werkzeug
+pillow
+fastapi
+uvicorn
+websockets
+flask[async]
+brotli
+beautifulsoup4
+aiohttp_socks
+cryptography
+python-multipart
+a2wsgi
+python-dotenv
+ddgs
+pystray
