@@ -23011,6 +23011,8 @@ class Compiler:
                 return dep.module_vars[attr]
             if attr in dep.classes or attr in dep.functions:
                 return "foreign" if self.ffi else "any"
+            if "__getattr__" in dep.functions:
+                return "any"
             return "foreign" if self.ffi else "any"
         # module_var.attr where module_var is in a from-imported submodule
         if isinstance(obj, ast.Attribute):
@@ -34115,6 +34117,25 @@ class CodeGenerator:
                             [("NULL", "none"),
                              (c_escape(c.classes[_ckey].name),
                               "typeobj")], node)
+            chain = resolve_module_attr(node, scope.module, c.modules)
+            if chain is not None:
+                dep = c.modules[chain[0]]
+                fn = dep.functions.get("__getattr__")
+                if fn is not None and chain[1] not in (
+                        set(dep.module_vars) | set(dep.functions)
+                        | set(dep.classes) | set(dep.imports)
+                        | set(dep.from_imports)):
+                    param_t = fn.param_types.get(
+                        fn.params[0], "str") if fn.params else "str"
+                    arg_code = self.cast(c_escape(chain[1]), "str", param_t)
+                    call = self.cast(
+                        fn.c_name + "(" + arg_code + ")",
+                        fn.return_type, "any")
+                    msg = c_escape(
+                        f"AttributeError: module {dep.name!r} has no "
+                        f"attribute {chain[1]!r}")
+                    return (f"(g_def_{dep.prefix}___getattr__ ? {call} : "
+                            f"(py_die({msg}), py_any_none()))"), "any"
             lvalue, t = self.attribute_lvalue(node, scope)
             if t == "unknown":
                 raise CompileError(

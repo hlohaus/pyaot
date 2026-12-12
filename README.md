@@ -938,10 +938,12 @@ TYPE_CHECKING:` blocks are stripped (the `else` branch is kept; a
 user variable literally named `TYPE_CHECKING` is treated as the
 typing constant). A `from pkg import name` where `pkg` defines only
 a module-level `__getattr__` (PEP 562 lazy loading) binds a dynamic
-`Any` obtained by calling that `__getattr__` at import time;
-attribute access `pkg.name` through module `__getattr__` is not
-modelled, and an `AttributeError` from `__getattr__` propagates
-instead of becoming `ImportError`. Unresolved annotations degrade
+`Any` obtained by calling that `__getattr__` at import time.
+Attribute access `pkg.name` also calls it for names not statically
+declared in the module; statically declared but not yet initialized
+names do not fall back to it. An `AttributeError` from a
+`from`-import's `__getattr__` propagates instead of becoming
+`ImportError`. Unresolved annotations degrade
 to inferred/`Any` types (lowercase `any` is `Any`); typing/shim
 names used as values are real objects under `--ffi` and `Any`
 placeholders standalone. Shim calls with foreign/`Any` arguments
