@@ -75,10 +75,12 @@ rules 62
 HOME=$(mktemp -d) ./staging/main_bundle_bin
 ```
 
-With the explicit requirements file (90 distributions, 158 MB
-archive, 159 MB binary) the isolated run prints exactly the
+With the explicit requirements file (56 distributions, ~35 MB
+archive, ~43 MB binary; markitdown excluded via `!markitdown`,
+see the file) the isolated run prints exactly the
 stage-1 output (`version 9.2.2`, `providers 67`, ...); first run
-~8.7 s including extraction, warm ~1.6 s. The explicit file names
+~2.8 s including extraction, warm ~0.85 s. Before the exclusion
+it was 90 distributions / 159 MB, 8.7 s first, 1.6 s warm. The explicit file names
 `g4f[slim]` itself (distribution metadata for `__version__`, plus
 flask/uvicorn/websockets/... that provider submodules load
 dynamically) and the extra distributions the compiled modules
@@ -104,7 +106,7 @@ RSS single run:
 | 1 providers/models | 42.0 s | 8.2 MB | 1.39 s | 2.10 s | 88 MB / 164 MB |
 | 2 API app | 53.4 s | 10.5 MB | 3.73 s | 3.29 s | 203 MB / 183 MB |
 | 3 GUI app | 44.6 s | 9.0 MB | 3.63 s | 2.89 s | 188 MB / 169 MB |
-| 4 bundled stage 1 | 79.6 s | 159 MB | 8.7 s first, 1.6 s warm | — | — |
+| 4 bundled stage 1 | 49.0 s | 42.6 MB | 2.8 s first, 0.85 s warm | — | 74 MB / — |
 
 ## Notes
 
@@ -119,3 +121,16 @@ RSS single run:
   construction only. (g4f's live-provider loading may attempt a
   timed-out HTTP request in some configurations, which affects
   wall time, not output.)
+
+## Without markitdown (size/startup)
+
+`requirements-bundle.txt` excludes markitdown (`!markitdown`):
+`g4f[slim]` pulls `markitdown[all]`, whose tree was most of the
+bundle and much of API startup (`g4f.tools.files` try-imports
+it, dragging in pandas/azure). All g4f uses are optional, so
+stages 1-3 print identical output; only document conversion is
+unavailable. Bundled API: 168.6 MB -> 44.8 MB, warm 3.35 s ->
+1.92 s, RSS 193 MB -> 105 MB, first run 15.6 s -> 4.6 s.
+Unbundled API with `--exclude-module markitdown
+--exclude-module pandas`: warm 3.45 s -> 2.27 s, RSS 203 MB ->
+116 MB, binary 9.8 MB stripped.

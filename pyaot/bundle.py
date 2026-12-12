@@ -30,7 +30,10 @@ import json
 import os
 import platform
 import re
+import shutil
 import struct
+import subprocess
+import tempfile
 import sys
 import zipfile
 
@@ -264,18 +267,31 @@ def parse_requirements_file(path):
                 raise BundleError(
                     f"unsupported requirements-file option: {line!r} "
                     "(only plain requirement lines can be bundled)")
+            if line.startswith("!"):
+                # Exclusion: !name drops that distribution (and its
+                # exclusive transitive deps) even if another
+                # requirement pulls it in, e.g. an extra.  For
+                # optional dependencies the program must already
+                # handle their absence (try/except ImportError).
+                reqs.append(("!" + line[1:].strip(), (), "", ""))
+                continue
             reqs.append(parse_requirement(line))
     return reqs
 
 
 # ---------- distribution resolution ----------
 
-def resolve_distributions(requirements):
+def resolve_distributions(requirements, exclude=()):
     """requirements: [(name, extras, spec, marker)] ->
     {normalized name: Distribution}, transitive deps included,
     markers evaluated against this interpreter.  The installed
     version must satisfy each specifier (bundling copies what is
     installed; it does not download)."""
+    excluded = {_norm(e) for e in exclude}
+    excluded |= {_norm(name[1:]) for name, *_ in requirements
+                 if name.startswith("!")}
+    requirements = [r for r in requirements
+                    if not r[0].startswith("!")]
     found = {}          # norm name -> Distribution
     extras_seen = {}    # norm name -> set of extras already expanded
     expanded = set()    # norm names whose deps were already walked
@@ -284,6 +300,10 @@ def resolve_distributions(requirements):
         if not marker_ok(marker):
             return
         key = _norm(name)
+        if key in excluded:
+            print(f"bundle: excluding {name!r} (needed by {via})",
+                  file=sys.stderr)
+            return
         try:
             dist = importlib.metadata.distribution(name)
         except importlib.metadata.PackageNotFoundError:
@@ -321,7 +341,7 @@ def resolve_distributions(requirements):
     return found
 
 
-def distributions_for_modules(module_names, optional_modules=()):
+def distributions_for_modules(module_names, optional_modules=(), exclude=()):
     """Map foreign top-level import names to distributions.
     Stdlib modules are skipped (the embedded interpreter provides
     them); unknown names are a clear error, unless the import is
@@ -348,7 +368,7 @@ def distributions_for_modules(module_names, optional_modules=()):
                 f"({sys.executable})")
         for dist_name in dists:
             reqs.append((dist_name, (), "", ""))
-    return resolve_distributions(reqs)
+    return resolve_distributions(reqs, exclude=exclude)
 
 
 # ---------- archive building ----------
@@ -373,6 +393,16 @@ def build_bundle(distributions):
             arc = rel.replace(os.sep, "/")
             if "__pycache__/" in arc or arc.endswith((".pyc", ".pyo")):
                 continue
+            parts = arc.split("/")
+            # Test suites and dist-info bookkeeping are not needed
+            # at runtime (METADATA/entry_points.txt are kept:
+            # importlib.metadata reads them).
+            if "tests" in parts[:-1] or "test" in parts[:-1]:
+                continue
+            if ".dist-info/" in arc and parts[-1] in (
+                    "RECORD", "WHEEL", "INSTALLER", "REQUESTED",
+                    "direct_url.json"):
+                continue
             src = os.path.join(root, rel)
             if not os.path.isfile(src):
                 skipped.append(f"{dist.metadata['Name']}: {entry} "
@@ -390,13 +420,16 @@ def build_bundle(distributions):
     }
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED,
-                         compresslevel=6) as zf:
+                         compresslevel=9) as zf:
         for arc in sorted(files):
             info = zipfile.ZipInfo(arc, date_time=(1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
             with open(files[arc], "rb") as f:
-                zf.writestr(info, f.read())
+                data = f.read()
+            if arc.endswith(".so") or ".so." in arc:
+                data = _stripped(data)
+            zf.writestr(info, data)
         info = zipfile.ZipInfo(".pyaot-bundle.json",
                                date_time=(1980, 1, 1, 0, 0, 0))
         info.compress_type = zipfile.ZIP_DEFLATED
@@ -419,3 +452,26 @@ def append_bundle(executable_path, zip_bytes):
     with open(executable_path, "ab") as f:
         f.write(zip_bytes)
         f.write(footer)
+
+
+def _stripped(data):
+    """Strip symbol/debug info from a shared library's bytes;
+    returns the original bytes if strip is unavailable or fails."""
+    strip = shutil.which("strip")
+    if not strip:
+        return data
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".so",
+                                         delete=False) as f:
+            f.write(data)
+            path = f.name
+        try:
+            subprocess.run([strip, path], capture_output=True,
+                           timeout=60)
+            with open(path, "rb") as f:
+                out = f.read()
+            return out if 0 < len(out) < len(data) else data
+        finally:
+            os.unlink(path)
+    except OSError:
+        return data

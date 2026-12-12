@@ -42,6 +42,25 @@ def main(argv=None):
                              "dependencies) instead of only those "
                              "providing the program's foreign imports; "
                              "implies --bundle and --ffi")
+    parser.add_argument("--bundle-exclude", metavar="NAME",
+                        action="append", default=[],
+                        help="exclude this distribution from the "
+                             "bundle even if a requirement pulls "
+                             "it in (repeatable; for optional "
+                             "dependencies the program must handle "
+                             "their absence). A requirements file "
+                             "can also list !name lines")
+    parser.add_argument("--exclude-module", metavar="NAME",
+                        action="append", default=[],
+                        help="pretend this top-level foreign "
+                             "module is not installed: importing "
+                             "it raises ImportError, so optional-"
+                             "dependency fallbacks run and heavy "
+                             "packages are never imported "
+                             "(repeatable, --ffi only)")
+    parser.add_argument("--no-strip", action="store_true",
+                        help="keep symbols in the built executable "
+                             "(default: strip, for size)")
     parser.add_argument("--no-cache", action="store_true", help="disable the content-hash cc cache (~/.cache/pyaot, PYAOT_CACHE_DIR)")
     parser.add_argument("-O", dest="opt", default="2", choices=["0", "1", "2", "3", "s"],
                         help="C optimization level (default: 2)")
@@ -58,14 +77,18 @@ def main(argv=None):
                       file=sys.stderr)
                 return 1
             with open(args.input, "r", encoding="utf-8") as f:
-                sys.stdout.write(compile_source(f.read(), filename=args.input, ffi=args.ffi))
+                sys.stdout.write(compile_source(f.read(), filename=args.input, ffi=args.ffi,
+                                   exclude_modules=args.exclude_module))
             return 0
         emit_c = None
         if args.emit_c is not None:
             emit_c = args.emit_c or (output + ".c")
         compile_file(args.input, output, emit_c=emit_c, cc=args.cc,
                      opt="-O" + args.opt, ffi=args.ffi, bundle=bundle,
-                     bundle_requirements=args.bundle_requirements, use_cache=not args.no_cache)
+                     bundle_requirements=args.bundle_requirements, use_cache=not args.no_cache,
+                     bundle_exclude=args.bundle_exclude,
+                     strip=not args.no_strip,
+                     exclude_modules=args.exclude_module)
     except CompileError as e:
         print(f"pyaot: error: {args.input}:{e}", file=sys.stderr)
         return 1

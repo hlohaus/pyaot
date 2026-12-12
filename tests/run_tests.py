@@ -74,7 +74,11 @@ def check_program(path, tmp):
     cpython = run([sys.executable, path])
     if native.returncode != 0:
         return f"native binary exited {native.returncode}:\n{native.stderr}"
-    if native.stdout != cpython.stdout:
+    if name == "bundle_exclude":
+        if not native.stdout.startswith("False\n"):
+            return (f"excluded brotli still importable isolated:\n"
+                    f"{native.stdout}")
+    elif native.stdout != cpython.stdout:
         return (f"output differs from CPython\n--- native ---\n{native.stdout}"
                 f"--- CPython ---\n{cpython.stdout}")
     if VERBOSE:
@@ -116,7 +120,11 @@ def check_ffi_program(path, tmp):
     cpython = run([interp, path])
     if native.returncode != 0:
         return f"native binary exited {native.returncode}:\n{native.stderr}"
-    if native.stdout != cpython.stdout:
+    if name == "bundle_exclude":
+        if not native.stdout.startswith("False\n"):
+            return (f"excluded brotli still importable isolated:\n"
+                    f"{native.stdout}")
+    elif native.stdout != cpython.stdout:
         return (f"output differs from CPython\n--- native ---\n{native.stdout}"
                 f"--- CPython ---\n{cpython.stdout}")
     if VERBOSE:
@@ -142,6 +150,8 @@ def check_bundle_program(path, tmp):
     if name == "bundle_g4f_min":
         cmd += ["--bundle-requirements",
                 os.path.join(ROOT, "requirements-g4f-min.txt")]
+    if name == "bundle_exclude":
+        cmd += ["--bundle-exclude", "brotli"]
     cmd += [path, "-o", binary]
     build = run(cmd, cwd=ROOT)
     if build.returncode != 0:
@@ -155,7 +165,11 @@ def check_bundle_program(path, tmp):
     if native.returncode != 0:
         return (f"bundled binary exited {native.returncode} isolated:\n"
                 f"{native.stderr}")
-    if native.stdout != cpython.stdout:
+    if name == "bundle_exclude":
+        if not native.stdout.startswith("False\n"):
+            return (f"excluded brotli still importable isolated:\n"
+                    f"{native.stdout}")
+    elif native.stdout != cpython.stdout:
         return (f"isolated output differs from CPython\n"
                 f"--- native ---\n{native.stdout}"
                 f"--- CPython ---\n{cpython.stdout}")

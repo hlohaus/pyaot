@@ -58,7 +58,12 @@ build), `--cc` (choose the C compiler), `-O{0,1,2,3,s}` (default `-O2`),
 and `--ffi` (foreign imports via embedded CPython, see below; off by
 default), `--bundle` (embed the foreign packages into the
 executable; implies `--ffi`), and `--bundle-requirements FILE`
-(bundle the distributions named in a requirements file). The C is
+(bundle the distributions named in a requirements file;
+`!name` lines and `--bundle-exclude NAME` drop a distribution
+even if an extra pulls it in), `--exclude-module NAME` (pretend
+a foreign module is not installed, so optional-dependency
+fallbacks run), and `--no-strip` (keep symbols; executables are
+stripped by default). The C is
 compiled with `-std=c11 -Wall -Wextra -lm`
 (plus `python3-config --embed` flags with `--ffi`).
 
@@ -982,13 +987,29 @@ peak RSS single run):
 | providers/models | `version 9.2.2`, `providers 67`, first five provider names, default/`gpt-4o` model names | 42.0 s | 8.2 MB | 1.39 s | 2.10 s | 88 MB / 164 MB |
 | API app construction | `FastAPI`, `routes 96`, first route paths | 53.4 s | 10.5 MB | 3.73 s | 3.29 s | 203 MB / 183 MB |
 | GUI app construction | `Flask`, `rules 62`, first URL rules | 44.6 s | 9.0 MB | 3.63 s | 2.89 s | 188 MB / 169 MB |
-| bundled providers entry | same as stage 1, run isolated (fresh `HOME`) | 79.6 s | 159 MB (90 dists, 158 MB archive) | 8.7 s first (extraction), 1.6 s warm | — | — |
+| bundled providers entry | same as stage 1, run isolated (fresh `HOME`) | 49.0 s | 42.6 MB (56 dists, markitdown excluded) | 2.8 s first (extraction), 0.85 s warm | — | 74 MB / — |
 
 The bundled variant uses an explicit
 `--bundle-requirements examples/g4f_e2e/requirements-bundle.txt`
 (`g4f[slim]` itself for distribution metadata, plus the packages
 provider submodules load dynamically, which auto-bundling cannot
-see in the static import graph). Auto-bundling stage 1 alone
+see in the static import graph). The file excludes markitdown
+(`!markitdown`): `g4f[slim]` pulls `markitdown[all]`, whose tree
+(magika/onnxruntime, pandas, pdfminer, speechrecognition,
+azure-*, ...) was most of the 159 MB bundle and, via
+`g4f.api -> g4f.gui -> g4f.tools.files` try-importing it, a large
+part of API startup; every g4f use is optional
+(`has_markitdown=False` fallback, lazy endpoint import), so all
+stages print identical output without it (only document
+conversion is unavailable). After the exclusion, with bundle
+cleanup (test suites and dist-info bookkeeping dropped, `.so`
+files stripped, zip level 9) and stripped executables, the
+bundled API binary is 44.8 MB (was 168.6 MB), warm startup
+1.92 s (was 3.35 s), peak RSS 105 MB (was 193 MB), first run
+4.6 s (was 15.6 s). Unbundled `--ffi` with
+`--exclude-module markitdown --exclude-module pandas` starts in
+2.27 s / 116 MB (was 3.45 s / 203 MB); the plain unbundled binary
+is 9.8 MB stripped (was 10.5 MB). Auto-bundling stage 1 alone
 (57 distributions, ~150 MB archive) also runs isolated, but
 `g4f.__version__` then prints `None` (the compiled package's
 distribution metadata is not bundled) and dynamically loaded
@@ -1018,7 +1039,7 @@ implemented (the 64-bit fast path already avoids bigint work until
 overflow). Measured on this machine (4 CPUs) for a hello-style
 program with an unused function: cold compile 1.82 s, warm
 (cached) compile 0.09 s; binary 22 KB before `--gc-sections`,
-17 KB after. Test suite (107 tests, 4 workers): serial cold-cache 7m32s,
+17 KB after. Test suite (108 tests, 4 workers): serial cold-cache 7m32s,
 parallel cold-cache 5m48s (this VM is CPU-quota-limited to about
 1.5 cores, so parallel speedup is ~1.3x here), parallel warm-cache
 20s, serial warm-cache 29s. Recount: standalone g4f 246 files in
@@ -1269,7 +1290,7 @@ imports, each bundled
 with the test venv interpreter and run isolated (fresh `HOME`,
 no `PYTHONPATH`) against CPython output, plus an unbundled
 counter-proof for the min set. The suite
-currently runs 107 tests (examples + cases + error cases + ffi
+currently runs 108 tests (examples + cases + error cases + ffi
 cases + ffi error cases + bundle cases), all passing.
 
 ```sh

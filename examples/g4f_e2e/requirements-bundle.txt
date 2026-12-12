@@ -1,12 +1,26 @@
-# Explicit bundle set for the stage-1 g4f entry: g4f[slim] itself
+# Explicit bundle set for the g4f entries: g4f[slim] itself
 # (distribution metadata for __version__, plus flask/uvicorn/
 # websockets/python-multipart/a2wsgi that provider submodules load
 # dynamically and auto-bundling cannot see in the static import
 # graph) and the extra distributions the compiled g4f modules
 # import statically. Versions are resolved from the build
 # interpreter's installed packages; nothing is downloaded.
+#
+# markitdown is excluded (!name): g4f[slim] pulls markitdown[all],
+# whose tree (magika/onnxruntime, pandas, pdfminer/pdfplumber,
+# speechrecognition, azure-*, mammoth, python-pptx, ...) is most
+# of the bundle size and a large part of API startup (g4f.api ->
+# g4f.gui -> g4f.tools.files try-imports it, importing pandas and
+# azure along the way). Every g4f use of it is optional
+# (try/except ImportError with has_markitdown=False, lazy import
+# in the /markitdown endpoints), so the entries run identically
+# without it; only document conversion is unavailable. The
+# markitdown-only explicit lines that used to be here
+# (SpeechRecognition, numpy, pandas, pdfminer.six, pdfplumber,
+# pydub, pypdfium2, youtube-transcript-api, lxml) are likewise
+# gone: their g4f imports are all optional try-imports.
 g4f[slim]==9.2.2
-SpeechRecognition
+!markitdown
 aiohttp_socks
 beautifulsoup4
 brotli
@@ -14,18 +28,9 @@ cryptography
 curl_cffi
 ddgs
 fastapi
-lxml
-markitdown
 nest-asyncio2
-numpy
-pandas
-pdfminer.six
-pdfplumber
 pillow
 primp
 pydantic
-pydub
-pypdfium2
 python-dotenv
 requests
-youtube-transcript-api
