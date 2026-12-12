@@ -88,9 +88,11 @@ def _spec_ok(version, spec):
         c = _ver_cmp(version, want)
         ok = {"==": c == 0, "===": version == want, "!=": c != 0,
               "<": c < 0, "<=": c <= 0, ">": c > 0, ">=": c >= 0,
+              # ~=1.2.3 means >=1.2.3, ==1.2.* (upper bound 1.3);
+              # ~=1.2 means >=1.2, ==1.* (upper bound 2).
               "~=": c >= 0 and _ver_cmp(
                   version,
-                  ".".join(want.split(".")[:-1] +
+                  ".".join(want.split(".")[:-2] +
                            [str(int(want.split(".")[-2]) + 1)])
                   if len(want.split(".")) > 1 else want) < 0}[op]
         if not ok:
@@ -228,7 +230,8 @@ def marker_ok(marker, extra=""):
 _REQ_RE = re.compile(r"""
     ^\s*(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]|[A-Za-z0-9])
     \s*(?:\[(?P<extras>[^\]]*)\])?
-    \s*(?P<spec>(?:===|==|!=|<=|>=|<|>|~=)[^;]*?)?\s*$
+    \s*(?:\(\s*(?P<pspec>(?:===|==|!=|<=|>=|<|>|~=)[^;)]*?)\s*\)
+        |(?P<spec>(?:===|==|!=|<=|>=|<|>|~=)[^;]*?))?\s*$
 """, re.VERBOSE)
 
 
@@ -246,7 +249,8 @@ def parse_requirement(text):
         raise BundleError(f"cannot parse requirement: {text.strip()!r}")
     extras = tuple(e.strip() for e in (m.group("extras") or "").split(",")
                    if e.strip())
-    return m.group("name"), extras, (m.group("spec") or "").strip(), marker
+    spec = m.group("pspec") or m.group("spec") or ""
+    return m.group("name"), extras, spec.strip(), marker
 
 
 def parse_requirements_file(path):
@@ -317,10 +321,14 @@ def resolve_distributions(requirements):
     return found
 
 
-def distributions_for_modules(module_names):
+def distributions_for_modules(module_names, optional_modules=()):
     """Map foreign top-level import names to distributions.
     Stdlib modules are skipped (the embedded interpreter provides
-    them); unknown names are a clear error."""
+    them); unknown names are a clear error, unless the import is
+    optional in the source (try/except ImportError) and no
+    distribution provides it -- then it is skipped with a warning,
+    mirroring the program's own fallback."""
+    optional = {m.split(".")[0] for m in optional_modules}
     mapping = importlib.metadata.packages_distributions()
     reqs = []
     for mod in sorted({m.split(".")[0] for m in module_names}):
@@ -328,6 +336,12 @@ def distributions_for_modules(module_names):
             continue
         dists = mapping.get(mod)
         if not dists:
+            if mod in optional:
+                print(f"bundle: skipping optional foreign import "
+                      f"{mod!r}: no installed distribution provides "
+                      f"it for the build interpreter "
+                      f"({sys.executable})", file=sys.stderr)
+                continue
             raise BundleError(
                 f"cannot bundle foreign import {mod!r}: no installed "
                 f"distribution provides it for the build interpreter "

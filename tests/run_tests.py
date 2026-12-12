@@ -84,12 +84,14 @@ def check_program(path, tmp):
 
 def check_ffi_program(path, tmp):
     """--ffi case: build with --ffi, diff against CPython. Cases
-    needing aiohttp/requests use the gpt4free test venv interpreter
-    when present (its sys.path is embedded in the binary), and are
-    skipped when those packages are not importable offline."""
+    needing third-party packages (aiohttp/requests/fastapi/flask/
+    pydantic) use the gpt4free test venv interpreter when present
+    (its sys.path is embedded in the binary), and are skipped when
+    those packages are not importable offline."""
     source = open(path).read()
     interp = sys.executable
-    if "aiohttp" in source or "requests" in source:
+    if any(pkg in source for pkg in
+           ("aiohttp", "requests", "fastapi", "flask", "pydantic")):
         venv = os.path.expanduser(
             "~/workspace/gpt4free-test/.venv/bin/python")
         if os.path.isfile(venv):
@@ -98,8 +100,12 @@ def check_ffi_program(path, tmp):
             try:
                 import aiohttp  # noqa: F401
                 import requests  # noqa: F401
+                import fastapi  # noqa: F401
+                import flask  # noqa: F401
+                import pydantic  # noqa: F401
             except ImportError:
-                return "SKIP: aiohttp/requests not importable offline"
+                return ("SKIP: third-party packages not importable "
+                        "offline")
     name = os.path.splitext(os.path.basename(path))[0]
     binary = os.path.join(tmp, name)
     build = run([interp, "-m", "pyaot", "--ffi", path, "-o", binary],

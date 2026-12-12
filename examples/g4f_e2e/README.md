@@ -1,0 +1,121 @@
+# Compiling a real g4f entry end-to-end
+
+These entry programs compile the installed `g4f` package itself
+(not just import it as a foreign package): the package source is
+placed next to the entry program, so pyaot compiles the g4f modules
+to native code and only third-party dependencies (aiohttp, fastapi,
+flask, pydantic, ...) go through the `--ffi` embedded CPython.
+
+## Setup
+
+```sh
+# A venv with g4f[slim] installed (the build interpreter; its
+# sys.path is embedded in the --ffi binary):
+python3 -m venv .venv
+.venv/bin/pip install 'g4f[slim]==9.2.2'
+
+mkdir staging
+ln -s "$PWD/.venv/lib/python3.12/site-packages/g4f" staging/g4f
+cp examples/g4f_e2e/stage1_providers.py staging/main.py
+```
+
+## Stage 1: providers/models
+
+```sh
+.venv/bin/python -m pyaot staging/main.py --ffi -O0 -o staging/main_bin
+./staging/main_bin
+# CPython reference (same entry, run from the staging directory):
+(cd staging && ../.venv/bin/python main.py)
+```
+
+Both print:
+
+```
+version 9.2.2
+providers 67
+first ['AgentTools', 'Airforce', 'Antigravity', 'Arena', 'BingCreateImages']
+default model
+gpt-4o gpt-4o
+```
+
+## Stage 2: API app construction (offline, no serving)
+
+```sh
+cp examples/g4f_e2e/stage2_api.py staging/api_main.py
+.venv/bin/python -m pyaot staging/api_main.py --ffi -O0 -o staging/api_bin
+./staging/api_bin
+```
+
+```
+FastAPI
+routes 96
+['/openapi.json', '/api-docs', '/docs/oauth2-redirect', '/redoc', '/v1/cdp/agent', '/json', '/json/list', '/json/new', '/json/new', '/json/close/{target_id}']
+```
+
+## Stage 3: GUI app construction (offline, no serving)
+
+```sh
+cp examples/g4f_e2e/stage3_gui.py staging/gui_main.py
+.venv/bin/python -m pyaot staging/gui_main.py --ffi -O0 -o staging/gui_bin
+./staging/gui_bin
+```
+
+```
+Flask
+rules 62
+['/', '/<filename>.html', '/<locale>/chat/', '/<locale>/chat/<filename>', '/agent', '/agent/', '/api/https://<path:url>', '/apps/', '/apps/<path:filename>', '/backend-api/v2/chat/<share_id>']
+```
+
+## Stage 4: bundled variant
+
+```sh
+.venv/bin/python -m pyaot staging/main.py --ffi --bundle \
+    --bundle-requirements examples/g4f_e2e/requirements-bundle.txt \
+    -O0 -o staging/main_bundle_bin
+HOME=$(mktemp -d) ./staging/main_bundle_bin
+```
+
+With the explicit requirements file (90 distributions, 158 MB
+archive, 159 MB binary) the isolated run prints exactly the
+stage-1 output (`version 9.2.2`, `providers 67`, ...); first run
+~8.7 s including extraction, warm ~1.6 s. The explicit file names
+`g4f[slim]` itself (distribution metadata for `__version__`, plus
+flask/uvicorn/websockets/... that provider submodules load
+dynamically) and the extra distributions the compiled modules
+import statically.
+
+Auto-bundling without the file embeds only the distributions
+providing the statically seen foreign imports (57 distributions,
+~150 MB archive for stage 1) and also runs isolated, but
+`g4f.__version__` then prints `None` (the compiled package's
+distribution metadata is not bundled) and dynamically loaded
+providers that import unseen packages may be missing. Optional
+imports that are not installed
+(`try: import PyPDF2 ... except ImportError`) are skipped with a
+warning instead of failing the bundle.
+
+## Measurements
+
+g4f 9.2.2, `-O0`, `--no-cache` compile; run median of 3, peak
+RSS single run:
+
+| stage | compile | binary | native run | CPython run | peak RSS native / CPython |
+|---|---|---|---|---|---|
+| 1 providers/models | 42.0 s | 8.2 MB | 1.39 s | 2.10 s | 88 MB / 164 MB |
+| 2 API app | 53.4 s | 10.5 MB | 3.73 s | 3.29 s | 203 MB / 183 MB |
+| 3 GUI app | 44.6 s | 9.0 MB | 3.63 s | 2.89 s | 188 MB / 169 MB |
+| 4 bundled stage 1 | 79.6 s | 159 MB | 8.7 s first, 1.6 s warm | — | — |
+
+## Notes
+
+- `-O0` is used above because the generated C is large
+  (~13 MB / ~158k lines for stage 1); `-O2` cc time dominates.
+- Provider listing loads provider submodules dynamically
+  (`importlib.import_module` over the package `__path__`), so the
+  g4f source files must still exist at runtime next to the staging
+  symlink; the compiled code is native, the dynamically loaded
+  provider modules run in the embedded CPython.
+- No network/provider calls are made by these entries; app
+  construction only. (g4f's live-provider loading may attempt a
+  timed-out HTTP request in some configurations, which affects
+  wall time, not output.)

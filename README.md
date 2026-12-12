@@ -849,10 +849,16 @@ exactly as in its metadata. Note `slim` is **not** a subset of
 `min`: it is the base set plus the API/GUI/search stack (fastapi,
 flask, werkzeug, pillow, curl_cffi, cryptography, …; 22
 distributions before transitive deps), omitting only the heaviest
-`all` extras. Those packages are not installed in the test venv,
-so a full slim bundle needs a build interpreter that has them;
-the requests+pycryptodome subset of slim is bundle-tested
-isolated (`tests/bundle/bundle_slim_subset.py`, auto-bundled).
+`all` extras. The requests+pycryptodome subset of slim is
+bundle-tested isolated (`tests/bundle/bundle_slim_subset.py`,
+auto-bundled). Optional foreign imports that are not installed
+(`try: import PyPDF2 ... except ImportError`, including fallback
+imports in the `except` branch) are skipped with a warning
+instead of failing auto-bundling, mirroring the program's own
+fallback (`tests/bundle/bundle_optional_import.py`); a required
+import with no providing distribution is still a clear error.
+Parenthesised requirement specifiers (`defusedxml (>=0.7.1,<0.8.0)`)
+and compatible-release specifiers (`~=1.2.3`) are parsed.
 
 Measured size/startup (this machine, median of 15 runs; the
 min/slim programs are the offline smoke programs above, so
@@ -960,8 +966,38 @@ native/foreign base mixing in library code. Compiling *all* g4f +
 deps files is not reached; the remaining walls are compile time
 per entry point and the dynamic approximations documented above.
 No g4f speedup is claimed: g4f's real cost is network-bound
-provider calls, and no end-to-end g4f api/gui/provider entry has
-yet been compiled and run offline against CPython.
+provider calls.
+
+#### End-to-end g4f entries (compiled and run, offline)
+
+`examples/g4f_e2e/` contains entry programs that compile the
+installed g4f 9.2.2 package itself (package source next to the
+entry, `--ffi` for third-party deps) and run offline, output
+diffed exactly against CPython in the g4f[slim] venv
+(2026-12-12, `-O0`, `--no-cache` compile; run times median of 3;
+peak RSS single run):
+
+| stage | output (identical to CPython) | compile | binary | native run | CPython run | peak RSS native / CPython |
+|---|---|---|---|---|---|---|
+| providers/models | `version 9.2.2`, `providers 67`, first five provider names, default/`gpt-4o` model names | 42.0 s | 8.2 MB | 1.39 s | 2.10 s | 88 MB / 164 MB |
+| API app construction | `FastAPI`, `routes 96`, first route paths | 53.4 s | 10.5 MB | 3.73 s | 3.29 s | 203 MB / 183 MB |
+| GUI app construction | `Flask`, `rules 62`, first URL rules | 44.6 s | 9.0 MB | 3.63 s | 2.89 s | 188 MB / 169 MB |
+| bundled providers entry | same as stage 1, run isolated (fresh `HOME`) | 79.6 s | 159 MB (90 dists, 158 MB archive) | 8.7 s first (extraction), 1.6 s warm | — | — |
+
+The bundled variant uses an explicit
+`--bundle-requirements examples/g4f_e2e/requirements-bundle.txt`
+(`g4f[slim]` itself for distribution metadata, plus the packages
+provider submodules load dynamically, which auto-bundling cannot
+see in the static import graph). Auto-bundling stage 1 alone
+(57 distributions, ~150 MB archive) also runs isolated, but
+`g4f.__version__` then prints `None` (the compiled package's
+distribution metadata is not bundled) and dynamically loaded
+providers that import unseen packages may be missing. Provider
+listing loads provider submodules dynamically over the package
+`__path__`, so the g4f source files must still exist at runtime;
+the compiled modules are native, dynamically loaded provider
+modules run in the embedded CPython. No network/provider calls
+are made by these entries (app construction only).
 
 ### Performance: caching, dead-code elimination, measurements
 
@@ -982,7 +1018,7 @@ implemented (the 64-bit fast path already avoids bigint work until
 overflow). Measured on this machine (4 CPUs) for a hello-style
 program with an unused function: cold compile 1.82 s, warm
 (cached) compile 0.09 s; binary 22 KB before `--gc-sections`,
-17 KB after. Test suite (102 tests, 4 workers): serial cold-cache 7m32s,
+17 KB after. Test suite (107 tests, 4 workers): serial cold-cache 7m32s,
 parallel cold-cache 5m48s (this VM is CPU-quota-limited to about
 1.5 cores, so parallel speedup is ~1.3x here), parallel warm-cache
 20s, serial warm-cache 29s. Recount: standalone g4f 246 files in
@@ -1171,6 +1207,20 @@ exact limits rather than faked.
   only `int`/`None` (no `str`/`bytes` seeds). `sys.argv[0]` is the
   native executable's path. The shims target POSIX (`os.name` is
   `"posix"`, `os.sep` is `"/"`).
+- Under `--ffi`, compiled modules are registered in `sys.modules`
+  as placeholder modules whose dicts are snapshots refreshed after
+  module init and before `globals()`/`locals()` (which both return
+  the module dict; `locals()` inside a function does not return
+  local variables). Native classes/instances crossing to foreign
+  code become identity-stable placeholder types/instances: instance
+  fields are copied onto the placeholder (refreshed on conversion,
+  cycle-safe), native methods are not visible through it, and a
+  closure's `__name__` is its generated closure class name, not the
+  original function name. Container element-type conversions
+  (e.g. `dict[str, str]` to `dict[str, object]`) copy the
+  container, so aliasing is not preserved. An intermediate parent
+  package that is only reached as `a.b` in `from a.b.c import x`
+  is not compiled unless it is otherwise part of the import graph.
 - Memory is not freed; uncaught runtime errors print a Python-style
   message to stderr and exit 1 (no traceback).
 
@@ -1179,7 +1229,9 @@ exact limits rather than faked.
 `examples/` contains `fibonacci.py` (recursion), `fizzbuzz.py`,
 `primes.py` (sieve), `floats_strings.py`, `wordcount.py` (dicts),
 `classes.py` (inheritance, `super()`, `__str__`, dispatch), and
-`multifile/` (a two-module program: `main.py` + `helper.py`).
+`multifile/` (a two-module program: `main.py` + `helper.py`), and
+`g4f_e2e/` (the end-to-end g4f entries above; not run by the
+suite, they need the g4f[slim] venv staging described there).
 `tests/cases/` additionally covers kwargs/defaults/`*args`/`**kwargs`,
 tuples/sets/slices, comprehensions, exceptions, str/list/set methods,
 dataclasses/`with`/files, generators/async, a local package with
@@ -1212,11 +1264,12 @@ foreign imports, big ints crossing the boundary both ways
 that uses the gpt4free test venv interpreter when present and is
 skipped when those packages are not importable offline).
 `tests/bundle/` covers `--bundle`: the g4f-min set, the
-requests+pycryptodome slim subset, and g4f itself, each bundled
+requests+pycryptodome slim subset, g4f itself, and optional
+imports, each bundled
 with the test venv interpreter and run isolated (fresh `HOME`,
 no `PYTHONPATH`) against CPython output, plus an unbundled
 counter-proof for the min set. The suite
-currently runs 102 tests (examples + cases + error cases + ffi
+currently runs 107 tests (examples + cases + error cases + ffi
 cases + ffi error cases + bundle cases), all passing.
 
 ```sh

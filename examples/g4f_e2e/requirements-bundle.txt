@@ -1,0 +1,31 @@
+# Explicit bundle set for the stage-1 g4f entry: g4f[slim] itself
+# (distribution metadata for __version__, plus flask/uvicorn/
+# websockets/python-multipart/a2wsgi that provider submodules load
+# dynamically and auto-bundling cannot see in the static import
+# graph) and the extra distributions the compiled g4f modules
+# import statically. Versions are resolved from the build
+# interpreter's installed packages; nothing is downloaded.
+g4f[slim]==9.2.2
+SpeechRecognition
+aiohttp_socks
+beautifulsoup4
+brotli
+cryptography
+curl_cffi
+ddgs
+fastapi
+lxml
+markitdown
+nest-asyncio2
+numpy
+pandas
+pdfminer.six
+pdfplumber
+pillow
+primp
+pydantic
+pydub
+pypdfium2
+python-dotenv
+requests
+youtube-transcript-api
