@@ -1333,7 +1333,7 @@ never silent miscompilation). "Support every language feature" is
 | `getattr`/`hasattr`/`setattr`/`delattr` | partial | literal or computed names on class instances, `Any` values, and foreign objects under `--ffi` |
 | `type()` / `id()` | partial | type name has no module prefix; id is address/value based |
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
-| local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics |
+| local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
 | stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |

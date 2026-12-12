@@ -1311,6 +1311,7 @@ class Module:
     lazy_from_imports: dict = field(default_factory=dict)  # bind -> (module, name) via module __getattr__
     foreign_classes: set = field(default_factory=set)  # --ffi subclasses
     function_imports: dict = field(default_factory=dict)  # bind -> fn name
+    is_namespace: bool = False  # PEP 420 namespace package (no __init__.py)
 
     @property
     def prefix(self):
@@ -19106,7 +19107,7 @@ class Compiler:
                 names.update(target_names(stmt.target))
         return names
 
-    def _load_module(self, name, source, path):
+    def _load_module(self, name, source, path, namespace=False):
         """Parse and register a module, then discover its imports.
 
         Circular imports are allowed: a module already being loaded is
@@ -19123,7 +19124,12 @@ class Compiler:
             _lower_match(_strip_type_checking(
                 self._parse(source, path or name)))))
         module.declared_names = self._declared_names(module.tree)
-        if path and path != "<input>":
+        module.is_namespace = namespace
+        if namespace:
+            # PEP 420: the directory itself is the package; its
+            # __package__ is its own name, __file__ is None.
+            module.package = name
+        elif path and path != "<input>":
             directory = os.path.dirname(os.path.abspath(path))
             if name != "__main__" and "." in name:
                 module.package = name if os.path.basename(path) == "__init__.py" \
@@ -21488,8 +21494,19 @@ class Compiler:
                 continue
             seen.add(root)
             for candidate in (os.path.join(root, *parts) + ".py",
-                              os.path.join(root, *parts, "__init__.py")):
-                if not os.path.isfile(candidate):
+                              os.path.join(root, *parts, "__init__.py"),
+                              os.path.join(root, *parts)):
+                if candidate.endswith(".py"):
+                    if not os.path.isfile(candidate):
+                        continue
+                elif not os.path.isdir(candidate) or not any(
+                        entry.endswith(".py") or os.path.isdir(
+                            os.path.join(candidate, entry))
+                        for entry in os.listdir(candidate)):
+                    # Not a PEP 420 namespace package directory
+                    # (e.g. g4f/Provider/extra/ has __ini__.py, no
+                    # __init__.py): without this, its submodules
+                    # were missing from the native import graph.
                     continue
                 if True:
                     # Installed packages in site-packages (other than
@@ -21545,6 +21562,10 @@ class Compiler:
                 f"{', '.join(sorted(SHIM_MODULES | set(SHIM_SOURCES)))} "
                 "are supported; external packages cannot be compiled "
                 "by pyaot)", node)
+        if os.path.isdir(candidate):
+            # PEP 420 namespace package: no __init__ code to run.
+            self._load_module(mod_name, "", candidate, namespace=True)
+            return mod_name
         with open(candidate, "r", encoding="utf-8") as f:
             source = f.read()
         # Importing the entry file under its module name loads a second
@@ -35404,6 +35425,15 @@ class CodeGenerator:
             _chain = resolve_module_attr(node, scope.module, c.modules)
             if _chain is not None:
                 _dep = c.modules[_chain[0]]
+                if _chain[1] == "__name__":
+                    return c_escape(_chain[0]), "str"
+                if _chain[1] == "__package__":
+                    return (c_escape(_dep.package), "str") \
+                        if _dep.package else ("py_any_none()", "any")
+                if _chain[1] == "__file__":
+                    # Namespace packages have __file__ = None.
+                    return ("py_any_none()", "any") if _dep.is_namespace \
+                        else (c_escape(_dep.path or ""), "str")
                 if _chain[1] in _dep.functions:
                     _fn = _dep.functions[_chain[1]]
                     if c.ffi:

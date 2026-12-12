@@ -46,7 +46,23 @@ def static_closure_sizes(root_of, files):
         except (SyntaxError, ValueError):
             tree = ast.Module(body=[], type_ignores=[])
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
+            if isinstance(node, ast.Call) and node.args and \
+                    isinstance(node.args[0], ast.Constant) and \
+                    isinstance(node.args[0].value, str) and \
+                    ((isinstance(node.func, ast.Attribute)
+                      and node.func.attr == "import_module")
+                     or (isinstance(node.func, ast.Name)
+                         and node.func.id == "__import__")):
+                # Dynamic import with a literal target: part of the
+                # import graph (relative form starts with dots).
+                t = node.args[0].value
+                if t.startswith("."):
+                    level = len(t) - len(t.lstrip("."))
+                    up = pkg.split(".")
+                    up = up[:len(up) - (level - 1)] if level > 1 else up
+                    t = ".".join(up + ([t.lstrip(".")] if t.lstrip(".") else []))
+                targets = [t]
+            elif isinstance(node, ast.Import):
                 targets = [a.name for a in node.names]
             elif isinstance(node, ast.ImportFrom):
                 base = node.module or ""
@@ -112,6 +128,15 @@ def main():
     files = sorted(root_of)
     if a.sample:
         files = files[::a.sample]
+    dupes = [name for name, n in collections.Counter(
+        module_name(root_of[f], f) for f in files).items() if n > 1]
+    if dupes:
+        # e.g. pkg/foo.py and pkg/foo/__init__.py: both map to
+        # pkg.foo, share one stub/C file, and only one can be
+        # imported by that name.  Counted as separate files above;
+        # say so instead of silently merging them.
+        print(f"warning: {len(dupes)} duplicate module names "
+              f"(counted per file): {', '.join(sorted(dupes)[:10])}")
     mode = ("ffi" if a.ffi else "standalone") + ("-stub" if a.stub else "")
     stub_dir = None
     if a.stub:
@@ -121,7 +146,19 @@ def main():
             (stub_dir / root.name).symlink_to(root.resolve(),
                                               target_is_directory=root.is_dir())
     compiler = pathlib.Path(__file__).resolve().parent.parent / "pyaot" / "compiler.py"
-    chash = hfile(compiler)[:16]
+    # Everything that can change a compile result must be in the cache
+    # key: compiler, shims, bundle/__main__, the interpreter (its
+    # installed packages decide --ffi foreign imports), and the
+    # exclude list.  Hashing only compiler.py served stale counts
+    # after shim changes.
+    pkg_dir = compiler.parent
+    chash = hashlib.sha256(b"".join(
+        (pkg_dir / n).read_bytes() if (pkg_dir / n).exists() else b""
+        for n in ("compiler.py", "shim_sources.py", "bundle.py",
+                  "__main__.py"))).hexdigest()[:16]
+    chash += ":" + hashlib.sha256(
+        f"{a.python}:{sys.version}:{','.join(sorted(a.exclude))}"
+        .encode()).hexdigest()[:8]
     cache_path = pathlib.Path(os.environ.get(
         "PYAOT_CACHE_DIR", pathlib.Path.home() / ".cache" / "pyaot")) / "recount.json"
     cache = {}
@@ -135,8 +172,14 @@ def main():
         c_dir = pathlib.Path(a.c_dir) if a.c_dir else \
             cache_path.parent / "recount-c" / mode
         c_dir.mkdir(parents=True, exist_ok=True)
+    _hashes = {}
     def key(f):
-        return f"{mode}:{chash}:{hfile(f)}:{f}"
+        # Module name is part of the context: the same file compiled
+        # as pkg.mod vs other.mod resolves relative imports
+        # differently, so it must not share a cached result.
+        if f not in _hashes:
+            _hashes[f] = hfile(f)
+        return f"{mode}:{chash}:{_hashes[f]}:{module_name(root_of[f], f)}:{f}"
     todo = [f for f in files if key(f) not in cache]
     print(f"{mode}: {len(files)} files, {len(files)-len(todo)} cached, "
           f"{len(todo)} to compile, jobs={a.jobs}", flush=True)
@@ -178,16 +221,56 @@ def main():
                 else:
                     err_file.unlink(missing_ok=True)
             err = (r.stderr.strip().splitlines() or [""])[-1]
-            err = re.sub(r"^pyaot: error: .*?:(line \d+:)?", "", err)
-            err = re.sub(r"'[^']*'", "'X'", err)[:200]
+            err = re.sub(r"^pyaot: error: .*?:(line \d+:)?", "", err).strip()
+            # Keep the missing-import target: replacing every quoted
+            # name with 'X' erased which imports are missing and how
+            # many files each one blocks.  Other quoted names still
+            # normalize so the blocker tally groups by cause.
+            missing = re.match(
+                r"cannot import '([^']+)'(?: from '([^']+)')?", err)
+            if missing:
+                target = missing.group(2) or missing.group(1)
+                err = f"cannot import '{target}'"
+            else:
+                err = re.sub(r"'[^']*'", "'X'", err)[:200]
             covered = []
             if r.returncode == 0 and report is not None and report.exists():
                 covered = report.read_text().split()
             return f, r.returncode == 0, err, covered
         except subprocess.TimeoutExpired:
             return f, False, f"TIMEOUT>{a.timeout}s", []
+        except Exception as e:
+            # A recount-side failure (unwritable C dir, spawn error)
+            # is a counted failure row, not a dead worker thread
+            # silently dropping the file from the totals.
+            return f, False, f"recount error: {type(e).__name__}: {e}"[:200], []
     t0 = time.time()
     compiled = 0
+    def save_cache():
+        if a.no_cache:
+            return
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(f".tmp{os.getpid()}")
+        tmp.write_text(json.dumps(cache))
+        os.replace(tmp, cache_path)
+    finished = 0
+    def record(f, ok, err, covered=(), done=None, real=None):
+        # Save incrementally: a killed/timed-out recount used to
+        # lose every result because the cache was written only at
+        # the end, so the next run recounted from zero.
+        nonlocal finished
+        cache[key(f)] = [ok, err]
+        if done is not None:
+            for path in covered:
+                g = real.get(path)
+                if g is not None and g not in done:
+                    done.add(g)
+                    cache[key(g)] = [True, ""]
+        finished += 1
+        if finished % 10 == 0:
+            save_cache()
+            print(f"  {finished}/{len(todo)} done "
+                  f"({time.time() - t0:.0f}s)", flush=True)
     if todo and cover:
         # Largest import closure first; skip modules a finished compile
         # already covered.  Workers pull from one shared queue.
@@ -209,12 +292,7 @@ def main():
                     compiled += 1
                 f, ok, err, covered = one(f)
                 with lock:
-                    cache[key(f)] = [ok, err]
-                    for path in covered:
-                        g = real.get(path)
-                        if g is not None and g not in done:
-                            done.add(g)
-                            cache[key(g)] = [True, ""]
+                    record(f, ok, err, covered, done, real)
         threads = [threading.Thread(target=worker) for _ in range(a.jobs)]
         for t in threads:
             t.start()
@@ -224,23 +302,47 @@ def main():
         compiled = len(todo)
         with ThreadPoolExecutor(max_workers=a.jobs) as ex:
             for f, ok, err, _ in ex.map(one, todo):
-                cache[key(f)] = [ok, err]
+                record(f, ok, err)
     wall = time.time() - t0
-    if not a.no_cache:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_path.with_suffix(f".tmp{os.getpid()}")
-        tmp.write_text(json.dumps(cache))
-        os.replace(tmp, cache_path)
+    save_cache()
     rows = [(f, *cache[key(f)]) for f in files]
     ok = [str(f) for f, o, _ in rows if o]
-    tally = collections.Counter(e for _, o, e in rows if not o)
-    print(f"{mode}: {len(ok)}/{len(rows)} compile "
+    failed = [(f, e) for f, o, e in rows if not o]
+    tally = collections.Counter(e for _, e in failed)
+    print(f"{mode}: {len(ok)}/{len(rows)} compile, {len(failed)} fail "
           f"(wall {wall:.1f}s, {compiled} compiles for {len(todo)} uncached)")
-    for k, v in tally.most_common(15):
+    shown = tally.most_common(15)
+    for k, v in shown:
         print(f"  {v} {k}")
+    rest = len(failed) - sum(v for _, v in shown)
+    if rest:
+        print(f"  {rest} other ({len(tally) - len(shown)} distinct errors)")
+    # Missing imports, counted per target and per top-level package:
+    # how many files each missing import blocks.
+    missing = collections.Counter()
+    for _, e in failed:
+        m = re.match(r"cannot import '([^']+)'", e)
+        if m:
+            missing[m.group(1)] += 1
+    if missing:
+        by_pkg = collections.Counter()
+        for name, v in missing.items():
+            by_pkg[name.split(".")[0]] += v
+        print(f"missing imports: {sum(missing.values())} files blocked by "
+              f"{len(missing)} imports ({len(by_pkg)} top-level packages)")
+        for k, v in by_pkg.most_common(15):
+            print(f"  {v} {k}")
+        rest = sum(missing.values()) - sum(
+            v for _, v in by_pkg.most_common(15))
+        if rest:
+            print(f"  {rest} other packages")
     if a.report:
+        def missing_of(e):
+            m = re.match(r"cannot import '([^']+)'", e)
+            return m.group(1) if m else None
         pathlib.Path(a.report).write_text(json.dumps(
-            [{"file": str(f), "ok": o, "error": e} for f, o, e in rows], indent=1))
+            [{"file": str(f), "ok": o, "error": e,
+              "missing_import": missing_of(e)} for f, o, e in rows], indent=1))
     return 0
 
 if __name__ == "__main__":
