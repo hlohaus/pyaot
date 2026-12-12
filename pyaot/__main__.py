@@ -163,7 +163,8 @@ def main(argv=None):
                      prewarm_code=prewarm_code,
                      ffi_only=args.ffi_only)
     except CompileError as e:
-        print(f"pyaot: error: {args.input}:{e}", file=sys.stderr)
+        print(f"pyaot: error: {getattr(e, 'filename', None) or args.input}:{e}",
+              file=sys.stderr)
         return 1
     except OSError as e:
         print(f"pyaot: error: {e}", file=sys.stderr)

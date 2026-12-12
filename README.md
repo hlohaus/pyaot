@@ -15,8 +15,18 @@ not need a Python interpreter.
 - **C compiler:** a C11 compiler (`cc`/`gcc`/`clang`); generated C
   is built with `-std=c11 -Wall -Wextra -lm` (tested: cc 13.3.0).
   Check: `cc --version`.
-- **Platform:** POSIX (Linux x86-64 tested); shims assume POSIX
-  (`os.name == "posix"`).
+- **Platform:** Linux x86-64 tested (aarch64 under qemu and on
+  hardware). The runtime also builds for macOS (arm64/x86-64;
+  `_DARWIN_C_SOURCE`, `-dead_strip`) and Windows x86-64 (mingw/zig
+  `x86_64-windows-gnu`: generators on Win32 fibers, a small POSIX
+  compatibility layer for `setenv`/`mkdir`/`realpath`/`utimensat`/
+  `strptime`, symlinks unsupported); those two are compile-checked
+  with `zig cc` here and exercised by the g4f native CI build, not
+  by this test suite. Without `python3-config` (Windows), `--ffi`
+  takes the embed flags from `sysconfig` (`<prefix>/include`,
+  `<prefix>/libs/pythonXY.lib`). `PYAOT_EXTRA_LDFLAGS` appends
+  linker flags (e.g. `-Wl,-rpath,@executable_path/../lib` for a
+  binary shipped inside a Python runtime tree).
 - **`--ffi` mode additionally:** Python dev headers + libpython
   matching the target interpreter (`python3-config --embed` must
   report `-lpython`; override with `PYAOT_PYTHON_CONFIG`), plus
@@ -585,8 +595,8 @@ compiled with `-std=c11 -Wall -Wextra -lm`
   runs on its own heap stack via POSIX `ucontext` (`swapcontext` at
   each `yield`), which is why `yield` works inside
   `try`/`finally`/`with`/loops/expressions without a state-machine
-  transform. This needs a POSIX target with `ucontext` (glibc,
-  musl, macOS, BSDs; not Windows, not ISO C11) and 512 KiB of stack
+  transform. This uses `ucontext` on POSIX (glibc, musl, macOS,
+  BSDs) and Win32 fibers on Windows, with 512 KiB of stack
   per live generator, so very deep recursion inside a generator
   overflows sooner than on the main stack, and each `yield from`
   level adds a stack. There is no GC finalisation: an abandoned
@@ -931,6 +941,20 @@ minimal sysroot containing no libpython at all, output identical
 to CPython (`FastAPI`, 96 routes), and the gcc+sysroot build
 (below) runs on real Debian 12 aarch64 hardware.
 
+**python-build-standalone static libpython.** When the static
+archive sits in a python-build-standalone *full* distribution
+(`PYTHON.json` + `build/lib` above it), pyaot links the static
+dependency archives it ships (OpenSSL, zlib, expat, libffi,
+sqlite, ...; Tk/X11 skipped) in a link group plus the system
+libraries `PYTHON.json` lists, and uses `-export_dynamic` on
+macOS. Caveat: current PBS `pgo+lto` archives contain LLVM
+bitcode (clang 23 for the 20261211 release), which GNU ld cannot
+read and an older clang/lld (e.g. zig 0.17's LLVM 22) rejects
+(`Invalid record`); link them with a matching clang/lld, or use
+a gcc-built distro static libpython (Debian/Ubuntu
+`libpythonX.Y-dev`), which is what the g4f Linux release build
+does.
+
 **Cross aarch64 recipe (learned the hard way).** Link with the
 target's gcc against a target sysroot, e.g.
 `--cc aarch64-linux-gnu-gcc --target aarch64-linux-gnu
@@ -1185,6 +1209,31 @@ back to a plain link if the linker rejects it), so unreferenced
 runtime-prelude and user functions are dead-code-eliminated by the
 linker. Module loading/analysis is a single pass over the import
 graph; the test runner parallelises across cases (below).
+
+**Large programs.** A single translation unit compiles on one core,
+and for a program the size of g4f (16 MB of C, ~7,700 functions)
+gcc needs about 200 s at any `-O` level, spread over all functions.
+Two things cut that:
+
+- With gcc and at least 2 MB of C, the build adds
+  `-flto=auto -flto-partition=balanced`: code generation runs in
+  parallel partitions at link time, with the same optimisations
+  (g4f: 165 s to 89 s per full build on 8 cores).
+  `PYAOT_LTO_JOBS=N` caps the jobs, `PYAOT_NO_LTO=1` turns it off.
+  clang (also zig cc and macOS cc) and cross builds keep the
+  single-job build.
+- The Any dispatch hooks (`py_hook_class_getattr`,
+  `py_hook_method_call`, ...) are one `switch` over every class; each
+  large case is emitted as its own function, because C compilers are
+  superlinear in function size (about 10% of g4f's `cc` time).
+
+The front end walks the AST many times; its walker, `is_subclass`
+and the per-function scans are tuned for large import graphs (g4f's
+`import g4f.client` front end: 9.2 s to 6.6 s).
+`PYAOT_MODULES_REPORT=FILE` makes `--emit-c` list the local module
+files the compile covered (used by `tools/recount.py`, which counts
+those as compiling and keeps each module's C in
+`~/.cache/pyaot/recount-c/`).
 Constant expressions are folded by the C compiler at `-O2`;
 strength reduction and bigint-check elision beyond that are not
 implemented (the 64-bit fast path already avoids bigint work until
@@ -1343,8 +1392,8 @@ exact limits rather than faked.
   `map`/`filter` results are materialised lists (`enumerate`/`zip`
   are lazy iterators, `range` a reusable range value).
   Set iteration order is insertion order, not hash order.
-- Generators/coroutines each own a 512 KiB POSIX `ucontext` stack
-  (not Windows/ISO C11); abandoned suspended generators are not
+- Generators/coroutines each own a 512 KiB stack (`ucontext` on
+  POSIX, a fiber on Windows; not ISO C11); abandoned suspended generators are not
   finalised, so their `finally` blocks do not run without an
   explicit `close()`. Yield/send/return types are static (see the
   generator bullet above for the `None` sentinel and `Iterator[Y]`

@@ -6,6 +6,7 @@ No third-party dependencies.
 from __future__ import annotations
 
 import ast
+import json
 import math
 import os
 import re
@@ -719,11 +720,387 @@ def list_field(elem_type):
     return {"float": "f", "str": "s", "none": "s"}.get(elem_type, "i" if elem_type in ("int", "bool") else "p")
 
 
+
+# Fast replacements for ast.walk / ast.iter_child_nodes (same order:
+# breadth-first, fields in _fields order).  The stdlib versions go
+# through iter_fields generators per node and dominated compile time on
+# large programs (millions of nodes walked by the analysis passes).
+_AST = ast.AST
+from collections import deque as _deque
+
+
+def _ast_iter_child_nodes(node):
+    for name in node._fields:
+        value = getattr(node, name, None)
+        if isinstance(value, _AST):
+            yield value
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, _AST):
+                    yield item
+
+
+def _fix_missing_locations(node):
+    """ast.fix_missing_locations without recursion (same result: each
+    node missing a location takes its parent's)."""
+    stack = [(node, 1, 0, 1, 0)]
+    pop = stack.pop
+    push = stack.append
+    while stack:
+        node, lineno, col, end_lineno, end_col = pop()
+        attrs = node._attributes
+        if attrs:
+            if 'lineno' in attrs:
+                if not hasattr(node, 'lineno'):
+                    node.lineno = lineno
+                else:
+                    lineno = node.lineno
+            if 'end_lineno' in attrs:
+                if getattr(node, 'end_lineno', None) is None:
+                    node.end_lineno = end_lineno
+                else:
+                    end_lineno = node.end_lineno
+            if 'col_offset' in attrs:
+                if not hasattr(node, 'col_offset'):
+                    node.col_offset = col
+                else:
+                    col = node.col_offset
+            if 'end_col_offset' in attrs:
+                if getattr(node, 'end_col_offset', None) is None:
+                    node.end_col_offset = end_col
+                else:
+                    end_col = node.end_col_offset
+        for name in node._fields:
+            value = getattr(node, name, None)
+            if isinstance(value, _AST):
+                push((value, lineno, col, end_lineno, end_col))
+            elif value.__class__ is list:
+                for item in value:
+                    if isinstance(item, _AST):
+                        push((item, lineno, col, end_lineno, end_col))
+    return node
+
+
+_NESTED_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
+def _has_own_yield(body):
+    """True if a yield occurs in these statements outside nested
+    def/class/lambda scopes."""
+    stack = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            return True
+        for child in _ast_iter_child_nodes(node):
+            if not isinstance(child, _NESTED_SCOPE_NODES):
+                stack.append(child)
+    return False
+
+
+def _ast_walk(node):
+    todo = _deque((node,))
+    pop = todo.popleft
+    push = todo.append
+    while todo:
+        node = pop()
+        for name in node._fields:
+            value = getattr(node, name, None)
+            if isinstance(value, _AST):
+                push(value)
+            elif value.__class__ is list:
+                for item in value:
+                    if isinstance(item, _AST):
+                        push(item)
+        yield node
+
+
+# ---- C compile-time: outline the cases of giant dispatch hooks ----
+# The Any hooks (py_hook_class_getattr, py_hook_method_call, ...) are
+# one switch over every class with a long strcmp chain per case; for a
+# program the size of g4f that is ~10k-line functions, and C compilers
+# are superlinear in function size (gcc spent most of a 9-minute -O0
+# build there).  Each large case moves to its own function that keeps
+# the same switch shape and tail, so `break` still falls through to the
+# original tail; the dispatcher runs the prelude once and calls it.
+_OUTLINE_HEADER = re.compile(r'^static (PYAOT_UNUSED )?(.+?)\s*\b(py_hook_\w+)\((.*)\) \{$')
+_OUTLINE_CASE = re.compile(r'^    case (\d+): \{$')
+
+
+def _outline_param_names(params):
+    params = params.strip()
+    if not params or params == "void":
+        return []
+    names = []
+    for p in params.split(","):
+        m = re.search(r'(\w+)\s*$', p.strip())
+        if not m:
+            return None
+        names.append(m.group(1))
+    return names
+
+
+def _outline_prelude_ok(pre):
+    """Prelude statements the dispatcher runs once; the outlined case
+    functions skip them, so they must not declare variables the cases
+    could use: only `*_handled = ...;` lines and self-contained blocks."""
+    depth = 0
+    for line in pre:
+        s = line.strip()
+        if depth == 0 and not (s.startswith("*_handled = ") or s.startswith("{")):
+            return False
+        depth += s.count("{") - s.count("}")
+    return depth == 0
+
+
+def outline_switch_cases(lines, min_func_bytes=32768, min_case_bytes=512):
+    out = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        m = _OUTLINE_HEADER.match(line)
+        if not m:
+            out.append(line)
+            i += 1
+            continue
+        j = i + 1
+        while j < n and lines[j] != "}":
+            j += 1
+        body = lines[i + 1:j]
+        ret, name, params = m.group(2).strip(), m.group(3), m.group(4)
+        args = _outline_param_names(params)
+        sw = next((k for k, l in enumerate(body) if l.startswith("    switch (")), None)
+        ok = (args is not None and sw is not None and body[sw].endswith(") {")
+              and sum(len(l) for l in body) >= min_func_bytes
+              and _outline_prelude_ok(body[:sw]))
+        if ok:
+            # switch ... "    default: break;" "    }" then tail
+            try:
+                end = body.index("    default: break;", sw)
+            except ValueError:
+                ok = False
+            else:
+                ok = end + 1 < len(body) and body[end + 1] == "    }"
+        if not ok:
+            out.extend(lines[i:j + 1])
+            i = j + 1
+            continue
+        pre, switch, tail = body[:sw], body[sw], body[end + 2:]
+        cases = []          # (tid or None, lines)
+        k = sw + 1
+        ok = True
+        while k < end:
+            cm = _OUTLINE_CASE.match(body[k])
+            if not cm:
+                cases.append((None, [body[k]]))
+                k += 1
+                continue
+            e = k + 1
+            while e < end and body[e] != "        break; }":
+                if _OUTLINE_CASE.match(body[e]):
+                    ok = False
+                    break
+                e += 1
+            if not ok or e >= end:
+                ok = False
+                break
+            cases.append((int(cm.group(1)), body[k:e + 1]))
+            k = e + 1
+        if not ok:
+            out.extend(lines[i:j + 1])
+            i = j + 1
+            continue
+        call_args = ", ".join(args)
+        is_void = ret == "void"
+        dispatch = []
+        for tid, block in cases:
+            if tid is None or sum(len(l) for l in block) < min_case_bytes:
+                dispatch.extend(block)
+                continue
+            fname = f"{name}__case{tid}"
+            out.append(f"static PYAOT_UNUSED {ret} {fname}({params}) {{")
+            out.append(switch)
+            out.extend(block)
+            out.append("    default: break;")
+            out.append("    }")
+            out.extend(tail)
+            out.append("}")
+            if is_void:
+                dispatch.append(f"    case {tid}: {fname}({call_args}); return;")
+            else:
+                dispatch.append(f"    case {tid}: return {fname}({call_args});")
+        out.append(line)
+        out.extend(pre)
+        out.append(switch)
+        out.extend(dispatch)
+        out.append("    default: break;")
+        out.append("    }")
+        out.extend(tail)
+        out.append("}")
+        i = j + 1
+    return out
+
+
+
+#: Builtins that return iterators in CPython; pyaot materializes their
+#: results as lists, so next() over them goes through iter().
+_ITERATOR_BUILTINS = frozenset(("reversed", "filter", "map", "zip", "enumerate"))
+
+
+def _wrap_next_of_iterator_builtins(tree):
+    """next(reversed(x)) -> next(iter(reversed(x))) (also filter, map,
+    zip, enumerate).  Same result in CPython: these already return
+    iterators, and iter() of an iterator is the iterator itself."""
+    for node in _ast_walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id == "next" and node.args:
+            arg = node.args[0]
+            if isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name) \
+                    and arg.func.id in _ITERATOR_BUILTINS:
+                wrapped = ast.Call(func=ast.Name(id="iter", ctx=ast.Load()),
+                                   args=[arg], keywords=[])
+                ast.copy_location(wrapped, arg)
+                ast.copy_location(wrapped.func, arg)
+                node.args[0] = wrapped
+    return tree
+
+
+def _is_simple_mapping_expr(node):
+    """Side-effect-free expression (names, attributes, constant
+    subscripts, .get() with constant args, `or`, dict literals of such),
+    safe to evaluate earlier than its position in a call."""
+    if isinstance(node, (ast.Name, ast.Constant)):
+        return True
+    if isinstance(node, ast.Attribute):
+        return _is_simple_mapping_expr(node.value)
+    if isinstance(node, ast.Subscript):
+        return _is_simple_mapping_expr(node.value) and \
+            isinstance(node.slice, (ast.Constant, ast.Name))
+    if isinstance(node, ast.BoolOp):
+        return all(_is_simple_mapping_expr(v) for v in node.values)
+    if isinstance(node, ast.Dict):
+        return all(k is None or _is_simple_mapping_expr(k) for k in node.keys) \
+            and all(_is_simple_mapping_expr(v) for v in node.values)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+            and node.func.attr == "get" and not node.keywords \
+            and all(isinstance(a, ast.Constant) for a in node.args):
+        return _is_simple_mapping_expr(node.func.value)
+    return False
+
+
+_HOIST_STMTS = (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return)
+# Expressions whose parts run conditionally or in their own scope.
+_HOIST_BARRIERS = (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp,
+                   ast.GeneratorExp, ast.IfExp, ast.BoolOp)
+
+
+def _hoist_kwargs_unpacking(tree):
+    """f(**expr) with a computed mapping -> `_pyaot_kwN = expr` before the
+    statement and f(**_pyaot_kwN), so the runtime **name forwarding of
+    fixed-signature calls applies.  Only for simple, side-effect-free
+    expressions in unconditional positions (see _is_simple_mapping_expr),
+    where evaluating them first is not observable."""
+    counter = [0]
+
+    def calls_in(node):
+        found = []
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, _HOIST_BARRIERS):
+                continue
+            if isinstance(n, ast.Call):
+                found.append(n)
+            stack.extend(_ast_iter_child_nodes(n))
+        return found
+
+    def fix_body(body):
+        out = []
+        for stmt in body:
+            if isinstance(stmt, _HOIST_STMTS):
+                for call in calls_in(stmt):
+                    for kw in call.keywords:
+                        if kw.arg is None and not isinstance(
+                                kw.value, (ast.Name, ast.Dict)) \
+                                and _is_simple_mapping_expr(kw.value):
+                            counter[0] += 1
+                            name = f"_pyaot_kw{counter[0]}"
+                            assign = ast.Assign(
+                                targets=[ast.Name(id=name, ctx=ast.Store())],
+                                value=kw.value)
+                            ast.copy_location(assign, stmt)
+                            _fix_missing_locations(assign)
+                            out.append(assign)
+                            kw.value = ast.copy_location(
+                                ast.Name(id=name, ctx=ast.Load()), kw.value)
+            out.append(stmt)
+        return out
+
+    for node in list(_ast_walk(tree)):
+        for field in ("body", "orelse", "finalbody"):
+            value = getattr(node, field, None)
+            if isinstance(value, list) and value and \
+                    isinstance(value[0], ast.stmt):
+                setattr(node, field, fix_body(value))
+    return tree
+
+
+def _split_enumerate_zip_targets(tree):
+    """for i, (a, b) in enumerate(zip(x, y)) ->
+    for i, _t in enumerate(list(zip(x, y))): a, b = _t; ...
+    enumerate() over pairs is not supported directly; over a list of
+    tuples it is, and pyaot's zip() already builds a list.  Each loop
+    gets its own temporary (one static type per variable)."""
+    counter = 0
+    for node in list(_ast_walk(tree)):
+        if not isinstance(node, (ast.For, ast.AsyncFor)):
+            continue
+        target, it = node.target, node.iter
+        if not (isinstance(target, ast.Tuple) and len(target.elts) == 2
+                and isinstance(target.elts[1], (ast.Tuple, ast.List))
+                and isinstance(it, ast.Call) and isinstance(it.func, ast.Name)
+                and it.func.id == "enumerate" and it.args
+                and isinstance(it.args[0], ast.Call)
+                and isinstance(it.args[0].func, ast.Name)
+                and it.args[0].func.id == "zip"):
+            continue
+        counter += 1
+        name = f"_pyaot_pair{counter}"
+        inner = target.elts[1]
+        target.elts[1] = ast.copy_location(ast.Name(id=name, ctx=ast.Store()), inner)
+        zipped = it.args[0]
+        it.args[0] = ast.copy_location(ast.Call(
+            func=ast.copy_location(ast.Name(id="list", ctx=ast.Load()), zipped),
+            args=[zipped], keywords=[]), zipped)
+        unpack = ast.copy_location(ast.Assign(
+            targets=[inner],
+            value=ast.copy_location(ast.Name(id=name, ctx=ast.Load()), inner)),
+            node.body[0] if node.body else node)
+        _fix_missing_locations(unpack)
+        node.body.insert(0, unpack)
+    return tree
+
 class CompileError(Exception):
     def __init__(self, message, node=None):
         self.message = message
         self.line = getattr(node, "lineno", None)
+        self.node = node
+        # Source file of the node; filled in by locate_error() when the
+        # error leaves the compiler (the line is relative to it, and in
+        # a multi-module program it is often not the entry file).
+        self.filename = None
         super().__init__(self.__str__())
+
+    def locate(self, compiler):
+        """Set filename to the module whose AST holds this error's node."""
+        if self.filename is not None or self.node is None or compiler is None:
+            return self
+        for module in getattr(compiler, "module_order", []):
+            if module.path and any(n is self.node for n in _ast_walk(module.tree)):
+                self.filename = module.path
+                break
+        return self
 
     def __str__(self):
         if self.line is not None:
@@ -956,6 +1333,10 @@ C_RUNTIME = r"""
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE 1
+#if defined(__APPLE__)
+/* Strict POSIX hides _SC_NPROCESSORS_ONLN, st_*timespec and friends. */
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -963,7 +1344,20 @@ C_RUNTIME = r"""
 #include <math.h>
 #include <complex.h>
 #include <setjmp.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN 1
+#define NOMINMAX 1
+#include <windows.h>
+#undef ERROR
+#undef IN
+#undef OUT
+#undef interface
+#undef small
+#undef near
+#undef far
+#else
 #include <ucontext.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
@@ -974,6 +1368,126 @@ C_RUNTIME = r"""
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <fcntl.h>
+#if defined(_WIN32)
+/* ---- Windows (mingw / zig cc) POSIX compatibility ----
+   Only what the runtime prelude uses.  Symlinks and readlink are
+   reported as unsupported (EINVAL/ENOSYS) like CPython does when the
+   process lacks the privilege; lstat is stat (no symlink metadata). */
+#include <direct.h>
+#include <io.h>
+#include <sys/utime.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#define mkdir(path, mode) _mkdir(path)
+#define lstat(path, st) stat((path), (st))
+#ifndef S_ISLNK
+#define S_ISLNK(m) 0
+#endif
+#define _SC_NPROCESSORS_ONLN 84
+#define AT_FDCWD (-100)
+static long pyaot_win_sysconf(int name) {
+    if (name != _SC_NPROCESSORS_ONLN) { errno = EINVAL; return -1; }
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    return (long)si.dwNumberOfProcessors;
+}
+#define sysconf pyaot_win_sysconf
+static int pyaot_win_setenv(const char *name, const char *value, int overwrite) {
+    if (!overwrite && getenv(name)) return 0;
+    return _putenv_s(name, value) == 0 ? 0 : -1;
+}
+#define setenv pyaot_win_setenv
+static int pyaot_win_unsetenv(const char *name) {
+    return _putenv_s(name, "") == 0 ? 0 : -1;
+}
+#define unsetenv pyaot_win_unsetenv
+static char *pyaot_win_realpath(const char *path, char *resolved) {
+    char *r = _fullpath(resolved, path, PATH_MAX);
+    if (r) {
+        struct stat st;
+        if (stat(r, &st) != 0) { if (!resolved) free(r); errno = ENOENT; return NULL; }
+    }
+    return r;
+}
+#define realpath pyaot_win_realpath
+static long pyaot_win_readlink(const char *path, char *buf, size_t n) {
+    (void)path; (void)buf; (void)n; errno = EINVAL; return -1;
+}
+#define readlink pyaot_win_readlink
+static int pyaot_win_symlink(const char *src, const char *dst) {
+    DWORD attrs = GetFileAttributesA(src);
+    DWORD flags = 0x2; /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))
+        flags |= 0x1;  /* SYMBOLIC_LINK_FLAG_DIRECTORY */
+    if (CreateSymbolicLinkA(dst, src, flags)) return 0;
+    errno = EPERM; return -1;
+}
+#define symlink pyaot_win_symlink
+static int pyaot_win_utimensat(int dirfd, const char *path,
+                               const struct timespec ts[2], int flags) {
+    (void)dirfd; (void)flags;
+    if (!ts) return _utime(path, NULL);
+    struct _utimbuf ub;
+    ub.actime = ts[0].tv_sec; ub.modtime = ts[1].tv_sec;
+    return _utime(path, &ub);
+}
+#define utimensat pyaot_win_utimensat
+/* strptime: the C-locale directives time.strptime supports. */
+static int pyaot_win_num(const char **s, int lo, int hi, int width, int *out) {
+    int v = 0, n = 0;
+    while (n < width && **s >= '0' && **s <= '9') { v = v * 10 + (**s - '0'); (*s)++; n++; }
+    if (n == 0 || v < lo || v > hi) return 0;
+    *out = v; return 1;
+}
+static int pyaot_win_name(const char **s, const char *const *names, int count, int *out) {
+    for (int i = 0; i < count; i++) {
+        size_t full = strlen(names[i]);
+        if (_strnicmp(*s, names[i], full) == 0) { *s += full; *out = i; return 1; }
+    }
+    for (int i = 0; i < count; i++) {
+        if (_strnicmp(*s, names[i], 3) == 0) { *s += 3; *out = i; return 1; }
+    }
+    return 0;
+}
+static char *strptime(const char *s, const char *fmt, struct tm *tm) {
+    static const char *const months[] = {"January", "February", "March", "April",
+        "May", "June", "July", "August", "September", "October", "November", "December"};
+    static const char *const days[] = {"Sunday", "Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday"};
+    int v, pm = -1;
+    while (*fmt) {
+        if (isspace((unsigned char)*fmt)) {
+            while (isspace((unsigned char)*s)) s++;
+            fmt++; continue;
+        }
+        if (*fmt != '%') { if (*s++ != *fmt++) return NULL; continue; }
+        fmt++;
+        switch (*fmt++) {
+        case 'Y': if (!pyaot_win_num(&s, 0, 9999, 4, &v)) return NULL; tm->tm_year = v - 1900; break;
+        case 'y': if (!pyaot_win_num(&s, 0, 99, 2, &v)) return NULL; tm->tm_year = v < 69 ? v + 100 : v; break;
+        case 'm': if (!pyaot_win_num(&s, 1, 12, 2, &v)) return NULL; tm->tm_mon = v - 1; break;
+        case 'd': case 'e': if (!pyaot_win_num(&s, 1, 31, 2, &v)) return NULL; tm->tm_mday = v; break;
+        case 'H': if (!pyaot_win_num(&s, 0, 23, 2, &v)) return NULL; tm->tm_hour = v; break;
+        case 'I': if (!pyaot_win_num(&s, 1, 12, 2, &v)) return NULL; tm->tm_hour = v % 12; break;
+        case 'M': if (!pyaot_win_num(&s, 0, 59, 2, &v)) return NULL; tm->tm_min = v; break;
+        case 'S': if (!pyaot_win_num(&s, 0, 61, 2, &v)) return NULL; tm->tm_sec = v; break;
+        case 'j': if (!pyaot_win_num(&s, 1, 366, 3, &v)) return NULL; tm->tm_yday = v - 1; break;
+        case 'b': case 'B': case 'h': if (!pyaot_win_name(&s, months, 12, &v)) return NULL; tm->tm_mon = v; break;
+        case 'a': case 'A': if (!pyaot_win_name(&s, days, 7, &v)) return NULL; tm->tm_wday = v; break;
+        case 'p':
+            if (_strnicmp(s, "AM", 2) == 0) pm = 0;
+            else if (_strnicmp(s, "PM", 2) == 0) pm = 1;
+            else return NULL;
+            s += 2; break;
+        case 'n': case 't': while (isspace((unsigned char)*s)) s++; break;
+        case '%': if (*s++ != '%') return NULL; break;
+        default: return NULL;
+        }
+    }
+    if (pm == 1) tm->tm_hour += 12;
+    return (char *)s;
+}
+#endif
 #if defined(__linux__)
 #define PYAOT_PLATFORM "linux"
 #elif defined(__APPLE__)
@@ -2716,9 +3230,8 @@ static PYAOT_UNUSED List *py_list_copy(List *a) {
 
    The exception handler chain (py_handler) is saved/restored on
    every swap, so try blocks inside and outside the generator nest
-   correctly.  Portability: ucontext is POSIX (glibc, musl, macOS,
-   the BSDs); it is not ISO C11 and not available on Windows, which
-   matches pyaot's documented POSIX target.  Each live generator
+   correctly.  Portability: ucontext on POSIX (glibc, musl, macOS,
+   the BSDs), Win32 fibers on Windows (py_ctx_t below).  Each live generator
    owns a 512 KiB stack (freed when it finishes), so very deep
    recursion inside a generator body overflows sooner than on the
    main stack; generators are otherwise leak-mostly like the rest
@@ -2734,6 +3247,20 @@ static PYAOT_UNUSED List *py_list_copy(List *a) {
    completion in the current thread; there is no event loop and no
    concurrency for native code (foreign coroutines under --ffi run
    on the embedded CPython loop as before). */
+/* Context switching: ucontext on POSIX, fibers on Windows.  A
+   py_ctx_t is the saved context of one stack; py_ctx_swap saves the
+   current one into `from` and resumes `to`. */
+#if defined(_WIN32)
+typedef struct { LPVOID fiber; } py_ctx_t;
+static void py_ctx_swap(py_ctx_t *from, py_ctx_t *to) {
+    if (!IsThreadAFiber()) ConvertThreadToFiber(NULL);
+    from->fiber = GetCurrentFiber();
+    SwitchToFiber(to->fiber);
+}
+#else
+typedef ucontext_t py_ctx_t;
+#define py_ctx_swap(from, to) swapcontext((from), (to))
+#endif
 typedef struct PyGen PyGen;
 struct PyGen {
     List *list;              /* kind 0: backing list (or NULL) */
@@ -2743,8 +3270,8 @@ struct PyGen {
     int kind;
     int state;               /* 0 unstarted, 1 suspended,
                                 2 running, 3 finished */
-    ucontext_t ctx;
-    ucontext_t *caller;      /* resumer context while running */
+    py_ctx_t ctx;
+    py_ctx_t *caller;        /* resumer context while running */
     void *stack;
     void *args;              /* heap parameter struct for body */
     void (*body)(PyGen *);
@@ -2863,9 +3390,15 @@ static void py_gen_entry(void) {
     }
     py_handler = prev;
     g->state = 3;
-    swapcontext(&g->ctx, g->caller);
-    for (;;) swapcontext(&g->ctx, g->caller);  /* never resumed */
+    py_ctx_swap(&g->ctx, g->caller);
+    for (;;) py_ctx_swap(&g->ctx, g->caller);  /* never resumed */
 }
+#if defined(_WIN32)
+static VOID CALLBACK py_gen_fiber_entry(LPVOID arg) {
+    (void)arg;
+    py_gen_entry();
+}
+#endif
 #define PY_GEN_STACK_SIZE (512 * 1024)
 static PYAOT_UNUSED PyGen *py_gen_new(int kind, void (*body)(PyGen *),
                                       void *args, const char *name) {
@@ -2873,6 +3406,13 @@ static PYAOT_UNUSED PyGen *py_gen_new(int kind, void (*body)(PyGen *),
     g->body = body;
     g->args = args;
     g->name = name;
+#if defined(_WIN32)
+    /* The fiber owns its stack; g->stack holds the fiber handle so
+       the existing "finished -> free the stack" paths release it. */
+    g->ctx.fiber = CreateFiber(PY_GEN_STACK_SIZE, py_gen_fiber_entry, NULL);
+    if (!g->ctx.fiber) py_die("MemoryError");
+    g->stack = g->ctx.fiber;
+#else
     g->stack = malloc(PY_GEN_STACK_SIZE);
     if (!g->stack) py_die("MemoryError");
     if (getcontext(&g->ctx) != 0) py_die("RuntimeError: getcontext failed");
@@ -2880,7 +3420,17 @@ static PYAOT_UNUSED PyGen *py_gen_new(int kind, void (*body)(PyGen *),
     g->ctx.uc_stack.ss_size = PY_GEN_STACK_SIZE;
     g->ctx.uc_link = NULL;
     makecontext(&g->ctx, py_gen_entry, 0);
+#endif
     return g;
+}
+static void py_gen_free_stack(PyGen *g) {
+    if (!g->stack) return;
+#if defined(_WIN32)
+    DeleteFiber(g->stack);
+#else
+    free(g->stack);
+#endif
+    g->stack = NULL;
 }
 /* Resume a suspended/unstarted generator.  Returns 1 if it yielded,
    0 if it finished (return value in ret_value, or has_exc set). */
@@ -2888,7 +3438,7 @@ static int py_gen_resume(PyGen *g) {
     if (g->state == 3) return 0;
     if (g->state == 2)
         py_die("ValueError: generator already executing");
-    ucontext_t caller_ctx;
+    py_ctx_t caller_ctx;
     jmp_buf *prev_handler = py_handler;
     g->caller = &caller_ctx;
     int first = g->state == 0;
@@ -2899,11 +3449,11 @@ static int py_gen_resume(PyGen *g) {
     } else {
         py_handler = g->handler;
     }
-    swapcontext(&caller_ctx, &g->ctx);
+    py_ctx_swap(&caller_ctx, &g->ctx);
     py_handler = prev_handler;
     g->caller = NULL;
     if (g->state == 3) {
-        free(g->stack); g->stack = NULL;
+        py_gen_free_stack(g);
         free(g->args); g->args = NULL;
         return 0;
     }
@@ -2920,7 +3470,7 @@ static PYAOT_UNUSED void (*py_foreign_await_hook)(PyGen *) = NULL;
 static PYAOT_UNUSED void py_gen_suspend(PyGen *g) {
     g->handler = py_handler;
     g->state = 1;
-    swapcontext(&g->ctx, g->caller);
+    py_ctx_swap(&g->ctx, g->caller);
     py_handler = g->handler;
 }
 /* Inner coroutine suspended at a foreign await: hand the pending
@@ -2959,7 +3509,7 @@ static PYAOT_UNUSED ListEntry py_gen_yield(PyGen *g, ListEntry value) {
     g->yield_value = value;
     g->handler = py_handler;
     g->state = 1;
-    swapcontext(&g->ctx, g->caller);
+    py_ctx_swap(&g->ctx, g->caller);
     py_handler = g->handler;
     if (g->has_throw) {
         g->has_throw = 0;
@@ -3001,7 +3551,7 @@ static ListEntry *py_gen_throw_entry(PyGen *g, const char *msg,
         if (g->state == 0) {
             /* throw into a just-started generator: body never runs */
             g->state = 3;
-            free(g->stack); g->stack = NULL;
+            py_gen_free_stack(g);
             free(g->args); g->args = NULL;
         }
         py_reraise(msg, obj, value, has_value);
@@ -3026,7 +3576,7 @@ static int py_gen_close_core(PyGen *g) {
     if (g->state == 3) return 0;
     if (g->state == 0) {
         g->state = 3;
-        free(g->stack); g->stack = NULL;
+        py_gen_free_stack(g);
         free(g->args); g->args = NULL;
         return 0;
     }
@@ -9575,6 +10125,22 @@ static PYAOT_UNUSED char *py_environ_setdefault(const char *name,
     if (setenv(name, value, 0) != 0) py_os_error(name);
     return py_strdup(value);
 }
+/* os.environ.pop(name[, default]): the value (removed from the
+   environment), else the default (NULL = None), else KeyError. */
+static PYAOT_UNUSED char *py_environ_pop(const char *name,
+                                         const char *def, int has_def) {
+    const char *v = getenv(name);
+    if (v) {
+        char *out = py_strdup(v);
+        unsetenv(name);
+        return out;
+    }
+    if (!has_def) {
+        char *repr = py_str_concat("'", py_str_concat(name, "'"));
+        py_dict_key_error(repr);
+    }
+    return def ? py_strdup(def) : NULL;
+}
 static PYAOT_UNUSED void py_environ_set(const char *name,
                                         const char *value) {
     if (setenv(name, value, 1) != 0) py_os_error(name);
@@ -9854,9 +10420,18 @@ static PYAOT_UNUSED void py_utime_path(const char *path, double atime,
 static PYAOT_UNUSED double py_path_time(const char *p, int which) {
     struct stat st;
     if (stat(p, &st) != 0) py_os_error(p);
+#if defined(__APPLE__)
+    struct timespec ts = which == 0 ? st.st_mtimespec
+                         : which == 1 ? st.st_atimespec : st.st_ctimespec;
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#elif defined(_WIN32)
+    return (double)(which == 0 ? st.st_mtime
+                    : which == 1 ? st.st_atime : st.st_ctime);
+#else
     struct timespec ts = which == 0 ? st.st_mtim
                          : which == 1 ? st.st_atim : st.st_ctim;
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
 }
 static PYAOT_UNUSED int py_path_islink(const char *p) {
     struct stat st; return lstat(p, &st) == 0 && S_ISLNK(st.st_mode);
@@ -12974,6 +13549,36 @@ static PyAny *pyffi_to_any(PyObject *o);
 static PYAOT_UNUSED void pyffi_bundle_bootstrap(void);
 static PYAOT_UNUSED void pyffi_start_prewarm(void);
 static PYAOT_UNUSED void pyffi_install_excluded(void);
+/* Absolute path of the running executable (the bundle archive is
+   appended to it).  Linux: /proc/self/exe; macOS:
+   _NSGetExecutablePath; Windows: GetModuleFileName. */
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+static char *pyffi_self_exe(void) {
+#if defined(_WIN32)
+    char buf[32768];
+    DWORD n = GetModuleFileNameA(NULL, buf, (DWORD)sizeof buf);
+    if (n == 0 || n >= sizeof buf) return NULL;
+    return py_strdup(buf);
+#elif defined(__APPLE__)
+    char buf[PATH_MAX];
+    uint32_t size = sizeof buf;
+    if (_NSGetExecutablePath(buf, &size) != 0) return NULL;
+    char *r = realpath(buf, NULL);
+    return r ? r : py_strdup(buf);
+#else
+    return py_strdup("/proc/self/exe");
+#endif
+}
+#if defined(_WIN32)
+static char *pyaot_win_mkdtemp(char *tmpl) {
+    if (_mktemp_s(tmpl, strlen(tmpl) + 1) != 0) return NULL;
+    return _mkdir(tmpl) == 0 ? tmpl : NULL;
+}
+#define mkdtemp pyaot_win_mkdtemp
+#define getuid() 0
+#endif
 #ifdef PYAOT_STATIC_PYTHON
 /* ---- --static-python: libpython is linked statically and the
    bundle archive also carries the standard library
@@ -13096,7 +13701,9 @@ static void *pyffi_bnd_worker(void *arg) {
     }
 }
 static char *pyffi_bundle_extract_c(void) {
-    FILE *f = fopen("/proc/self/exe", "rb");
+    char *self_exe = pyffi_self_exe();
+    FILE *f = self_exe ? fopen(self_exe, "rb") : NULL;
+    free(self_exe);
     if (!f) pyffi_bnd_die("cannot open own executable");
     if (fseek(f, 0, SEEK_END) != 0) pyffi_bnd_die("cannot seek exe");
     long size = ftell(f);
@@ -13125,6 +13732,11 @@ static char *pyffi_bundle_extract_c(void) {
     } else {
         const char *xdg = getenv("XDG_CACHE_HOME");
         const char *home = getenv("HOME");
+#if defined(_WIN32)
+        /* %LOCALAPPDATA%\pyaot\bundles, like other per-user caches. */
+        if (!(xdg && xdg[0])) xdg = getenv("LOCALAPPDATA");
+        if (!(home && home[0])) home = getenv("USERPROFILE");
+#endif
         if (xdg && xdg[0]) {
             char *t = pyffi_join2(xdg, "pyaot");
             base = pyffi_join2(t, "bundles");
@@ -13136,6 +13748,7 @@ static char *pyffi_bundle_extract_c(void) {
             free(t); free(t2);
         } else {
             const char *tmp = getenv("TMPDIR");
+            if (!tmp || !tmp[0]) tmp = getenv("TEMP");
             if (!tmp || !tmp[0]) tmp = "/tmp";
             char leaf[64];
             snprintf(leaf, sizeof leaf, "pyaot-bundles-%d",
@@ -13418,7 +14031,7 @@ static PYAOT_UNUSED void pyffi_init(int argc, char **argv,
 static const char *pyffi_bundle_py =
 "import hashlib, io, os, struct, sys, tempfile, zipfile\n"
 "def _pyaot_bundle():\n"
-"    exe = os.path.realpath('/proc/self/exe')\n"
+"    exe = getattr(sys, '_pyaot_executable', None) or os.path.realpath('/proc/self/exe')\n"
 "    with open(exe, 'rb') as f:\n"
 "        f.seek(0, 2); size = f.tell()\n"
 "        foot = 9 + 8 + 32\n"
@@ -13434,9 +14047,10 @@ static const char *pyffi_bundle_py =
 "    if not base:\n"
 "        xdg = os.environ.get('XDG_CACHE_HOME')\n"
 "        home = os.path.expanduser('~')\n"
+"        xdg = xdg or (os.environ.get('LOCALAPPDATA') if os.name == 'nt' else None)\n"
 "        if xdg: base = os.path.join(xdg, 'pyaot', 'bundles')\n"
 "        elif home and home != '~': base = os.path.join(home, '.cache', 'pyaot', 'bundles')\n"
-"        else: base = os.path.join(tempfile.gettempdir(), 'pyaot-bundles-%d' % os.getuid())\n"
+"        else: base = os.path.join(tempfile.gettempdir(), 'pyaot-bundles-%d' % getattr(os, 'getuid', lambda: 0)())\n"
 "    dest = os.path.join(base, key)\n"
 "    marker = os.path.join(dest, '.pyaot-complete')\n"
 "    try:\n"
@@ -13474,6 +14088,13 @@ static const char *pyffi_bundle_py =
 "        sys.path.insert(0, dest)\n"
 "_pyaot_bundle()\n";
 static PYAOT_UNUSED void pyffi_bundle_bootstrap(void) {
+    char *self_exe = pyffi_self_exe();
+    if (self_exe) {
+        PyObject *path = PyUnicode_DecodeFSDefault(self_exe);
+        if (path) { PySys_SetObject("_pyaot_executable", path); Py_DECREF(path); }
+        else PyErr_Clear();
+        free(self_exe);
+    }
     if (PyRun_SimpleString(pyffi_bundle_py) != 0) {
         fprintf(stderr, "pyaot bundle: failed to extract bundled "
                         "packages (see traceback above)\n");
@@ -13663,6 +14284,72 @@ static PYAOT_UNUSED PyObject *pyffi_import(const char *name) {
 #endif
     return pyffi_check(PyImport_ImportModule(name));
 }
+static PyObject *pyffi_package_path(const char *name,
+                                    const char *build_path,
+                                    Py_ssize_t build_len) {
+    /* __path__ of a compiled package.  The compile-time directory
+       usually does not exist where the binary runs (a temporary
+       staging dir, another machine), so use the package's directory
+       on sys.path (the extracted bundle in a bundled binary, or the
+       installed distribution); the compile-time directory only when
+       no sys.path entry has it. */
+    PyObject *pp = PyList_New(0);
+    if (!pp) pyffi_die_exc();
+    PyObject *os_path = PyImport_ImportModule("os.path");
+    PyObject *isdir = os_path ? PyObject_GetAttrString(os_path, "isdir")
+                              : NULL;
+    PyObject *join = os_path ? PyObject_GetAttrString(os_path, "join")
+                             : NULL;
+    PyObject *sys_path = PySys_GetObject("path");  /* borrowed */
+    PyObject *parts = NULL;
+    if (isdir && join && sys_path && PyList_Check(sys_path)) {
+        PyObject *dotted = PyUnicode_FromString(name);
+        PyObject *dot = PyUnicode_FromString(".");
+        if (dotted && dot)
+            parts = PyUnicode_Split(dotted, dot, -1);
+        Py_XDECREF(dot);
+        Py_XDECREF(dotted);
+    }
+    if (parts) {
+        Py_ssize_t n = PyList_GET_SIZE(sys_path);
+        for (Py_ssize_t i = 0; i < n; i++) {
+            PyObject *entry = PyList_GET_ITEM(sys_path, i);
+            if (!PyUnicode_Check(entry)) continue;
+            Py_ssize_t np = PyList_GET_SIZE(parts);
+            PyObject *args = PyTuple_New(np + 1);
+            if (!args) { PyErr_Clear(); break; }
+            Py_INCREF(entry);
+            PyTuple_SET_ITEM(args, 0, entry);
+            for (Py_ssize_t k = 0; k < np; k++) {
+                PyObject *part = PyList_GET_ITEM(parts, k);
+                Py_INCREF(part);
+                PyTuple_SET_ITEM(args, k + 1, part);
+            }
+            PyObject *cand = PyObject_Call(join, args, NULL);
+            Py_DECREF(args);
+            if (!cand) { PyErr_Clear(); continue; }
+            PyObject *ok = PyObject_CallOneArg(isdir, cand);
+            int found = ok && PyObject_IsTrue(ok) == 1;
+            Py_XDECREF(ok);
+            if (found && PySequence_Contains(pp, cand) == 0)
+                PyList_Append(pp, cand);
+            Py_DECREF(cand);
+            PyErr_Clear();
+        }
+        Py_DECREF(parts);
+    }
+    PyErr_Clear();
+    if (PyList_GET_SIZE(pp) == 0) {
+        PyObject *dir = PyUnicode_DecodeFSDefaultAndSize(build_path,
+                                                         build_len);
+        if (dir) { PyList_Append(pp, dir); Py_DECREF(dir); }
+        PyErr_Clear();
+    }
+    Py_XDECREF(isdir);
+    Py_XDECREF(join);
+    Py_XDECREF(os_path);
+    return pp;
+}
 static PYAOT_UNUSED void pyffi_register_module(const char *name,
                                                const char *path) {
     /* Register a compiled module in sys.modules (placeholder dict
@@ -13682,13 +14369,13 @@ static PYAOT_UNUSED void pyffi_register_module(const char *name,
            (importlib.import_module("pkg.sub")) still find the
            real submodule files. */
         size_t len = strlen(path);
-        if (len >= 12 && strcmp(path + len - 12,
-                                "/__init__.py") == 0) {
+        if (len >= 12 && (strcmp(path + len - 12, "/__init__.py") == 0
+                          || strcmp(path + len - 12, "\\__init__.py") == 0)) {
             is_pkg = 1;
-            PyObject *pp = PyList_New(1);
-            PyList_SetItem(pp, 0, PyUnicode_FromStringAndSize(
-                path, (Py_ssize_t)(len - 12)));
+            PyObject *pp = pyffi_package_path(
+                name, path, (Py_ssize_t)(len - 12));
             PyDict_SetItemString(dict, "__path__", pp);
+            Py_DECREF(pp);
         }
     }
     if (dict && !PyDict_GetItemString(dict, "__package__")) {
@@ -13857,6 +14544,16 @@ static PYAOT_UNUSED void pyffi_setitem(PyObject *o, PyObject *k,
 }
 static PYAOT_UNUSED void pyffi_delitem(PyObject *o, PyObject *k) {
     if (!o || PyObject_DelItem(o, k) < 0) pyffi_die_exc();
+}
+/* Keep the embedded CPython's cached os.environ in sync after a
+   native os.environ.pop(): drop the key there too (no error when
+   it is absent). */
+static PYAOT_UNUSED void pyffi_environ_discard(const char *name) {
+    PyObject *os_mod = PyImport_ImportModule("os");
+    PyObject *env = os_mod ? PyObject_GetAttrString(os_mod, "environ") : NULL;
+    PyObject *r = env ? PyObject_CallMethod(env, "pop", "sO", name, Py_None) : NULL;
+    if (!r) PyErr_Clear();
+    Py_XDECREF(r); Py_XDECREF(env); Py_XDECREF(os_mod);
 }
 static PYAOT_UNUSED PyObject *pyffi_slice(PyObject *lo, PyObject *hi,
                                           PyObject *step) {
@@ -14237,8 +14934,15 @@ static PyObject *pyffi_slot_to_foreign(ListEntry *e, const char **desc) {
                 r = Py_None;
             } else {
                 fflush((FILE *)e->p);
+#if defined(_WIN32)
+                /* No fcntl: the access mode is unknown, so open the
+                   wrapper read/write (Python only checks on use). */
+                int flags = -1;
+                const char *mode = "r+";
+#else
                 int flags = fcntl(fd, F_GETFL);
                 const char *mode = "r";
+#endif
                 if (flags >= 0) {
                     int acc = flags & O_ACCMODE;
                     mode = acc == O_WRONLY ? "w"
@@ -16521,7 +17225,9 @@ static PYAOT_UNUSED void pyffi_install_any_hooks(void) {
 
 def c_escape(s: str) -> str:
     out = []
-    for byte in s.encode("utf-8"):
+    # surrogatepass: lone surrogates (e.g. "\\ud83d" escapes) are valid
+    # str values; emit their 3-byte forms instead of crashing.
+    for byte in s.encode("utf-8", "surrogatepass"):
         ch = chr(byte)
         if ch == '"':
             out.append('\\"')
@@ -16861,7 +17567,7 @@ def _mk_or(parts, node):
 class _MatchLowerer(ast.NodeTransformer):
     def __init__(self, tree):
         self.counter = 0
-        self.used_names = {n.id for n in ast.walk(tree)
+        self.used_names = {n.id for n in _ast_walk(tree)
                            if isinstance(n, ast.Name)}
         # class name -> positional pattern attribute names, from
         # __match_args__ literal or @dataclass field order (this module)
@@ -16962,7 +17668,7 @@ class _MatchLowerer(ast.NodeTransformer):
                     op=ast.Not(), operand=_mk_name(matched, node)), node),
                 body=chain, orelse=[]), node))
         for stmt in stmts:
-            ast.fix_missing_locations(stmt)
+            _fix_missing_locations(stmt)
         return stmts
 
     def _pattern(self, pat, subj_fn):
@@ -17180,9 +17886,9 @@ class _MatchLowerer(ast.NodeTransformer):
 
 
 def _lower_match(tree):
-    if any(isinstance(n, ast.Match) for n in ast.walk(tree)):
+    if any(isinstance(n, ast.Match) for n in _ast_walk(tree)):
         tree = _MatchLowerer(tree).visit(tree)
-        ast.fix_missing_locations(tree)
+        _fix_missing_locations(tree)
     return tree
 
 
@@ -17209,7 +17915,7 @@ def _fn_params(node):
 
 def _target_name_set(target):
     names = set()
-    for sub in ast.walk(target):
+    for sub in _ast_walk(target):
         if isinstance(sub, ast.Name):
             names.add(sub.id)
     return names
@@ -17262,7 +17968,7 @@ def _fn_locals(node):
         if isinstance(n, (ast.Import, ast.ImportFrom)):
             for alias in n.names:
                 import_names.add((alias.asname or alias.name).split(".")[0])
-        for child in ast.iter_child_nodes(n):
+        for child in _ast_iter_child_nodes(n):
             visit(child, in_comp)
 
     for stmt in body:
@@ -17313,7 +18019,7 @@ def _free_vars(node):
             if n.target.id not in locals_ and n.target.id not in bound \
                     and n.target.id not in globals_:
                 free.add(n.target.id)
-        for child in ast.iter_child_nodes(n):
+        for child in _ast_iter_child_nodes(n):
             if isinstance(child, ast.expr) or isinstance(child, ast.stmt) \
                     or isinstance(child, ast.ExceptHandler) \
                     or isinstance(child, ast.withitem) \
@@ -17364,7 +18070,7 @@ class _ClosureLowerer:
         # Closure classes first so their method defaults are
         # initialised before module code runs.
         self.tree.body = self.classes + self.tree.body
-        ast.fix_missing_locations(self.tree)
+        _fix_missing_locations(self.tree)
         return self.tree
 
     def _genexp_synthetic(self, node):
@@ -17375,7 +18081,7 @@ class _ClosureLowerer:
         free variables become closure captures (late binding, like
         CPython).  An async-for genexp becomes an async generator."""
         for gen in node.generators[1:]:
-            for sub in ast.walk(gen.iter):
+            for sub in _ast_walk(gen.iter):
                 if isinstance(sub, ast.NamedExpr):
                     raise CompileError(
                         "walrus assignment inside a generator "
@@ -17383,13 +18089,13 @@ class _ClosureLowerer:
                         "would bind in the enclosing scope)", sub)
         for gen in node.generators:
             for cond in gen.ifs:
-                for sub in ast.walk(cond):
+                for sub in _ast_walk(cond):
                     if isinstance(sub, ast.NamedExpr):
                         raise CompileError(
                             "walrus assignment inside a generator "
                             "expression is not supported in pyaot",
                             sub)
-        for sub in ast.walk(node.elt):
+        for sub in _ast_walk(node.elt):
             if isinstance(sub, ast.NamedExpr):
                 raise CompileError(
                     "walrus assignment inside a generator expression "
@@ -17446,7 +18152,7 @@ class _ClosureLowerer:
                     rename(gen.iter, bound if i == 0 else inner_bound)
                     if old in _target_name_set(gen.target):
                         if n is comp and not bound:
-                            for sub in ast.walk(gen.target):
+                            for sub in _ast_walk(gen.target):
                                 if isinstance(sub, ast.Name) \
                                         and sub.id == old:
                                     sub.id = new
@@ -17460,7 +18166,7 @@ class _ClosureLowerer:
                 else:
                     rename(n.elt, inner_bound)
                 return
-            for child in ast.iter_child_nodes(n):
+            for child in _ast_iter_child_nodes(n):
                 rename(child, bound)
         rename(comp, False)
 
@@ -17468,7 +18174,7 @@ class _ClosureLowerer:
         # Lambdas at module level become closure instances (captures
         # of module variables are globals, read at call time).
         key_lambdas = set()
-        for sub in ast.walk(stmt):
+        for sub in _ast_walk(stmt):
             if isinstance(sub, ast.Call):
                 for kw in sub.keywords:
                     if kw.arg == "key" and isinstance(kw.value, ast.Lambda):
@@ -17571,7 +18277,7 @@ class _ClosureLowerer:
                 else:
                     collect(n.elt, targets)
                 return
-            for child in ast.iter_child_nodes(n):
+            for child in _ast_iter_child_nodes(n):
                 collect(child, comp_targets)
 
         body = fn.body if isinstance(fn.body, list) else [fn.body]
@@ -17597,7 +18303,7 @@ class _ClosureLowerer:
                         "map", "filter") and n.args \
                         and isinstance(n.args[0], ast.Lambda):
                     key_lambdas.add(id(n.args[0]))
-            for child in ast.iter_child_nodes(n):
+            for child in _ast_iter_child_nodes(n):
                 find_keys(child)
 
         for stmt in body:
@@ -17873,7 +18579,7 @@ class _ClosureLowerer:
                 node.args.vararg.arg = "__pyaot_arg_self"
             if node.args.kwarg and node.args.kwarg.arg == "self":
                 node.args.kwarg.arg = "__pyaot_arg_self"
-            for sub in ast.walk(node):
+            for sub in _ast_walk(node):
                 if isinstance(sub, ast.Name) and sub.id == "self":
                     sub.id = "__pyaot_arg_self"
         free = _free_vars(node)
@@ -18032,7 +18738,7 @@ class _ClosureLowerer:
             # them captured and rewrite reads through the cell.
             dec_cells = dict(cell_names)
             for dec in decorators:
-                for sub in ast.walk(dec):
+                for sub in _ast_walk(dec):
                     if isinstance(sub, ast.Name) and isinstance(
                             sub.ctx, ast.Load) and \
                             sub.id in enclosing_locals:
@@ -18050,7 +18756,7 @@ class _ClosureLowerer:
         # Any default that reads a variable is evaluated at
         # definition time and stored in a field (CPython semantics);
         # constant defaults stay as method defaults.
-        for sub in ast.walk(expr):
+        for sub in _ast_walk(expr):
             if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) \
                     and sub.id not in ("True", "False", "None"):
                 return True
@@ -18249,6 +18955,7 @@ class Compiler:
                  bundle=False, exclude_modules=(),
                  static_python=False, prewarm_code=None):
         self.filename = filename
+        Compiler.current = self  # for CompileError.locate
         # --ffi: imports that are neither local modules nor shims
         # become foreign imports backed by an embedded CPython.
         # --bundle implies --ffi and embeds the foreign packages
@@ -18288,6 +18995,13 @@ class Compiler:
         self._collect_all()
         self.re_var_groups = {}   # var/attr name -> {ngroups} for patterns
         self.re_iter_groups = {}  # iterable name -> {ngroups} for patterns
+        # The same per (module name, var name): common names like
+        # `pattern` get different group counts in different modules, and
+        # the module-local record is exact where the global one is
+        # ambiguous.  Lookups use it first and fall back to the global
+        # record (patterns imported from another module).
+        self.re_var_groups_mod = {}
+        self.re_iter_groups_mod = {}
         self.re_match_groups = {} # var/attr name -> {ngroups} for matches
         self._scan_re_info()
 
@@ -18335,7 +19049,7 @@ class Compiler:
                 return
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 record(node, is_optional)
-            for child in ast.iter_child_nodes(node):
+            for child in _ast_iter_child_nodes(node):
                 visit(child, is_optional)
 
         for module in self.modules.values():
@@ -18346,9 +19060,12 @@ class Compiler:
 
     def _parse(self, source, filename):
         try:
-            return ast.parse(source, filename=filename)
+            tree = ast.parse(source, filename=filename)
         except SyntaxError as e:
             raise CompileError(f"syntax error: {e.msg} (line {e.lineno})") from e
+        tree = _wrap_next_of_iterator_builtins(tree)
+        tree = _split_enumerate_zip_targets(tree)
+        return _hoist_kwargs_unpacking(tree)
 
     def _declared_names(self, tree):
         names = set()
@@ -18693,9 +19410,9 @@ class Compiler:
                             cur, (ast.FunctionDef, ast.AsyncFunctionDef))
                         if isinstance(cur, ast.ClassDef) and cur is not stmt:
                             child_in_fn = False
-                        for child in ast.iter_child_nodes(cur):
+                        for child in _ast_iter_child_nodes(cur):
                             stack.append((child, child_in_fn))
-                    for sub in ast.walk(stmt):
+                    for sub in _ast_walk(stmt):
                         if isinstance(sub, (ast.Import, ast.ImportFrom)) \
                                 and id(sub) not in allowed \
                                 and not self._is_foreign_import_stmt(
@@ -18709,17 +19426,30 @@ class Compiler:
                     pass  # nested-function imports bind module-wide
             # A function-level import name must not be used outside
             # its function (it binds through the module namespace).
+            # Module-scope imports, including those nested in
+            # top-level try/if/with blocks (the optional-dependency
+            # pattern `try: import aiohttp except ImportError: ...`):
+            # a function re-importing the same name binds the same
+            # module, so it does not shadow anything.
             top_binds = set()
-            for stmt in module.tree.body:
+            scope_stack = list(module.tree.body)
+            while scope_stack:
+                stmt = scope_stack.pop()
                 if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                     for alias in stmt.names:
                         top_binds.add(
                             (alias.asname or alias.name).split(".")[0])
+                elif isinstance(stmt, (ast.Try, ast.If, ast.With)) or \
+                        type(stmt).__name__ == "TryStar":
+                    for field in ("body", "orelse", "finalbody"):
+                        scope_stack.extend(getattr(stmt, field, []) or [])
+                    for handler in getattr(stmt, "handlers", []) or []:
+                        scope_stack.extend(handler.body)
             _loads_by_stmt = {}
             _stores_by_stmt = {}
             for _stmt in module.tree.body:
                 _loads, _stores = set(), set()
-                for _sub in ast.walk(_stmt):
+                for _sub in _ast_walk(_stmt):
                     if isinstance(_sub, ast.Name):
                         if isinstance(_sub.ctx, ast.Load):
                             _loads.add(_sub.id)
@@ -18801,7 +19531,7 @@ class Compiler:
         # Builtin container bases (class MyDict(dict)): load the
         # synthetic base classes so _resolve_bases can map to them.
         for module in list(self.module_order) if not self.ffi else []:
-            for stmt in ast.walk(module.tree):
+            for stmt in _ast_walk(module.tree):
                 if isinstance(stmt, ast.ClassDef) and any(
                         isinstance(b, ast.Name) and b.id in
                         ("dict", "list", "str", "set")
@@ -19089,7 +19819,7 @@ class Compiler:
                 stmt.decorator_list = []
                 ast.copy_location(wrapper_stmt, stmt)
                 for s in body:
-                    ast.fix_missing_locations(s)
+                    _fix_missing_locations(s)
                 # Rename original, insert wrapper after it.  Remaining
                 # decorators apply to the wrapper (stacked).
                 stmt.name = orig_name
@@ -19138,7 +19868,7 @@ class Compiler:
             for stmt in module.tree.body:
                 if stmt is skip_stmt:
                     continue
-                for sub in ast.walk(stmt):
+                for sub in _ast_walk(stmt):
                     if isinstance(sub, ast.Name) and sub.id == name \
                             and isinstance(sub.ctx, ast.Load):
                         return True
@@ -19572,7 +20302,7 @@ class Compiler:
         generator / async generator) forwarding to call_expr."""
         is_gen = any(isinstance(n, (ast.Yield, ast.YieldFrom))
                      for stmt in orig.body
-                     for n in ast.walk(stmt)
+                     for n in _ast_walk(stmt)
                      if not isinstance(n, (ast.FunctionDef,
                                            ast.AsyncFunctionDef,
                                            ast.ClassDef, ast.Lambda)))
@@ -19584,7 +20314,7 @@ class Compiler:
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
                               ast.ClassDef, ast.Lambda)):
                 return False
-            return any(own_yield(c) for c in ast.iter_child_nodes(n))
+            return any(own_yield(c) for c in _ast_iter_child_nodes(n))
         is_gen = any(own_yield(s) for s in orig.body)
         is_async = isinstance(orig, ast.AsyncFunctionDef)
         if is_gen and is_async:
@@ -19603,7 +20333,7 @@ class Compiler:
             body = [ast.Return(value=call_expr)]
         for s in body:
             ast.copy_location(s, node)
-            ast.fix_missing_locations(s)
+            _fix_missing_locations(s)
         return body, is_async
 
     def _transform_function_stmt(self, module, stmt, qual_prefix):
@@ -19929,7 +20659,7 @@ class Compiler:
                     names.add(cur.id)
                 if isinstance(cur, ast.ExceptHandler) and cur.name:
                     names.add(cur.name)
-                stack.extend(ast.iter_child_nodes(cur))
+                stack.extend(_ast_iter_child_nodes(cur))
             return names
 
         def visit(node, bound):
@@ -20179,7 +20909,7 @@ class Compiler:
                 node.arg = mangle(node.arg)
             elif isinstance(node, (ast.Global, ast.Nonlocal)):
                 node.names = [mangle(n) for n in node.names]
-            for child in ast.iter_child_nodes(node):
+            for child in _ast_iter_child_nodes(node):
                 visit(child)
 
         for item in stmt.body:
@@ -20687,7 +21417,7 @@ class Compiler:
         body, changed = self._transform_module_stmts(
             module, module.tree.body, "")
         module.tree.body = body
-        ast.fix_missing_locations(module.tree)
+        _fix_missing_locations(module.tree)
         return changed
 
     def _transform_module_stmts(self, module, stmts, qual_prefix):
@@ -20863,7 +21593,7 @@ class Compiler:
             if optional and isinstance(
                     node, (ast.Import, ast.ImportFrom)):
                 optional_ids.add(id(node))
-            for child in ast.iter_child_nodes(node):
+            for child in _ast_iter_child_nodes(node):
                 visit_optional(child, optional)
 
         visit_optional(module.tree, False)
@@ -20886,7 +21616,7 @@ class Compiler:
         # pattern) are discovered too; they execute in place.
         for stmt in module.tree.body:
             if isinstance(stmt, (ast.Try, ast.If)):
-                for sub in ast.walk(stmt):
+                for sub in _ast_walk(stmt):
                     if isinstance(sub, (ast.Import, ast.ImportFrom)) \
                             and id(sub) not in seen:
                         seen.add(id(sub))
@@ -20896,7 +21626,7 @@ class Compiler:
         for stmt in module.tree.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef,
                                  ast.ClassDef)):
-                for sub in ast.walk(stmt):
+                for sub in _ast_walk(stmt):
                     if isinstance(sub, (ast.Import, ast.ImportFrom)) \
                             and id(sub) not in seen:
                         seen.add(id(sub))
@@ -21426,7 +22156,7 @@ class Compiler:
                         ctx=ast.Load()))],
                 decorator_list=[], returns=None)
             ast.copy_location(node, info.node)
-            for stmt in ast.walk(node):
+            for stmt in _ast_walk(node):
                 if not hasattr(stmt, "lineno"):
                     ast.copy_location(stmt, info.node)
             fn = self._make_function(node, module, owner_class=info.key)
@@ -21546,8 +22276,22 @@ class Compiler:
                 return info, info.methods[name]
         return None, None
 
+    def is_unused_mixin(self, key):
+        """True when no other class in the program has key in its MRO:
+        a cooperative mixin's super() calls then have nothing to reach
+        (e.g. a module compiled without the classes that use it)."""
+        return not any(info.key != key and key in (info.mro or ())
+                       for info in self.classes.values())
+
     def is_subclass(self, sub_key, super_key):
-        return any(info.key == super_key for info in self.class_hierarchy(sub_key))
+        # Hot (millions of calls on large programs): test the MRO keys
+        # directly instead of building class_hierarchy's ClassInfo list.
+        info = self.classes.get(sub_key)
+        if info is None:
+            return False
+        if not info.mro:
+            return info.key == super_key
+        return super_key in info.mro
 
     def resolve_exception_name(self, module, name):
         """Class key if name is a user exception class, else None."""
@@ -21983,10 +22727,13 @@ class Compiler:
         if owner_class is not None and node.name == "__init__":
             fn.return_type = "void"
             fn.value_return_type = "void"
-        for sub in ast.walk(node):
+        # One walk serves the three scans below (the tree does not change
+        # between them).
+        nodes = list(_ast_walk(node))
+        for sub in nodes:
             if isinstance(sub, ast.Global):
                 fn.declared_globals.update(sub.names)
-        for sub in ast.walk(node):
+        for sub in nodes:
             if isinstance(sub, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
                 for t in targets:
@@ -22010,7 +22757,7 @@ class Compiler:
                         fn.locals.setdefault(name, "unknown")
         # lambdas assigned to a local name become separate functions;
         # captures of enclosing locals are not supported.
-        for sub in ast.walk(node):
+        for sub in nodes:
             if isinstance(sub, ast.Assign) and len(sub.targets) == 1 \
                     and isinstance(sub.targets[0], ast.Name) \
                     and isinstance(sub.value, ast.Lambda):
@@ -22021,7 +22768,7 @@ class Compiler:
                     lname, sub.value, module,
                     c_name=f"fn_{module.prefix}_{node.name}_{lname}")
                 lam_params = set(lam_fn.all_params)
-                for inner in ast.walk(sub.value.body):
+                for inner in _ast_walk(sub.value.body):
                     if isinstance(inner, ast.Name) and isinstance(inner.ctx, ast.Load):
                         if inner.id in fn.locals or inner.id in fn.all_params:
                             if inner.id not in lam_params:
@@ -22035,21 +22782,8 @@ class Compiler:
         # __call__ method) makes it a generator function; async def
         # without yield is a coroutine function.  Calling either
         # creates a lazy PyGen object without running the body.
-        def own_walk(n):
-            yield n
-            for child in ast.iter_child_nodes(n):
-                if isinstance(child, (ast.FunctionDef,
-                                      ast.AsyncFunctionDef,
-                                      ast.ClassDef, ast.Lambda)):
-                    continue
-                yield from own_walk(child)
-        for stmt in node.body:
-            for sub in own_walk(stmt):
-                if isinstance(sub, (ast.Yield, ast.YieldFrom)):
-                    fn.is_generator = True
-                    break
-            if fn.is_generator:
-                break
+        if not fn.is_generator and _has_own_yield(node.body):
+            fn.is_generator = True
         if fn.is_generator and owner_class is not None \
                 and node.name == "__init__":
             raise CompileError("__init__ cannot contain yield", node)
@@ -22143,7 +22877,7 @@ class Compiler:
             elif isinstance(node, ast.withitem) and node.optional_vars is not None:
                 for name in target_names(node.optional_vars):
                     module.module_vars.setdefault(name, "unknown")
-            for child in ast.iter_child_nodes(node):
+            for child in _ast_iter_child_nodes(node):
                 visit(child)
         for stmt in module.tree.body:
             visit(stmt)
@@ -22384,7 +23118,7 @@ class Compiler:
                     isinstance(n, ast.Return) and n.value is not None
                     and not (isinstance(n.value, ast.Constant)
                              and n.value.value is None)
-                    for n in ast.walk(fn.node))
+                    for n in _ast_walk(fn.node))
                 fn.return_type = "any" if has_value else "void"
                 fn.value_return_type = fn.return_type
             for _ln, _lt in list(fn.locals.items()):
@@ -22428,7 +23162,7 @@ class Compiler:
                             name not in module.from_imports and \
                             name not in BUILTINS and name not in EXCEPTIONS and name not in ("property","staticmethod","classmethod","super","object","bytes","bytearray","complex","frozenset","NotImplemented","Ellipsis","__name__","__file__","__doc__","__builtins__"):
                         module.module_vars[name] = "any"
-                stack.extend(ast.iter_child_nodes(cur))
+                stack.extend(_ast_iter_child_nodes(cur))
 
     def _stopiteration_value_type(self, body, scope):
         """Return-value type for `except StopIteration as e` in a try
@@ -22470,7 +23204,7 @@ class Compiler:
             if found and found != "unknown":
                 merged = self.promote_type(result, found)
                 result = merged if merged is not None else "unknown"
-            stack.extend(ast.iter_child_nodes(cur))
+            stack.extend(_ast_iter_child_nodes(cur))
         return result
 
     def infer_stmts(self, stmts, scope):
@@ -23890,6 +24624,13 @@ class Compiler:
         return "any"
 
     def expr_type(self, node, scope):
+        # Fast path for the most frequent nodes, which sit far down the
+        # isinstance chain below.
+        cls = node.__class__
+        if cls is ast.Call:
+            return self.call_type(node, scope)
+        if cls is ast.Attribute:
+            return self.attribute_type(node, scope)
         if isinstance(node, ast.Starred):
             return self.expr_type(node.value, scope)
         if isinstance(node, ast.Constant):
@@ -24868,14 +25609,13 @@ class Compiler:
                         "literals)", k_node)
                 self._check_jsonable_node(v_node, scope)
             return
-        if isinstance(node, (ast.List, ast.Tuple)):
+        if isinstance(node, (ast.List, ast.Tuple)) and not any(
+                isinstance(elt, ast.Starred) for elt in node.elts):
             for elt in node.elts:
-                if isinstance(elt, ast.Starred):
-                    raise CompileError(
-                        "json.dumps() of a starred literal is not "
-                        "supported", elt)
                 self._check_jsonable_node(elt, scope)
             return
+        # Other values, including [*items, ...] displays: encoded as a
+        # typed value (the display builds a normal pyaot list).
         self._check_jsonable_type(self.expr_type(node, scope), node)
 
     def _is_json_loads_call(self, node, scope):
@@ -24915,6 +25655,21 @@ class Compiler:
             return node.value
         return None
 
+    def _re_record(self, table, mod_table, name, module, counts):
+        table.setdefault(name, set()).update(counts)
+        mod_table.setdefault((getattr(module, "name", None), name),
+                             set()).update(counts)
+
+    def _re_lookup(self, table, mod_table, name, module):
+        """ngroups recorded for name (this module's record first), or None
+        when unknown or ambiguous."""
+        vals = mod_table.get((getattr(module, "name", None), name))
+        if vals is None:
+            vals = table.get(name)
+        if vals and len(vals) == 1:
+            return next(iter(vals))
+        return None
+
     def _re_info_of_pattern_node(self, node, module):
         """ngroups if statically known from a literal / compile(literal)
         / tracked variable, else None. Validates literal patterns."""
@@ -24925,14 +25680,11 @@ class Compiler:
             return validate_re_pattern(lit, node)[0]
         if self._is_shim_call(node, module, "re", {"compile"}) and node.args:
             return self._re_info_of_pattern_node(node.args[0], module)
-        if isinstance(node, ast.Name):
-            vals = getattr(self, "re_var_groups", {}).get(node.id)
-            if vals and len(vals) == 1:
-                return next(iter(vals))
-        if isinstance(node, ast.Attribute):
-            vals = getattr(self, "re_var_groups", {}).get(node.attr)
-            if vals and len(vals) == 1:
-                return next(iter(vals))
+        if isinstance(node, (ast.Name, ast.Attribute)) and \
+                hasattr(self, "re_var_groups"):
+            name = node.id if isinstance(node, ast.Name) else node.attr
+            return self._re_lookup(self.re_var_groups,
+                                   self.re_var_groups_mod, name, module)
         return None
 
     def _re_info_of_match_node(self, node, module):
@@ -24961,12 +25713,12 @@ class Compiler:
                         item, module, "re", {"compile"}):
                     return self._re_info_of_pattern_node(item, module)
                 if isinstance(item, ast.Name):
-                    groups = self.re_var_groups.get(item.id)
-                    if groups and len(groups) == 1:
-                        return next(iter(groups))
+                    return self._re_lookup(self.re_var_groups,
+                                           self.re_var_groups_mod,
+                                           item.id, module)
                 return None
 
-            for node in ast.walk(module.tree):
+            for node in _ast_walk(module.tree):
                 targets = []
                 value = None
                 if isinstance(node, ast.Assign):
@@ -24980,13 +25732,17 @@ class Compiler:
                     continue
                 for target in targets:
                     if isinstance(target, ast.Name):
-                        self.re_iter_groups.setdefault(target.id, set()).update(
-                            groups)
+                        self._re_record(self.re_iter_groups,
+                                        self.re_iter_groups_mod,
+                                        target.id, module, groups)
 
-            for node in ast.walk(module.tree):
+            for node in _ast_walk(module.tree):
                 if isinstance(node, ast.For):
                     if isinstance(node.iter, ast.Name):
-                        groups = self.re_iter_groups.get(node.iter.id)
+                        groups = self.re_iter_groups_mod.get(
+                            (module.name, node.iter.id))
+                        if groups is None:
+                            groups = self.re_iter_groups.get(node.iter.id)
                     elif isinstance(node.iter, (ast.Tuple, ast.List)):
                         counts = [pattern_group_count(item)
                                   for item in node.iter.elts]
@@ -24995,8 +25751,9 @@ class Compiler:
                     else:
                         groups = None
                     if groups and isinstance(node.target, ast.Name):
-                        self.re_var_groups.setdefault(
-                            node.target.id, set()).update(groups)
+                        self._re_record(self.re_var_groups,
+                                        self.re_var_groups_mod,
+                                        node.target.id, module, groups)
 
                 targets = []
                 value = None
@@ -25023,7 +25780,9 @@ class Compiler:
                         self._literal_bytes(value) is not None or
                         self._is_shim_call(value, module, "re", {"compile"})):
                     for nm in names:
-                        self.re_var_groups.setdefault(nm, set()).add(ng)
+                        self._re_record(self.re_var_groups,
+                                        self.re_var_groups_mod,
+                                        nm, module, {ng})
                 try:
                     mg = self._re_info_of_match_node(value, module)
                 except CompileError:
@@ -25129,10 +25888,10 @@ class Compiler:
             if name == "copy":
                 self._shim_arg_types(mod, name, node, scope, 0, 0, None)
                 return make_dict("str", "str")
-            if name not in ("get", "setdefault"):
+            if name not in ("get", "setdefault", "pop"):
                 raise CompileError(
                     f"os.environ.{name}() is not supported (only .get(), "
-                    ".setdefault(), .copy(), os.environ[name] = value, "
+                    ".setdefault(), .pop(), .copy(), os.environ[name] = value, "
                     "os.environ[name], and `name in os.environ`)", node)
             types = self._shim_arg_types(mod, name, node, scope, 1, 2,
                                          None)
@@ -25490,9 +26249,9 @@ class Compiler:
         for key in ("flags", "count", "maxsplit"):
             if key in args:
                 t = self.expr_type(args[key], scope)
-                if t not in ("int", "bool", "unknown"):
+                if t not in ("int", "bool", "unknown", "any", "foreign"):
                     raise CompileError(
-                        f"re.{name}() {key} must be int", args[key])
+                        f"re.{name}() {key} must be int, not {t}", args[key])
         kind = re_kind_of_type(pat_t)
         if name == "compile":
             if pat_t in ("re_pattern", "re_pattern_bytes"):
@@ -25580,7 +26339,7 @@ class Compiler:
             # (finalize turns unknown into void, so check body).
             has_value = any(
                 isinstance(n, ast.Return) and n.value is not None
-                for n in ast.walk(fn.node))
+                for n in _ast_walk(fn.node))
             if has_value:
                 fn.return_type = "foreign"
                 self.changed = True
@@ -25862,6 +26621,12 @@ class Compiler:
                     for a in node.args:
                         self.expr_type(a, scope)
                     return "void"
+                if self.is_unused_mixin(after):
+                    # CPython raises AttributeError when this runs; no
+                    # class in the program can make it resolve.
+                    for a in node.args:
+                        self.expr_type(a, scope)
+                    return "any"
                 raise CompileError(
                     f"super() object has no method {attr!r} after "
                     f"{self.classes[after].name!r} in the MRO", node)
@@ -26282,9 +27047,10 @@ class Compiler:
         for key in ("pos", "endpos", "count", "maxsplit"):
             if key in args:
                 t = self.expr_type(args[key], scope)
-                if t not in ("int", "bool", "unknown"):
+                if t not in ("int", "bool", "unknown", "any", "foreign"):
                     raise CompileError(
-                        f"pattern.{attr}() {key} must be int", args[key])
+                        f"pattern.{attr}() {key} must be int, not {t}",
+                        args[key])
         if attr in ("search", "match", "fullmatch"):
             return re_match_type(kind)
         if attr == "finditer":
@@ -29515,7 +30281,8 @@ class CodeGenerator:
         self.emit(1, f"init_{c.entry.prefix}();")
         self.emit(1, "return 0;")
         self.lines.append("}")
-        return "\n".join(self.lines) + "\n"
+        text = "\n".join(self.lines)
+        return "\n".join(outline_switch_cases(text.split("\n"))) + "\n"
 
     def signature(self, fn):
         params = ", ".join(
@@ -29664,11 +30431,29 @@ class CodeGenerator:
         Cooperative MI needs the actual instance class's MRO, so the
         implementation cannot always be chosen statically."""
         c = self.c
+        # Only source that spells `super` can contain a super(...) call
+        # (the compiler synthesizes none): skip walking every function
+        # and module tree of modules that never mention it.
+        mentions = {}
+        def mentions_super(module):
+            got = mentions.get(id(module))
+            if got is None:
+                got = True
+                if module.path:
+                    try:
+                        with open(module.path, "rb") as f:
+                            got = b"super" in f.read()
+                    except OSError:
+                        pass
+                mentions[id(module)] = got
+            return got
         scopes = [(Scope(fn.module, fn), fn.node)
-                  for fn in c.all_functions()]
-        scopes += [(Scope(m), m.tree) for m in c.module_order]
+                  for fn in c.all_functions()
+                  if fn.module is None or mentions_super(fn.module)]
+        scopes += [(Scope(m), m.tree) for m in c.module_order
+                   if mentions_super(m)]
         for scope, root in scopes:
-            for node in ast.walk(root):
+            for node in _ast_walk(root):
                 if isinstance(node, ast.Attribute) and \
                         isinstance(node.value, ast.Call) and \
                         isinstance(node.value.func, ast.Name) and \
@@ -37013,6 +37798,15 @@ class CodeGenerator:
             zero = "py_bytes_new(NULL, 0, 0)"
         return f"(py_die({c_escape(msg)}), ({c_type(result_t)}){zero})"
 
+    def _re_int_arg(self, node, scope):
+        """C code for an int argument of a re call (pos, endpos, count,
+        maxsplit): an any/foreign value is converted, with its type
+        checked, at run time, as CPython does."""
+        code, t = self.gen_expr(node, scope)
+        if t in ("int", "bool", "unknown"):
+            return code
+        return self.cast(code, t, "int")
+
     def _re_call_code(self, name, args, scope, node, pat_code=None,
                       kind=None):
         """Codegen for re module functions (pat_code None) and pattern
@@ -37030,9 +37824,9 @@ class CodeGenerator:
                 return pat_code, re_pattern_type(kind)
         string_code, string_t = self.gen_expr(args["string"], scope)
         string_kind = re_kind_of_type(string_t)
-        pos_code = self.gen_expr(args["pos"], scope)[0] \
+        pos_code = self._re_int_arg(args["pos"], scope) \
             if "pos" in args else "0"
-        endpos_code = self.gen_expr(args["endpos"], scope)[0] \
+        endpos_code = self._re_int_arg(args["endpos"], scope) \
             if "endpos" in args else "-1"
         suffix = "_bytes" if kind == "bytes" else ""
         if name in ("search", "match", "fullmatch"):
@@ -37070,7 +37864,7 @@ class CodeGenerator:
             return (f"py_re_findall{suffix}({pat_code}, {string_code}, "
                     f"{pos_code}, {endpos_code}, {mode})"), result_t
         if name in ("sub", "subn"):
-            count_code = self.gen_expr(args["count"], scope)[0] \
+            count_code = self._re_int_arg(args["count"], scope) \
                 if "count" in args else "0"
             result_t = kind if name == "sub" else \
                 make_tuple([kind, "int"])
@@ -37127,7 +37921,7 @@ class CodeGenerator:
                     f"{string_code}, {count_code})"), \
                 make_tuple([kind, "int"])
         if name == "split":
-            maxsplit_code = self.gen_expr(args["maxsplit"], scope)[0] \
+            maxsplit_code = self._re_int_arg(args["maxsplit"], scope) \
                 if "maxsplit" in args else "0"
             result_t = make_list(kind)
             if string_kind is not None and string_kind != kind:
@@ -37249,6 +38043,26 @@ class CodeGenerator:
                         f"pyffi_from_str({tmp})); {tmp}; }})"), "str"
             return (f"py_environ_setdefault({codes[0]}, {default})",
                     "str")
+        if mod == "os.environ" and name == "pop":
+            if len(codes) == 2 and types[1] not in ("str", "none", "unknown"):
+                tmp = self.temp("env")
+                self.extra_decl(f"char *{tmp};")
+                default_any = self.cast(codes[1], types[1], "any")
+                code = (f"({{ {tmp} = py_environ_pop({codes[0]}, NULL, 1); "
+                        f"{tmp} ? py_any_strval({tmp}) : {default_any}; }})")
+                rtype = "any"
+            else:
+                default = codes[1] if len(codes) == 2 and types[1] == "str" \
+                    else "NULL"
+                code = (f"py_environ_pop({codes[0]}, {default}, "
+                        f"{1 if len(codes) == 2 else 0})")
+                rtype = "str"
+            if self.c.ffi:
+                tmp2 = self.temp("envpop")
+                self.extra_decl(f"{c_type(rtype)} {tmp2};")
+                code = (f"({{ {tmp2} = {code}; "
+                        f"pyffi_environ_discard({codes[0]}); {tmp2}; }})")
+            return code, rtype
         if mod == "os.environ" or (mod == "os" and name == "getenv"):
             if len(codes) == 2 and types[1] not in (
                     "str", "none", "unknown"):
@@ -37625,15 +38439,12 @@ class CodeGenerator:
                     v_node, scope, level + 1, ctx))
             pieces.append(c_escape(close + "}"))
             return self._json_concat(pieces)
-        if isinstance(node, (ast.List, ast.Tuple)):
+        if isinstance(node, (ast.List, ast.Tuple)) and not any(
+                isinstance(elt, ast.Starred) for elt in node.elts):
             if not node.elts:
                 return c_escape("[]")
             pieces = [c_escape("[")]
             for i, elt in enumerate(node.elts):
-                if isinstance(elt, ast.Starred):
-                    raise CompileError(
-                        "json.dumps() of a starred literal is not "
-                        "supported", elt)
                 pieces.append(c_escape(first if i == 0 else sep))
                 pieces.append(self._json_encode_node(
                     elt, scope, level + 1, ctx))
@@ -38132,6 +38943,10 @@ class CodeGenerator:
                                 f"((void)0); }})"), "void"
                     return (f"({self.field_ref(self_code, 'args', make_list('str'))} = py_list_new(), "
                             f"((void)0))"), "void"
+                if c.is_unused_mixin(after):
+                    msg = c_escape(f"AttributeError: 'super' object has "
+                                   f"no attribute {attr!r}")
+                    return (f"({{ py_die({msg}); (PyAny *)NULL; }})"), "any"
                 raise CompileError(
                     f"super() object has no method {attr!r} after "
                     f"{c.classes[after].name!r} in the MRO", node)
@@ -39779,7 +40594,7 @@ def _entry_import_roots(source):
                 visit(child, is_optional)
             return
         record(node, is_optional)
-        for child in ast.iter_child_nodes(node):
+        for child in _ast_iter_child_nodes(node):
             visit(child, is_optional)
 
     visit(ast.parse(source), False)
@@ -39803,12 +40618,24 @@ def compile_source(source: str, filename: str = "<input>",
             prewarm_code=prewarm_code,
             bundle=bundle or static_python,
             static_python=static_python)
-    compiler = Compiler(source, filename, ffi=ffi, bundle=bundle,
-                        exclude_modules=exclude_modules,
-                        prewarm_code=prewarm_code)
-    compiler.collect()
-    compiler.infer()
-    return CodeGenerator(compiler).generate()
+    try:
+        compiler = Compiler(source, filename, ffi=ffi, bundle=bundle,
+                            exclude_modules=exclude_modules,
+                            prewarm_code=prewarm_code)
+        compiler.collect()
+        compiler.infer()
+        code = CodeGenerator(compiler).generate()
+    except CompileError as e:
+        raise e.locate(getattr(Compiler, "current", None))
+    report = os.environ.get("PYAOT_MODULES_REPORT")
+    if report:
+        # Local module files this compile covered (tools/recount.py
+        # counts them as compiling without a compile of their own).
+        with open(report, "w", encoding="utf-8") as f:
+            for module in compiler.module_order:
+                if module.path:
+                    f.write(os.path.realpath(module.path) + "\n")
+    return code
 
 
 def find_c_compiler(explicit=None):
@@ -39861,10 +40688,94 @@ def python_config_flags(explicit=None):
         ldflags = [f for f in flags if f not in cflags]
         if any(f.startswith("-lpython") for f in ldflags):
             return cflags, ldflags
+    if not explicit and sys.platform.startswith("win"):
+        # Windows CPython ships no python3-config: the headers are in
+        # <prefix>/include and the import library python3XY.lib in
+        # <prefix>/libs (mingw ld and lld link it directly).
+        import sysconfig
+        include = sysconfig.get_paths().get("include") or os.path.join(
+            sys.base_prefix, "include")
+        libs = os.path.join(sys.base_prefix, "libs")
+        lib = f"python{sys.version_info.major}{sys.version_info.minor}"
+        if os.path.isfile(os.path.join(include, "Python.h")) and \
+                os.path.isfile(os.path.join(libs, lib + ".lib")):
+            return [f"-I{include}"], [f"-L{libs}", f"-l{lib}"]
     raise CompileError(
         "--ffi needs python3-config --embed (libpython development "
         "files) but none was found or it did not report -lpython; "
         "install python3-dev or set PYAOT_PYTHON_CONFIG")
+
+
+def target_os(target=None):
+    """'linux', 'darwin' or 'windows' for a target triple (or the host)."""
+    t = (target or "").lower()
+    if not t:
+        if sys.platform.startswith("win"):
+            return "windows"
+        return "darwin" if sys.platform == "darwin" else "linux"
+    if "windows" in t or "mingw" in t or "msvc" in t:
+        return "windows"
+    if "apple" in t or "darwin" in t or "macos" in t:
+        return "darwin"
+    return "linux"
+
+
+def _pbs_root(path):
+    """python-build-standalone 'full' distribution root containing
+    `path` (it has PYTHON.json and build/lib with the static
+    dependency archives), else None."""
+    d = os.path.abspath(path)
+    for _ in range(5):
+        if os.path.isfile(os.path.join(d, "PYTHON.json")) and \
+                os.path.isdir(os.path.join(d, "build", "lib")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return None
+
+
+def _pbs_static_deps(root, os_name):
+    """Static archives + system libraries a PBS static libpython
+    needs: its builtin extension modules (_ssl, _hashlib, zlib,
+    pyexpat, _ctypes, _sqlite3, ...) reference the archives PBS
+    ships in build/lib.  Archives that are never referenced cost
+    nothing, so all of them are offered (debug *_g variants and
+    the Tk/X11 stack excepted); Linux needs a link group because
+    the archives depend on each other."""
+    libdir = os.path.join(root, "build", "lib")
+    skip = re.compile(r"(_g\.a$|^lib(X|xcb|tcl|tk|fontconfig|freetype))")
+    archives = sorted(os.path.join(libdir, f) for f in os.listdir(libdir)
+                      if f.endswith(".a") and not skip.search(f))
+    system = []
+    try:
+        with open(os.path.join(root, "PYTHON.json"), encoding="utf-8") as f:
+            info = json.load(f)
+        links = list(info["build_info"]["core"].get("links", []))
+        for variants in info["build_info"].get("extensions", {}).values():
+            for ext in variants:
+                links += ext.get("links", [])
+        for link in links:
+            name = link.get("name", "")
+            if link.get("system") and name not in system and \
+                    not name.startswith(("tcl", "tk", "X")):
+                system.append(name)
+        for fw in info["build_info"]["core"].get("frameworks", []) if os_name == "darwin" else []:
+            system.append("framework:" + fw)
+    except (OSError, ValueError, KeyError):
+        pass
+    flags = []
+    if os_name == "linux":
+        flags += ["-Wl,--start-group", *archives, "-Wl,--end-group"]
+    else:
+        flags += archives
+    for name in system:
+        if name.startswith("framework:"):
+            flags += ["-framework", name.split(":", 1)[1]]
+        else:
+            flags.append(f"-l{name}")
+    return flags
 
 
 def static_python_ldflags(ldflags, target=None):
@@ -39918,6 +40829,11 @@ def static_python_ldflags(ldflags, target=None):
         raise CompileError(
             "--static-python: python-config did not report "
             "-lpythonX.Y to replace with the static archive")
+    os_name = target_os(target)
+    pbs = _pbs_root(found[0])
+    if pbs:
+        lib_dirs.append(os.path.join(pbs, "build", "lib"))
+
     def find_archive(name):
         for d in found + lib_dirs:
             cand = os.path.join(d, name)
@@ -39932,7 +40848,12 @@ def static_python_ldflags(ldflags, target=None):
             "libpython; install zlib1g-dev for the target (the "
             "bundle extractor inflates in C before the interpreter "
             "starts)")
-    out += ["-Wl,--export-dynamic", libz]
+    # Bundled extension modules resolve Python symbols from the
+    # executable itself.
+    export = "-Wl,-export_dynamic" if os_name == "darwin" else "-Wl,--export-dynamic"
+    out += [export, libz]
+    if pbs:
+        out += _pbs_static_deps(pbs, os_name)
     # Static libpython's builtin modules may need their own
     # libraries (pyexpat -> libexpat on Debian).  Link the static
     # archive when available so no new shared dependency appears.
@@ -39950,7 +40871,7 @@ def static_python_ldflags(ldflags, target=None):
             if os.path.isfile(cand):
                 out.append(cand)
                 break
-    out += ["-lpthread", "-ldl", "-lutil"]
+    out += ["-lpthread", "-ldl"] + (["-lutil"] if os_name == "linux" else [])
     # Debian's static libpython omits Hacl_Hash_SHA2.o; if the
     # archive lacks those symbols, the FFI runtime provides them
     # (PYAOT_HACL_SHA2_SHIM).  Detect via nm when available.
@@ -40026,6 +40947,36 @@ def cross_flags(cc, target, sysroot):
     return flags
 
 
+#: Generated C at least this large is built with gcc's parallel LTO.
+PARALLEL_LTO_MIN_BYTES = 2 * 1024 * 1024
+
+
+def _is_gcc(c_compiler):
+    try:
+        out = subprocess.run([c_compiler, "--version"], capture_output=True,
+                             text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "clang" not in out.lower() and (
+        "free software foundation" in out.lower() or "gcc" in out.lower())
+
+
+def _parallel_lto_flags(c_compiler, target, c_bytes, opt):
+    """gcc compiles one translation unit on one core; large programs
+    (g4f: 16 MB of C, ~200 s at any -O level) spend nearly all of it in
+    per-function code generation.  -flto=auto splits that into
+    partitions compiled in parallel at link time (about 2x faster on
+    4 cores, more on larger machines) with the same optimizations.
+    Only for native gcc builds of large programs; PYAOT_NO_LTO=1 turns
+    it off.  clang (also zig cc and macOS cc) does not split a single
+    module, so it keeps the plain build."""
+    if os.environ.get("PYAOT_NO_LTO") or target or c_bytes < PARALLEL_LTO_MIN_BYTES \
+            or opt in ("-O0",) or not _is_gcc(c_compiler):
+        return []
+    jobs = os.environ.get("PYAOT_LTO_JOBS") or "auto"
+    return [f"-flto={jobs}", "-flto-partition=balanced"]
+
+
 def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
                  ffi=False, bundle=False, bundle_requirements=None,
                  use_cache=True, bundle_exclude=(), strip=True,
@@ -40066,14 +41017,17 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         foreign_modules, optional_modules = \
             _entry_import_roots(source)
     else:
-        compiler = Compiler(source, filename=input_path, ffi=ffi,
-                            bundle=bundle,
-                            exclude_modules=exclude_modules,
-                            static_python=static_python,
-                            prewarm_code=prewarm_code)
-        compiler.collect()
-        compiler.infer()
-        c_source = CodeGenerator(compiler).generate()
+        try:
+            compiler = Compiler(source, filename=input_path, ffi=ffi,
+                                bundle=bundle,
+                                exclude_modules=exclude_modules,
+                                static_python=static_python,
+                                prewarm_code=prewarm_code)
+            compiler.collect()
+            compiler.infer()
+            c_source = CodeGenerator(compiler).generate()
+        except CompileError as e:
+            raise e.locate(getattr(Compiler, "current", None))
         foreign_modules = compiler.foreign_modules
         optional_modules = compiler.optional_foreign_modules()
     ffi = ffi or bundle or ffi_only
@@ -40130,6 +41084,9 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
             ffi_cflags = ffi_cflags + ["-DPYAOT_HACL_SHA2_SHIM"]
     c_compiler = find_c_compiler(cc)
     xflags = cross_flags(c_compiler, target, sysroot)
+    # Extra linker flags, e.g. an rpath to a Python runtime shipped
+    # next to the binary: -Wl,-rpath,@executable_path/../lib
+    extra_ldflags = shlex.split(os.environ.get("PYAOT_EXTRA_LDFLAGS", ""))
     if emit_c:
         c_path = emit_c
         with open(c_path, "w", encoding="utf-8") as f:
@@ -40151,7 +41108,7 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         h = hashlib.sha256()
         h.update(c_source.encode("utf-8"))
         h.update(repr((opt, ffi_cflags, ffi_ldflags, c_compiler, strip,
-                       target, sysroot, xflags)).encode())
+                       target, sysroot, xflags, extra_ldflags)).encode())
         try:
             h.update(str(os.stat(shutil.which(c_compiler) or c_compiler).st_mtime_ns).encode())
         except OSError:
@@ -40184,17 +41141,21 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         # -pthread: the FFI runtime spawns the --prewarm-code
         # thread and parallel bundle-extraction workers.
         thread_flags = ["-pthread"] if ffi else []
+        # ld64 (macOS) spells section garbage collection -dead_strip.
+        gc_flag = ("-Wl,-dead_strip" if target_os(target) == "darwin"
+                   else "-Wl,--gc-sections")
+        lto_flags = _parallel_lto_flags(c_compiler, target, len(c_source), opt)
         cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
-               *permissive, *thread_flags,
+               *permissive, *thread_flags, *lto_flags,
                "-ffunction-sections", "-fdata-sections",
                *ffi_cflags, "-o", output_path, c_path, "-lm",
-               "-Wl,--gc-sections", *ffi_ldflags]
+               gc_flag, *ffi_ldflags, *extra_ldflags]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
                    *permissive, *thread_flags,
                    *ffi_cflags, "-o", output_path, c_path, "-lm",
-                   *ffi_ldflags]
+                   *ffi_ldflags, *extra_ldflags]
             result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             raise CompileError(
