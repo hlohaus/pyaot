@@ -4785,6 +4785,2197 @@ class _SetBase:
 '''
 
 
+_FUNCTOOLS = r'''
+# functools subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# Deviations from CPython, by design:
+# - partial.__repr__ shows repr(func) without a memory address.
+# - lru_cache keys are compared by equality (no hashing); unhashable
+#   list/dict/set/bytearray arguments still raise TypeError.
+# - total_ordering only works as a class decorator (compiler
+#   transform); calling it directly raises TypeError.
+# - singledispatch register() needs an explicit class argument;
+#   the annotation-only form raises TypeError.  Dispatch picks an
+#   exact type match, else the last registered class the argument
+#   is an instance of (no full MRO linearization).
+from typing import Any
+
+WRAPPER_ASSIGNMENTS = ("__module__", "__name__", "__qualname__",
+                       "__annotations__", "__doc__")
+WRAPPER_UPDATES = ("__dict__",)
+
+
+def update_wrapper(wrapper: Any, wrapped: Any,
+                   assigned: Any = WRAPPER_ASSIGNMENTS,
+                   updated: Any = WRAPPER_UPDATES) -> Any:
+    for attr in assigned:
+        try:
+            value = getattr(wrapped, attr)
+        except AttributeError:
+            continue
+        try:
+            setattr(wrapper, attr, value)
+        except AttributeError:
+            pass
+    for attr in updated:
+        try:
+            getattr(wrapper, attr).update(
+                getattr(wrapped, attr, {}))
+        except AttributeError:
+            pass
+    try:
+        wrapper.__wrapped__ = wrapped
+    except AttributeError:
+        pass
+    return wrapper
+
+
+class _WrapsDecorator:
+    def __init__(self, wrapped: Any, assigned: Any, updated: Any):
+        self.wrapped: Any = wrapped
+        self.assigned: Any = assigned
+        self.updated: Any = updated
+
+    def __call__(self, wrapper: Any) -> Any:
+        return update_wrapper(wrapper, self.wrapped,
+                              self.assigned, self.updated)
+
+
+def wraps(wrapped: Any, assigned: Any = WRAPPER_ASSIGNMENTS,
+          updated: Any = WRAPPER_UPDATES) -> Any:
+    return _WrapsDecorator(wrapped, assigned, updated)
+
+
+class partial:
+    def __init__(self, func: Any, *args: list[Any],
+                 **keywords: dict[str, Any]):
+        if not callable(func):
+            raise TypeError("the first argument must be callable")
+        self.func: Any = func
+        stored: Any = []
+        for a in args:
+            stored.append(a)
+        self.args: Any = tuple(stored)
+        kw: Any = {}
+        for k in keywords:
+            kw[k] = keywords[k]
+        self.keywords: Any = kw
+
+    def __call__(self, *args: list[Any],
+                 **keywords: dict[str, Any]) -> Any:
+        all_args: Any = []
+        for a in self.args:
+            all_args.append(a)
+        for a in args:
+            all_args.append(a)
+        merged: Any = {}
+        for k in self.keywords:
+            merged[k] = self.keywords[k]
+        for k in keywords:
+            merged[k] = keywords[k]
+        return self.func(*all_args, **merged)
+
+    def __repr__(self) -> str:
+        parts: Any = [repr(self.func)]
+        for a in self.args:
+            parts.append(repr(a))
+        for k in self.keywords:
+            parts.append(k + "=" + repr(self.keywords[k]))
+        return "functools.partial(" + ", ".join(parts) + ")"
+
+
+class partialmethod:
+    def __init__(self, func: Any, *args: list[Any],
+                 **keywords: dict[str, Any]):
+        self.func: Any = func
+        stored: Any = []
+        for a in args:
+            stored.append(a)
+        self.args: Any = tuple(stored)
+        kw: Any = {}
+        for k in keywords:
+            kw[k] = keywords[k]
+        self.keywords: Any = kw
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        all_args: Any = [obj]
+        for a in self.args:
+            all_args.append(a)
+        return partial(self.func, *all_args, **self.keywords)
+
+    def __repr__(self) -> str:
+        return "functools.partialmethod(" + repr(self.func) + ")"
+
+
+def reduce(function: Any, iterable: Any,
+           *initializer: list[Any]) -> Any:
+    it = iter(iterable)
+    if initializer:
+        value: Any = initializer[0]
+    else:
+        try:
+            value = next(it)
+        except StopIteration:
+            raise TypeError(
+                "reduce() of empty iterable with no initial value")
+    for item in it:
+        value = function(value, item)
+    return value
+
+
+class _CmpKey:
+    def __init__(self, obj: Any, mycmp: Any):
+        self.obj: Any = obj
+        self.mycmp: Any = mycmp
+
+    def __lt__(self, other: Any) -> bool:
+        return self.mycmp(self.obj, other.obj) < 0
+
+    def __gt__(self, other: Any) -> bool:
+        return self.mycmp(self.obj, other.obj) > 0
+
+    def __eq__(self, other: Any) -> bool:
+        return self.mycmp(self.obj, other.obj) == 0
+
+    def __le__(self, other: Any) -> bool:
+        return self.mycmp(self.obj, other.obj) <= 0
+
+    def __ge__(self, other: Any) -> bool:
+        return self.mycmp(self.obj, other.obj) >= 0
+
+    def __ne__(self, other: Any) -> bool:
+        return self.mycmp(self.obj, other.obj) != 0
+
+
+class _CmpKeyFactory:
+    def __init__(self, mycmp: Any):
+        self.mycmp: Any = mycmp
+
+    def __call__(self, obj: Any) -> Any:
+        return _CmpKey(obj, self.mycmp)
+
+
+def cmp_to_key(mycmp: Any) -> Any:
+    return _CmpKeyFactory(mycmp)
+
+
+def total_ordering(cls: Any) -> Any:
+    raise TypeError(
+        "total_ordering is only supported as a class decorator "
+        "in pyaot")
+
+
+class cached_property:
+    def __init__(self, func: Any):
+        self.func: Any = func
+        self.attrname: Any = None
+        self.__doc__: Any = getattr(func, "__doc__", None)
+
+    def __set_name__(self, owner: Any, name: str) -> None:
+        self.attrname = name
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        if self.attrname is None:
+            raise TypeError(
+                "Cannot use cached_property instance without "
+                "calling __set_name__ on it.")
+        try:
+            return obj.__dict__[self.attrname]
+        except (KeyError, AttributeError, TypeError):
+            pass
+        value: Any = self.func(obj)
+        setattr(obj, self.attrname, value)
+        return value
+
+
+class _CacheInfo:
+    def __init__(self, hits: int, misses: int, maxsize: Any,
+                 currsize: int):
+        self.hits = hits
+        self.misses = misses
+        self.maxsize: Any = maxsize
+        self.currsize = currsize
+
+    def __repr__(self) -> str:
+        return ("CacheInfo(hits=" + str(self.hits) +
+                ", misses=" + str(self.misses) +
+                ", maxsize=" + repr(self.maxsize) +
+                ", currsize=" + str(self.currsize) + ")")
+
+    def __iter__(self):
+        yield self.hits
+        yield self.misses
+        yield self.maxsize
+        yield self.currsize
+
+    def __len__(self) -> int:
+        return 4
+
+    def __getitem__(self, index: int) -> Any:
+        values: Any = [self.hits, self.misses, self.maxsize,
+                       self.currsize]
+        return values[index]
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, (list, tuple)):
+            return [self.hits, self.misses, self.maxsize,
+                    self.currsize] == list(other)
+        return NotImplemented
+
+
+class _LruWrapper:
+    def __init__(self, func: Any, maxsize: Any, typed: bool):
+        self.func: Any = func
+        self.maxsize: Any = maxsize
+        self.typed = typed
+        self._cache: Any = []
+        self.hits = 0
+        self.misses = 0
+        self.__wrapped__: Any = func
+        self.__name__: Any = getattr(func, "__name__", "wrapper")
+
+    def _key(self, args: Any, keywords: Any) -> Any:
+        for a in args:
+            if isinstance(a, (list, dict, set, bytearray)):
+                raise TypeError(
+                    "unhashable type: '" +
+                    type(a).__name__ + "'")
+        for k in keywords:
+            v: Any = keywords[k]
+            if isinstance(v, (list, dict, set, bytearray)):
+                raise TypeError(
+                    "unhashable type: '" +
+                    type(v).__name__ + "'")
+        arg_list: Any = []
+        for a in args:
+            arg_list.append(a)
+        items: Any = []
+        for k in sorted(keywords):
+            items.append([k, keywords[k]])
+        types: Any = None
+        if self.typed:
+            types = []
+            for a in args:
+                types.append(type(a).__name__)
+            for k in sorted(keywords):
+                types.append(type(keywords[k]).__name__)
+        return [arg_list, items, types]
+
+    def __call__(self, *args: list[Any],
+                 **keywords: dict[str, Any]) -> Any:
+        if self.maxsize == 0:
+            self.misses += 1
+            return self.func(*args, **keywords)
+        key: Any = self._key(args, keywords)
+        index = -1
+        for i in range(len(self._cache)):
+            if self._cache[i][0] == key:
+                index = i
+                break
+        if index >= 0:
+            self.hits += 1
+            pair: Any = self._cache.pop(index)
+            self._cache.append(pair)
+            return pair[1]
+        self.misses += 1
+        result: Any = self.func(*args, **keywords)
+        self._cache.append([key, result])
+        if self.maxsize is not None:
+            while len(self._cache) > self.maxsize:
+                self._cache.pop(0)
+        return result
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        return partial(self, obj)
+
+    def cache_info(self) -> Any:
+        return _CacheInfo(self.hits, self.misses, self.maxsize,
+                          len(self._cache))
+
+    def cache_clear(self) -> None:
+        self._cache = []
+        self.hits = 0
+        self.misses = 0
+
+    def cache_parameters(self) -> Any:
+        return {"maxsize": self.maxsize, "typed": self.typed}
+
+
+class _LruDecorator:
+    def __init__(self, maxsize: Any, typed: bool):
+        self.maxsize: Any = maxsize
+        self.typed = typed
+
+    def __call__(self, func: Any) -> Any:
+        return _LruWrapper(func, self.maxsize, self.typed)
+
+
+def lru_cache(*args: list[Any],
+              **keywords: dict[str, Any]) -> Any:
+    maxsize: Any = 128
+    typed = False
+    if "maxsize" in keywords:
+        maxsize = keywords["maxsize"]
+    if "typed" in keywords:
+        typed = bool(keywords["typed"])
+    if len(args) == 1 and callable(args[0]) and not keywords:
+        return _LruWrapper(args[0], 128, False)
+    if len(args) == 1:
+        maxsize = args[0]
+    elif len(args) > 1:
+        raise TypeError(
+            "lru_cache expected at most 1 argument, got " +
+            str(len(args)))
+    if maxsize is not None:
+        if not isinstance(maxsize, int):
+            raise TypeError(
+                "Expected maxsize to be an integer or None")
+        if maxsize < 0:
+            maxsize = 0
+    return _LruDecorator(maxsize, typed)
+
+
+def cache(*args: list[Any], **keywords: dict[str, Any]) -> Any:
+    if len(args) == 1 and callable(args[0]) and not keywords:
+        return _LruWrapper(args[0], None, False)
+    if args or keywords:
+        raise TypeError("cache() takes no arguments in pyaot")
+    return _LruDecorator(None, False)
+
+
+class _RegisterDecorator:
+    def __init__(self, dispatcher: Any, cls: Any):
+        self.dispatcher: Any = dispatcher
+        self.cls: Any = cls
+
+    def __call__(self, func: Any) -> Any:
+        return self.dispatcher.register(self.cls, func)
+
+
+class _Dispatcher:
+    def __init__(self, func: Any):
+        self.func: Any = func
+        self._pairs: Any = []
+        self.registry: Any = {}
+        self.__wrapped__: Any = func
+        self.__name__: Any = getattr(func, "__name__", "wrapper")
+        self.register(object, func)
+
+    def register(self, cls: Any = None, func: Any = None) -> Any:
+        if cls is None:
+            raise TypeError(
+                "singledispatch register() needs an explicit "
+                "class in pyaot")
+        if func is None:
+            return _RegisterDecorator(self, cls)
+        replaced = False
+        for i in range(len(self._pairs)):
+            if self._pairs[i][0] is cls:
+                self._pairs[i][1] = func
+                replaced = True
+        if not replaced:
+            self._pairs.append([cls, func])
+        try:
+            self.registry[cls] = func
+        except TypeError:
+            pass
+        return func
+
+    def dispatch(self, cls: Any) -> Any:
+        for pair in self._pairs:
+            if pair[0] is cls:
+                return pair[1]
+        result: Any = self.func
+        for pair in self._pairs:
+            try:
+                if issubclass(cls, pair[0]):
+                    result = pair[1]
+            except TypeError:
+                pass
+        return result
+
+    def _dispatch_for_instance(self, arg: Any) -> Any:
+        cls: Any = type(arg)
+        for pair in self._pairs:
+            if pair[0] is cls:
+                return pair[1]
+        result: Any = self.func
+        for pair in self._pairs:
+            if isinstance(arg, pair[0]):
+                result = pair[1]
+        return result
+
+    def __call__(self, *args: list[Any],
+                 **keywords: dict[str, Any]) -> Any:
+        if not args:
+            raise TypeError(
+                self.__name__ + " requires at least "
+                "1 positional argument")
+        impl: Any = self._dispatch_for_instance(args[0])
+        return impl(*args, **keywords)
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        return partial(self, obj)
+
+
+def singledispatch(func: Any) -> Any:
+    return _Dispatcher(func)
+
+
+class _BoundSingleDispatchMethod:
+    def __init__(self, owner: Any, obj: Any):
+        self.owner: Any = owner
+        self.obj: Any = obj
+
+    def __call__(self, *args: list[Any],
+                 **keywords: dict[str, Any]) -> Any:
+        if not args:
+            raise TypeError(
+                "singledispatchmethod requires at least "
+                "1 positional argument")
+        impl: Any = self.owner.dispatcher._dispatch_for_instance(args[0])
+        all_args: Any = [self.obj]
+        for a in args:
+            all_args.append(a)
+        return impl(*all_args, **keywords)
+
+
+class singledispatchmethod:
+    def __init__(self, func: Any):
+        self.dispatcher: Any = _Dispatcher(func)
+        self.func: Any = func
+
+    def register(self, cls: Any = None, func: Any = None) -> Any:
+        return self.dispatcher.register(cls, func)
+
+    def dispatch(self, cls: Any) -> Any:
+        return self.dispatcher.dispatch(cls)
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        return _BoundSingleDispatchMethod(self, obj)
+'''
+
+_CONTEXTLIB = r'''
+# contextlib subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# Deviations: redirect_stdout/redirect_stderr raise
+# NotImplementedError on entry (native print writes to the real
+# stdout; redirecting it would be faked).  Tracebacks passed to
+# __exit__ are None in pyaot generally.
+import os
+from typing import Any
+
+from functools import partial
+
+
+class AbstractContextManager:
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> bool:
+        return False
+
+
+class AbstractAsyncContextManager:
+    async def __aenter__(self) -> Any:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any,
+                        tb: Any) -> bool:
+        return False
+
+
+class _GeneratorContextManager:
+    def __init__(self, gen: Any):
+        self.gen: Any = gen
+
+    def __enter__(self) -> Any:
+        try:
+            return next(self.gen)
+        except StopIteration:
+            raise RuntimeError("generator didn't yield")
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> bool:
+        if exc is None:
+            try:
+                next(self.gen)
+            except StopIteration:
+                return False
+            try:
+                self.gen.close()
+            except Exception:
+                pass
+            raise RuntimeError("generator didn't stop")
+        try:
+            self.gen.throw(exc)
+        except StopIteration:
+            return True
+        except BaseException as e:
+            if str(e) == str(exc):
+                return False
+            raise
+        raise RuntimeError("generator didn't stop after throw()")
+
+
+class _ContextManagerDecorator:
+    def __init__(self, func: Any):
+        self.func: Any = func
+        self.__wrapped__: Any = func
+        self.__name__: Any = getattr(func, "__name__", "wrapper")
+
+    def __call__(self, *args: list[Any],
+                 **keywords: dict[str, Any]) -> Any:
+        return _GeneratorContextManager(
+            self.func(*args, **keywords))
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        return partial(self, obj)
+
+
+def contextmanager(func: Any) -> Any:
+    return _ContextManagerDecorator(func)
+
+
+class _AsyncGeneratorContextManager:
+    def __init__(self, gen: Any):
+        self.gen: Any = gen
+
+    async def __aenter__(self) -> Any:
+        try:
+            return await self.gen.__anext__()
+        except StopAsyncIteration:
+            raise RuntimeError("async generator didn't yield")
+
+    async def __aexit__(self, exc_type: Any, exc: Any,
+                        tb: Any) -> bool:
+        if exc is None:
+            try:
+                await self.gen.__anext__()
+            except StopAsyncIteration:
+                return False
+            try:
+                await self.gen.aclose()
+            except Exception:
+                pass
+            raise RuntimeError(
+                "async generator didn't stop")
+        try:
+            await self.gen.athrow(exc)
+        except StopAsyncIteration:
+            return True
+        except BaseException as e:
+            if str(e) == str(exc):
+                return False
+            raise
+        raise RuntimeError(
+            "async generator didn't stop after athrow()")
+
+
+class _AsyncContextManagerDecorator:
+    def __init__(self, func: Any):
+        self.func: Any = func
+        self.__wrapped__: Any = func
+        self.__name__: Any = getattr(func, "__name__", "wrapper")
+
+    def __call__(self, *args: list[Any],
+                 **keywords: dict[str, Any]) -> Any:
+        return _AsyncGeneratorContextManager(
+            self.func(*args, **keywords))
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        return partial(self, obj)
+
+
+def asynccontextmanager(func: Any) -> Any:
+    return _AsyncContextManagerDecorator(func)
+
+
+class closing:
+    def __init__(self, thing: Any):
+        self.thing: Any = thing
+
+    def __enter__(self) -> Any:
+        return self.thing
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> bool:
+        self.thing.close()
+        return False
+
+
+class suppress:
+    def __init__(self, *exceptions: list[Any]):
+        stored: Any = []
+        for e in exceptions:
+            stored.append(e)
+        self.exceptions: Any = tuple(stored)
+
+    def __enter__(self) -> Any:
+        return None
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> bool:
+        return exc is not None and isinstance(
+            exc, self.exceptions)
+
+
+class nullcontext:
+    def __init__(self, enter_result: Any = None):
+        self.enter_result: Any = enter_result
+
+    def __enter__(self) -> Any:
+        return self.enter_result
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> bool:
+        return False
+
+
+class chdir:
+    def __init__(self, path: Any):
+        self.path: Any = path
+        self._old: Any = None
+
+    def __enter__(self) -> Any:
+        self._old = os.getcwd()
+        os.chdir(self.path)
+        return None
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> bool:
+        os.chdir(self._old)
+        return False
+
+
+class redirect_stdout:
+    def __init__(self, new_target: Any):
+        self.new_target: Any = new_target
+
+    def __enter__(self) -> Any:
+        raise NotImplementedError(
+            "redirect_stdout is not supported in pyaot "
+            "standalone programs")
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> bool:
+        return False
+
+
+class redirect_stderr:
+    def __init__(self, new_target: Any):
+        self.new_target: Any = new_target
+
+    def __enter__(self) -> Any:
+        raise NotImplementedError(
+            "redirect_stderr is not supported in pyaot "
+            "standalone programs")
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> bool:
+        return False
+
+
+class _ContextDecoratorWrapper:
+    def __init__(self, decorator: Any, func: Any):
+        self.decorator: Any = decorator
+        self.func: Any = func
+        self.__wrapped__: Any = func
+        self.__name__: Any = getattr(func, "__name__", "wrapper")
+
+    def __call__(self, *args: list[Any],
+                 **keywords: dict[str, Any]) -> Any:
+        with self.decorator._recreate_cm():
+            return self.func(*args, **keywords)
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        return partial(self, obj)
+
+
+class ContextDecorator:
+    def _recreate_cm(self) -> Any:
+        return self
+
+    def __call__(self, func: Any) -> Any:
+        return _ContextDecoratorWrapper(self, func)
+
+
+class _AsyncContextDecoratorWrapper:
+    def __init__(self, decorator: Any, func: Any):
+        self.decorator: Any = decorator
+        self.func: Any = func
+        self.__wrapped__: Any = func
+        self.__name__: Any = getattr(func, "__name__", "wrapper")
+
+    async def __call__(self, *args: list[Any],
+                       **keywords: dict[str, Any]) -> Any:
+        async with self.decorator._recreate_cm():
+            return await self.func(*args, **keywords)
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        return partial(self, obj)
+
+
+class AsyncContextDecorator:
+    def _recreate_cm(self) -> Any:
+        return self
+
+    def __call__(self, func: Any) -> Any:
+        return _AsyncContextDecoratorWrapper(self, func)
+
+
+class ExitStack:
+    def __init__(self):
+        self._stack: Any = []
+
+    def enter_context(self, cm: Any) -> Any:
+        result: Any = cm.__enter__()
+        self._stack.append(["cm", cm, None, None])
+        return result
+
+    def push(self, exit: Any) -> Any:
+        if hasattr(exit, "__exit__"):
+            self._stack.append(["cm", exit, None, None])
+        else:
+            self._stack.append(["callback", exit, None, None])
+        return exit
+
+    def callback(self, func: Any, *args: list[Any],
+                 **keywords: dict[str, Any]) -> Any:
+        stored: Any = []
+        for a in args:
+            stored.append(a)
+        kw: Any = {}
+        for k in keywords:
+            kw[k] = keywords[k]
+        self._stack.append(["func", func, stored, kw])
+        return func
+
+    def pop_all(self) -> Any:
+        new_stack: Any = ExitStack()
+        new_stack._stack = self._stack
+        self._stack = []
+        return new_stack
+
+    def close(self) -> None:
+        self.__exit__(None, None, None)
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> bool:
+        pending: Any = exc
+        suppressed = False
+        while self._stack:
+            entry: Any = self._stack.pop()
+            kind: Any = entry[0]
+            obj: Any = entry[1]
+            try:
+                if kind == "cm":
+                    if obj.__exit__(
+                            type(pending)
+                            if pending is not None else None,
+                            pending, tb):
+                        pending = None
+                        suppressed = True
+                elif kind == "callback":
+                    if obj(type(pending)
+                           if pending is not None else None,
+                           pending, tb):
+                        pending = None
+                        suppressed = True
+                else:
+                    obj(*entry[2], **entry[3])
+            except BaseException as e:
+                pending = e
+                suppressed = False
+        if pending is not None and pending is not exc:
+            raise pending
+        return suppressed
+
+
+class AsyncExitStack:
+    def __init__(self):
+        self._stack: Any = []
+
+    async def enter_async_context(self, cm: Any) -> Any:
+        result: Any = await cm.__aenter__()
+        self._stack.append(["acm", cm, None, None])
+        return result
+
+    def enter_context(self, cm: Any) -> Any:
+        result: Any = cm.__enter__()
+        self._stack.append(["cm", cm, None, None])
+        return result
+
+    def push_async_exit(self, exit: Any) -> Any:
+        if hasattr(exit, "__aexit__"):
+            self._stack.append(["acm", exit, None, None])
+        else:
+            self._stack.append(["acallback", exit, None, None])
+        return exit
+
+    def push_async_callback(self, func: Any, *args: list[Any],
+                            **keywords: dict[str, Any]) -> Any:
+        stored: Any = []
+        for a in args:
+            stored.append(a)
+        kw: Any = {}
+        for k in keywords:
+            kw[k] = keywords[k]
+        self._stack.append(["afunc", func, stored, kw])
+        return func
+
+    def callback(self, func: Any, *args: list[Any],
+                 **keywords: dict[str, Any]) -> Any:
+        stored: Any = []
+        for a in args:
+            stored.append(a)
+        kw: Any = {}
+        for k in keywords:
+            kw[k] = keywords[k]
+        self._stack.append(["func", func, stored, kw])
+        return func
+
+    def pop_all(self) -> Any:
+        new_stack: Any = AsyncExitStack()
+        new_stack._stack = self._stack
+        self._stack = []
+        return new_stack
+
+    async def aclose(self) -> None:
+        await self.__aexit__(None, None, None)
+
+    async def __aenter__(self) -> Any:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any,
+                        tb: Any) -> bool:
+        pending: Any = exc
+        suppressed = False
+        while self._stack:
+            entry: Any = self._stack.pop()
+            kind: Any = entry[0]
+            obj: Any = entry[1]
+            try:
+                if kind == "acm":
+                    if await obj.__aexit__(
+                            type(pending)
+                            if pending is not None else None,
+                            pending, tb):
+                        pending = None
+                        suppressed = True
+                elif kind == "cm":
+                    if obj.__exit__(
+                            type(pending)
+                            if pending is not None else None,
+                            pending, tb):
+                        pending = None
+                        suppressed = True
+                elif kind == "acallback":
+                    if await obj(
+                            type(pending)
+                            if pending is not None else None,
+                            pending, tb):
+                        pending = None
+                        suppressed = True
+                elif kind == "afunc":
+                    await obj(*entry[2], **entry[3])
+                else:
+                    obj(*entry[2], **entry[3])
+            except BaseException as e:
+                pending = e
+                suppressed = False
+        if pending is not None and pending is not exc:
+            raise pending
+        return suppressed
+'''
+
+_PLATFORM = r'''
+# platform subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# Values come from os.uname() of the machine running the compiled
+# program (so a cross-compiled binary reports its target), except
+# python_version()/python_version_tuple(), which report the
+# compiler host's Python version (sys.version_info), and
+# python_implementation(), which is "pyaot".  processor() mirrors
+# machine(); architecture() linkage is unknown ("").
+import os
+import sys
+from typing import Any
+
+
+class _UnameResult:
+    def __init__(self, system: str, node: str, release: str,
+                 version: str, machine: str):
+        self.system = system
+        self.node = node
+        self.release = release
+        self.version = version
+        self.machine = machine
+        self.processor = machine
+
+    def _values(self) -> Any:
+        return [self.system, self.node, self.release,
+                self.version, self.machine, self.processor]
+
+    def __iter__(self):
+        for v in self._values():
+            yield v
+
+    def __len__(self) -> int:
+        return 6
+
+    def __getitem__(self, index: int) -> Any:
+        return self._values()[index]
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, (list, tuple)):
+            return self._values() == list(other)
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return ("uname_result(system=" + repr(self.system) +
+                ", node=" + repr(self.node) +
+                ", release=" + repr(self.release) +
+                ", version=" + repr(self.version) +
+                ", machine=" + repr(self.machine) +
+                ", processor=" + repr(self.processor) + ")")
+
+
+def uname() -> Any:
+    u: Any = os.uname()
+    return _UnameResult(u[0], u[1], u[2], u[3], u[4])
+
+
+def system() -> str:
+    return os.uname()[0]
+
+
+def node() -> str:
+    return os.uname()[1]
+
+
+def release() -> str:
+    return os.uname()[2]
+
+
+def version() -> str:
+    return os.uname()[3]
+
+
+def machine() -> str:
+    return os.uname()[4]
+
+
+def processor() -> str:
+    return os.uname()[4]
+
+
+def platform(aliased: bool = False, terse: bool = False) -> str:
+    u: Any = os.uname()
+    if terse:
+        return u[0] + "-" + u[2] + "-" + u[4]
+    return u[0] + "-" + u[2] + "-" + u[3] + "-" + u[4]
+
+
+def system_alias(system_name: str, release_name: str,
+                 version_name: str) -> Any:
+    return (system_name, release_name, version_name)
+
+
+def architecture(executable: Any = None, bits: str = "",
+                 linkage: str = "") -> Any:
+    if not bits:
+        bits = "64bit" if sys.maxsize > 2 ** 32 else "32bit"
+    return (bits, linkage)
+
+
+def python_version() -> str:
+    v: Any = sys.version_info
+    return str(v[0]) + "." + str(v[1]) + "." + str(v[2])
+
+
+def python_version_tuple() -> Any:
+    v: Any = sys.version_info
+    return (str(v[0]), str(v[1]), str(v[2]))
+
+
+def python_implementation() -> str:
+    return "pyaot"
+
+
+def python_compiler() -> str:
+    return ""
+
+
+def python_branch() -> str:
+    return ""
+
+
+def python_revision() -> str:
+    return ""
+
+
+def python_build() -> Any:
+    return ("", "")
+
+
+def libc_ver(executable: Any = None, lib: str = "",
+             version: str = "") -> Any:
+    return (lib, version)
+
+
+def win32_ver(release_name: str = "", version_name: str = "",
+              csd: str = "", ptype: str = "") -> Any:
+    return (release_name, version_name, csd, ptype)
+
+
+def mac_ver(release_name: str = "", versioninfo: Any = None,
+            machine_name: str = "") -> Any:
+    if versioninfo is None:
+        versioninfo = ("", "", "")
+    return (release_name, versioninfo, machine_name)
+
+
+def java_ver(release_name: str = "", vendor: str = "",
+             vminfo: Any = None, osinfo: Any = None) -> Any:
+    if vminfo is None:
+        vminfo = ("", "", "")
+    if osinfo is None:
+        osinfo = ("", "", "")
+    return (release_name, vendor, vminfo, osinfo)
+
+
+def freedesktop_os_release() -> Any:
+    result: Any = {}
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                line = line.strip()
+                if "=" in line:
+                    key, _, value = line.partition("=")
+                    result[key] = value.strip('"')
+    except OSError:
+        pass
+    return result
+'''
+
+_BINASCII = r'''
+# binascii subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+from typing import Any
+
+
+class Error(ValueError):
+    pass
+
+
+_HEX = "0123456789abcdef"
+_B64 = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "abcdefghijklmnopqrstuvwxyz0123456789+/")
+
+
+def _as_bytes(data: Any) -> Any:
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    raise TypeError(
+        "a bytes-like object is required, not '" +
+        type(data).__name__ + "'")
+
+
+def hexlify(data: Any, sep: Any = None,
+            bytes_per_sep: int = 1) -> bytes:
+    raw: Any = _as_bytes(data)
+    if sep is not None:
+        if isinstance(sep, str):
+            sep_bytes: Any = sep.encode()
+        else:
+            sep_bytes = _as_bytes(sep)
+        if len(sep_bytes) != 1:
+            raise ValueError("sep must be length 1.")
+        if bytes_per_sep == 0:
+            raise ValueError("bytes_per_sep must not be zero")
+    parts: Any = []
+    for i in range(len(raw)):
+        b: int = raw[i]
+        parts.append(_HEX[b >> 4] + _HEX[b & 15])
+    if sep is None:
+        return "".join(parts).encode()
+    step = bytes_per_sep
+    groups: Any = []
+    if step > 0:
+        for i in range(0, len(parts), step):
+            groups.append("".join(parts[i:i + step]))
+    else:
+        step = -step
+        rest = len(parts) % step
+        if rest:
+            groups.append("".join(parts[:rest]))
+        for i in range(rest, len(parts), step):
+            groups.append("".join(parts[i:i + step]))
+    return sep_bytes.join(
+        [g.encode() for g in groups])
+
+
+def b2a_hex(data: Any, sep: Any = None,
+            bytes_per_sep: int = 1) -> bytes:
+    return hexlify(data, sep, bytes_per_sep)
+
+
+def _hex_value(c: int) -> int:
+    if 48 <= c <= 57:
+        return c - 48
+    if 97 <= c <= 102:
+        return c - 87
+    if 65 <= c <= 70:
+        return c - 55
+    return -1
+
+
+def unhexlify(data: Any) -> bytes:
+    if isinstance(data, str):
+        raw: Any = data.encode()
+    else:
+        raw = _as_bytes(data)
+    if len(raw) % 2 != 0:
+        raise Error("Odd-length string")
+    out: Any = bytearray()
+    for i in range(0, len(raw), 2):
+        hi = _hex_value(raw[i])
+        lo = _hex_value(raw[i + 1])
+        if hi < 0 or lo < 0:
+            raise Error("Non-hexadecimal digit found")
+        out.append(hi * 16 + lo)
+    return bytes(out)
+
+
+def a2b_hex(data: Any) -> bytes:
+    return unhexlify(data)
+
+
+def b2a_base64(data: Any, *, newline: bool = True) -> bytes:
+    raw: Any = _as_bytes(data)
+    parts: Any = []
+    for i in range(0, len(raw), 3):
+        chunk: Any = raw[i:i + 3]
+        n = len(chunk)
+        value = chunk[0] << 16
+        if n > 1:
+            value |= chunk[1] << 8
+        if n > 2:
+            value |= chunk[2]
+        parts.append(_B64[(value >> 18) & 63])
+        parts.append(_B64[(value >> 12) & 63])
+        parts.append(_B64[(value >> 6) & 63] if n > 1 else "=")
+        parts.append(_B64[value & 63] if n > 2 else "=")
+    result = "".join(parts)
+    if newline:
+        result += "\n"
+    return result.encode()
+
+
+def a2b_base64(data: Any, *, strict_mode: bool = False) -> bytes:
+    if isinstance(data, str):
+        raw: Any = data.encode()
+    else:
+        raw = _as_bytes(data)
+    values: Any = []
+    padding = 0
+    for i in range(len(raw)):
+        c: int = raw[i]
+        if c == 61:  # =
+            padding += 1
+            continue
+        if padding:
+            if strict_mode:
+                raise Error("Excess data after padding")
+            break
+        index = _B64.find(chr(c))
+        if index >= 0:
+            values.append(index)
+        elif strict_mode and c not in (10, 13):
+            raise Error("Only base64 data is allowed")
+    if strict_mode and padding > 2:
+        raise Error("Excess data after padding")
+    out: Any = bytearray()
+    for i in range(0, len(values) - 3, 4):
+        value = (values[i] << 18) | (values[i + 1] << 12) | \
+            (values[i + 2] << 6) | values[i + 3]
+        out.append((value >> 16) & 255)
+        out.append((value >> 8) & 255)
+        out.append(value & 255)
+    rest = len(values) % 4
+    if rest == 1:
+        raise Error("Invalid base64-encoded string: number of "
+                    "data characters (1) cannot be 1 more than a "
+                    "multiple of 4")
+    if rest >= 2:
+        tail: Any = values[len(values) - rest:]
+        value = tail[0] << 18 | tail[1] << 12
+        out.append((value >> 16) & 255)
+        if rest == 3:
+            value |= tail[2] << 6
+            out.append((value >> 8) & 255)
+    return bytes(out)
+
+
+_CRC_TABLE: Any = []
+
+
+def _crc_table() -> Any:
+    if not _CRC_TABLE:
+        for i in range(256):
+            crc = i
+            for _ in range(8):
+                if crc & 1:
+                    crc = (crc >> 1) ^ 0xEDB88320
+                else:
+                    crc >>= 1
+            _CRC_TABLE.append(crc)
+    return _CRC_TABLE
+
+
+def crc32(data: Any, value: int = 0) -> int:
+    raw: Any = _as_bytes(data)
+    table: Any = _crc_table()
+    crc = (value ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    for i in range(len(raw)):
+        crc = table[(crc ^ raw[i]) & 255] ^ (crc >> 8)
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def a2b_qp(data: Any, header: bool = False) -> bytes:
+    if isinstance(data, str):
+        raw: Any = data.encode()
+    else:
+        raw = _as_bytes(data)
+    out: Any = bytearray()
+    i = 0
+    while i < len(raw):
+        c: int = raw[i]
+        if c == 61 and i + 2 < len(raw) + 1 and i + 2 <= len(raw) - 1:
+            hi = _hex_value(raw[i + 1])
+            lo = _hex_value(raw[i + 2])
+            if hi >= 0 and lo >= 0:
+                out.append(hi * 16 + lo)
+                i += 3
+                continue
+        if c == 61 and i + 1 < len(raw) and raw[i + 1] in (10, 13):
+            i += 2
+            if i < len(raw) and raw[i - 1] == 13 and \
+                    raw[i] == 10:
+                i += 1
+            continue
+        if header and c == 95:
+            out.append(32)
+        else:
+            out.append(c)
+        i += 1
+    return bytes(out)
+
+
+def b2a_qp(data: Any, quotetabs: bool = False,
+           istext: bool = True, header: bool = False) -> bytes:
+    raw: Any = _as_bytes(data)
+    parts: Any = []
+    for i in range(len(raw)):
+        c: int = raw[i]
+        if c == 10 and istext:
+            parts.append("\n")
+        elif c == 32 and header:
+            parts.append("_")
+        elif 33 <= c <= 126 and c != 61 and \
+                not (header and c == 95):
+            parts.append(chr(c))
+        elif c in (9, 32) and not quotetabs:
+            parts.append(chr(c))
+        else:
+            parts.append("=" + _HEX[c >> 4].upper() +
+                         _HEX[c & 15].upper())
+    return "".join(parts).encode()
+'''
+
+_SECRETS = r'''
+# secrets subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  All randomness comes
+# from os.urandom (/dev/urandom); nothing is faked.
+import os
+from typing import Any
+
+DEFAULT_ENTROPY = 32
+
+
+def token_bytes(nbytes: Any = None) -> bytes:
+    if nbytes is None:
+        nbytes = DEFAULT_ENTROPY
+    return os.urandom(nbytes)
+
+
+def token_hex(nbytes: Any = None) -> str:
+    return token_bytes(nbytes).hex()
+
+
+def token_urlsafe(nbytes: Any = None) -> str:
+    raw: Any = token_bytes(nbytes)
+    alphabet = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                "abcdefghijklmnopqrstuvwxyz0123456789-_")
+    parts: Any = []
+    for i in range(0, len(raw), 3):
+        chunk: Any = raw[i:i + 3]
+        n = len(chunk)
+        value = chunk[0] << 16
+        if n > 1:
+            value |= chunk[1] << 8
+        if n > 2:
+            value |= chunk[2]
+        parts.append(alphabet[(value >> 18) & 63])
+        parts.append(alphabet[(value >> 12) & 63])
+        if n > 1:
+            parts.append(alphabet[(value >> 6) & 63])
+        if n > 2:
+            parts.append(alphabet[value & 63])
+    return "".join(parts)
+
+
+def randbits(k: int) -> int:
+    if k < 0:
+        raise ValueError("number of bits must be non-negative")
+    if k == 0:
+        return 0
+    nbytes = (k + 7) // 8
+    value = int.from_bytes(os.urandom(nbytes), "little")
+    return value >> (nbytes * 8 - k)
+
+
+def randbelow(n: int) -> int:
+    if n <= 0:
+        raise ValueError("Upper bound must be positive.")
+    k = n.bit_length()
+    r = randbits(k)
+    while r >= n:
+        r = randbits(k)
+    return r
+
+
+def choice(seq: Any) -> Any:
+    if len(seq) == 0:
+        raise IndexError("Cannot choose from an empty sequence")
+    return seq[randbelow(len(seq))]
+
+
+def compare_digest(a: Any, b: Any) -> bool:
+    if isinstance(a, str) and isinstance(b, str):
+        if not all(ord(c) < 128 for c in a) or \
+                not all(ord(c) < 128 for c in b):
+            raise TypeError(
+                "comparing strings with non-ASCII characters "
+                "is not supported")
+        left: Any = a.encode()
+        right: Any = b.encode()
+    elif isinstance(a, (bytes, bytearray)) and \
+            isinstance(b, (bytes, bytearray)):
+        left = bytes(a)
+        right = bytes(b)
+    else:
+        raise TypeError(
+            "unsupported operand types(s) or combination of "
+            "types: '" + type(a).__name__ + "' and '" +
+            type(b).__name__ + "'")
+    if len(left) != len(right):
+        return False
+    result = 0
+    for i in range(len(left)):
+        result |= left[i] ^ right[i]
+    return result == 0
+
+
+class SystemRandom:
+    """random.Random-compatible subset backed by os.urandom."""
+
+    def random(self) -> float:
+        return int.from_bytes(os.urandom(7), "little") / \
+            float(1 << 56)
+
+    def getrandbits(self, k: int) -> int:
+        return randbits(k)
+
+    def randrange(self, *args: list[Any]) -> int:
+        if len(args) == 1:
+            start, stop, step = 0, args[0], 1
+        elif len(args) == 2:
+            start, stop, step = args[0], args[1], 1
+        elif len(args) == 3:
+            start, stop, step = args[0], args[1], args[2]
+        else:
+            raise TypeError(
+                "randrange expected at most 3 arguments")
+        if step == 0:
+            raise ValueError("zero step for randrange()")
+        width = stop - start
+        if step > 0:
+            count = (width + step - 1) // step
+        else:
+            count = (width + step + 1) // step
+        if count <= 0:
+            raise ValueError("empty range for randrange()")
+        return start + step * randbelow(count)
+
+    def randint(self, a: int, b: int) -> int:
+        return self.randrange(a, b + 1)
+
+    def choice(self, seq: Any) -> Any:
+        return choice(seq)
+
+    def shuffle(self, x: Any) -> None:
+        for i in range(len(x) - 1, 0, -1):
+            j = randbelow(i + 1)
+            x[i], x[j] = x[j], x[i]
+
+    def seed(self, a: Any = None, version: int = 2) -> None:
+        return None
+'''
+
+_COPY = r'''
+# copy subset (embedded pyaot shim, standalone only; under --ffi
+# the real stdlib module is used).
+#
+# Supported: atomic values (None/bool/int/float/complex/str/bytes/
+# type/function values), list, dict, set, frozenset, tuple,
+# bytearray, and user-class instances via __copy__/__deepcopy__ or
+# __dict__ state copied into a fresh instance created with
+# __new__ (no __init__ call).  __reduce_ex__/__getstate__/
+# __setstate__ protocols are not honored.  Shallow copy of a user
+# instance shares attribute values except that typed container
+# fields may be re-materialized on assignment (pyaot field slots),
+# so mutating a shared list field through the copy may not be
+# visible through the original.  Deepcopy preserves shared
+# references and cycles through the memo.
+from typing import Any
+
+
+class Error(Exception):
+    pass
+
+
+_dispatch_table: Any = {}
+
+
+def _is_atomic(obj: Any) -> bool:
+    return obj is None or isinstance(
+        obj, (bool, int, float, complex, str, bytes, type))
+
+
+def copy(x: Any) -> Any:
+    if _is_atomic(x):
+        return x
+    cls: Any = type(x)
+    copier: Any = getattr(x, "__copy__", None)
+    if copier is not None:
+        return x.__copy__()
+    if isinstance(x, list):
+        return list(x)
+    if isinstance(x, dict):
+        return dict(x)
+    if isinstance(x, (set, frozenset)):
+        return cls(x)
+    if isinstance(x, tuple):
+        return tuple(x)
+    if isinstance(x, bytearray):
+        return bytearray(x)
+    y: Any = cls.__new__(cls)
+    state: Any = vars(x)
+    for k in state:
+        setattr(y, k, getattr(x, k))
+    return y
+
+
+def deepcopy(x: Any, memo: Any = None) -> Any:
+    if memo is None:
+        memo: Any = {}
+    return _deepcopy(x, memo)
+
+
+def _deepcopy(x: Any, memo: Any) -> Any:
+    if _is_atomic(x):
+        return x
+    key = id(x)
+    if key in memo:
+        return memo[key]
+    cls: Any = type(x)
+    copier: Any = getattr(x, "__deepcopy__", None)
+    if copier is not None:
+        result: Any = x.__deepcopy__(memo)
+        memo[key] = result
+        return result
+    if isinstance(x, list):
+        y_list: Any = []
+        memo[key] = y_list
+        for item in x:
+            y_list.append(_deepcopy(item, memo))
+        return y_list
+    if isinstance(x, dict):
+        y_dict: Any = {}
+        memo[key] = y_dict
+        for k in x:
+            y_dict[_deepcopy(k, memo)] = _deepcopy(x[k], memo)
+        return y_dict
+    if isinstance(x, (set, frozenset)):
+        items: Any = []
+        for item in x:
+            items.append(_deepcopy(item, memo))
+        y_set: Any = cls(items)
+        memo[key] = y_set
+        return y_set
+    if isinstance(x, tuple):
+        items_t: Any = []
+        for item in x:
+            items_t.append(_deepcopy(item, memo))
+        y_tuple: Any = tuple(items_t)
+        memo[key] = y_tuple
+        return y_tuple
+    if isinstance(x, bytearray):
+        y_bytes: Any = bytearray(x)
+        memo[key] = y_bytes
+        return y_bytes
+    y: Any = cls.__new__(cls)
+    memo[key] = y
+    state: Any = vars(x)
+    for k in state:
+        setattr(y, k, _deepcopy(getattr(x, k), memo))
+    return y
+'''
+
+_TYPES = r'''
+# types subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# SimpleNamespace, ModuleType (including subclassing),
+# MappingProxyType and DynamicClassAttribute are real.
+# NoneType/EllipsisType/NotImplementedType are the actual type
+# objects.  FunctionType/MethodType/CodeType and friends are
+# placeholder classes: isinstance(fn, types.FunctionType) is
+# False for native functions in standalone programs (use
+# callable() or type(fn).__name__ == "function").  new_class /
+# prepare_class raise TypeError standalone (dynamic class
+# creation needs --ffi).
+from typing import Any
+
+
+class SimpleNamespace:
+    def __init__(self, **kwargs: dict[str, Any]):
+        for k in kwargs:
+            setattr(self, k, kwargs[k])
+
+    def __repr__(self) -> str:
+        state: Any = vars(self)
+        parts: Any = []
+        for k in state:
+            parts.append(k + "=" + repr(state[k]))
+        return "namespace(" + ", ".join(parts) + ")"
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, SimpleNamespace):
+            return vars(self) == vars(other)
+        return NotImplemented
+
+    def __ne__(self, other: Any) -> bool:
+        result: Any = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+
+class ModuleType:
+    def __init__(self, name: str, doc: Any = None):
+        self.__name__: Any = name
+        self.__doc__: Any = doc
+        self.__package__: Any = ""
+        self.__loader__: Any = None
+        self.__spec__: Any = None
+        self.__file__: Any = None
+        self.__cached__: Any = None
+
+    def __repr__(self) -> str:
+        return "<module '" + self.__name__ + "'>"
+
+
+class MappingProxyType:
+    def __init__(self, mapping: Any):
+        self._mapping: Any = mapping
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._mapping[key]
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self._mapping
+
+    def __iter__(self):
+        for k in self._mapping:
+            yield k
+
+    def __len__(self) -> int:
+        return len(self._mapping)
+
+    def __repr__(self) -> str:
+        return "mappingproxy(" + repr(self._mapping) + ")"
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, MappingProxyType):
+            return self._mapping == other._mapping
+        return self._mapping == other
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self._mapping.get(key, default)
+
+    def keys(self) -> Any:
+        return self._mapping.keys()
+
+    def items(self) -> Any:
+        return self._mapping.items()
+
+    def values(self) -> Any:
+        return self._mapping.values()
+
+    def copy(self) -> Any:
+        return dict(self._mapping)
+
+
+class DynamicClassAttribute:
+    def __init__(self, fget: Any, fset: Any = None,
+                 fdel: Any = None, doc: Any = None):
+        self.fget: Any = fget
+        self.fset: Any = fset
+        self.fdel: Any = fdel
+        self.__doc__: Any = doc if doc is not None else \
+            getattr(fget, "__doc__", None)
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        if self.fget is None:
+            raise AttributeError("unreadable attribute")
+        return self.fget(obj)
+
+    def __set__(self, obj: Any, value: Any) -> None:
+        if self.fset is None:
+            raise AttributeError("can't set attribute")
+        self.fset(obj, value)
+
+    def __delete__(self, obj: Any) -> None:
+        if self.fdel is None:
+            raise AttributeError("can't delete attribute")
+        self.fdel(obj)
+
+    def setter(self, fset: Any) -> Any:
+        return DynamicClassAttribute(
+            self.fget, fset, self.fdel, self.__doc__)
+
+    def deleter(self, fdel: Any) -> Any:
+        return DynamicClassAttribute(
+            self.fget, self.fset, fdel, self.__doc__)
+
+
+NoneType: Any = type(None)
+EllipsisType: Any = type(Ellipsis)
+NotImplementedType: Any = type(NotImplemented)
+
+
+class _PlaceholderType:
+    def __init__(self, *args: list[Any],
+                 **keywords: dict[str, Any]):
+        raise TypeError(
+            type(self).__name__ +
+            " cannot be instantiated in pyaot standalone "
+            "programs")
+
+
+class FunctionType(_PlaceholderType):
+    pass
+
+
+LambdaType: Any = FunctionType
+
+
+class BuiltinFunctionType(_PlaceholderType):
+    pass
+
+
+BuiltinMethodType: Any = BuiltinFunctionType
+
+
+class MethodType(_PlaceholderType):
+    pass
+
+
+class CodeType(_PlaceholderType):
+    pass
+
+
+class CellType(_PlaceholderType):
+    pass
+
+
+class TracebackType(_PlaceholderType):
+    pass
+
+
+class FrameType(_PlaceholderType):
+    pass
+
+
+class GetSetDescriptorType(_PlaceholderType):
+    pass
+
+
+class MemberDescriptorType(_PlaceholderType):
+    pass
+
+
+class WrapperDescriptorType(_PlaceholderType):
+    pass
+
+
+class MethodWrapperType(_PlaceholderType):
+    pass
+
+
+class MethodDescriptorType(_PlaceholderType):
+    pass
+
+
+class ClassMethodDescriptorType(_PlaceholderType):
+    pass
+
+
+class CoroutineType(_PlaceholderType):
+    pass
+
+
+class AsyncGeneratorType(_PlaceholderType):
+    pass
+
+
+class GeneratorType(_PlaceholderType):
+    pass
+
+
+class UnionType(_PlaceholderType):
+    pass
+
+
+def new_class(name: str, bases: Any = (), kwds: Any = None,
+              exec_body: Any = None) -> Any:
+    raise TypeError(
+        "types.new_class is not supported in pyaot standalone "
+        "programs (use --ffi)")
+
+
+def prepare_class(name: str, bases: Any = (),
+                  kwds: Any = None) -> Any:
+    raise TypeError(
+        "types.prepare_class is not supported in pyaot "
+        "standalone programs (use --ffi)")
+
+
+def resolve_bases(bases: Any) -> Any:
+    return list(bases)
+'''
+
+_MIMETYPES = r'''
+# mimetypes subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  The built-in table
+# covers common extensions; init() does not read system
+# mime.types files (pass files=... to read explicit files).
+from typing import Any
+
+_TYPES_MAP = {
+    '.3g2': 'audio/3gpp2',
+    '.3gp': 'audio/3gpp',
+    '.7z': 'application/x-7z-compressed',
+    '.a': 'text/vnd.a',
+    '.aac': 'audio/aac',
+    '.ai': 'application/postscript',
+    '.aif': 'audio/x-aiff',
+    '.aifc': 'audio/x-aiff',
+    '.aiff': 'audio/x-aiff',
+    '.amr': 'audio/AMR',
+    '.apk': 'application/vnd.android.package-archive',
+    '.apng': 'image/apng',
+    '.asf': 'application/vnd.ms-asf',
+    '.ass': 'audio/aac',
+    '.atom': 'application/atom+xml',
+    '.au': 'audio/basic',
+    '.avi': 'video/x-msvideo',
+    '.avif': 'image/avif',
+    '.awb': 'audio/AMR-WB',
+    '.bat': 'application/x-msdos-program',
+    '.bib': 'text/x-bibtex',
+    '.bin': 'application/octet-stream',
+    '.bmp': 'image/bmp',
+    '.c': 'text/x-csrc',
+    '.cab': 'application/vnd.ms-cab-compressed',
+    '.cda': 'application/x-cdf',
+    '.class': 'application/java-vm',
+    '.cls': 'text/x-tex',
+    '.com': 'application/x-msdos-program',
+    '.cpp': 'text/x-c++src',
+    '.css': 'text/css',
+    '.csv': 'text/csv',
+    '.dae': 'model/vnd.collada+xml',
+    '.dart': 'application/vnd.dart',
+    '.deb': 'application/vnd.debian.binary-package',
+    '.diff': 'text/x-diff',
+    '.dll': 'application/x-msdos-program',
+    '.dmg': 'application/x-apple-diskimage',
+    '.doc': 'application/msword',
+    '.docm': 'application/vnd.ms-word.document.macroEnabled.12',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.dotm': 'application/vnd.ms-word.template.macroEnabled.12',
+    '.dotx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.template',
+    '.dvi': 'application/x-dvi',
+    '.eml': 'message/rfc822',
+    '.eot': 'application/vnd.ms-fontobject',
+    '.eps': 'application/postscript',
+    '.epub': 'application/epub+zip',
+    '.exe': 'application/x-msdos-program',
+    '.flac': 'audio/flac',
+    '.flv': 'video/x-flv',
+    '.gif': 'image/gif',
+    '.glb': 'model/gltf-binary',
+    '.gltf': 'model/gltf+json',
+    '.gz': 'application/gzip',
+    '.h': 'text/x-chdr',
+    '.heic': 'image/heic',
+    '.heif': 'image/heif',
+    '.hpp': 'text/x-c++hdr',
+    '.hs': 'text/x-haskell',
+    '.htm': 'text/html',
+    '.html': 'text/html',
+    '.ico': 'image/vnd.microsoft.icon',
+    '.ics': 'text/calendar',
+    '.iso': 'application/x-iso9660-image',
+    '.jar': 'application/java-archive',
+    '.java': 'text/x-java',
+    '.jfif': 'image/jpeg',
+    '.jpe': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.jpg': 'image/jpeg',
+    '.jpgm': 'image/jpm',
+    '.jpm': 'image/jpm',
+    '.js': 'text/javascript',
+    '.json': 'application/json',
+    '.key': 'application/pgp-keys',
+    '.latex': 'application/x-latex',
+    '.lhs': 'text/x-literate-haskell',
+    '.lzh': 'application/x-lzh',
+    '.m3u': 'audio/mpegurl',
+    '.m3u8': 'application/vnd.apple.mpegurl',
+    '.m4a': 'audio/mp4',
+    '.m4s': 'video/iso.segment',
+    '.m4v': 'video/mp4',
+    '.mbox': 'application/mbox',
+    '.md': 'text/markdown',
+    '.mdb': 'application/msaccess',
+    '.mid': 'audio/sp-midi',
+    '.midi': 'audio/midi',
+    '.mj2': 'video/mj2',
+    '.mjp2': 'video/mj2',
+    '.mjs': 'text/javascript',
+    '.mkv': 'video/x-matroska',
+    '.mmf': 'application/vnd.smaf',
+    '.mov': 'video/quicktime',
+    '.mp3': 'audio/mpeg',
+    '.mp4': 'video/mp4',
+    '.mpeg': 'video/mpeg',
+    '.mpg': 'video/mpeg',
+    '.msi': 'application/x-msi',
+    '.mts': 'model/vnd.mts',
+    '.mxf': 'application/mxf',
+    '.nsf': 'application/vnd.lotus-notes',
+    '.numbers': 'application/vnd.apple.numbers',
+    '.o': 'application/x-object',
+    '.obj': 'model/obj',
+    '.odb': 'application/vnd.oasis.opendocument.base',
+    '.odc': 'application/vnd.oasis.opendocument.chart',
+    '.odf': 'application/vnd.oasis.opendocument.formula',
+    '.odg': 'application/vnd.oasis.opendocument.graphics',
+    '.odi': 'application/vnd.oasis.opendocument.image',
+    '.odp': 'application/vnd.oasis.opendocument.presentation',
+    '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+    '.odt': 'application/vnd.oasis.opendocument.text',
+    '.oga': 'audio/ogg',
+    '.ogg': 'audio/ogg',
+    '.ogv': 'video/ogg',
+    '.ogx': 'application/ogg',
+    '.opus': 'audio/ogg',
+    '.otf': 'font/otf',
+    '.oxt': 'application/vnd.openofficeorg.extension',
+    '.pages': 'application/vnd.apple.pages',
+    '.patch': 'text/x-diff',
+    '.pbm': 'image/x-portable-bitmap',
+    '.pdf': 'application/pdf',
+    '.pgm': 'image/x-portable-graymap',
+    '.pkg': 'application/vnd.apple.installer+xml',
+    '.pl': 'text/x-perl',
+    '.pls': 'audio/x-scpls',
+    '.pm': 'text/x-perl',
+    '.png': 'image/png',
+    '.pnm': 'image/x-portable-anymap',
+    '.potm': 'application/vnd.ms-powerpoint.template.macroEnabled.12',
+    '.potx': 'application/vnd.openxmlformats-officedocument.presentationml.template',
+    '.ppam': 'application/vnd.ms-powerpoint.addin.macroEnabled.12',
+    '.ppm': 'image/x-portable-pixmap',
+    '.ppsm': 'application/vnd.ms-powerpoint.slideshow.macroEnabled.12',
+    '.ppsx': 'application/vnd.openxmlformats-officedocument.presentationml.slideshow',
+    '.ppt': 'application/vnd.ms-powerpoint',
+    '.pptm': 'application/vnd.ms-powerpoint.presentation.macroEnabled.12',
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    '.ps': 'application/postscript',
+    '.psd': 'image/vnd.adobe.photoshop',
+    '.py': 'text/x-python',
+    '.ra': 'audio/x-pn-realaudio',
+    '.ram': 'audio/x-pn-realaudio',
+    '.rar': 'application/vnd.rar',
+    '.rb': 'application/x-ruby',
+    '.rdf': 'application/rdf+xml',
+    '.rm': 'audio/x-pn-realaudio',
+    '.rpm': 'application/x-redhat-package-manager',
+    '.rs': 'application/rls-services+xml',
+    '.rss': 'application/x-rss+xml',
+    '.rtf': 'application/rtf',
+    '.scala': 'text/x-scala',
+    '.sh': 'text/x-sh',
+    '.shtml': 'text/html',
+    '.skp': 'application/vnd.koan',
+    '.sldm': 'application/vnd.ms-powerpoint.slide.macroEnabled.12',
+    '.sldx': 'application/vnd.openxmlformats-officedocument.presentationml.slide',
+    '.snd': 'audio/basic',
+    '.so': 'application/octet-stream',
+    '.spx': 'audio/ogg',
+    '.sql': 'application/sql',
+    '.sqlite': 'application/vnd.sqlite3',
+    '.sqlite3': 'application/vnd.sqlite3',
+    '.srt': 'text/plain',
+    '.stl': 'model/stl',
+    '.sty': 'text/x-tex',
+    '.svg': 'image/svg+xml',
+    '.svgz': 'image/svg+xml',
+    '.tar': 'application/x-tar',
+    '.tex': 'text/x-tex',
+    '.tif': 'image/tiff',
+    '.tiff': 'image/tiff',
+    '.ts': 'text/vnd.trolltech.linguist',
+    '.tsv': 'text/tab-separated-values',
+    '.ttf': 'font/ttf',
+    '.ttml': 'application/ttml+xml',
+    '.txt': 'text/plain',
+    '.usdz': 'model/vnd.usdz+zip',
+    '.vcf': 'text/vcard',
+    '.viv': 'video/vnd.vivo',
+    '.vtt': 'text/vtt',
+    '.wad': 'application/x-doom',
+    '.wasm': 'application/wasm',
+    '.wav': 'audio/x-wav',
+    '.webm': 'video/webm',
+    '.webp': 'image/webp',
+    '.wma': 'audio/x-ms-wma',
+    '.wmv': 'video/x-ms-wmv',
+    '.woff': 'font/woff',
+    '.woff2': 'font/woff2',
+    '.xbm': 'image/x-xbitmap',
+    '.xcf': 'image/x-xcf',
+    '.xhtml': 'application/xhtml+xml',
+    '.xlam': 'application/vnd.ms-excel.addin.macroEnabled.12',
+    '.xls': 'application/vnd.ms-excel',
+    '.xlsb': 'application/vnd.ms-excel.sheet.binary.macroEnabled.12',
+    '.xlsm': 'application/vnd.ms-excel.sheet.macroEnabled.12',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.xltm': 'application/vnd.ms-excel.template.macroEnabled.12',
+    '.xltx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.template',
+    '.xml': 'application/xml',
+    '.xpm': 'image/x-xpixmap',
+    '.xspf': 'application/xspf+xml',
+    '.xz': 'application/x-xz',
+    '.yaml': 'application/yaml',
+    '.yml': 'application/yaml',
+    '.zip': 'application/zip',
+    '.zst': 'application/zstd',
+}
+_COMMON_TYPES = {'.jpg': 'image/jpg', '.mid': 'audio/midi', '.midi': 'audio/midi', '.pct': 'image/pict', '.pic': 'image/pict', '.pict': 'image/pict', '.rtf': 'application/rtf', '.webp': 'image/webp', '.xul': 'text/xul'}
+
+
+encodings_map: Any = {
+    ".gz": "gzip",
+    ".Z": "compress",
+    ".bz2": "bzip2",
+    ".xz": "xz",
+    ".br": "br",
+}
+
+suffix_map: Any = {
+    ".svgz": ".svg.gz",
+    ".tgz": ".tar.gz",
+    ".taz": ".tar.gz",
+    ".tz": ".tar.gz",
+    ".tbz2": ".tar.bz2",
+    ".txz": ".tar.xz",
+}
+
+types_map: Any = {}
+common_types: Any = {}
+inited = False
+
+
+def _split_ext(path: str) -> Any:
+    slash = max(path.rfind("/"), path.rfind("\\"))
+    dot = path.rfind(".")
+    if dot > slash:
+        return path[:dot], path[dot:]
+    return path, ""
+
+
+class MimeTypes:
+    def __init__(self, filenames: Any = None, strict: bool = True):
+        self.strict = strict
+        self.types_map: Any = dict(_TYPES_MAP)
+        self.common_types: Any = dict(_COMMON_TYPES)
+        self.encodings_map: Any = dict(encodings_map)
+        self.suffix_map: Any = dict(suffix_map)
+        if filenames:
+            for name in filenames:
+                self.read(name)
+
+    def read(self, filename: str) -> None:
+        with open(filename) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts: Any = line.split()
+                if len(parts) < 2:
+                    continue
+                mime_type: Any = parts[0]
+                for ext in parts[1:]:
+                    self.types_map["." + ext] = mime_type
+
+    def add_type(self, mime_type: str, ext: str,
+                 strict: bool = True) -> None:
+        if strict:
+            self.types_map[ext] = mime_type
+        else:
+            self.common_types[ext] = mime_type
+
+    def guess_type(self, url: Any, strict: bool = True) -> Any:
+        if hasattr(url, "__fspath__"):
+            url = url.__fspath__()
+        url = str(url)
+        base, ext = _split_ext(url)
+        if ext.lower() in self.suffix_map:
+            url = base + self.suffix_map[ext.lower()]
+            base, ext = _split_ext(url)
+        encoding: Any = None
+        ext_lower = ext.lower()
+        if ext_lower in self.encodings_map:
+            encoding = self.encodings_map[ext_lower]
+            base, ext = _split_ext(base)
+            ext_lower = ext.lower()
+        if ext_lower in self.types_map:
+            return self.types_map[ext_lower], encoding
+        if not strict and ext_lower in self.common_types:
+            return self.common_types[ext_lower], encoding
+        return None, encoding
+
+    def guess_all_extensions(self, mime_type: str,
+                             strict: bool = True) -> Any:
+        result: Any = []
+        for ext in self.types_map:
+            if self.types_map[ext] == mime_type:
+                result.append(ext)
+        if not strict:
+            for ext in self.common_types:
+                if self.common_types[ext] == mime_type and \
+                        ext not in result:
+                    result.append(ext)
+        return result
+
+    def guess_extension(self, mime_type: str,
+                        strict: bool = True) -> Any:
+        extensions: Any = self.guess_all_extensions(
+            mime_type, strict)
+        if not extensions:
+            return None
+        return extensions[0]
+
+
+_db: Any = None
+
+
+def init(files: Any = None) -> None:
+    global _db, types_map, common_types, inited
+    _db = MimeTypes(files)
+    types_map = _db.types_map
+    common_types = _db.common_types
+    inited = True
+
+
+def _get_db() -> Any:
+    if _db is None:
+        init()
+    return _db
+
+
+def guess_type(url: Any, strict: bool = True) -> Any:
+    return _get_db().guess_type(url, strict)
+
+
+def guess_all_extensions(mime_type: str,
+                         strict: bool = True) -> Any:
+    return _get_db().guess_all_extensions(mime_type, strict)
+
+
+def guess_extension(mime_type: str, strict: bool = True) -> Any:
+    return _get_db().guess_extension(mime_type, strict)
+
+
+def add_type(mime_type: str, ext: str,
+             strict: bool = True) -> None:
+    _get_db().add_type(mime_type, ext, strict)
+
+
+def read_mime_types(file: str) -> Any:
+    result: Any = MimeTypes()
+    try:
+        result.read(file)
+    except OSError:
+        return None
+    return result.types_map
+'''
+
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -4803,5 +6994,13 @@ SHIM_SOURCES = {
     "inspect": _INSPECT,
     "threading": _THREADING,
     "shutil": _SHUTIL,
+    "functools": _FUNCTOOLS,
+    "contextlib": _CONTEXTLIB,
+    "platform": _PLATFORM,
+    "binascii": _BINASCII,
+    "secrets": _SECRETS,
+    "copy": _COPY,
+    "types": _TYPES,
+    "mimetypes": _MIMETYPES,
     "_pyaot_builtin_bases": _BUILTIN_BASES,
 }

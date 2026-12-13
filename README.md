@@ -539,6 +539,66 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     preserves mode and times, not xattrs/ACLs; no
     `ignore`/`onerror` callbacks, `get_terminal_size`,
     `disk_usage`, or `copyfileobj`.
+  - `functools`: `partial`/`partialmethod`, `wraps`/
+    `update_wrapper`, real `lru_cache`/`cache` (bare and factory
+    forms, `maxsize`/`typed`, `cache_info`/`cache_clear`/
+    `cache_parameters`, method binding), `reduce`, `cmp_to_key`,
+    `total_ordering` (compiler class-decorator transform),
+    `cached_property`, `singledispatch`/`singledispatchmethod`
+    (explicit-class `register` only). Limits: `partial` repr omits
+    the address; `lru_cache` keys compare by equality, so `1` and
+    `1.0` share an entry unless `typed=True`; singledispatch
+    resolution is exact type, else the last registered matching
+    class (no MRO linearization); calling `total_ordering` as a
+    plain function raises `TypeError`.
+  - `contextlib`: `contextmanager`/`asynccontextmanager`
+    (generator throw/close semantics, `RuntimeError` on missing or
+    extra yield), `suppress`, `closing`, `nullcontext`, `chdir`,
+    `ExitStack`/`AsyncExitStack` (`enter_context`, `push`,
+    `callback`, `pop_all`, LIFO unwind with suppression),
+    `ContextDecorator`/`AsyncContextDecorator`,
+    `AbstractContextManager`/`AbstractAsyncContextManager`.
+    `redirect_stdout`/`redirect_stderr` raise
+    `NotImplementedError` on entry (native `print` cannot be
+    redirected soundly); `__exit__` traceback argument is `None`.
+  - `platform`: `uname`, `system`, `node`, `release`, `version`,
+    `machine`, `processor`, `platform`, `architecture`,
+    `python_version`/`python_version_tuple`, `libc_ver`,
+    `freedesktop_os_release`, and the `win32_ver`/`mac_ver`/
+    `java_ver` stubs. Values come from `os.uname()` of the machine
+    running the compiled program (a cross-compiled binary reports
+    its target); `python_implementation()` returns `"pyaot"` and
+    the Python version is the compiler host's `sys.version_info`.
+  - `binascii`: `hexlify`/`unhexlify` (`b2a_hex`/`a2b_hex`, `sep`/
+    `bytes_per_sep`), `b2a_base64`/`a2b_base64` (incl.
+    `strict_mode`), `crc32`, `a2b_qp`/`b2a_qp`, `Error`. No uu
+    functions.
+  - `secrets`: `token_bytes`/`token_hex`/`token_urlsafe`,
+    `randbits`, `randbelow` (rejection sampling), `choice`,
+    `compare_digest`, `SystemRandom` subset — all backed by real
+    `os.urandom` entropy, never a PRNG.
+  - `copy`: `copy`/`deepcopy` for atomic values, list/dict/set/
+    frozenset/tuple/bytearray, and user objects via
+    `__copy__`/`__deepcopy__` or `__dict__` state; deepcopy memo
+    preserves shared references and cycles. Limits:
+    `__reduce_ex__`/`__getstate__`/`__setstate__` are not honored;
+    shallow copy of a user instance may not share typed container
+    fields with the original.
+  - `types`: `SimpleNamespace`, `ModuleType` (subclassable),
+    `MappingProxyType`, `DynamicClassAttribute`, real
+    `NoneType`/`EllipsisType`/`NotImplementedType`. Function/code/
+    frame type objects are placeholders that raise `TypeError` on
+    instantiation, so `isinstance(fn, types.FunctionType)` is
+    `False` standalone; `new_class`/`prepare_class` raise
+    `TypeError` standalone. Under `--ffi` the real stdlib is used.
+  - `mimetypes`: `guess_type`, `guess_extension`,
+    `guess_all_extensions`, `add_type`, `init`, `MimeTypes`, with
+    a curated 211-extension table plus `encodings_map`/
+    `suffix_map`. Limits: `init()` does not read system
+    `mime.types` files; the table is a subset of CPython's full
+    map. Under `--ffi` the real stdlib is used (likewise for
+    `functools`, `contextlib`, `platform`, `binascii`, `secrets`,
+    `copy`, and `types`).
 - **Control flow:** `if`/`elif`/`else`, `while`, `for` over
   `range`/list/str/dict/set/tuple/`enumerate`/`zip`/dict views,
   `break`, `continue`, loop `else`, `pass`.
@@ -1126,16 +1186,21 @@ Pure-Python files are the compilation target. C-extension modules
 (157 `.so` files in the g4f[slim] venv) have no `.py` source to
 compile; under `--ffi`/`--bundle` they run via the embedded
 CPython/bundled packages instead — that is the boundary.
-Recount (2026-12-11, g4f 9.2.2 in the g4f[slim] venv; method:
-each file compiled as an entry point with `--emit-c -`, i.e.
-front-end + C codegen without `cc`, 4 workers, per-file timeout;
-`tools/recount.py` caches results by file+compiler hash so
-re-recounts are incremental): standalone **31/246** (was 18/246;
-202 failures are imports of non-shim packages, by design), `--ffi`
-sampled every 6th file **38/41** (was 19/246 full-count before this
-tranche; a full `--ffi` recount is impractical because each entry
-point re-infers its whole dependency graph, ~14 s for large-graph
-files even after the inference-iteration cap below).
+Recount (method: each file compiled as an entry point with
+`--emit-c -`, i.e. front-end + C codegen without `cc`, per-file
+timeout; `tools/recount.py` caches results by file+compiler hash
+so re-recounts are incremental). Latest, 2026-12-13 against g4f
+upstream `1063c71` (264 files) after adding the `functools`,
+`contextlib`, `platform`, `binascii`, `secrets`, `copy`, `types`,
+and `mimetypes` shims: standalone **34/264** compile (was 0/264
+before those shims, when `functools` alone blocked 68 files and
+`contextlib` 30); 205 files are blocked by 37 missing imports
+(33 top-level packages), largest `aiohttp` (61), `subprocess`
+(36), `http` (28), `requests` (14), `socket` (8). `--ffi`
+sampled every 6th file **44/44** compile (2026-12-12; a full
+`--ffi` recount is impractical because each entry point re-infers
+its whole dependency graph, ~14 s for large-graph files even
+after the inference-iteration cap below).
 Representative entries `g4f/__init__.py`, `g4f/api/__init__.py`,
 `g4f/Provider/AgentTools.py`, `g4f/requests/curl_cffi.py`,
 `g4f/api/stubs.py`, `g4f/config.py`, and `g4f/debug.py` all
@@ -1335,7 +1400,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
 | dynamic class creation `type(name, bases, dict)` | partial | under `--ffi` creates a real foreign class usable as a foreign value; native lambda/function members in the namespace cannot cross (runtime `TypeError`); standalone clear compile error |
@@ -1401,14 +1466,16 @@ exact limits rather than faked.
   `<generator>`/`<coroutine>` without CPython's name/address.
   `async` code runs sequentially; there is no native event loop,
   task concurrency, or cancellation.
-  `except BuiltinError as e` binds a
-  string (the message), not an exception object (user-defined
-  exceptions bind the instance). `hash()` matches CPython for
+  `except BuiltinError as e` binds an
+  exception value (`str`/`repr`/`args`/`type(e).__name__` work;
+  user-defined exceptions bind the instance); `__exit__` receives
+  the real exception type and value with a `None` traceback. `hash()` matches CPython for
   `int`/`float`/`complex` (so equal numeric values hash equal);
   `str`/`bytes` hashing is FNV-1a and differs from CPython (no
   hash randomisation).
 - Bare `@lru_cache`/`@cache` (not imported from `functools`) is
-  ignored (no memoisation); `functools.lru_cache` under `--ffi` is
+  ignored (no memoisation); `functools.lru_cache` is real
+  standalone (shim) and under `--ffi` is
   applied for real, including on nested functions and methods. `del x` resets `x` to
   its default value instead of
   making later reads raise `NameError`. `type(obj).__name__` has

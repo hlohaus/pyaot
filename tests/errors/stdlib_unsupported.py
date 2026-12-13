@@ -1,3 +1,3 @@
-import os
+import subprocess
 
-print(os.urandom(4))
+print(subprocess)
