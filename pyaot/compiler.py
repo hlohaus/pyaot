@@ -153,7 +153,8 @@ CMATH_CONSTS = {
 # helpers (see C_RUNTIME). Anything not listed here is a compile error.
 SHIM_MODULES = {"math", "cmath", "typing", "__future__", "asyncio", "dataclasses",
                 "json", "os", "os.path", "time", "random", "uuid", "sys",
-                "base64", "re", "hashlib", "warnings", "_pyaot_io"}
+                "base64", "re", "hashlib", "warnings", "_pyaot_io",
+                "_pyaot_import"}
 SHIM_FUNCS = {
     "json": {"dumps", "loads", "dump", "load"},
     "os": {"getenv", "getcwd", "listdir", "makedirs", "mkdir", "remove",
@@ -172,6 +173,8 @@ SHIM_FUNCS = {
                   "sock_getsockname", "sock_getpeername",
                   "sock_shutdown", "sock_settimeout", "sock_resolve",
                   "sock_gethostname", "poll"},
+    # Private native module registry for the importlib shim.
+    "_pyaot_import": {"lookup", "info"},
     "os.path": {"join", "basename", "dirname", "splitext", "split",
                 "exists", "isfile", "isdir", "abspath", "expanduser",
                 "normpath", "getsize", "getmtime", "getatime",
@@ -6568,6 +6571,7 @@ static PYAOT_UNUSED PyAny *(*py_any_class_binop_hook)(void *, int, PyAny *, int,
 static PYAOT_UNUSED int (*py_any_class_compare_hook)(void *, int, PyAny *, int *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_class_getitem_hook)(void *, PyAny *, int *) = NULL;
 static PYAOT_UNUSED int (*py_any_class_setitem_hook)(void *, PyAny *, PyAny *) = NULL;
+static PYAOT_UNUSED int (*py_any_class_delitem_hook)(void *, PyAny *) = NULL;
 static PYAOT_UNUSED int (*py_any_class_contains_hook)(void *, PyAny *, int *) = NULL;
 static PYAOT_UNUSED long long (*py_any_class_hash_hook)(void *, int *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_method_call_hook)(void *, const char *, List *, Dict *, int *) = NULL;
@@ -6605,6 +6609,8 @@ static PYAOT_UNUSED char *py_any_repr(PyAny *a);
 static PYAOT_UNUSED char *py_any_str(PyAny *a);
 static PYAOT_UNUSED int py_any_truthy(PyAny *a);
 static PYAOT_UNUSED PyAny *py_any_call(PyAny *fn, List *args, Dict *kwargs);
+static PYAOT_UNUSED PyAny *py_pyaot_module_lookup(char *_name);
+static PYAOT_UNUSED PyAny *py_pyaot_module_info(char *_name);
 static PYAOT_UNUSED PyAny *py_any_getattr(PyAny *a, const char *name);
 static PYAOT_UNUSED void py_any_setattr(PyAny *a, const char *name, PyAny *v);
 static PYAOT_UNUSED void py_any_setitem(PyAny *a, PyAny *key, PyAny *v);
@@ -8225,6 +8231,9 @@ static PYAOT_UNUSED void py_any_delitem(PyAny *a, PyAny *key) {
         py_list_remove_at((List *)a->p, i);
         return;
     }
+    if (a->tag == PY_ANY_CLASS && py_any_class_delitem_hook &&
+            py_any_class_delitem_hook(a->p, key))
+        return;
     if (a->tag == PY_ANY_DICT) {
         long long i = py_any_dict_find(a, key);
         if (i < 0) {
@@ -8535,6 +8544,14 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
         break;
     case PY_ANY_CLASS: {
         if (strcmp(name, "__name__") == 0) {
+            /* An instance __name__ field (e.g. a module object)
+               wins over the class name. */
+            int handled0 = 0;
+            if (py_any_class_getattr_hook) {
+                PyAny *r = py_any_class_getattr_hook(a->p, name,
+                                                     &handled0);
+                if (handled0) return py_any_or_none(r);
+            }
             int tid = a->p ? *(int *)a->p : 0;
             const char *n = (py_any_class_names && tid >= 0
                              && tid < py_any_class_count)
@@ -14625,8 +14642,19 @@ static int pyffi_ready = 0;
    CPython's own shutdown, which would otherwise lose buffered
    print() output when stdout is a pipe. */
 static PYAOT_UNUSED void pyffi_flush_stdio(void) {
-    if (!pyffi_ready || !Py_IsInitialized()) return;
+    static int _done = 0;
+    if (_done || !pyffi_ready || !Py_IsInitialized()) return;
+    _done = 1;
     PyGILState_STATE gil = PyGILState_Ensure();
+    /* The embedded interpreter is never finalized, so run the
+       real atexit callbacks explicitly (foreign code registering
+       atexit handlers expects them at process exit), then flush
+       buffered stdio. */
+    PyRun_SimpleString(
+        "import atexit as _pyaot_atexit\n"
+        "try: _pyaot_atexit._run_exitfuncs()\n"
+        "except Exception: pass\n");
+    PyErr_Clear();
     PyRun_SimpleString(
         "import sys\n"
         "for _s in (sys.stdout, sys.stderr):\n"
@@ -22844,7 +22872,10 @@ class Compiler:
                 "inspect", "functools", "contextlib", "platform",
                 "binascii", "secrets", "copy", "types", "mimetypes",
                 "subprocess", "socket", "http", "http.cookies",
-                "http.server", "http.client", "http.cookiejar"):
+                "http.server", "http.client", "http.cookiejar",
+                "operator", "ipaddress", "atexit", "importlib",
+                "importlib.util", "importlib.metadata",
+                "importlib.resources", "importlib.abc"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -23019,6 +23050,45 @@ class Compiler:
                     if sub_name in SHIM_SOURCES or \
                             self._find_module_file(sub_name, module):
                         self._import_module(sub_name, stmt, module)
+        # Literal importlib.import_module("name") / __import__(
+        # "name") of an embedded shim module: load the shim into
+        # the compiled graph so the importlib registry can return
+        # it at runtime.  Local modules are not preloaded this
+        # way (they must be statically imported somewhere), and
+        # non-literal names resolve only against modules already
+        # compiled into the program.
+        if not self.ffi:
+            importlib_aliases = {
+                alias for alias, target in module.imports.items()
+                if target == "importlib"}
+            import_module_names = set()
+            for stmt, target in module.pending_from_imports:
+                if target == "importlib":
+                    for alias in stmt.names:
+                        if alias.name == "import_module":
+                            import_module_names.add(
+                                alias.asname or alias.name)
+            for node in _ast_walk(module.tree):
+                if not isinstance(node, ast.Call) or not node.args:
+                    continue
+                func = node.func
+                is_dynamic = (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "import_module"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in importlib_aliases) or (
+                    isinstance(func, ast.Name)
+                    and func.id in import_module_names) or (
+                    isinstance(func, ast.Name)
+                    and func.id == "__import__")
+                if not is_dynamic:
+                    continue
+                arg = node.args[0]
+                if isinstance(arg, ast.Constant) and \
+                        isinstance(arg.value, str) and \
+                        arg.value in SHIM_SOURCES and \
+                        arg.value not in self.modules:
+                    self._import_module(arg.value, node, module)
 
     def _resolve_from_imports(self, module, final):
         """Bind from-import names. Returns True if anything resolved.
@@ -24772,7 +24842,7 @@ class Compiler:
                             f"cannot del items of {base} (define "
                             "__delitem__ on the class)", node)
                     self.dunder_return(base, "__delitem__", [idx], node)
-                elif base != "unknown":
+                elif base not in ("unknown", "any"):
                     raise CompileError(f"cannot del items of {base}", node)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             is_async_with = isinstance(node, ast.AsyncWith)
@@ -27285,6 +27355,9 @@ class Compiler:
                 + (f" (supported: {', '.join(supported)})" if supported
                    else " (annotations/no-ops only)"),
                 node)
+        if mod == "_pyaot_import":
+            self._shim_arg_types(mod, name, node, scope, 1, 1, None)
+            return "any"
         if mod == "json":
             if name == "dump":
                 if len(node.args) != 2:
@@ -31520,6 +31593,27 @@ class CodeGenerator:
         L.append("    }")
         L.append("    return 0;")
         L.append("}")
+        L.append("static PYAOT_UNUSED int py_hook_class_delitem"
+                 "(void *_obj, PyAny *_key) {")
+        L.append("    switch (*(int *)_obj) {")
+        for info in infos:
+            defining, m = c.find_method(info.key, "__delitem__")
+            if m is None:
+                continue
+            kt = m.param_types.get(m.all_params[1], "any") \
+                if len(m.all_params) > 1 else "any"
+            try:
+                call = (f"{m.c_name}((struct "
+                        f"{defining.struct_name} *)_obj, "
+                        f"{self.cast('_key', 'any', kt)})")
+            except CompileError:
+                continue
+            L.append(f"    case {info.tid}: (void)({call}); "
+                     f"return 1;")
+        L.append("    default: break;")
+        L.append("    }")
+        L.append("    return 0;")
+        L.append("}")
         L.append("static PYAOT_UNUSED int py_hook_class_contains"
                  "(void *_obj, PyAny *_item, int *_handled) {")
         L.append("    *_handled = 1;")
@@ -31760,8 +31854,12 @@ class CodeGenerator:
         self.lines.extend(_body_lines)
         self.lines.extend(self.gen_any_trampolines())
         self.lines.extend(self.gen_any_hooks())
+        self.lines.extend(self.gen_import_registry())
+        self.lines.extend(self.gen_atexit_handler())
         self.lines.append("int main(int argc, char **argv) {")
         self.emit(1, "py_argc = argc; py_argv = argv;")
+        if not c.ffi and "atexit" in c.modules:
+            self.emit(1, "atexit(py_pyaot_atexit_handler);")
         if infos:
             max_tid = max(i.tid for i in infos)
             self.emit(1, "py_any_class_names = _py_any_class_names;")
@@ -31776,7 +31874,8 @@ class CodeGenerator:
                          f"{max_tid + 1}, sizeof(Dict *));")
             for hook in ("str", "truthy", "len", "call", "getattr",
                          "setattr", "delattr", "binop", "compare",
-                         "getitem", "setitem", "contains", "hash"):
+                         "getitem", "setitem", "delitem",
+                         "contains", "hash"):
                 self.emit(1, f"py_any_class_{hook}_hook = "
                              f"py_hook_class_{hook};")
             self.emit(1, "py_any_method_call_hook = "
@@ -32502,6 +32601,313 @@ class CodeGenerator:
         self.lines.append("}")
         self.lines.append("")
 
+    def _module_is_package(self, module):
+        return module.is_namespace or bool(
+            module.path and module.path.endswith("__init__.py"))
+
+    def _module_origin(self, module):
+        if module.path and not module.path.startswith("<"):
+            return module.path
+        return None
+
+    def _module_search_locations(self, module):
+        if module.is_namespace:
+            return [module.path] if module.path else []
+        if module.path and module.path.endswith("__init__.py"):
+            return [os.path.dirname(module.path)]
+        return None
+
+    def gen_import_registry(self):
+        """py_pyaot_module_lookup/info(name): compiler-generated
+        registry backing the importlib shim.  lookup() runs the
+        module initializer (idempotent, partial-init safe) and
+        returns a snapshot dict of its namespace as Any, or None
+        for modules not compiled into the program.  info()
+        returns spec data without initializing."""
+        c = self.c
+        wanted = any(
+            "_pyaot_import" in m.imports.values()
+            for m in c.module_order) or "importlib" in c.modules
+        lines = []
+        if not wanted:
+            return lines
+        modules = [m for m in c.module_order]
+        # ---- info ----
+        lines.append("static PYAOT_UNUSED PyAny *"
+                     "py_pyaot_module_info(char *_name) {")
+        for module in modules:
+            lines.append(
+                f"    if (strcmp(_name, {c_escape(module.name)})"
+                " == 0) {")
+            lines.append("        Dict *_d = py_dict_new_kind(2);")
+            origin = self._module_origin(module)
+            lines.append(
+                "        py_dict_set_sp(_d, \"name\", (void *)"
+                f"py_any_strval((char *){c_escape(module.name)}));")
+            if origin:
+                lines.append(
+                    "        py_dict_set_sp(_d, \"origin\", "
+                    "(void *)py_any_strval((char *)"
+                    f"{c_escape(origin)}));")
+            else:
+                lines.append(
+                    "        py_dict_set_sp(_d, \"origin\", "
+                    "(void *)py_any_none());")
+            locations = self._module_search_locations(module)
+            if locations is None:
+                lines.append(
+                    "        py_dict_set_sp(_d, "
+                    "\"submodule_search_locations\", "
+                    "(void *)py_any_none());")
+            else:
+                lines.append(
+                    "        { List *_l = py_list_new();")
+                for loc in locations:
+                    lines.append(
+                        "          py_list_append_p(_l, (void *)"
+                        "py_any_strval((char *)"
+                        f"{c_escape(loc)}));")
+                lines.append(
+                    "          py_dict_set_sp(_d, "
+                    "\"submodule_search_locations\", (void *)"
+                    "py_any_container(PY_ANY_LIST, _l, NULL)); }")
+            lines.append(
+                "        return py_any_container(PY_ANY_DICT, "
+                "_d, \"str;any\");")
+            lines.append("    }")
+        for name in sorted(SHIM_MODULES):
+            if name.startswith("_pyaot"):
+                continue
+            lines.append(
+                f"    if (strcmp(_name, {c_escape(name)}) == 0) {{")
+            lines.append("        Dict *_d = py_dict_new_kind(2);")
+            lines.append(
+                "        py_dict_set_sp(_d, \"name\", (void *)"
+                f"py_any_strval((char *){c_escape(name)}));")
+            lines.append(
+                "        py_dict_set_sp(_d, \"origin\", "
+                "(void *)py_any_none());")
+            lines.append(
+                "        py_dict_set_sp(_d, "
+                "\"submodule_search_locations\", "
+                "(void *)py_any_none());")
+            lines.append(
+                "        return py_any_container(PY_ANY_DICT, "
+                "_d, \"str;any\");")
+            lines.append("    }")
+        lines.append("    return py_any_none();")
+        lines.append("}")
+        lines.append("")
+        # ---- lookup ----
+        lines.append("static PYAOT_UNUSED PyAny *"
+                     "py_pyaot_module_lookup(char *_name) {")
+        for module in modules:
+            lines.append(
+                f"    if (strcmp(_name, {c_escape(module.name)})"
+                " == 0) {")
+            lines.append(f"        init_{module.prefix}();")
+            lines.append("        Dict *_d = py_dict_new_kind(2);")
+            doc = ast.get_docstring(module.tree)
+            package = module.package
+            if package is None:
+                package = module.name if \
+                    self._module_is_package(module) else ""
+                if module.name == "__main__":
+                    package = ""
+            origin = self._module_origin(module)
+            attrs = [
+                ("__name__", "py_any_strval((char *)"
+                 f"{c_escape(module.name)})"),
+                ("__doc__", "py_any_strval((char *)"
+                 f"{c_escape(doc)})" if doc is not None
+                 else "py_any_none()"),
+                ("__package__", "py_any_strval((char *)"
+                 f"{c_escape(package)})"),
+                ("__file__", "py_any_strval((char *)"
+                 f"{c_escape(origin)})" if origin
+                 else "py_any_none()"),
+                ("__loader__", "py_any_none()"),
+                ("__spec__", "py_any_none()"),
+                ("__cached__", "py_any_none()"),
+            ]
+            locations = self._module_search_locations(module)
+            for attr, code in attrs:
+                lines.append(
+                    f"        py_dict_set_sp(_d, {c_escape(attr)},"
+                    f" (void *)({code}));")
+            if locations is not None:
+                lines.append(
+                    "        { List *_l = py_list_new();")
+                for loc in locations:
+                    lines.append(
+                        "          py_list_append_p(_l, (void *)"
+                        "py_any_strval((char *)"
+                        f"{c_escape(loc)}));")
+                lines.append(
+                    "          py_dict_set_sp(_d, \"__path__\", "
+                    "(void *)py_any_container(PY_ANY_LIST, _l, "
+                    "NULL)); }")
+            for name, t in sorted(module.module_vars.items()):
+                if name.startswith("__pyaot") or t in (
+                        "typeobj", "file", "file_bytes"):
+                    continue
+                try:
+                    code = self.cast(
+                        f"g_{module.prefix}_{name}", t, "any")
+                except Exception:
+                    continue
+                lines.append(
+                    f"        if (g_def_{module.prefix}_{name}) "
+                    f"py_dict_set_sp(_d, {c_escape(name)}, "
+                    f"(void *)({code}));")
+            for name, info in sorted(module.classes.items()):
+                if name in module.module_vars or \
+                        name.startswith("__pyaot"):
+                    continue
+                lines.append(
+                    f"        py_dict_set_sp(_d, {c_escape(name)},"
+                    " (void *)py_any_classobj("
+                    f"{info.tid}, {c_escape(name)}));")
+            for name, fn in sorted(module.functions.items()):
+                if name in module.module_vars:
+                    continue
+                code = self.function_any_code(
+                    fn, "anytramp_" + fn.c_name, name)
+                lines.append(
+                    f"        py_dict_set_sp(_d, {c_escape(name)},"
+                    f" (void *)({code}));")
+            for bind, (target, orig) in sorted(
+                    module.from_imports.items()):
+                if bind in module.module_vars or \
+                        bind in module.classes or \
+                        bind in module.functions:
+                    continue
+                dep = c.modules.get(target)
+                if dep is None:
+                    continue
+                if orig in dep.module_vars:
+                    t = dep.module_vars[orig]
+                    if t in ("typeobj", "file", "file_bytes"):
+                        continue
+                    try:
+                        code = self.cast(
+                            f"g_{dep.prefix}_{orig}", t, "any")
+                    except Exception:
+                        continue
+                    lines.append(
+                        f"        if (g_def_{dep.prefix}_{orig}) "
+                        f"py_dict_set_sp(_d, {c_escape(bind)}, "
+                        f"(void *)({code}));")
+                elif orig in dep.classes:
+                    info = dep.classes[orig]
+                    lines.append(
+                        "        py_dict_set_sp(_d, "
+                        f"{c_escape(bind)}, (void *)"
+                        f"py_any_classobj({info.tid}, "
+                        f"{c_escape(orig)}));")
+                elif orig in dep.functions:
+                    fn = dep.functions[orig]
+                    code = self.function_any_code(
+                        fn, "anytramp_" + fn.c_name, orig)
+                    lines.append(
+                        "        py_dict_set_sp(_d, "
+                        f"{c_escape(bind)}, (void *)({code}));")
+            lines.append(
+                "        return py_any_container(PY_ANY_DICT, "
+                "_d, \"str;any\");")
+            lines.append("    }")
+        # Native C shims: namespace with constants and the
+        # function values the Any builtin dispatch supports.
+        math_fns = {"floor", "ceil", "trunc", "isinf", "isnan",
+                    "sqrt", "sin", "cos", "tan", "asin", "acos",
+                    "atan", "exp", "log", "log10", "fabs"}
+        for name in sorted(SHIM_MODULES):
+            if name.startswith("_pyaot"):
+                continue
+            lines.append(
+                f"    if (strcmp(_name, {c_escape(name)}) == 0) {{")
+            lines.append("        Dict *_d = py_dict_new_kind(2);")
+            package = name.rsplit(".", 1)[0] if "." in name else ""
+            for attr, code in [
+                    ("__name__", "py_any_strval((char *)"
+                     f"{c_escape(name)})"),
+                    ("__doc__", "py_any_none()"),
+                    ("__package__", "py_any_strval((char *)"
+                     f"{c_escape(package)})"),
+                    ("__file__", "py_any_none()"),
+                    ("__loader__", "py_any_none()"),
+                    ("__spec__", "py_any_none()"),
+                    ("__cached__", "py_any_none()")]:
+                lines.append(
+                    f"        py_dict_set_sp(_d, {c_escape(attr)},"
+                    f" (void *)({code}));")
+            for const, (t, expr) in sorted(
+                    SHIM_CONSTS.get(name, {}).items()):
+                if t in ("file", "list:str"):
+                    continue
+                try:
+                    code = self.cast(f"({expr})", t, "any")
+                except Exception:
+                    continue
+                lines.append(
+                    "        py_dict_set_sp(_d, "
+                    f"{c_escape(const)}, (void *)({code}));")
+            if name == "json":
+                for fn_name in ("dumps", "loads"):
+                    lines.append(
+                        "        py_dict_set_sp(_d, "
+                        f"{c_escape(fn_name)}, (void *)"
+                        "py_any_builtin_fn("
+                        f"{c_escape('__pyaot_json_' + fn_name)}));")
+            if name == "math":
+                for fn_name in sorted(math_fns):
+                    lines.append(
+                        "        py_dict_set_sp(_d, "
+                        f"{c_escape(fn_name)}, (void *)"
+                        "py_any_builtin_fn("
+                        f"{c_escape('__pyaot_math_' + fn_name)}));")
+                for const, expr in sorted(MATH_CONSTS.items()):
+                    try:
+                        code = self.cast(f"({expr})", "float", "any")
+                    except Exception:
+                        continue
+                    lines.append(
+                        "        py_dict_set_sp(_d, "
+                        f"{c_escape(const)}, (void *)({code}));")
+            lines.append(
+                "        return py_any_container(PY_ANY_DICT, "
+                "_d, \"str;any\");")
+            lines.append("    }")
+        lines.append("    return py_any_none();")
+        lines.append("}")
+        lines.append("")
+        return lines
+
+    def gen_atexit_handler(self):
+        """C atexit handler running the atexit shim callbacks
+        (standalone only; under --ffi the real atexit module is
+        used and pyffi_flush_stdio runs its callbacks)."""
+        c = self.c
+        if c.ffi or "atexit" not in c.modules:
+            return []
+        fn = c.modules["atexit"].functions.get("_run_exitfuncs")
+        if fn is None:
+            return []
+        return [
+            "static PYAOT_UNUSED void py_pyaot_atexit_handler"
+            "(void) {",
+            "    if (g_init_state_atexit != 2) return;",
+            "    jmp_buf _buf;",
+            "    jmp_buf *_prev = py_handler;",
+            "    py_handler = &_buf;",
+            "    if (setjmp(_buf) == 0) {",
+            f"        {fn.c_name}();",
+            "    }",
+            "    py_handler = _prev;",
+            "}",
+            "",
+        ]
+
     def gen_module_init(self, module):
         scope = Scope(module)
         body = list(module.tree.body)
@@ -32860,7 +33266,12 @@ class CodeGenerator:
                                   f"pyffi_delitem({base}, {key_code});")
                         continue
                     idx, idx_t = self.gen_expr(target.slice, scope)
-                    if is_class(bt):
+                    if bt == "any":
+                        self.emit(
+                            indent,
+                            f"py_any_delitem({base}, "
+                            f"{self.cast(idx, idx_t, 'any')});")
+                    elif is_class(bt):
                         call = self.dunder_call_code(
                             base, bt, "__delitem__", [idx], [idx_t],
                             "void", None, node, what="item deletion")
@@ -35749,6 +36160,22 @@ class CodeGenerator:
                 if self.c.classes[key].is_exception:
                     tmp = self.temp("exc")
                     self.extra_decl(f"{c_type(t)} {tmp};")
+                    args_t = self.field_storage.get(
+                        "args",
+                        self.c.classes[key].fields.get(
+                            "args", "list[str]"))
+                    if args_t == "any":
+                        # Field storage widened to Any by another
+                        # class with an .args attribute (e.g.
+                        # functools.partial in the same program);
+                        # the synthesized exception __init__ still
+                        # stores a List* of message strings.
+                        return (f"({{ {tmp} = {code}; "
+                                f"{tmp}->f_args && "
+                                f"((List *){tmp}->f_args)->len > 0 "
+                                f"? py_list_get_s("
+                                f"(List *){tmp}->f_args, 0) "
+                                f": py_strdup(\"\"); }})")
                     return (f"({{ {tmp} = {code}; "
                             f"{tmp}->f_args && {tmp}->f_args->len > 0 "
                             f"? py_list_get_s({tmp}->f_args, 0) "
@@ -39745,6 +40172,10 @@ class CodeGenerator:
                 fn_code = (f"pyffi_import_attr({c_escape(mod)}, "
                            f"{c_escape(name)})")
             return self.foreign_call_code(fn_code, node, scope), "foreign"
+        if mod == "_pyaot_import":
+            code, _t = self.gen_expr(node.args[0], scope)
+            return (f"py_pyaot_module_{name}("
+                    f"{self.cast(code, _t, 'str')})", "any")
         if mod == "re":
             args = self.c._re_call_args(name, node, is_method=False)
             return self._re_call_code(name, args, scope, node)

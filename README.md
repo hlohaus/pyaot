@@ -633,6 +633,52 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `ThreadingHTTPServer` is sequential (single-threaded
     runtime; correct but not concurrent). Under `--ffi` the
     real stdlib is used for `subprocess`/`socket`/`http.*`.
+  - `operator`: the full function set (arithmetic, comparison,
+    bitwise, in-place, `concat`/`contains`/`countOf`/`indexOf`,
+    `getitem`/`setitem`/`delitem`, `truth`/`is_`/`is_not`/`call`,
+    `index`, `length_hint`) plus `itemgetter`/`attrgetter`/
+    `methodcaller` and the dunder aliases.
+  - `ipaddress`: `IPv4Address`/`IPv6Address`, networks and
+    interfaces, strict parsing (leading zeros, scope ids,
+    embedded IPv4 tails), containment, `hosts()`, subnets/
+    supernet, `overlaps`/`subnet_of`/`supernet_of`,
+    `address_exclude`, `collapse_addresses`,
+    `summarize_address_range`, packed/exploded/compressed/
+    reverse-pointer forms, `ipv4_mapped`/`sixtofour`/`teredo`,
+    and the IANA `is_private`/`is_global` registries.
+  - `atexit`: `register`/`unregister` (including decorator form),
+    callbacks run LIFO at exit on normal return, `sys.exit`,
+    `SystemExit`, and unhandled-exception paths (`os._exit`
+    skips them, like CPython); a failing callback is reported on
+    stderr and does not stop the remaining callbacks or change
+    the exit code. Under `--ffi` the real stdlib registry is run
+    before the embedded interpreter shuts down.
+  - `importlib`: `import_module`/`reload`/`invalidate_caches`
+    over a compiler-generated registry of the modules compiled
+    into the program (local modules/packages, embedded shims,
+    native shim namespaces); literal
+    `import_module("shim")` calls pull that shim into the
+    compiled graph. Module objects are `types.ModuleType`
+    instances whose attributes are a snapshot of the module
+    namespace at import time (refreshed on each import/reload;
+    writing to the module object does not write back into
+    compiled globals). `importlib.util`: `find_spec`,
+    `resolve_name`, `spec_from_file_location`, `module_from_spec`
+    (the loader's `exec_module` raises `NotImplementedError`:
+    dynamic loading of arbitrary `.py` files needs `--ffi`).
+    `importlib.metadata`: `version`/`distribution`/`metadata`/
+    `files`/`requires`/`distributions`/`entry_points` over an
+    honestly empty registry standalone (no installed
+    distributions; `PackageNotFoundError`), with `Distribution`/
+    `EntryPoint`/`EntryPoints` value classes. `importlib.
+    resources`: filesystem-backed `files()`/`as_file` and the
+    legacy `read_text`/`read_binary`/`is_resource`/`contents`
+    when the anchor package has a real `__path__`/`__file__` on
+    disk. `importlib.abc`: minimal finder/loader base classes.
+    Modules not compiled into the program raise
+    `ModuleNotFoundError` / `find_spec` returns `None`. Under
+    `--ffi` the real stdlib is used for `operator`, `ipaddress`,
+    `atexit`, and `importlib.*`.
   - `os` process/fd primitives: `pipe`, `fork`, `execv`/`execve`,
     `_exit`, `waitpid`, `kill`, `dup`/`dup2`, `close`, `read`,
     `write`, `open`, `setsid`, `getppid`, `isatty`,
@@ -1233,15 +1279,18 @@ timeout; `tools/recount.py` caches results by file+compiler hash
 so re-recounts are incremental). Latest, 2026-12-13 against g4f
 upstream `1063c71` (264 files) after adding the `functools`,
 `contextlib`, `platform`, `binascii`, `secrets`, `copy`, `types`,
-and `mimetypes` shims, then `subprocess`, `socket`, and `http`:
-standalone **34/264** compile (was 0/264 before the first eight
+and `mimetypes` shims, then `subprocess`, `socket`, and `http`,
+then `importlib`, `operator`, `ipaddress`, and `atexit`:
+standalone **35/264** compile (was 0/264 before the first eight
 shims, when `functools` alone blocked 68 files and `contextlib`
-30). `subprocess` (36 files), `http` (28), and `socket` (8) no
-longer block anything, but the files they unblocked now fail on
-their next missing import, so the count is unchanged; 205 files
-are blocked by 35 missing imports (32 top-level packages),
-largest `aiohttp` (61), `importlib` (47), `requests` (14),
-`operator` (14), `ipaddress` (7). `--ffi`
+30; 34/264 before the last four). None of `subprocess` (36
+files), `http` (28), `socket` (8), `importlib` (47), `operator`
+(14), `ipaddress` (7), or `atexit` (5) block anything any more,
+but nearly every file they unblocked now fails on its next
+missing import deeper in the graph; 205 files are blocked by 30
+missing imports (28 top-level packages), largest `aiohttp`
+(130, up from 61 as more of the graph is reached), `requests`
+(15), `weakref` (6), `uvicorn`/`markitdown` (5 each). `--ffi`
 sampled every 6th file **44/44** compile (2026-12-12; a full
 `--ffi` recount is impractical because each entry point re-infers
 its whole dependency graph, ~14 s for large-graph files even
@@ -1445,7 +1494,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
 | dynamic class creation `type(name, bases, dict)` | partial | under `--ffi` creates a real foreign class usable as a foreign value; native lambda/function members in the namespace cannot cross (runtime `TypeError`); standalone clear compile error |

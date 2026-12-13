@@ -10162,6 +10162,2599 @@ def test(HandlerClass: Any = BaseHTTPRequestHandler,
     httpd.server_close()
 '''
 
+_OPERATOR = r'''
+# operator subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  The full CPython
+# operator function set is provided; each function applies the
+# corresponding operator to its arguments, so semantics (including
+# exceptions) match the equivalent expression.
+from typing import Any
+
+__all__ = [
+    "abs", "add", "and_", "attrgetter", "call", "concat",
+    "contains", "countOf", "delitem", "eq", "floordiv", "ge",
+    "getitem", "gt", "iadd", "iand", "iconcat", "ifloordiv",
+    "ilshift", "imatmul", "imod", "imul", "index", "indexOf",
+    "inv", "invert", "ior", "ipow", "irshift", "is_", "is_not",
+    "isub", "itemgetter", "itruediv", "ixor", "le", "length_hint",
+    "lshift", "lt", "matmul", "methodcaller", "mod", "mul", "ne",
+    "neg", "not_", "or_", "pos", "pow", "rshift", "setitem",
+    "sub", "truediv", "truth", "xor",
+]
+
+
+def abs(a: Any) -> Any:
+    method: Any = getattr(a, "__abs__", None)
+    if method is not None:
+        return method()
+    if a < 0:
+        return -a
+    return a
+
+
+def add(a: Any, b: Any) -> Any:
+    return a + b
+
+
+def and_(a: Any, b: Any) -> Any:
+    return a & b
+
+
+def call(obj: Any, *args: list[Any],
+         **kwargs: dict[str, Any]) -> Any:
+    return obj(*args, **kwargs)
+
+
+def concat(a: Any, b: Any) -> Any:
+    return a + b
+
+
+def contains(a: Any, b: Any) -> bool:
+    return b in a
+
+
+def countOf(a: Any, b: Any) -> int:
+    count = 0
+    for item in a:
+        if item is b or item == b:
+            count += 1
+    return count
+
+
+def delitem(a: Any, b: Any) -> None:
+    del a[b]
+    return None
+
+
+def eq(a: Any, b: Any) -> Any:
+    return a == b
+
+
+def floordiv(a: Any, b: Any) -> Any:
+    return a // b
+
+
+def ge(a: Any, b: Any) -> Any:
+    return a >= b
+
+
+def getitem(a: Any, b: Any) -> Any:
+    return a[b]
+
+
+def gt(a: Any, b: Any) -> Any:
+    return a > b
+
+
+def iadd(a: Any, b: Any) -> Any:
+    a += b
+    return a
+
+
+def iand(a: Any, b: Any) -> Any:
+    a &= b
+    return a
+
+
+def iconcat(a: Any, b: Any) -> Any:
+    a += b
+    return a
+
+
+def ifloordiv(a: Any, b: Any) -> Any:
+    a //= b
+    return a
+
+
+def ilshift(a: Any, b: Any) -> Any:
+    a <<= b
+    return a
+
+
+def imatmul(a: Any, b: Any) -> Any:
+    a @= b
+    return a
+
+
+def imod(a: Any, b: Any) -> Any:
+    a %= b
+    return a
+
+
+def imul(a: Any, b: Any) -> Any:
+    a *= b
+    return a
+
+
+def index(a: Any) -> int:
+    if isinstance(a, bool):
+        return int(a)
+    if isinstance(a, int):
+        return a
+    method: Any = getattr(a, "__index__", None)
+    if method is not None:
+        result: Any = method()
+        if isinstance(result, bool):
+            return int(result)
+        if isinstance(result, int):
+            return result
+        raise TypeError("__index__ returned non-int "
+                        "(type " + type(result).__name__ + ")")
+    raise TypeError("'" + type(a).__name__ +
+                    "' object cannot be interpreted as an integer")
+
+
+def indexOf(a: Any, b: Any) -> int:
+    index = 0
+    for item in a:
+        if item is b or item == b:
+            return index
+        index += 1
+    raise ValueError("sequence.index(x): x not in sequence")
+
+
+def inv(a: Any) -> Any:
+    return ~a
+
+
+def invert(a: Any) -> Any:
+    return ~a
+
+
+def ior(a: Any, b: Any) -> Any:
+    a |= b
+    return a
+
+
+def ipow(a: Any, b: Any) -> Any:
+    a **= b
+    return a
+
+
+def irshift(a: Any, b: Any) -> Any:
+    a >>= b
+    return a
+
+
+def is_(a: Any, b: Any) -> bool:
+    return a is b
+
+
+def is_not(a: Any, b: Any) -> bool:
+    return a is not b
+
+
+def isub(a: Any, b: Any) -> Any:
+    a -= b
+    return a
+
+
+def itruediv(a: Any, b: Any) -> Any:
+    a /= b
+    return a
+
+
+def ixor(a: Any, b: Any) -> Any:
+    a ^= b
+    return a
+
+
+def le(a: Any, b: Any) -> Any:
+    return a <= b
+
+
+def length_hint(obj: Any, default: int = 0) -> int:
+    try:
+        return len(obj)
+    except TypeError:
+        pass
+    method: Any = getattr(obj, "__length_hint__", None)
+    if method is not None:
+        result: Any = method()
+        if isinstance(result, int) and result >= 0:
+            return result
+        raise TypeError("__length_hint__() should return >= 0")
+    return default
+
+
+def lshift(a: Any, b: Any) -> Any:
+    return a << b
+
+
+def lt(a: Any, b: Any) -> Any:
+    return a < b
+
+
+def matmul(a: Any, b: Any) -> Any:
+    return a @ b
+
+
+def mod(a: Any, b: Any) -> Any:
+    return a % b
+
+
+def mul(a: Any, b: Any) -> Any:
+    return a * b
+
+
+def ne(a: Any, b: Any) -> Any:
+    return a != b
+
+
+def neg(a: Any) -> Any:
+    return -a
+
+
+def not_(a: Any) -> bool:
+    return not a
+
+
+def or_(a: Any, b: Any) -> Any:
+    return a | b
+
+
+def pos(a: Any) -> Any:
+    return +a
+
+
+def pow(a: Any, b: Any) -> Any:
+    return a ** b
+
+
+def rshift(a: Any, b: Any) -> Any:
+    return a >> b
+
+
+def setitem(a: Any, b: Any, c: Any) -> None:
+    a[b] = c
+    return None
+
+
+def sub(a: Any, b: Any) -> Any:
+    return a - b
+
+
+def truediv(a: Any, b: Any) -> Any:
+    return a / b
+
+
+def truth(a: Any) -> bool:
+    return bool(a)
+
+
+def xor(a: Any, b: Any) -> Any:
+    return a ^ b
+
+
+class itemgetter:
+    def __init__(self, *items: list[Any]):
+        if len(items) == 0:
+            raise TypeError("itemgetter expected 1 argument, "
+                            "got 0")
+        stored: Any = []
+        for item in items:
+            stored.append(item)
+        self.items: Any = tuple(stored)
+
+    def __call__(self, obj: Any) -> Any:
+        if len(self.items) == 1:
+            return obj[self.items[0]]
+        result: Any = []
+        for item in self.items:
+            result.append(obj[item])
+        return tuple(result)
+
+    def __repr__(self) -> str:
+        parts: Any = []
+        for item in self.items:
+            parts.append(repr(item))
+        return "operator.itemgetter(" + ", ".join(parts) + ")"
+
+
+class attrgetter:
+    def __init__(self, *attrs: list[Any]):
+        if len(attrs) == 0:
+            raise TypeError("attrgetter expected 1 argument, "
+                            "got 0")
+        for attr in attrs:
+            if not isinstance(attr, str):
+                raise TypeError("attribute name must be a string")
+        stored: Any = []
+        for attr in attrs:
+            stored.append(attr)
+        self.attrs: Any = tuple(stored)
+
+    def _get_one(self, obj: Any, attr: str) -> Any:
+        result: Any = obj
+        for part in attr.split("."):
+            result = getattr(result, part)
+        return result
+
+    def __call__(self, obj: Any) -> Any:
+        if len(self.attrs) == 1:
+            return self._get_one(obj, self.attrs[0])
+        result: Any = []
+        for attr in self.attrs:
+            result.append(self._get_one(obj, attr))
+        return tuple(result)
+
+    def __repr__(self) -> str:
+        parts: Any = []
+        for attr in self.attrs:
+            parts.append(repr(attr))
+        return "operator.attrgetter(" + ", ".join(parts) + ")"
+
+
+class methodcaller:
+    def __init__(self, name: Any, *args: list[Any],
+                 **kwargs: dict[str, Any]):
+        if not isinstance(name, str):
+            raise TypeError("method name must be a string")
+        self.name: Any = name
+        stored: Any = []
+        for arg in args:
+            stored.append(arg)
+        self.args: Any = tuple(stored)
+        kw: Any = {}
+        for key in kwargs:
+            kw[key] = kwargs[key]
+        self.kwargs: Any = kw
+
+    def __call__(self, obj: Any) -> Any:
+        method: Any = getattr(obj, self.name)
+        return method(*self.args, **self.kwargs)
+
+    def __repr__(self) -> str:
+        parts: Any = [repr(self.name)]
+        for arg in self.args:
+            parts.append(repr(arg))
+        for key in self.kwargs:
+            parts.append(key + "=" + repr(self.kwargs[key]))
+        return "operator.methodcaller(" + ", ".join(parts) + ")"
+
+
+
+def __abs__(a: Any) -> Any:
+    return abs(a)
+
+def __add__(a: Any, b: Any) -> Any:
+    return add(a, b)
+
+def __and__(a: Any, b: Any) -> Any:
+    return and_(a, b)
+
+def __call__(obj: Any, *args: list[Any],
+             **kwargs: dict[str, Any]) -> Any:
+    return call(obj, *args, **kwargs)
+
+def __concat__(a: Any, b: Any) -> Any:
+    return concat(a, b)
+
+def __contains__(a: Any, b: Any) -> Any:
+    return contains(a, b)
+
+def __delitem__(a: Any, b: Any) -> Any:
+    return delitem(a, b)
+
+def __eq__(a: Any, b: Any) -> Any:
+    return eq(a, b)
+
+def __floordiv__(a: Any, b: Any) -> Any:
+    return floordiv(a, b)
+
+def __ge__(a: Any, b: Any) -> Any:
+    return ge(a, b)
+
+def __getitem__(a: Any, b: Any) -> Any:
+    return getitem(a, b)
+
+def __gt__(a: Any, b: Any) -> Any:
+    return gt(a, b)
+
+def __iadd__(a: Any, b: Any) -> Any:
+    return iadd(a, b)
+
+def __iand__(a: Any, b: Any) -> Any:
+    return iand(a, b)
+
+def __iconcat__(a: Any, b: Any) -> Any:
+    return iconcat(a, b)
+
+def __ifloordiv__(a: Any, b: Any) -> Any:
+    return ifloordiv(a, b)
+
+def __ilshift__(a: Any, b: Any) -> Any:
+    return ilshift(a, b)
+
+def __imatmul__(a: Any, b: Any) -> Any:
+    return imatmul(a, b)
+
+def __imod__(a: Any, b: Any) -> Any:
+    return imod(a, b)
+
+def __imul__(a: Any, b: Any) -> Any:
+    return imul(a, b)
+
+def __index__(a: Any) -> Any:
+    return index(a)
+
+def __inv__(a: Any) -> Any:
+    return inv(a)
+
+def __invert__(a: Any) -> Any:
+    return invert(a)
+
+def __ior__(a: Any, b: Any) -> Any:
+    return ior(a, b)
+
+def __ipow__(a: Any, b: Any) -> Any:
+    return ipow(a, b)
+
+def __irshift__(a: Any, b: Any) -> Any:
+    return irshift(a, b)
+
+def __is__(a: Any, b: Any) -> Any:
+    return is_(a, b)
+
+def __is_not__(a: Any, b: Any) -> Any:
+    return is_not(a, b)
+
+def __isub__(a: Any, b: Any) -> Any:
+    return isub(a, b)
+
+def __itruediv__(a: Any, b: Any) -> Any:
+    return itruediv(a, b)
+
+def __ixor__(a: Any, b: Any) -> Any:
+    return ixor(a, b)
+
+def __le__(a: Any, b: Any) -> Any:
+    return le(a, b)
+
+def __lshift__(a: Any, b: Any) -> Any:
+    return lshift(a, b)
+
+def __lt__(a: Any, b: Any) -> Any:
+    return lt(a, b)
+
+def __matmul__(a: Any, b: Any) -> Any:
+    return matmul(a, b)
+
+def __mod__(a: Any, b: Any) -> Any:
+    return mod(a, b)
+
+def __mul__(a: Any, b: Any) -> Any:
+    return mul(a, b)
+
+def __ne__(a: Any, b: Any) -> Any:
+    return ne(a, b)
+
+def __neg__(a: Any) -> Any:
+    return neg(a)
+
+def __not__(a: Any) -> Any:
+    return not_(a)
+
+def __or__(a: Any, b: Any) -> Any:
+    return or_(a, b)
+
+def __pos__(a: Any) -> Any:
+    return pos(a)
+
+def __pow__(a: Any, b: Any) -> Any:
+    return pow(a, b)
+
+def __rshift__(a: Any, b: Any) -> Any:
+    return rshift(a, b)
+
+def __setitem__(a: Any, b: Any, c: Any) -> Any:
+    return setitem(a, b, c)
+
+def __sub__(a: Any, b: Any) -> Any:
+    return sub(a, b)
+
+def __truediv__(a: Any, b: Any) -> Any:
+    return truediv(a, b)
+
+def __truth__(a: Any) -> Any:
+    return truth(a)
+
+def __xor__(a: Any, b: Any) -> Any:
+    return xor(a, b)
+'''
+
+_IPADDRESS = r'''
+# ipaddress subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# IPv4/IPv6 addresses, networks and interfaces: parsing (strict
+# dotted-decimal IPv4, RFC 4291 IPv6 with :: compression,
+# embedded IPv4 tail and %scope_id), containment, hosts(),
+# subnets()/supernet(), overlaps/subnet_of/supernet_of,
+# address_exclude(), collapse_addresses() and
+# summarize_address_range().  is_private/is_global follow the
+# IANA special-purpose registries as in CPython 3.12.
+from typing import Any
+
+__all__ = [
+    "ip_address", "ip_network", "ip_interface",
+    "IPv4Address", "IPv4Network", "IPv4Interface",
+    "IPv6Address", "IPv6Network", "IPv6Interface",
+    "AddressValueError", "NetmaskValueError",
+    "v4_int_to_packed", "v6_int_to_packed",
+    "collapse_addresses", "summarize_address_range",
+    "get_mixed_type_key",
+]
+
+
+class AddressValueError(ValueError):
+    pass
+
+
+class NetmaskValueError(ValueError):
+    pass
+
+
+def _parse_ipv4(text: str) -> int:
+    parts = text.split(".")
+    if len(parts) != 4:
+        raise AddressValueError(
+            "Expected 4 octets in " + repr(text))
+    value = 0
+    for part in parts:
+        if len(part) == 0:
+            raise AddressValueError(
+                "Empty octet in " + repr(text))
+        if len(part) > 1 and part[0] == "0":
+            raise AddressValueError(
+                "Leading zeros are not permitted in " +
+                repr(text))
+        for ch in part:
+            if ch < "0" or ch > "9":
+                raise AddressValueError(
+                    "Only decimal digits permitted in " +
+                    repr(part) + " in " + repr(text))
+        octet = int(part)
+        if octet > 255:
+            raise AddressValueError(
+                "Octet " + part + " (> 255) not permitted in " +
+                repr(text))
+        value = (value << 8) | octet
+    return value
+
+
+def _format_ipv4(value: int) -> str:
+    return (str((value >> 24) & 255) + "." +
+            str((value >> 16) & 255) + "." +
+            str((value >> 8) & 255) + "." +
+            str(value & 255))
+
+
+def _hex(value: int, width: int = 0) -> str:
+    digits = "0123456789abcdef"
+    if value == 0:
+        text = "0"
+    else:
+        chars: Any = []
+        while value > 0:
+            chars.append(digits[value & 15])
+            value >>= 4
+        chars.reverse()
+        text = "".join(chars)
+    while len(text) < width:
+        text = "0" + text
+    return text
+
+
+def _parse_ipv6(text: str) -> int:
+    if len(text) == 0:
+        raise AddressValueError("Address cannot be empty")
+    if text.count("::") > 1:
+        raise AddressValueError(
+            "At most one '::' permitted in " + repr(text))
+    # Embedded IPv4 tail counts as two groups.
+    tail_value: Any = None
+    body = text
+    if "." in text:
+        cut = text.rfind(":")
+        if cut < 0:
+            raise AddressValueError(
+                "Invalid IPv6 address " + repr(text))
+        tail_value = _parse_ipv4(text[cut + 1:])
+        body = text[:cut]
+        if body.endswith(":") and not body.endswith("::"):
+            body = body + ":"
+    if "::" in body:
+        left, right = body.split("::", 1)
+        left_groups = [] if left == "" else left.split(":")
+        right_groups = [] if right == "" else right.split(":")
+        tail_groups = 2 if tail_value is not None else 0
+        missing = 8 - len(left_groups) - len(right_groups) \
+            - tail_groups
+        if missing < 1:
+            raise AddressValueError(
+                "Too many groups in " + repr(text))
+        groups: Any = []
+        for group in left_groups:
+            groups.append(group)
+        for _i in range(missing):
+            groups.append("0")
+        for group in right_groups:
+            groups.append(group)
+    else:
+        if body.startswith(":") or body.endswith(":"):
+            raise AddressValueError(
+                "Invalid IPv6 address " + repr(text))
+        groups = body.split(":")
+        tail_groups = 2 if tail_value is not None else 0
+        if len(groups) + tail_groups != 8:
+            raise AddressValueError(
+                "Exactly 8 groups expected in " + repr(text))
+    value = 0
+    count = len(groups)
+    for i in range(count):
+        group = groups[i]
+        if len(group) == 0 or len(group) > 4:
+            raise AddressValueError(
+                "Invalid group " + repr(group) + " in " +
+                repr(text))
+        for ch in group:
+            if ch not in "0123456789abcdefABCDEF":
+                raise AddressValueError(
+                    "Only hex digits permitted in " +
+                    repr(group) + " in " + repr(text))
+        value = (value << 16) | int(group, 16)
+    if tail_value is not None:
+        value = (value << 32) | tail_value
+    return value
+
+
+def _ipv6_groups(value: int) -> Any:
+    groups: Any = []
+    for shift in (112, 96, 80, 64, 48, 32, 16, 0):
+        groups.append((value >> shift) & 65535)
+    return groups
+
+
+def _format_ipv6(value: int) -> str:
+    groups = _ipv6_groups(value)
+    # Longest run of zero groups (length >= 2), first one wins.
+    best_start = -1
+    best_len = 0
+    run_start = -1
+    run_len = 0
+    for i in range(8):
+        if groups[i] == 0:
+            if run_start < 0:
+                run_start = i
+                run_len = 1
+            else:
+                run_len += 1
+            if run_len > best_len:
+                best_start = run_start
+                best_len = run_len
+        else:
+            run_start = -1
+            run_len = 0
+    if best_len < 2:
+        best_start = -1
+    parts: Any = []
+    i = 0
+    while i < 8:
+        if i == best_start:
+            parts.append("")
+            if i == 0:
+                parts.append("")
+            i += best_len
+            if i >= 8:
+                parts.append("")
+            continue
+        parts.append(_hex(groups[i]))
+        i += 1
+    return ":".join(parts)
+
+
+def v4_int_to_packed(address: int) -> bytes:
+    if address < 0 or address > 4294967295:
+        raise ValueError("IPv4 address out of range")
+    return address.to_bytes(4, "big")
+
+
+def v6_int_to_packed(address: int) -> bytes:
+    if address < 0 or address >= (1 << 128):
+        raise ValueError("IPv6 address out of range")
+    return address.to_bytes(16, "big")
+
+
+class _BaseAddress:
+    version = 0
+    max_prefixlen = 0
+
+    def __init__(self, value: int):
+        self._ip: Any = value
+
+    def __int__(self) -> int:
+        return self._ip
+
+    def __index__(self) -> int:
+        return self._ip
+
+    def __hash__(self) -> int:
+        return hash(self._ip)
+
+    def __eq__(self, other: Any) -> Any:
+        if not isinstance(other, _BaseAddress):
+            return NotImplemented
+        if self.version != other.version:
+            return False
+        return self._ip == other._ip
+
+    def __ne__(self, other: Any) -> Any:
+        result: Any = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __lt__(self, other: Any) -> Any:
+        if not isinstance(other, _BaseAddress):
+            return NotImplemented
+        if self.version != other.version:
+            raise TypeError("Addresses are not of the same "
+                            "version")
+        return self._ip < other._ip
+
+    def __le__(self, other: Any) -> Any:
+        if not isinstance(other, _BaseAddress):
+            return NotImplemented
+        if self.version != other.version:
+            raise TypeError("Addresses are not of the same "
+                            "version")
+        return self._ip <= other._ip
+
+    def __gt__(self, other: Any) -> Any:
+        if not isinstance(other, _BaseAddress):
+            return NotImplemented
+        if self.version != other.version:
+            raise TypeError("Addresses are not of the same "
+                            "version")
+        return self._ip > other._ip
+
+    def __ge__(self, other: Any) -> Any:
+        if not isinstance(other, _BaseAddress):
+            return NotImplemented
+        if self.version != other.version:
+            raise TypeError("Addresses are not of the same "
+                            "version")
+        return self._ip >= other._ip
+
+    def __add__(self, other: Any) -> Any:
+        if not isinstance(other, int):
+            return NotImplemented
+        if self.version == 4:
+            return IPv4Address(self._ip + other)
+        return IPv6Address(self._ip + other)
+
+    def __sub__(self, other: Any) -> Any:
+        if not isinstance(other, int):
+            return NotImplemented
+        if self.version == 4:
+            return IPv4Address(self._ip - other)
+        return IPv6Address(self._ip - other)
+
+    def __repr__(self) -> str:
+        return type(self).__name__ + "(" + repr(str(self)) + ")"
+
+    @property
+    def packed(self) -> bytes:
+        return self._ip.to_bytes(self.max_prefixlen // 8, "big")
+
+    def __str__(self) -> str:
+        if self.version == 4:
+            return _format_ipv4(self._ip)
+        return _format_ipv6(self._ip)
+
+    @property
+    def exploded(self) -> str:
+        if self.version == 4:
+            return _format_ipv4(self._ip)
+        return _format_ipv6(self._ip)
+
+    @property
+    def compressed(self) -> str:
+        if self.version == 4:
+            return _format_ipv4(self._ip)
+        return _format_ipv6(self._ip)
+
+    def _in_networks(self, networks: Any) -> bool:
+        for network in networks:
+            if self in network:
+                return True
+        return False
+
+
+class IPv4Address(_BaseAddress):
+    version = 4
+    max_prefixlen = 32
+
+    def __init__(self, address: Any):
+        if isinstance(address, IPv4Address):
+            value = address._ip
+        elif isinstance(address, int):
+            if address < 0 or address > 4294967295:
+                raise AddressValueError(
+                    "IPv4 address out of range: " +
+                    repr(address))
+            value = address
+        elif isinstance(address, (bytes, bytearray)):
+            if len(address) != 4:
+                raise AddressValueError(
+                    "IPv4 address must be 4 bytes")
+            value = int.from_bytes(bytes(address), "big")
+        elif isinstance(address, str):
+            value = _parse_ipv4(address)
+        else:
+            raise TypeError(
+                "IPv4Address() argument must be int, str or "
+                "bytes, not " + type(address).__name__)
+        self._ip: Any = value
+
+    def __str__(self) -> str:
+        return _format_ipv4(self._ip)
+
+    @property
+    def reverse_pointer(self) -> str:
+        parts = _format_ipv4(self._ip).split(".")
+        parts.reverse()
+        return ".".join(parts) + ".in-addr.arpa"
+
+    @property
+    def is_unspecified(self) -> bool:
+        return self._ip == 0
+
+    @property
+    def is_loopback(self) -> bool:
+        return self in IPv4Network("127.0.0.0/8")
+
+    @property
+    def is_link_local(self) -> bool:
+        return self in IPv4Network("169.254.0.0/16")
+
+    @property
+    def is_multicast(self) -> bool:
+        return self in IPv4Network("224.0.0.0/4")
+
+    @property
+    def is_reserved(self) -> bool:
+        return self in IPv4Network("240.0.0.0/4")
+
+    @property
+    def is_private(self) -> bool:
+        networks: Any = [
+            IPv4Network("0.0.0.0/8"), IPv4Network("10.0.0.0/8"),
+            IPv4Network("127.0.0.0/8"),
+            IPv4Network("169.254.0.0/16"),
+            IPv4Network("172.16.0.0/12"),
+            IPv4Network("192.0.0.0/24"),
+            IPv4Network("192.0.0.170/31"),
+            IPv4Network("192.0.2.0/24"),
+            IPv4Network("192.168.0.0/16"),
+            IPv4Network("198.18.0.0/15"),
+            IPv4Network("198.51.100.0/24"),
+            IPv4Network("203.0.113.0/24"),
+            IPv4Network("240.0.0.0/4"),
+            IPv4Network("255.255.255.255/32"),
+        ]
+        if not self._in_networks(networks):
+            return False
+        exceptions: Any = [IPv4Network("192.0.0.9/32"),
+                           IPv4Network("192.0.0.10/32")]
+        return not self._in_networks(exceptions)
+
+    @property
+    def is_global(self) -> bool:
+        if self in IPv4Network("100.64.0.0/10"):
+            return False
+        return not self.is_private
+
+
+class IPv6Address(_BaseAddress):
+    version = 6
+    max_prefixlen = 128
+
+    def __init__(self, address: Any):
+        self.scope_id: Any = None
+        if isinstance(address, IPv6Address):
+            value = address._ip
+            self.scope_id = address.scope_id
+        elif isinstance(address, int):
+            if address < 0 or address >= (1 << 128):
+                raise AddressValueError(
+                    "IPv6 address out of range: " +
+                    repr(address))
+            value = address
+        elif isinstance(address, (bytes, bytearray)):
+            if len(address) != 16:
+                raise AddressValueError(
+                    "IPv6 address must be 16 bytes")
+            value = int.from_bytes(bytes(address), "big")
+        elif isinstance(address, str):
+            text = address
+            if "%" in text:
+                text, scope = text.split("%", 1)
+                if scope == "":
+                    raise AddressValueError(
+                        "Invalid IPv6 address " + repr(address))
+                self.scope_id = scope
+            value = _parse_ipv6(text)
+        else:
+            raise TypeError(
+                "IPv6Address() argument must be int, str or "
+                "bytes, not " + type(address).__name__)
+        self._ip: Any = value
+
+    def __str__(self) -> str:
+        text = _format_ipv6(self._ip)
+        if self.scope_id is not None:
+            text = text + "%" + self.scope_id
+        return text
+
+    @property
+    def exploded(self) -> str:
+        parts: Any = []
+        for group in _ipv6_groups(self._ip):
+            parts.append(_hex(group, 4))
+        text = ":".join(parts)
+        if self.scope_id is not None:
+            text = text + "%" + self.scope_id
+        return text
+
+    @property
+    def compressed(self) -> str:
+        text = _format_ipv6(self._ip)
+        if self.scope_id is not None:
+            text = text + "%" + self.scope_id
+        return text
+
+    @property
+    def reverse_pointer(self) -> str:
+        digits = _hex(self._ip, 32)
+        chars: Any = []
+        for ch in digits:
+            chars.append(ch)
+        chars.reverse()
+        return ".".join(chars) + ".ip6.arpa"
+
+    @property
+    def ipv4_mapped(self) -> Any:
+        if self._ip >> 32 == 65535:
+            return IPv4Address(self._ip & 4294967295)
+        return None
+
+    @property
+    def sixtofour(self) -> Any:
+        if self._ip >> 112 == 8194:
+            return IPv4Address((self._ip >> 80) & 4294967295)
+        return None
+
+    @property
+    def teredo(self) -> Any:
+        if self._ip >> 96 == 536936448:
+            server = IPv4Address((self._ip >> 64) & 4294967295)
+            client = IPv4Address(
+                (self._ip & 4294967295) ^ 4294967295)
+            return (server, client)
+        return None
+
+    @property
+    def is_unspecified(self) -> bool:
+        return self._ip == 0
+
+    @property
+    def is_loopback(self) -> bool:
+        return self._ip == 1
+
+    @property
+    def is_link_local(self) -> bool:
+        return self in IPv6Network("fe80::/10")
+
+    @property
+    def is_site_local(self) -> bool:
+        return self in IPv6Network("fec0::/10")
+
+    @property
+    def is_multicast(self) -> bool:
+        return self in IPv6Network("ff00::/8")
+
+    @property
+    def is_reserved(self) -> bool:
+        networks: Any = [
+            IPv6Network("::/8"), IPv6Network("100::/8"),
+            IPv6Network("200::/7"), IPv6Network("400::/6"),
+            IPv6Network("800::/5"), IPv6Network("1000::/4"),
+            IPv6Network("4000::/3"), IPv6Network("6000::/3"),
+            IPv6Network("8000::/3"), IPv6Network("a000::/3"),
+            IPv6Network("c000::/3"), IPv6Network("e000::/4"),
+            IPv6Network("f000::/5"), IPv6Network("f800::/6"),
+            IPv6Network("fe00::/9"),
+        ]
+        return self._in_networks(networks)
+
+    @property
+    def is_private(self) -> bool:
+        mapped: Any = self.ipv4_mapped
+        if mapped is not None:
+            return mapped.is_private
+        networks: Any = [
+            IPv6Network("::1/128"), IPv6Network("::/128"),
+            IPv6Network("::ffff:0:0/96"),
+            IPv6Network("64:ff9b:1::/48"),
+            IPv6Network("100::/64"), IPv6Network("2001::/23"),
+            IPv6Network("2001:db8::/32"),
+            IPv6Network("2002::/16"), IPv6Network("fc00::/7"),
+            IPv6Network("fe80::/10"),
+        ]
+        if not self._in_networks(networks):
+            return False
+        exceptions: Any = [
+            IPv6Network("2001:1::1/128"),
+            IPv6Network("2001:1::2/128"),
+            IPv6Network("2001:3::/32"),
+            IPv6Network("2001:4:112::/48"),
+            IPv6Network("2001:20::/28"),
+            IPv6Network("2001:30::/28"),
+        ]
+        return not self._in_networks(exceptions)
+
+    @property
+    def is_global(self) -> bool:
+        mapped: Any = self.ipv4_mapped
+        if mapped is not None:
+            return mapped.is_global
+        return not self.is_private
+
+
+def _split_addr_prefix(address: Any, max_prefixlen: int) -> Any:
+    # Returns (addr_part, prefix_part or None).
+    if isinstance(address, tuple):
+        if len(address) != 2:
+            raise ValueError(
+                "Expected 2 values in address tuple")
+        return (address[0], address[1])
+    if isinstance(address, str) and "/" in address:
+        addr, prefix = address.rsplit("/", 1)
+        return (addr, prefix)
+    return (address, None)
+
+
+def _prefixlen_from_mask(mask_value: int, max_prefixlen: int,
+                         original: Any) -> int:
+    # mask_value is the netmask as int; must be contiguous ones.
+    inverted = (~mask_value) & ((1 << max_prefixlen) - 1)
+    if inverted & (inverted + 1) != 0:
+        raise NetmaskValueError(
+            "Netmask " + repr(original) + " is not contiguous")
+    return max_prefixlen - inverted.bit_length()
+
+
+class _BaseNetwork:
+    version = 0
+    max_prefixlen = 0
+    _address_class: Any = None
+
+    def _setup(self, address_value: int, prefixlen: int,
+               strict: bool, original: Any) -> None:
+        if prefixlen < 0 or prefixlen > self.max_prefixlen:
+            raise NetmaskValueError(
+                "Prefix length " + str(prefixlen) +
+                " out of range")
+        host_bits = self.max_prefixlen - prefixlen
+        netmask_value = ((1 << self.max_prefixlen) - 1) ^ \
+            ((1 << host_bits) - 1)
+        network_value = address_value & netmask_value
+        if strict and network_value != address_value:
+            raise ValueError(
+                str(original) + " has host bits set")
+        self._network_value: Any = network_value
+        self._prefixlen: Any = prefixlen
+        self._netmask_value: Any = netmask_value
+
+    @property
+    def network_address(self) -> Any:
+        return self._address_class(self._network_value)
+
+    @property
+    def broadcast_address(self) -> Any:
+        host_bits = self.max_prefixlen - self._prefixlen
+        return self._address_class(
+            self._network_value | ((1 << host_bits) - 1))
+
+    @property
+    def netmask(self) -> Any:
+        return self._address_class(self._netmask_value)
+
+    @property
+    def hostmask(self) -> Any:
+        return self._address_class(
+            ((1 << self.max_prefixlen) - 1) ^ self._netmask_value)
+
+    @property
+    def prefixlen(self) -> int:
+        return self._prefixlen
+
+    @property
+    def num_addresses(self) -> int:
+        return 1 << (self.max_prefixlen - self._prefixlen)
+
+    @property
+    def with_prefixlen(self) -> str:
+        return str(self.network_address) + "/" + \
+            str(self._prefixlen)
+
+    @property
+    def with_netmask(self) -> str:
+        return str(self.network_address) + "/" + str(self.netmask)
+
+    @property
+    def with_hostmask(self) -> str:
+        return str(self.network_address) + "/" + \
+            str(self.hostmask)
+
+    @property
+    def exploded(self) -> str:
+        return self.network_address.exploded + "/" + \
+            str(self._prefixlen)
+
+    @property
+    def compressed(self) -> str:
+        return self.with_prefixlen
+
+    @property
+    def reverse_pointer(self) -> str:
+        return self.network_address.reverse_pointer
+
+    def __str__(self) -> str:
+        return str(self.network_address) + "/" + \
+            str(self._prefixlen)
+
+    def __repr__(self) -> str:
+        return type(self).__name__ + "(" + repr(str(self)) + ")"
+
+    def __hash__(self) -> int:
+        return hash(self._network_value ^ self._netmask_value)
+
+    def __eq__(self, other: Any) -> Any:
+        if not isinstance(other, _BaseNetwork):
+            return NotImplemented
+        return (self.version == other.version and
+                self._network_value == other._network_value and
+                self._prefixlen == other._prefixlen)
+
+    def __ne__(self, other: Any) -> Any:
+        result: Any = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __lt__(self, other: Any) -> Any:
+        if not isinstance(other, _BaseNetwork):
+            return NotImplemented
+        if self.version != other.version:
+            raise TypeError("Networks are not of the same "
+                            "version")
+        if self._network_value != other._network_value:
+            return self._network_value < other._network_value
+        return self._netmask_value < other._netmask_value
+
+    def __le__(self, other: Any) -> Any:
+        if not isinstance(other, _BaseNetwork):
+            return NotImplemented
+        if self.version != other.version:
+            raise TypeError("Networks are not of the same "
+                            "version")
+        if self._network_value != other._network_value:
+            return self._network_value < other._network_value
+        return self._netmask_value <= other._netmask_value
+
+    def __gt__(self, other: Any) -> Any:
+        if not isinstance(other, _BaseNetwork):
+            return NotImplemented
+        if self.version != other.version:
+            raise TypeError("Networks are not of the same "
+                            "version")
+        if self._network_value != other._network_value:
+            return self._network_value > other._network_value
+        return self._netmask_value > other._netmask_value
+
+    def __ge__(self, other: Any) -> Any:
+        if not isinstance(other, _BaseNetwork):
+            return NotImplemented
+        if self.version != other.version:
+            raise TypeError("Networks are not of the same "
+                            "version")
+        if self._network_value != other._network_value:
+            return self._network_value > other._network_value
+        return self._netmask_value >= other._netmask_value
+
+    def __contains__(self, other: Any) -> bool:
+        if isinstance(other, _BaseNetwork):
+            return False
+        if not isinstance(other, _BaseAddress):
+            raise TypeError("Argument must be an address")
+        if self.version != other.version:
+            return False
+        return (other._ip & self._netmask_value) == \
+            self._network_value
+
+    def __iter__(self) -> Any:
+        value = self._network_value
+        last = int(self.broadcast_address)
+        while value <= last:
+            yield self._address_class(value)
+            value += 1
+
+    def __getitem__(self, index: Any) -> Any:
+        if not isinstance(index, int):
+            raise TypeError("Network indices must be integers")
+        last = int(self.broadcast_address)
+        if index >= 0:
+            value = self._network_value + index
+            if value > last:
+                raise IndexError("address out of range")
+            return self._address_class(value)
+        value = last + index + 1
+        if value < self._network_value:
+            raise IndexError("address out of range")
+        return self._address_class(value)
+
+    def hosts(self) -> Any:
+        first = self._network_value
+        last = int(self.broadcast_address)
+        if self.num_addresses > 2:
+            first += 1
+            if self.version == 4:
+                last -= 1
+        value = first
+        while value <= last:
+            yield self._address_class(value)
+            value += 1
+
+    def overlaps(self, other: Any) -> bool:
+        if self.version != other.version:
+            return False
+        return (self.network_address in other or
+                self.broadcast_address in other or
+                other.network_address in self or
+                other.broadcast_address in self)
+
+    def subnet_of(self, other: Any) -> bool:
+        if self.version != other.version:
+            raise TypeError("Networks are not of the same "
+                            "version")
+        return (self.network_address in other and
+                self.broadcast_address in other)
+
+    def supernet_of(self, other: Any) -> bool:
+        if self.version != other.version:
+            raise TypeError("Networks are not of the same "
+                            "version")
+        return (other.network_address in self and
+                other.broadcast_address in self)
+
+    def subnets(self, prefixlen_diff: int = 1,
+                new_prefix: Any = None) -> Any:
+        if new_prefix is not None:
+            if prefixlen_diff != 1:
+                raise ValueError(
+                    "cannot set prefixlen_diff and new_prefix")
+            if new_prefix < self._prefixlen:
+                raise ValueError(
+                    "new prefix must be longer")
+            prefixlen_diff = new_prefix - self._prefixlen
+        if prefixlen_diff < 0:
+            raise ValueError("prefixlen_diff must be >= 0")
+        new_len = self._prefixlen + prefixlen_diff
+        if new_len > self.max_prefixlen:
+            raise ValueError(
+                "new prefix length is too long")
+        step = 1 << (self.max_prefixlen - new_len)
+        value = self._network_value
+        last = int(self.broadcast_address)
+        while value <= last:
+            if self.version == 4:
+                yield IPv4Network((value, new_len))
+            else:
+                yield IPv6Network((value, new_len))
+            value += step
+
+    def supernet(self, prefixlen_diff: int = 1,
+                 new_prefix: Any = None) -> Any:
+        if new_prefix is not None:
+            if prefixlen_diff != 1:
+                raise ValueError(
+                    "cannot set prefixlen_diff and new_prefix")
+            if new_prefix > self._prefixlen:
+                raise ValueError(
+                    "new prefix must be shorter")
+            prefixlen_diff = self._prefixlen - new_prefix
+        if prefixlen_diff < 0:
+            raise ValueError("prefixlen_diff must be >= 0")
+        new_len = self._prefixlen - prefixlen_diff
+        if new_len < 0:
+            raise ValueError(
+                "new prefix length is too short")
+        if self.version == 4:
+            return IPv4Network(
+                (self._network_value, new_len), strict=False)
+        return IPv6Network(
+            (self._network_value, new_len), strict=False)
+
+    def address_exclude(self, other: Any) -> Any:
+        if self.version != other.version:
+            raise TypeError("Networks are not of the same "
+                            "version")
+        if not other.subnet_of(self):
+            raise ValueError(
+                str(other) + " is not contained in " + str(self))
+        if self == other:
+            return
+        for subnet in self.subnets():
+            if subnet == other:
+                continue
+            if other.subnet_of(subnet):
+                for part in subnet.address_exclude(other):
+                    yield part
+            else:
+                yield subnet
+
+    def compare_networks(self, other: Any) -> int:
+        if self.version != other.version:
+            raise TypeError("Networks are not of the same "
+                            "version")
+        if self._network_value < other._network_value:
+            return -1
+        if self._network_value > other._network_value:
+            return 1
+        if self._netmask_value < other._netmask_value:
+            return -1
+        if self._netmask_value > other._netmask_value:
+            return 1
+        return 0
+
+    @property
+    def is_unspecified(self) -> bool:
+        return (self.network_address.is_unspecified and
+                self.broadcast_address.is_unspecified)
+
+    @property
+    def is_loopback(self) -> bool:
+        return (self.network_address.is_loopback and
+                self.broadcast_address.is_loopback)
+
+    @property
+    def is_link_local(self) -> bool:
+        return (self.network_address.is_link_local and
+                self.broadcast_address.is_link_local)
+
+    @property
+    def is_multicast(self) -> bool:
+        return (self.network_address.is_multicast and
+                self.broadcast_address.is_multicast)
+
+    @property
+    def is_reserved(self) -> bool:
+        return (self.network_address.is_reserved and
+                self.broadcast_address.is_reserved)
+
+    @property
+    def is_private(self) -> bool:
+        return (self.network_address.is_private and
+                self.broadcast_address.is_private)
+
+    @property
+    def is_global(self) -> bool:
+        return (self.network_address.is_global and
+                self.broadcast_address.is_global)
+
+
+class IPv4Network(_BaseNetwork):
+    version = 4
+    max_prefixlen = 32
+    _address_class: Any = IPv4Address
+
+    def __init__(self, address: Any, strict: bool = True):
+        addr, prefix = _split_addr_prefix(address, 32)
+        if isinstance(addr, IPv4Address):
+            value = addr._ip
+        elif isinstance(addr, int):
+            value = IPv4Address(addr)._ip
+        elif isinstance(addr, (bytes, bytearray)):
+            value = IPv4Address(addr)._ip
+        elif isinstance(addr, str):
+            value = _parse_ipv4(addr)
+        else:
+            raise TypeError(
+                "IPv4Network() argument must be int, str, "
+                "bytes or tuple")
+        if prefix is None:
+            prefixlen = 32
+        elif isinstance(prefix, int):
+            prefixlen = prefix
+        elif isinstance(prefix, str):
+            if "." in prefix:
+                mask_value = _parse_ipv4(prefix)
+                # Dotted form starting with 0 is a hostmask.
+                if prefix.split(".")[0] == "0" and \
+                        mask_value != 0:
+                    mask_value = 4294967295 ^ mask_value
+                prefixlen = _prefixlen_from_mask(
+                    mask_value, 32, prefix)
+            else:
+                try:
+                    prefixlen = int(prefix)
+                except ValueError:
+                    raise NetmaskValueError(
+                        "Invalid prefix " + repr(prefix))
+        else:
+            raise NetmaskValueError(
+                "Invalid prefix " + repr(prefix))
+        self._setup(value, prefixlen, strict, address)
+
+
+class IPv6Network(_BaseNetwork):
+    version = 6
+    max_prefixlen = 128
+    _address_class: Any = IPv6Address
+
+    def __init__(self, address: Any, strict: bool = True):
+        addr, prefix = _split_addr_prefix(address, 128)
+        if isinstance(addr, IPv6Address):
+            value = addr._ip
+        elif isinstance(addr, int):
+            value = IPv6Address(addr)._ip
+        elif isinstance(addr, (bytes, bytearray)):
+            value = IPv6Address(addr)._ip
+        elif isinstance(addr, str):
+            text = addr
+            if "%" in text:
+                text = text.split("%", 1)[0]
+            value = _parse_ipv6(text)
+        else:
+            raise TypeError(
+                "IPv6Network() argument must be int, str, "
+                "bytes or tuple")
+        if prefix is None:
+            prefixlen = 128
+        elif isinstance(prefix, int):
+            prefixlen = prefix
+        elif isinstance(prefix, str):
+            if ":" in prefix:
+                mask_value = _parse_ipv6(prefix)
+                prefixlen = _prefixlen_from_mask(
+                    mask_value, 128, prefix)
+            else:
+                try:
+                    prefixlen = int(prefix)
+                except ValueError:
+                    raise NetmaskValueError(
+                        "Invalid prefix " + repr(prefix))
+        else:
+            raise NetmaskValueError(
+                "Invalid prefix " + repr(prefix))
+        self._setup(value, prefixlen, strict, address)
+
+    @property
+    def is_site_local(self) -> bool:
+        return (self.network_address.is_site_local and
+                self.broadcast_address.is_site_local)
+
+
+class IPv4Interface(IPv4Address):
+    def __init__(self, address: Any):
+        addr, prefix = _split_addr_prefix(address, 32)
+        IPv4Address.__init__(self, addr)
+        if prefix is None:
+            network = IPv4Network((self._ip, 32), strict=False)
+        else:
+            network = IPv4Network((self._ip, prefix),
+                                  strict=False)
+        self.network: Any = network
+        self.netmask: Any = network.netmask
+        self._prefixlen: Any = network.prefixlen
+
+    @property
+    def ip(self) -> Any:
+        return IPv4Address(self._ip)
+
+    @property
+    def hostmask(self) -> Any:
+        return self.network.hostmask
+
+    @property
+    def with_prefixlen(self) -> str:
+        return str(self.ip) + "/" + str(self._prefixlen)
+
+    @property
+    def with_netmask(self) -> str:
+        return str(self.ip) + "/" + str(self.netmask)
+
+    @property
+    def with_hostmask(self) -> str:
+        return str(self.ip) + "/" + str(self.hostmask)
+
+    def __str__(self) -> str:
+        return self.with_prefixlen
+
+    def __eq__(self, other: Any) -> Any:
+        result: Any = IPv4Address.__eq__(self, other)
+        if result is NotImplemented or not result:
+            return result
+        other_network: Any = getattr(other, "network", None)
+        if other_network is None:
+            return False
+        return self.network == other_network
+
+    def __hash__(self) -> int:
+        return hash((self._ip, self._prefixlen,
+                     int(self.network.network_address)))
+
+
+class IPv6Interface(IPv6Address):
+    def __init__(self, address: Any):
+        addr, prefix = _split_addr_prefix(address, 128)
+        IPv6Address.__init__(self, addr)
+        if prefix is None:
+            network = IPv6Network((self._ip, 128), strict=False)
+        else:
+            network = IPv6Network((self._ip, prefix),
+                                  strict=False)
+        self.network: Any = network
+        self.netmask: Any = network.netmask
+        self._prefixlen: Any = network.prefixlen
+
+    @property
+    def ip(self) -> Any:
+        result = IPv6Address(self._ip)
+        result.scope_id = self.scope_id
+        return result
+
+    @property
+    def hostmask(self) -> Any:
+        return self.network.hostmask
+
+    @property
+    def with_prefixlen(self) -> str:
+        return str(self.ip) + "/" + str(self._prefixlen)
+
+    @property
+    def with_netmask(self) -> str:
+        return str(self.ip) + "/" + str(self.netmask)
+
+    @property
+    def with_hostmask(self) -> str:
+        return str(self.ip) + "/" + str(self.hostmask)
+
+    def __str__(self) -> str:
+        return self.with_prefixlen
+
+    def __eq__(self, other: Any) -> Any:
+        result: Any = IPv6Address.__eq__(self, other)
+        if result is NotImplemented or not result:
+            return result
+        other_network: Any = getattr(other, "network", None)
+        if other_network is None:
+            return False
+        return self.network == other_network
+
+    def __hash__(self) -> int:
+        return hash((self._ip, self._prefixlen,
+                     int(self.network.network_address)))
+
+
+def ip_address(address: Any) -> Any:
+    if isinstance(address, (IPv4Address, IPv6Address)):
+        return address
+    if isinstance(address, int):
+        if address < 0:
+            raise ValueError("IP address out of range")
+        if address <= 4294967295:
+            return IPv4Address(address)
+        return IPv6Address(address)
+    if isinstance(address, (bytes, bytearray)):
+        if len(address) == 4:
+            return IPv4Address(address)
+        if len(address) == 16:
+            return IPv6Address(address)
+        raise ValueError(
+            "IP address must be 4 or 16 bytes")
+    if isinstance(address, str):
+        try:
+            if ":" in address:
+                return IPv6Address(address)
+            return IPv4Address(address)
+        except ValueError:
+            raise ValueError(
+                repr(address) + " does not appear to be an "
+                "IPv4 or IPv6 address")
+    raise TypeError(
+        "ip_address() argument must be int, str or bytes")
+
+
+def ip_network(address: Any, strict: bool = True) -> Any:
+    if isinstance(address, (IPv4Network, IPv6Network)):
+        if strict:
+            return address
+        if isinstance(address, IPv6Network):
+            return IPv6Network(
+                (int(address.network_address),
+                 address.prefixlen), strict=False)
+        return IPv4Network(
+            (int(address.network_address), address.prefixlen),
+            strict=False)
+    if isinstance(address, IPv4Address):
+        return IPv4Network(address, strict=strict)
+    if isinstance(address, IPv6Address):
+        return IPv6Network(address, strict=strict)
+    if isinstance(address, tuple):
+        addr = address[0]
+        if isinstance(addr, IPv6Address) or \
+                (isinstance(addr, str) and ":" in addr) or \
+                (isinstance(addr, (bytes, bytearray)) and
+                 len(addr) == 16):
+            return IPv6Network(address, strict=strict)
+        return IPv4Network(address, strict=strict)
+    if isinstance(address, str):
+        addr = address.split("/", 1)[0]
+        if ":" in addr:
+            return IPv6Network(address, strict=strict)
+        return IPv4Network(address, strict=strict)
+    if isinstance(address, (bytes, bytearray)):
+        if len(address) == 16:
+            return IPv6Network(address, strict=strict)
+        return IPv4Network(address, strict=strict)
+    if isinstance(address, int):
+        return IPv4Network(address, strict=strict)
+    raise TypeError(
+        "ip_network() argument must be int, str, bytes or tuple")
+
+
+def ip_interface(address: Any) -> Any:
+    if isinstance(address, (IPv4Interface, IPv6Interface)):
+        return address
+    if isinstance(address, IPv6Address):
+        return IPv6Interface(address)
+    if isinstance(address, IPv4Address):
+        return IPv4Interface(address)
+    if isinstance(address, tuple):
+        addr = address[0]
+        if isinstance(addr, IPv6Address) or \
+                (isinstance(addr, str) and ":" in addr):
+            return IPv6Interface(address)
+        return IPv4Interface(address)
+    if isinstance(address, str):
+        addr = address.split("/", 1)[0]
+        if ":" in addr:
+            return IPv6Interface(address)
+        return IPv4Interface(address)
+    if isinstance(address, int):
+        return IPv4Interface(address)
+    if isinstance(address, (bytes, bytearray)):
+        if len(address) == 16:
+            return IPv6Interface(address)
+        return IPv4Interface(address)
+    raise TypeError(
+        "ip_interface() argument must be int, str, bytes or "
+        "tuple")
+
+
+def get_mixed_type_key(address: Any) -> Any:
+    return (address.version, address)
+
+
+def collapse_addresses(addresses: Any) -> Any:
+    networks: Any = []
+    for item in addresses:
+        if isinstance(item, (IPv4Address, IPv6Address)) and \
+                not isinstance(item, (IPv4Interface,
+                                      IPv6Interface)):
+            networks.append(ip_network(item))
+        else:
+            networks.append(item)
+    if len(networks) == 0:
+        return
+    version = networks[0].version
+    for network in networks:
+        if network.version != version:
+            raise TypeError(
+                "collapse_addresses() cannot mix IPv4 and "
+                "IPv6")
+    networks.sort()
+    merged: Any = []
+    for network in networks:
+        if len(merged) > 0 and network.subnet_of(merged[-1]):
+            continue
+        merged.append(network)
+        # Merge adjacent equal-size siblings repeatedly.
+        while len(merged) >= 2:
+            last: Any = merged[-1]
+            prev: Any = merged[-2]
+            if last.prefixlen != prev.prefixlen or \
+                    last.prefixlen == 0:
+                break
+            parent: Any = prev.supernet()
+            if not last.subnet_of(parent):
+                break
+            merged.pop()
+            merged.pop()
+            merged.append(parent)
+    for network in merged:
+        yield network
+
+
+def summarize_address_range(first: Any, last: Any) -> Any:
+    if first.version != last.version:
+        raise TypeError("Addresses are not of the same version")
+    if int(last) < int(first):
+        raise ValueError(
+            "last address must not be before first address")
+    max_prefixlen = first.max_prefixlen
+    network_class: Any = IPv4Network if first.version == 4 \
+        else IPv6Network
+    value = int(first)
+    end = int(last)
+    while value <= end:
+        # Largest aligned block starting at value.
+        if value == 0:
+            alignment = max_prefixlen
+        else:
+            alignment = 0
+            probe = value
+            while probe & 1 == 0 and alignment < max_prefixlen:
+                alignment += 1
+                probe >>= 1
+        remaining = end - value + 1
+        size_bits = remaining.bit_length() - 1
+        block_bits = alignment if alignment < size_bits \
+            else size_bits
+        prefixlen = max_prefixlen - block_bits
+        yield network_class((value, prefixlen))
+        value += 1 << block_bits
+'''
+
+_ATEXIT = r'''
+# atexit subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used and its callbacks are run
+# by the embedded-interpreter exit hook).
+#
+# register()/unregister() with LIFO execution at process exit,
+# including sys.exit()/SystemExit paths and unhandled-exception
+# exits (the compiler registers a C atexit handler that calls
+# _run_exitfuncs).  os._exit() does not run callbacks, matching
+# CPython.  Exceptions in callbacks are reported on stderr and
+# do not stop the remaining callbacks or change the exit code;
+# unlike CPython no traceback is printed.
+import sys
+from typing import Any
+
+_callbacks: Any = []
+_running = False
+
+
+def register(func: Any, *args: list[Any],
+             **kwargs: dict[str, Any]) -> Any:
+    if not callable(func):
+        raise TypeError("the first argument must be callable")
+    stored_args: Any = []
+    for arg in args:
+        stored_args.append(arg)
+    stored_kwargs: Any = {}
+    for key in kwargs:
+        stored_kwargs[key] = kwargs[key]
+    _callbacks.append((func, tuple(stored_args), stored_kwargs))
+    return func
+
+
+def unregister(func: Any) -> None:
+    kept: Any = []
+    for entry in _callbacks:
+        if entry[0] is not func and entry[0] != func:
+            kept.append(entry)
+    _callbacks.clear()
+    for entry in kept:
+        _callbacks.append(entry)
+    return None
+
+
+def _run_exitfuncs() -> None:
+    global _running
+    if _running:
+        return None
+    _running = True
+    try:
+        while len(_callbacks) > 0:
+            entry: Any = _callbacks.pop()
+            func: Any = entry[0]
+            try:
+                func(*entry[1], **entry[2])
+            except BaseException as exc:
+                name: Any = getattr(func, "__name__", None)
+                if name is None:
+                    label = repr(func)
+                else:
+                    label = "<function " + str(name) + ">"
+                print("Exception ignored in atexit callback: " +
+                      label, file=sys.stderr)
+                print(type(exc).__name__ + ": " + str(exc),
+                      file=sys.stderr)
+    finally:
+        _running = False
+    return None
+
+
+def _ncallbacks() -> int:
+    return len(_callbacks)
+'''
+
+_IMPORTLIB = r'''
+# importlib subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# import_module() resolves modules compiled into the program
+# (local modules/packages and embedded shim modules) through a
+# compiler-generated registry: importing a module runs its
+# initializer if needed and returns a module object whose
+# attributes are a snapshot of the module namespace taken at
+# import time (refreshed on each import_module call; writing to
+# the module object does not write back into compiled globals).
+# Modules that are not part of the compiled program cannot be
+# loaded standalone: import_module raises ModuleNotFoundError
+# and find_spec returns None, exactly like a missing module in
+# CPython.  Dynamic loading of arbitrary .py files needs --ffi.
+import _pyaot_import
+import types
+from typing import Any
+
+__all__ = ["import_module", "invalidate_caches", "reload"]
+
+_cache: Any = {}
+
+
+class _Module(types.ModuleType):
+    def __init__(self, name: str, attrs: Any):
+        types.ModuleType.__init__(self, name)
+        for key in attrs:
+            setattr(self, key, attrs[key])
+        self.__name__: Any = name
+        self._mod_name: Any = name
+
+    def __repr__(self) -> str:
+        origin: Any = getattr(self, "__file__", None)
+        if origin:
+            return ("<module " + repr(self._mod_name) +
+                    " from " + repr(origin) + ">")
+        return "<module " + repr(self._mod_name) + ">"
+
+    def __str__(self) -> str:
+        origin: Any = getattr(self, "__file__", None)
+        if origin:
+            return ("<module " + repr(self._mod_name) +
+                    " from " + repr(origin) + ">")
+        return "<module " + repr(self._mod_name) + ">"
+
+
+def _resolve_name(name: str, package: Any) -> str:
+    if not name.startswith("."):
+        return name
+    if not package:
+        raise TypeError(
+            "the 'package' argument is required to perform a "
+            "relative import for " + repr(name))
+    level = 0
+    while level < len(name) and name[level] == ".":
+        level += 1
+    rest = name[level:]
+    parts = package.split(".")
+    if level > len(parts):
+        raise ImportError(
+            "attempted relative import beyond top-level package")
+    base = parts[:len(parts) - level + 1]
+    if rest:
+        base.append(rest)
+    return ".".join(base)
+
+
+def _make_module(name: str, attrs: Any) -> Any:
+    module: Any = _cache.get(name)
+    if module is None:
+        module = _Module(name, attrs)
+        _cache[name] = module
+    else:
+        for key in attrs:
+            setattr(module, key, attrs[key])
+    return module
+
+
+def import_module(name: str, package: Any = None) -> Any:
+    if not isinstance(name, str):
+        raise TypeError("import_module() argument must be str")
+    absolute = _resolve_name(name, package)
+    # Import parent packages first, like CPython; a missing
+    # parent is reported with the parent name.
+    parts = absolute.split(".")
+    for i in range(1, len(parts)):
+        parent = ".".join(parts[:i])
+        if _pyaot_import.info(parent) is None:
+            error = ModuleNotFoundError(
+                "No module named " + repr(parent))
+            raise error
+        _make_module(parent, _pyaot_import.lookup(parent))
+    attrs: Any = _pyaot_import.lookup(absolute)
+    if attrs is None:
+        error = ModuleNotFoundError(
+            "No module named " + repr(absolute))
+        raise error
+    return _make_module(absolute, attrs)
+
+
+def invalidate_caches() -> None:
+    return None
+
+
+def reload(module: Any) -> Any:
+    name: Any = getattr(module, "__name__", None)
+    if name is None:
+        raise TypeError("reload() argument must be a module")
+    attrs: Any = _pyaot_import.lookup(name)
+    if attrs is None:
+        raise ModuleNotFoundError(
+            "No module named " + repr(name))
+    for key in attrs:
+        setattr(module, key, attrs[key])
+    _cache[name] = module
+    return module
+'''
+
+_IMPORTLIB_UTIL = r'''
+# importlib.util subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).
+#
+# find_spec() reports modules compiled into the program.
+# spec_from_file_location() builds a spec, but executing an
+# arbitrary .py file standalone is not supported: the loader's
+# exec_module raises NotImplementedError (use --ffi for dynamic
+# loading).  module_from_spec() creates an empty module object.
+import _pyaot_import
+import importlib
+import os
+import types
+from typing import Any
+
+MAGIC_NUMBER = b"\x00\x00\x00\x00"
+
+
+class _SourceLoader:
+    def __init__(self, name: str, path: Any):
+        self.name: Any = name
+        self.path: Any = path
+
+    def create_module(self, spec: Any) -> Any:
+        return None
+
+    def exec_module(self, module: Any) -> None:
+        raise NotImplementedError(
+            "pyaot: dynamic loading of .py files is not "
+            "supported standalone; use --ffi")
+
+    def get_source(self, name: str) -> Any:
+        if self.path is None:
+            return None
+        try:
+            with open(self.path, "r") as handle:
+                return handle.read()
+        except OSError:
+            return None
+
+    def get_filename(self, name: str) -> Any:
+        return self.path
+
+    def is_package(self, name: str) -> bool:
+        if self.path is None:
+            return False
+        return os.path.basename(self.path) == "__init__.py"
+
+    def __repr__(self) -> str:
+        return ("<_pyaot SourceLoader name=" + repr(self.name) +
+                " path=" + repr(self.path) + ">")
+
+
+class ModuleSpec:
+    def __init__(self, name: str, loader: Any,
+                 origin: Any = None,
+                 submodule_search_locations: Any = None):
+        self.name: Any = name
+        self.loader: Any = loader
+        self.origin: Any = origin
+        self.submodule_search_locations: Any = \
+            submodule_search_locations
+        if "." in name:
+            self.parent: Any = name.rsplit(".", 1)[0]
+        else:
+            self.parent = ""
+        self.has_location: Any = origin is not None
+        self.cached: Any = None
+        self.loader_state: Any = None
+
+    def __repr__(self) -> str:
+        parts: Any = ["name=" + repr(self.name),
+                      "loader=" + repr(self.loader)]
+        if self.origin is not None:
+            parts.append("origin=" + repr(self.origin))
+        if self.submodule_search_locations is not None:
+            parts.append(
+                "submodule_search_locations=" +
+                repr(self.submodule_search_locations))
+        return "ModuleSpec(" + ", ".join(parts) + ")"
+
+
+def resolve_name(name: str, package: Any) -> str:
+    return importlib._resolve_name(name, package)
+
+
+def find_spec(name: str, package: Any = None) -> Any:
+    absolute = resolve_name(name, package)
+    parts = absolute.split(".")
+    for i in range(1, len(parts)):
+        parent = ".".join(parts[:i])
+        if _pyaot_import.info(parent) is None:
+            error = ModuleNotFoundError(
+                "No module named " + repr(parent))
+            raise error
+    info: Any = _pyaot_import.info(absolute)
+    if info is None:
+        return None
+    origin: Any = info.get("origin")
+    locations: Any = info.get("submodule_search_locations")
+    loader: Any = None
+    if origin is not None:
+        loader = _SourceLoader(absolute, origin)
+    return ModuleSpec(absolute, loader, origin=origin,
+                      submodule_search_locations=locations)
+
+
+def spec_from_loader(name: str, loader: Any,
+                     origin: Any = None,
+                     is_package: Any = None) -> Any:
+    locations: Any = None
+    if is_package:
+        locations = []
+    return ModuleSpec(name, loader, origin=origin,
+                      submodule_search_locations=locations)
+
+
+def spec_from_file_location(name: str, location: Any = None,
+                            submodule_search_locations: Any = None,
+                            loader: Any = None) -> Any:
+    if loader is None:
+        loader = _SourceLoader(name, location)
+    return ModuleSpec(
+        name, loader, origin=location,
+        submodule_search_locations=submodule_search_locations)
+
+
+def module_from_spec(spec: Any) -> Any:
+    module: Any = None
+    loader: Any = getattr(spec, "loader", None)
+    if loader is not None:
+        create: Any = getattr(loader, "create_module", None)
+        if create is not None:
+            module = create(spec)
+    if module is None:
+        module = importlib._Module(spec.name, {})
+    module.__name__ = spec.name
+    module.__loader__ = loader
+    module.__package__ = spec.parent
+    module.__spec__ = spec
+    if spec.submodule_search_locations is not None:
+        module.__path__ = spec.submodule_search_locations
+    if spec.origin is not None:
+        module.__file__ = spec.origin
+        module.__cached__ = spec.cached
+    return module
+
+
+def cache_from_source(path: str, debug_override: Any = None,
+                      optimization: Any = None) -> str:
+    directory = os.path.dirname(path)
+    filename = os.path.basename(path)
+    stem = filename
+    if filename.endswith(".py"):
+        stem = filename[:-3]
+    tag = "pyaot"
+    if optimization:
+        tag = tag + ".opt-" + str(optimization)
+    cache_name = stem + "." + tag + ".pyc"
+    if directory:
+        return os.path.join(directory, "__pycache__", cache_name)
+    return os.path.join("__pycache__", cache_name)
+
+
+def source_from_cache(path: str) -> str:
+    directory = os.path.dirname(path)
+    filename = os.path.basename(path)
+    stem = filename.split(".", 1)[0]
+    if os.path.basename(directory) == "__pycache__":
+        directory = os.path.dirname(directory)
+    if directory:
+        return os.path.join(directory, stem + ".py")
+    return stem + ".py"
+
+
+def decode_source(source_bytes: Any) -> str:
+    if isinstance(source_bytes, str):
+        return source_bytes
+    return bytes(source_bytes).decode("utf-8")
+'''
+
+_IMPORTLIB_METADATA = r'''
+# importlib.metadata subset (embedded pyaot shim, standalone
+# only; under --ffi the real stdlib module is used, including
+# bundled distribution metadata).
+#
+# A standalone compiled program has no installed distributions,
+# so the registry is empty: version()/distribution() raise
+# PackageNotFoundError, distributions() is empty and
+# entry_points() has no entries.  The Distribution/EntryPoint
+# classes implement the usual attribute surface for values
+# constructed directly.
+from typing import Any
+
+
+class PackageNotFoundError(ModuleNotFoundError):
+    def __init__(self, name: Any = None):
+        self.name: Any = name
+        if name is None:
+            message = "No package metadata was found"
+        else:
+            message = ("No package metadata was found for " +
+                       str(name))
+        super().__init__(message)
+
+
+class EntryPoint:
+    def __init__(self, name: str, value: str, group: str):
+        self.name: Any = name
+        self.value: Any = value
+        self.group: Any = group
+
+    @property
+    def module(self) -> str:
+        return self.value.split(":", 1)[0].strip()
+
+    @property
+    def attr(self) -> Any:
+        if ":" not in self.value:
+            return None
+        return self.value.split(":", 1)[1].strip()
+
+    @property
+    def extras(self) -> Any:
+        return []
+
+    def load(self) -> Any:
+        import importlib
+        module: Any = importlib.import_module(self.module)
+        result: Any = module
+        attr: Any = self.attr
+        if attr:
+            for part in attr.split("."):
+                result = getattr(result, part)
+        return result
+
+    def __repr__(self) -> str:
+        return ("EntryPoint(name=" + repr(self.name) +
+                ", value=" + repr(self.value) +
+                ", group=" + repr(self.group) + ")")
+
+
+class EntryPoints:
+    def __init__(self, points: Any = None):
+        stored: Any = []
+        if points is not None:
+            for point in points:
+                stored.append(point)
+        self._points: Any = stored
+
+    def select(self, **params: dict[str, Any]) -> Any:
+        result: Any = []
+        for point in self._points:
+            matches = True
+            for key in params:
+                if getattr(point, key, None) != params[key]:
+                    matches = False
+            if matches:
+                result.append(point)
+        return EntryPoints(result)
+
+    @property
+    def names(self) -> Any:
+        result: Any = []
+        for point in self._points:
+            result.append(point.name)
+        return result
+
+    @property
+    def groups(self) -> Any:
+        result: Any = []
+        for point in self._points:
+            if point.group not in result:
+                result.append(point.group)
+        return result
+
+    def __iter__(self) -> Any:
+        for point in self._points:
+            yield point
+
+    def __len__(self) -> int:
+        return len(self._points)
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._points[index]
+
+    def __repr__(self) -> str:
+        return "EntryPoints(" + repr(self._points) + ")"
+
+
+class _Metadata:
+    def __init__(self, values: Any = None):
+        stored: Any = {}
+        if values is not None:
+            for key in values:
+                stored[key] = values[key]
+        self._values: Any = stored
+
+    def __getitem__(self, key: str) -> Any:
+        for stored_key in self._values:
+            if stored_key.lower() == key.lower():
+                return self._values[stored_key]
+        return None
+
+    def get(self, key: str, default: Any = None) -> Any:
+        value: Any = self[key]
+        if value is None:
+            return default
+        return value
+
+    def keys(self) -> Any:
+        return list(self._values.keys())
+
+    def items(self) -> Any:
+        return list(self._values.items())
+
+    def get_all(self, key: str, default: Any = None) -> Any:
+        value: Any = self[key]
+        if value is None:
+            return default
+        if isinstance(value, list):
+            return value
+        return [value]
+
+    def __contains__(self, key: str) -> bool:
+        return self[key] is not None
+
+
+class Distribution:
+    def __init__(self, name: Any = None, version: Any = None,
+                 metadata_values: Any = None):
+        self._name: Any = name
+        self._version: Any = version
+        values: Any = {}
+        if metadata_values is not None:
+            for key in metadata_values:
+                values[key] = metadata_values[key]
+        if name is not None and "Name" not in values:
+            values["Name"] = name
+        if version is not None and "Version" not in values:
+            values["Version"] = version
+        self._metadata: Any = _Metadata(values)
+
+    @property
+    def metadata(self) -> Any:
+        return self._metadata
+
+    @property
+    def name(self) -> Any:
+        if self._name is not None:
+            return self._name
+        return self._metadata["Name"]
+
+    @property
+    def version(self) -> Any:
+        if self._version is not None:
+            return self._version
+        return self._metadata["Version"]
+
+    @property
+    def entry_points(self) -> Any:
+        return EntryPoints()
+
+    @property
+    def files(self) -> Any:
+        return None
+
+    @property
+    def requires(self) -> Any:
+        return None
+
+    def locate_file(self, path: Any) -> Any:
+        return path
+
+    def read_text(self, filename: str) -> Any:
+        return None
+
+    def __repr__(self) -> str:
+        return ("<Distribution " + repr(self.name) + " " +
+                repr(self.version) + ">")
+
+
+def distribution(name: str) -> Any:
+    raise PackageNotFoundError(name)
+
+
+def distributions() -> Any:
+    return iter([])
+
+
+def version(name: str) -> str:
+    raise PackageNotFoundError(name)
+
+
+def metadata(name: str) -> Any:
+    raise PackageNotFoundError(name)
+
+
+def entry_points(**params: dict[str, Any]) -> Any:
+    return EntryPoints().select(**params)
+
+
+def files(name: str) -> Any:
+    raise PackageNotFoundError(name)
+
+
+def requires(name: str) -> Any:
+    raise PackageNotFoundError(name)
+
+
+def packages_distributions() -> Any:
+    return {}
+'''
+
+_IMPORTLIB_RESOURCES = r'''
+# importlib.resources subset (embedded pyaot shim, standalone
+# only; under --ffi the real stdlib module is used).
+#
+# files() returns a filesystem-backed Traversable rooted at the
+# anchor package directory when the compiled module has a real
+# __file__/__path__ on disk (local packages).  Embedded shim
+# modules and modules without a file raise ModuleNotFoundError /
+# TypeError like a package without resources; nothing is faked.
+import importlib
+import os
+from typing import Any
+
+
+class _Traversable:
+    def __init__(self, path: str):
+        self._trav_path: str = path
+
+    @property
+    def name(self) -> str:
+        return os.path.basename(self._trav_path.rstrip("/"))
+
+    def joinpath(self, *descendants: list[Any]) -> Any:
+        result = self._trav_path
+        for descendant in descendants:
+            result = os.path.join(result, str(descendant))
+        return _Traversable(result)
+
+    def __truediv__(self, descendant: Any) -> Any:
+        return self.joinpath(descendant)
+
+    def is_dir(self) -> bool:
+        return os.path.isdir(self._trav_path)
+
+    def is_file(self) -> bool:
+        return os.path.isfile(self._trav_path)
+
+    def iterdir(self) -> Any:
+        for entry in os.listdir(self._trav_path):
+            yield _Traversable(os.path.join(self._trav_path, entry))
+
+    def read_bytes(self) -> bytes:
+        with open(self._trav_path, "rb") as handle:
+            return handle.read()
+
+    def read_text(self, encoding: str = "utf-8",
+                  errors: Any = None) -> str:
+        with open(self._trav_path, "r") as handle:
+            return handle.read()
+
+    def open(self, mode: str = "r", *args: list[Any],
+             **kwargs: dict[str, Any]) -> Any:
+        return open(self._trav_path, mode)
+
+    def __repr__(self) -> str:
+        return repr(self._trav_path)
+
+    def __str__(self) -> str:
+        return self._trav_path
+
+
+class _AsFile:
+    def __init__(self, traversable: Any):
+        self._traversable: Any = traversable
+
+    def __enter__(self) -> Any:
+        path: Any = getattr(self._traversable, "_trav_path", None)
+        if path is None:
+            raise TypeError(
+                "as_file() requires a filesystem resource")
+        import pathlib
+        return pathlib.Path(path)
+
+    def __exit__(self, exc_type: Any, exc_val: Any,
+                 exc_tb: Any) -> bool:
+        return False
+
+
+def files(anchor: Any) -> Any:
+    if isinstance(anchor, str):
+        module: Any = importlib.import_module(anchor)
+    else:
+        module = anchor
+    search: Any = getattr(module, "__path__", None)
+    if search:
+        for entry in search:
+            return _Traversable(str(entry))
+    origin: Any = getattr(module, "__file__", None)
+    if origin:
+        return _Traversable(os.path.dirname(str(origin)))
+    raise TypeError(
+        "Package has no location: " +
+        repr(getattr(module, "__name__", anchor)))
+
+
+def as_file(path: Any) -> Any:
+    return _AsFile(path)
+
+
+def read_text(anchor: Any, resource: str,
+              encoding: str = "utf-8",
+              errors: Any = None) -> str:
+    return files(anchor).joinpath(resource).read_text(
+        encoding=encoding)
+
+
+def read_binary(anchor: Any, resource: str) -> bytes:
+    return files(anchor).joinpath(resource).read_bytes()
+
+
+def open_text(anchor: Any, resource: str,
+              encoding: str = "utf-8",
+              errors: Any = None) -> Any:
+    return files(anchor).joinpath(resource).open("r")
+
+
+def open_binary(anchor: Any, resource: str) -> Any:
+    return files(anchor).joinpath(resource).open("rb")
+
+
+def is_resource(anchor: Any, name: str) -> bool:
+    return files(anchor).joinpath(name).is_file()
+
+
+def contents(anchor: Any) -> Any:
+    for entry in files(anchor).iterdir():
+        yield entry.name
+'''
+
+_IMPORTLIB_ABC = r'''
+# importlib.abc subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).  Base classes for
+# isinstance/subclass checks; dynamic finders/loaders cannot be
+# installed standalone (see importlib shim limits).
+import os
+from typing import Any
+
+
+class Finder:
+    def find_module(self, fullname: str,
+                    path: Any = None) -> Any:
+        return None
+
+
+class MetaPathFinder(Finder):
+    def find_spec(self, fullname: str, path: Any,
+                  target: Any = None) -> Any:
+        return None
+
+    def invalidate_caches(self) -> None:
+        return None
+
+
+class PathEntryFinder(Finder):
+    def find_spec(self, fullname: str,
+                  target: Any = None) -> Any:
+        return None
+
+    def invalidate_caches(self) -> None:
+        return None
+
+
+class Loader:
+    def create_module(self, spec: Any) -> Any:
+        return None
+
+    def exec_module(self, module: Any) -> None:
+        raise NotImplementedError(
+            "Loader.exec_module() is not implemented")
+
+    def load_module(self, fullname: str) -> Any:
+        raise ImportError(
+            "load_module() is deprecated and unsupported")
+
+
+class ResourceLoader(Loader):
+    def get_data(self, path: str) -> bytes:
+        raise OSError("get_data() is not implemented")
+
+
+class InspectLoader(Loader):
+    def is_package(self, fullname: str) -> bool:
+        raise ImportError(
+            "is_package() is not implemented")
+
+    def get_code(self, fullname: str) -> Any:
+        return None
+
+    def get_source(self, fullname: str) -> Any:
+        return None
+
+
+class ExecutionLoader(InspectLoader):
+    def get_filename(self, fullname: str) -> str:
+        raise ImportError(
+            "get_filename() is not implemented")
+
+
+class SourceLoader(ExecutionLoader):
+    def get_data(self, path: str) -> bytes:
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def path_stats(self, path: str) -> Any:
+        stat: Any = os.stat(path)
+        return {"mtime": stat.st_mtime, "size": stat.st_size}
+'''
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -10195,5 +12788,13 @@ SHIM_SOURCES = {
     "http.cookiejar": _HTTP_COOKIEJAR,
     "http.client": _HTTP_CLIENT,
     "http.server": _HTTP_SERVER,
+    "operator": _OPERATOR,
+    "ipaddress": _IPADDRESS,
+    "atexit": _ATEXIT,
+    "importlib": _IMPORTLIB,
+    "importlib.util": _IMPORTLIB_UTIL,
+    "importlib.metadata": _IMPORTLIB_METADATA,
+    "importlib.resources": _IMPORTLIB_RESOURCES,
+    "importlib.abc": _IMPORTLIB_ABC,
     "_pyaot_builtin_bases": _BUILTIN_BASES,
 }
