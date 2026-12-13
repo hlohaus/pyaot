@@ -1,3 +1,3 @@
-import requests
+import definitely_unknown_module_xyz
 
-print(requests.get("https://example.com"))
+print(definitely_unknown_module_xyz)

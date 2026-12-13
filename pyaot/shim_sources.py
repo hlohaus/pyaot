@@ -19981,6 +19981,1527 @@ class HtmlDiff:
             "use --ffi for the real stdlib module")
 '''
 
+_HTTPCORE = r'''
+# Shared HTTP client core for the aiohttp/requests shims
+# (embedded pyaot shim, standalone only).
+#
+# Real HTTP/1.1 over the http.client + socket shims: redirects,
+# gzip, cookies, query params, basic auth from URL, http://
+# proxies (absolute-URI form).  Limits: no TLS -- https:// and
+# wss:// raise TlsError (documented; use --ffi for real ssl);
+# response bodies are fully buffered (streaming APIs iterate
+# over the buffer); no connection pooling/keep-alive reuse.
+import base64
+import gzip
+import http.client
+import urllib.parse
+from typing import Any
+
+
+class TlsError(Exception):
+    pass
+
+
+class ConnError(Exception):
+    pass
+
+
+class TimeoutErr(Exception):
+    pass
+
+
+class RedirectError(Exception):
+    def __init__(self, message: str, history: Any = None):
+        super().__init__(message)
+        self.history = history if history is not None else []
+
+
+class CIMultiDict:
+    """Case-insensitive multi-value header mapping."""
+
+    def __init__(self, pairs: Any = None):
+        self._pairs: list[Any] = []
+        if pairs:
+            for pair in pairs:
+                self._pairs.append((str(pair[0]), str(pair[1])))
+
+    def add(self, name: str, value: Any) -> None:
+        self._pairs.append((str(name), str(value)))
+
+    def __setitem__(self, name: str, value: Any) -> None:
+        lower = str(name).lower()
+        kept: list[Any] = []
+        for pair in self._pairs:
+            if str(pair[0]).lower() != lower:
+                kept.append(pair)
+        kept.append((str(name), str(value)))
+        self._pairs = kept
+
+    def __getitem__(self, name: str) -> str:
+        value = self.get(name)
+        if value is None:
+            raise KeyError(name)
+        return str(value)
+
+    def get(self, name: str, default: Any = None) -> Any:
+        lower = str(name).lower()
+        for pair in self._pairs:
+            if str(pair[0]).lower() == lower:
+                return pair[1]
+        return default
+
+    def getall(self, name: str, default: Any = None) -> Any:
+        lower = str(name).lower()
+        values: list[Any] = []
+        for pair in self._pairs:
+            if str(pair[0]).lower() == lower:
+                values.append(pair[1])
+        if values:
+            return values
+        if default is None:
+            raise KeyError(name)
+        return default
+
+    def get_list(self, name: str, default: Any = None) -> Any:
+        return self.getall(name, default)
+
+    def __contains__(self, name: str) -> bool:
+        return self.get(name) is not None
+
+    def keys(self) -> Any:
+        seen: list[Any] = []
+        for pair in self._pairs:
+            if str(pair[0]).lower() not in [str(k).lower()
+                                            for k in seen]:
+                seen.append(pair[0])
+        return seen
+
+    def values(self) -> Any:
+        return [self[key] for key in self.keys()]
+
+    def items(self) -> Any:
+        return [(key, self[key]) for key in self.keys()]
+
+    def __iter__(self) -> Any:
+        for key in self.keys():
+            yield key
+
+    def __len__(self) -> int:
+        return len(self.keys())
+
+    def copy(self) -> Any:
+        return CIMultiDict(self._pairs)
+
+    def update(self, other: Any) -> None:
+        if other is None:
+            return
+        if hasattr(other, "items"):
+            for key, value in other.items():
+                self[key] = value
+        else:
+            for pair in other:
+                self[pair[0]] = pair[1]
+
+    def __repr__(self) -> str:
+        return "CIMultiDict(" + repr(self._pairs) + ")"
+
+
+def header_pairs(headers: Any) -> Any:
+    pairs: list[Any] = []
+    if headers is None:
+        return pairs
+    if hasattr(headers, "_pairs"):
+        return list(headers._pairs)
+    if hasattr(headers, "items"):
+        for key, value in headers.items():
+            pairs.append((str(key), str(value)))
+        return pairs
+    for pair in headers:
+        pairs.append((str(pair[0]), str(pair[1])))
+    return pairs
+
+
+def merge_headers(base: Any, extra: Any) -> Any:
+    result = CIMultiDict(header_pairs(base))
+    for pair in header_pairs(extra):
+        result[pair[0]] = pair[1]
+    return result
+
+
+def encode_params(params: Any) -> str:
+    if params is None:
+        return ""
+    parts: list[Any] = []
+    if isinstance(params, str):
+        return params
+    if hasattr(params, "items"):
+        items: Any = list(params.items())
+    else:
+        items = list(params)
+    for pair in items:
+        key = str(pair[0])
+        value = pair[1]
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                parts.append(urllib.parse.quote_plus(key) + "=" +
+                             urllib.parse.quote_plus(str(item)))
+        elif value is not None:
+            parts.append(urllib.parse.quote_plus(key) + "=" +
+                         urllib.parse.quote_plus(str(value)))
+    return "&".join(parts)
+
+
+def join_url(base: str, url: str) -> str:
+    if "://" in url or not base:
+        return url
+    if url.startswith("//"):
+        scheme = base.split("://")[0] if "://" in base else "http"
+        return scheme + ":" + url
+    if url.startswith("/"):
+        parsed = urllib.parse.urlparse(base)
+        return (parsed.scheme + "://" + parsed.netloc + url)
+    if base.endswith("/"):
+        return base + url
+    return base + "/" + url
+
+
+def _resolve_redirect(current: str, location: str) -> str:
+    if "://" in location:
+        return location
+    parsed = urllib.parse.urlparse(current)
+    if location.startswith("//"):
+        return parsed.scheme + ":" + location
+    if location.startswith("/"):
+        return parsed.scheme + "://" + parsed.netloc + location
+    path = parsed.path
+    if "/" in path:
+        path = path.rpartition("/")[0] + "/"
+    else:
+        path = "/"
+    return (parsed.scheme + "://" + parsed.netloc + path +
+            location)
+
+
+class Raw:
+    def __init__(self, status: int, reason: str, headers: Any,
+                 body: bytes, url: str):
+        self.status = status
+        self.reason = reason
+        self.headers = headers
+        self.body = body
+        self.url = url
+        self.history: list[Any] = []
+        self.cookies: list[Any] = []
+
+
+def _parse_set_cookies(headers: Any, jar: list) -> None:
+    for value in headers.getall("Set-Cookie", []):
+        first = str(value).split(";")[0]
+        if "=" in first:
+            parts = first.partition("=")
+            jar = _jar_set(jar, str(parts[0]).strip(),
+                           str(parts[2]).strip())
+    return jar
+
+
+def _jar_set(jar: list, name: str, value: str) -> list:
+    for i in range(len(jar)):
+        if jar[i][0] == name:
+            jar[i] = (name, value)
+            return jar
+    jar.append((name, value))
+    return jar
+
+
+def fetch(method: str, url: str, headers: Any = None,
+          body: Any = None, timeout: Any = None,
+          allow_redirects: bool = True, max_redirects: int = 30,
+          proxy: Any = None, cookies: Any = None) -> Any:
+    jar: list[Any] = []
+    if cookies:
+        if hasattr(cookies, "items"):
+            for key in cookies:
+                jar = _jar_set(jar, str(key), str(cookies[key]))
+    history: list[Any] = []
+    current_url = url
+    current_method = method.upper()
+    current_body = body
+    for _hop in range(max_redirects + 2):
+        parsed = urllib.parse.urlparse(current_url)
+        scheme = parsed.scheme.lower() if parsed.scheme else "http"
+        if scheme in ("https", "wss"):
+            raise TlsError(
+                "pyaot: HTTPS/TLS is not supported in the "
+                "standalone runtime (no ssl shim); use --ffi "
+                "for real TLS: " + current_url)
+        if scheme not in ("http", "ws"):
+            raise ConnError("unsupported URL scheme: " + scheme)
+        host = parsed.hostname
+        if not host:
+            raise ConnError("invalid URL (no host): " + current_url)
+        port = parsed.port
+        if port is None or int(port) < 0:
+            port = 80
+        path = parsed.path if parsed.path else "/"
+        if parsed.query:
+            path = path + "?" + parsed.query
+        hdrs = CIMultiDict(header_pairs(headers))
+        if hdrs.get("Accept-Encoding") is None:
+            hdrs["Accept-Encoding"] = "gzip"
+        if parsed.username:
+            user = urllib.parse.unquote(str(parsed.username))
+            password = ""
+            if parsed.password:
+                password = urllib.parse.unquote(str(parsed.password))
+            token = base64.b64encode(
+                (user + ":" + password).encode()).decode()
+            if hdrs.get("Authorization") is None:
+                hdrs["Authorization"] = "Basic " + token
+        if jar and hdrs.get("Cookie") is None:
+            hdrs["Cookie"] = "; ".join(
+                [str(pair[0]) + "=" + str(pair[1])
+                 for pair in jar])
+        connect_host = str(host)
+        connect_port = int(port)
+        request_target = path
+        if proxy:
+            proxy_text = str(proxy)
+            if proxy_text.startswith("https://"):
+                raise TlsError(
+                    "pyaot: https proxies need TLS (not "
+                    "supported standalone): " + proxy_text)
+            pparsed = urllib.parse.urlparse(
+                proxy_text if "://" in proxy_text
+                else "http://" + proxy_text)
+            if pparsed.hostname:
+                connect_host = str(pparsed.hostname)
+                connect_port = int(pparsed.port) \
+                    if pparsed.port is not None and \
+                    int(pparsed.port) >= 0 else 80
+                request_target = current_url
+                if pparsed.username:
+                    puser = urllib.parse.unquote(
+                        str(pparsed.username))
+                    ppass = ""
+                    if pparsed.password:
+                        ppass = urllib.parse.unquote(
+                            str(pparsed.password))
+                    ptoken = base64.b64encode(
+                        (puser + ":" + ppass).encode()).decode()
+                    hdrs["Proxy-Authorization"] = "Basic " + ptoken
+        conn = http.client.HTTPConnection(
+            connect_host, connect_port, timeout=timeout)
+        try:
+            conn.request(current_method, request_target,
+                         body=current_body,
+                         headers=dict(hdrs.items()))
+            resp = conn.getresponse()
+            data = resp.read()
+            resp_headers = CIMultiDict(resp.getheaders())
+            status = int(resp.status)
+            reason = str(resp.reason)
+        except TimeoutError as exc:
+            raise TimeoutErr(str(exc))
+        except OSError as exc:
+            message = str(exc)
+            if "Errno 11" in message or "Errno 110" in message or \
+                    "timed out" in message.lower():
+                raise TimeoutErr(message)
+            raise ConnError(message)
+        finally:
+            conn.close()
+        encoding = resp_headers.get("Content-Encoding")
+        if encoding and "gzip" in str(encoding).lower() and data:
+            try:
+                data = gzip.decompress(data)
+            except Exception:
+                pass
+        raw = Raw(status, reason, resp_headers, data, current_url)
+        jar = _parse_set_cookies(resp_headers, jar)
+        location = resp_headers.get("Location")
+        if allow_redirects and location and status in (
+                301, 302, 303, 307, 308):
+            if len(history) >= max_redirects:
+                raise RedirectError(
+                    "too many redirects", history + [raw])
+            history.append(raw)
+            current_url = _resolve_redirect(current_url,
+                                            str(location))
+            if status == 303 or (status in (301, 302) and
+                                 current_method == "POST"):
+                current_method = "GET"
+                current_body = None
+            continue
+        raw.history = history
+        raw.cookies = jar
+        return raw
+    raise RedirectError("too many redirects", history)
+'''
+
+_AIOHTTP = r'''
+# aiohttp client subset (embedded pyaot shim, standalone only;
+# under --ffi the real aiohttp package is used).
+#
+# Covers what g4f uses: ClientSession get/post/put/delete/head/
+# patch/request as async context managers (and awaitable),
+# ClientResponse status/reason/headers/cookies/url, async
+# text()/read()/json(), content stream (read/readline/iter_any/
+# async iteration over lines), raise_for_status, ClientTimeout,
+# TCPConnector/BaseConnector/UnixConnector, FormData, CookieJar,
+# ClientError hierarchy, WSMsgType.
+# Limits: real HTTP only -- https:// raises ClientConnectorError
+# (no TLS in the standalone runtime; use --ffi); bodies are
+# fully buffered before the response is returned (streaming
+# iterates the buffer, not the socket); requests run
+# synchronously inside the coroutine (no concurrent I/O);
+# ws_connect raises ClientError (no WebSocket client);
+# aiohttp.web is a stub (server side not implemented).
+import json
+import urllib.parse
+from typing import Any
+
+import _pyaot_httpcore as _core
+
+__version__ = "3.0-pyaot"
+
+
+class ClientError(Exception):
+    pass
+
+
+class ClientConnectionError(ClientError):
+    pass
+
+
+class ClientConnectorError(ClientConnectionError):
+    def __init__(self, message: str = "", os_error: Any = None):
+        super().__init__(message)
+        self.os_error = os_error
+
+
+class ServerConnectionError(ClientConnectionError):
+    pass
+
+
+class ServerDisconnectedError(ServerConnectionError):
+    pass
+
+
+class ServerTimeoutError(ServerConnectionError, TimeoutError):
+    pass
+
+
+class ClientPayloadError(ClientError):
+    pass
+
+
+class InvalidURL(ClientError, ValueError):
+    pass
+
+
+class TooManyRedirects(ClientError):
+    def __init__(self, message: str = "", history: Any = None):
+        super().__init__(message)
+        self.history = history if history is not None else []
+
+
+class ClientResponseError(ClientError):
+    def __init__(self, request_info: Any = None,
+                 history: Any = None, status: int = 0,
+                 message: str = "", headers: Any = None):
+        super().__init__(str(status) + ", message=" +
+                         repr(message))
+        self.request_info = request_info
+        self.history = history if history is not None else []
+        self.status = status
+        self.message = message
+        self.headers = headers
+
+
+class ContentTypeError(ClientResponseError):
+    pass
+
+
+class WSServerHandshakeError(ClientResponseError):
+    pass
+
+
+class WSMsgType:
+    TEXT = 1
+    BINARY = 2
+    PING = 9
+    PONG = 10
+    CLOSE = 8
+    CLOSING = 257
+    CLOSED = 258
+    ERROR = 259
+
+
+class ClientTimeout:
+    def __init__(self, total: Any = None, connect: Any = None,
+                 sock_read: Any = None, sock_connect: Any = None,
+                 ceil_threshold: Any = None):
+        self.total = total
+        self.connect = connect
+        self.sock_read = sock_read
+        self.sock_connect = sock_connect
+
+    def __repr__(self) -> str:
+        return ("ClientTimeout(total=" + repr(self.total) +
+                ", connect=" + repr(self.connect) +
+                ", sock_read=" + repr(self.sock_read) + ")")
+
+
+def _timeout_value(timeout: Any) -> Any:
+    if timeout is None:
+        return None
+    if isinstance(timeout, ClientTimeout):
+        if timeout.total is not None:
+            return float(timeout.total)
+        if timeout.sock_read is not None:
+            return float(timeout.sock_read)
+        if timeout.connect is not None:
+            return float(timeout.connect)
+        return None
+    return float(timeout)
+
+
+class BaseConnector:
+    def __init__(self, *args: Any, **kwargs: Any):
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    async def close(self) -> None:
+        self._closed = True
+
+
+class TCPConnector(BaseConnector):
+    def __init__(self, limit: int = 100,
+                 limit_per_host: int = 0,
+                 keepalive_timeout: Any = None,
+                 ttl_dns_cache: Any = None,
+                 enable_cleanup_closed: bool = False,
+                 ssl: Any = None, ssl_context: Any = None,
+                 family: Any = None, **kwargs: Any):
+        super().__init__()
+        self._limit = limit
+        self._limit_per_host = limit_per_host
+
+
+class UnixConnector(BaseConnector):
+    def __init__(self, path: str = "", **kwargs: Any):
+        super().__init__()
+        self._path = path
+
+
+class CookieJar:
+    def __init__(self, unsafe: bool = False, **kwargs: Any):
+        self._unsafe = unsafe
+        self._cookies: dict[str, str] = {}
+
+    def update_cookies(self, cookies: Any) -> None:
+        if cookies and hasattr(cookies, "items"):
+            for key, value in cookies.items():
+                self._cookies[str(key)] = str(value)
+
+    def clear(self) -> None:
+        self._cookies = {}
+
+
+class FormData:
+    def __init__(self, fields: Any = None,
+                 default_to_multipart: bool = True):
+        self._fields: list[Any] = []
+        self._default_to_multipart = default_to_multipart
+        if fields:
+            if hasattr(fields, "items"):
+                for key, value in fields.items():
+                    self.add_field(str(key), value)
+            else:
+                for pair in fields:
+                    self.add_field(str(pair[0]), pair[1])
+
+    def add_field(self, name: str, value: Any,
+                  content_type: Any = None,
+                  filename: Any = None,
+                  content_transfer_encoding: Any = None) -> None:
+        self._fields.append((name, value, content_type, filename))
+
+    def add_fields(self, fields: Any) -> None:
+        if hasattr(fields, "items"):
+            for key, value in fields.items():
+                self.add_field(str(key), value)
+        else:
+            for pair in fields:
+                self.add_field(str(pair[0]), pair[1])
+
+    def _is_multipart(self) -> bool:
+        if self._default_to_multipart:
+            return True
+        for field in self._fields:
+            if field[3] is not None or \
+                    isinstance(field[1], (bytes, bytearray)):
+                return True
+        return False
+
+    def _encode(self) -> Any:
+        if not self._is_multipart():
+            pairs: list[Any] = []
+            for field in self._fields:
+                pairs.append((field[0], str(field[1])))
+            body = _core.encode_params(pairs)
+            return (body.encode(),
+                    "application/x-www-form-urlencoded")
+        boundary = "----pyaotFormBoundary7MA4YWxkTrZu0gW"
+        chunks: list[Any] = []
+        for field in self._fields:
+            name = field[0]
+            value = field[1]
+            content_type = field[2]
+            filename = field[3]
+            head = ("--" + boundary + "\r\n"
+                    "Content-Disposition: form-data; name=\"" +
+                    name + "\"")
+            if filename is not None:
+                head += "; filename=\"" + str(filename) + "\""
+            head += "\r\n"
+            if content_type:
+                head += "Content-Type: " + str(content_type) + "\r\n"
+            head += "\r\n"
+            chunks.append(head.encode())
+            if isinstance(value, (bytes, bytearray)):
+                chunks.append(bytes(value))
+            elif hasattr(value, "read"):
+                data = value.read()
+                chunks.append(data if isinstance(data, bytes)
+                              else str(data).encode())
+            else:
+                chunks.append(str(value).encode())
+            chunks.append(b"\r\n")
+        chunks.append(("--" + boundary + "--\r\n").encode())
+        return (b"".join(chunks),
+                "multipart/form-data; boundary=" + boundary)
+
+
+class StreamReader:
+    def __init__(self, data: bytes = b""):
+        self._data = data
+        self._pos = 0
+
+    async def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            chunk = self._data[self._pos:]
+            self._pos = len(self._data)
+            return chunk
+        chunk = self._data[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    async def readline(self) -> bytes:
+        if self._pos >= len(self._data):
+            return b""
+        end = self._data.find(b"\n", self._pos)
+        if end < 0:
+            end = len(self._data)
+        else:
+            end += 1
+        chunk = self._data[self._pos:end]
+        self._pos = end
+        return chunk
+
+    async def readany(self) -> bytes:
+        return await self.read()
+
+    def at_eof(self) -> bool:
+        return self._pos >= len(self._data)
+
+    async def iter_any(self) -> Any:
+        while self._pos < len(self._data):
+            chunk = self._data[self._pos:self._pos + 65536]
+            self._pos += len(chunk)
+            yield chunk
+
+    async def iter_chunked(self, n: int) -> Any:
+        while self._pos < len(self._data):
+            chunk = self._data[self._pos:self._pos + n]
+            self._pos += len(chunk)
+            yield chunk
+
+    async def _lines(self) -> Any:
+        while True:
+            line = await self.readline()
+            if not line:
+                break
+            yield line
+
+    def __aiter__(self) -> Any:
+        return self._lines()
+
+    async def __anext__(self) -> bytes:
+        line = await self.readline()
+        if not line:
+            raise StopAsyncIteration
+        return line
+
+
+class ClientResponse:
+    def __init__(self, raw: Any):
+        self._raw = raw
+        self.status = int(raw.status)
+        self.reason = str(raw.reason)
+        self.headers = raw.headers
+        self.url = str(raw.url)
+        self.cookies = {str(pair[0]): str(pair[1])
+                        for pair in raw.cookies}
+        self.history = [ClientResponse(item)
+                        for item in raw.history]
+        self.content = StreamReader(raw.body)
+        self._body = raw.body
+        self._closed = False
+
+    @property
+    def ok(self) -> bool:
+        return self.status < 400
+
+    @property
+    def content_type(self) -> str:
+        value = self.headers.get("Content-Type", "")
+        return str(value).split(";")[0].strip().lower()
+
+    @property
+    def charset(self) -> Any:
+        value = str(self.headers.get("Content-Type", ""))
+        for part in value.split(";"):
+            part = part.strip()
+            if part.lower().startswith("charset="):
+                return part[8:].strip().strip("\"'")
+        return None
+
+    @property
+    def content_length(self) -> Any:
+        value = self.headers.get("Content-Length")
+        if value is None:
+            return None
+        return int(value)
+
+    async def read(self) -> bytes:
+        return self._body
+
+    async def text(self, encoding: Any = None,
+                   errors: str = "strict") -> str:
+        enc = encoding or self.charset or "utf-8"
+        return self._body.decode(str(enc), errors)
+
+    async def json(self, encoding: Any = None,
+                   loads: Any = None,
+                   content_type: Any = "application/json") -> Any:
+        if content_type is not None:
+            actual = self.content_type
+            if actual and actual != str(content_type) and \
+                    not actual.endswith("+json"):
+                raise ContentTypeError(
+                    status=self.status,
+                    message=("Attempt to decode JSON with "
+                             "unexpected mimetype: " + actual),
+                    headers=self.headers)
+        text = str(await self.text(encoding))
+        if loads is not None:
+            return loads(text)
+        return json.loads(text)
+
+    def raise_for_status(self) -> None:
+        if self.status >= 400:
+            raise ClientResponseError(
+                status=self.status, message=self.reason,
+                headers=self.headers, history=self.history)
+
+    def release(self) -> None:
+        self._closed = True
+
+    def close(self) -> None:
+        self._closed = True
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    async def __aenter__(self) -> Any:
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool:
+        self.close()
+        return False
+
+    def __repr__(self) -> str:
+        return ("<ClientResponse(" + self.url + ") [" +
+                str(self.status) + " " + self.reason + "]>")
+
+
+class _RequestContextManager:
+    def __init__(self, coro_factory: Any):
+        self._factory = coro_factory
+        self._resp: Any = None
+
+    async def __aenter__(self) -> Any:
+        self._resp = await self._factory()
+        return self._resp
+
+    async def __aexit__(self, *args: Any) -> bool:
+        if self._resp is not None:
+            self._resp.close()
+        return False
+
+    def __await__(self) -> Any:
+        return self._factory().__await__()
+
+
+class TraceConfig:
+    def __init__(self, *args: Any, **kwargs: Any):
+        pass
+
+
+class ClientSession:
+    def __init__(self, base_url: Any = None,
+                 headers: Any = None, cookies: Any = None,
+                 timeout: Any = None, connector: Any = None,
+                 cookie_jar: Any = None, trust_env: bool = False,
+                 raise_for_status: bool = False,
+                 skip_auto_headers: Any = None,
+                 auto_decompress: bool = True,
+                 connector_owner: bool = True,
+                 response_class: Any = None,
+                 trace_configs: Any = None,
+                 proxy: Any = None, **kwargs: Any):
+        self._base_url = str(base_url) if base_url else ""
+        self._headers = headers
+        self._cookies: dict[str, str] = {}
+        if cookies and hasattr(cookies, "items"):
+            for key, value in cookies.items():
+                self._cookies[str(key)] = str(value)
+        self._timeout = timeout
+        self._connector = connector
+        self._cookie_jar = cookie_jar
+        self._raise_for_status = raise_for_status
+        self._proxy = proxy
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def cookie_jar(self) -> Any:
+        return self._cookie_jar
+
+    async def __aenter__(self) -> Any:
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool:
+        await self.close()
+        return False
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._connector is not None and \
+                hasattr(self._connector, "close"):
+            await self._connector.close()
+
+    async def _request(self, method: str, url: str,
+                       **kwargs: Any) -> Any:
+        if self._closed:
+            raise RuntimeError("Session is closed")
+        full_url = _core.join_url(self._base_url, str(url))
+        params = kwargs.get("params")
+        if params:
+            encoded = _core.encode_params(params)
+            if encoded:
+                sep = "&" if "?" in full_url else "?"
+                full_url = full_url + sep + encoded
+        headers = _core.merge_headers(
+            self._headers, kwargs.get("headers"))
+        body: Any = None
+        data = kwargs.get("data")
+        json_data = kwargs.get("json")
+        if json_data is not None:
+            body = json.dumps(json_data).encode()
+            if headers.get("Content-Type") is None:
+                headers["Content-Type"] = "application/json"
+        elif data is not None:
+            if isinstance(data, FormData):
+                body, content_type = data._encode()
+                if headers.get("Content-Type") is None:
+                    headers["Content-Type"] = content_type
+            elif isinstance(data, (bytes, bytearray)):
+                body = bytes(data)
+            elif isinstance(data, str):
+                body = data.encode()
+            elif hasattr(data, "items"):
+                body = _core.encode_params(data).encode()
+                if headers.get("Content-Type") is None:
+                    headers["Content-Type"] = \
+                        "application/x-www-form-urlencoded"
+            elif hasattr(data, "read"):
+                raw_data = data.read()
+                body = raw_data if isinstance(raw_data, bytes) \
+                    else str(raw_data).encode()
+            else:
+                body = str(data).encode()
+        cookies = dict(self._cookies)
+        extra_cookies = kwargs.get("cookies")
+        if extra_cookies and hasattr(extra_cookies, "items"):
+            for key, value in extra_cookies.items():
+                cookies[str(key)] = str(value)
+        timeout = kwargs.get("timeout", self._timeout)
+        proxy = kwargs.get("proxy", self._proxy)
+        allow_redirects = kwargs.get("allow_redirects", True)
+        max_redirects = int(kwargs.get("max_redirects", 30))
+        try:
+            raw = _core.fetch(
+                method, full_url, headers=headers, body=body,
+                timeout=_timeout_value(timeout),
+                allow_redirects=bool(allow_redirects),
+                max_redirects=max_redirects, proxy=proxy,
+                cookies=cookies)
+        except _core.TlsError as exc:
+            raise ClientConnectorError(str(exc))
+        except _core.TimeoutErr as exc:
+            raise ServerTimeoutError(str(exc))
+        except _core.RedirectError as exc:
+            raise TooManyRedirects(str(exc), exc.history)
+        except _core.ConnError as exc:
+            raise ClientConnectorError(str(exc))
+        # Real aiohttp CookieJar(unsafe=False) rejects cookies
+        # for IP-address hosts.
+        host_part = full_url.split("://", 1)[-1].split("/")[0]
+        host_part = host_part.split("@")[-1].split(":")[0]
+        unsafe = bool(getattr(self._cookie_jar, "_unsafe", False))
+        is_ip = all(ch.isdigit() or ch == "." for ch in host_part)
+        if unsafe or not is_ip:
+            for pair in raw.cookies:
+                self._cookies[str(pair[0])] = str(pair[1])
+        if self._cookie_jar is not None and \
+                hasattr(self._cookie_jar, "update_cookies"):
+            self._cookie_jar.update_cookies(
+                {str(pair[0]): str(pair[1])
+                 for pair in raw.cookies})
+        resp = ClientResponse(raw)
+        if kwargs.get("raise_for_status",
+                      self._raise_for_status):
+            resp.raise_for_status()
+        return resp
+
+    def request(self, method: str, url: str,
+                **kwargs: Any) -> Any:
+        async def _coro() -> Any:
+            return await self._request(method, url, **kwargs)
+        return _RequestContextManager(_coro)
+
+    def get(self, url: str, **kwargs: Any) -> Any:
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any) -> Any:
+        return self.request("POST", url, **kwargs)
+
+    def put(self, url: str, **kwargs: Any) -> Any:
+        return self.request("PUT", url, **kwargs)
+
+    def delete(self, url: str, **kwargs: Any) -> Any:
+        return self.request("DELETE", url, **kwargs)
+
+    def head(self, url: str, **kwargs: Any) -> Any:
+        return self.request("HEAD", url, **kwargs)
+
+    def patch(self, url: str, **kwargs: Any) -> Any:
+        return self.request("PATCH", url, **kwargs)
+
+    def options(self, url: str, **kwargs: Any) -> Any:
+        return self.request("OPTIONS", url, **kwargs)
+
+    def ws_connect(self, url: str, **kwargs: Any) -> Any:
+        raise ClientError(
+            "pyaot aiohttp: WebSocket client is not supported "
+            "in the standalone runtime (use --ffi)")
+
+
+# Names g4f imports that are server-side in real aiohttp; the
+# shim provides importable placeholders that raise on use.
+class StreamResponse:
+    def __init__(self, *args: Any, **kwargs: Any):
+        raise NotImplementedError(
+            "pyaot aiohttp: server side (StreamResponse) is "
+            "not implemented; use --ffi")
+
+
+class StreamSession(ClientSession):
+    pass
+'''
+
+_AIOHTTP_WEB = r'''
+# aiohttp.web stub (embedded pyaot shim): server side is not
+# implemented standalone; names exist so imports compile and
+# raise NotImplementedError on use.  Use --ffi for real aiohttp.
+from typing import Any
+
+
+def _unsupported(name: str) -> Any:
+    raise NotImplementedError(
+        "pyaot aiohttp.web: " + name + " is not implemented "
+        "in the standalone runtime (use --ffi)")
+
+
+class Application:
+    def __init__(self, *args: Any, **kwargs: Any):
+        _unsupported("Application")
+
+
+class Response:
+    def __init__(self, *args: Any, **kwargs: Any):
+        _unsupported("Response")
+
+
+class StreamResponse:
+    def __init__(self, *args: Any, **kwargs: Any):
+        _unsupported("StreamResponse")
+
+
+class Request:
+    pass
+
+
+def run_app(*args: Any, **kwargs: Any) -> Any:
+    return _unsupported("run_app")
+
+
+class RouteTableDef:
+    def __init__(self, *args: Any, **kwargs: Any):
+        _unsupported("RouteTableDef")
+'''
+
+_REQUESTS = r'''
+# requests client subset (embedded pyaot shim, standalone only;
+# under --ffi the real requests package is used).
+#
+# get/post/put/delete/head/patch/options/request, Session with
+# headers/cookies/params/auth, Response status_code/reason/
+# headers/content/text/json/ok/url/history/cookies,
+# raise_for_status, iter_content/iter_lines, data/json/files
+# bodies, params, auth, timeout, proxies (http), redirects.
+# Limits: real HTTP only -- https:// raises SSLError (no TLS
+# in the standalone runtime; use --ffi); bodies are fully
+# buffered (stream=True still buffers; iter_* iterate the
+# buffer); no connection pooling.
+import base64
+import json
+from typing import Any
+
+import _pyaot_httpcore as _core
+
+__version__ = "2.0-pyaot"
+
+
+class RequestException(IOError):
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args)
+        self.response = kwargs.get("response")
+        self.request = kwargs.get("request")
+
+
+class InvalidJSONError(RequestException):
+    pass
+
+
+class JSONDecodeError(InvalidJSONError, ValueError):
+    pass
+
+
+class HTTPError(RequestException):
+    pass
+
+
+class ConnectionError(RequestException):
+    pass
+
+
+class ProxyError(ConnectionError):
+    pass
+
+
+class SSLError(ConnectionError):
+    pass
+
+
+class Timeout(RequestException):
+    pass
+
+
+class ConnectTimeout(ConnectionError, Timeout):
+    pass
+
+
+class ReadTimeout(Timeout):
+    pass
+
+
+class URLRequired(RequestException):
+    pass
+
+
+class TooManyRedirects(RequestException):
+    pass
+
+
+class MissingSchema(RequestException, ValueError):
+    pass
+
+
+class InvalidSchema(RequestException, ValueError):
+    pass
+
+
+class InvalidURL(RequestException, ValueError):
+    pass
+
+
+class InvalidHeader(RequestException, ValueError):
+    pass
+
+
+class ChunkedEncodingError(RequestException):
+    pass
+
+
+class ContentDecodingError(RequestException):
+    pass
+
+
+class StreamConsumedError(RequestException, TypeError):
+    pass
+
+
+class RetryError(RequestException):
+    pass
+
+
+class UnrewindableBodyError(RequestException):
+    pass
+
+
+class _Codes:
+    def __getattr__(self, name: str) -> Any:
+        table = {"ok": 200, "created": 201, "accepted": 202,
+                 "no_content": 204, "moved_permanently": 301,
+                 "found": 302, "see_other": 303,
+                 "not_modified": 304, "temporary_redirect": 307,
+                 "permanent_redirect": 308, "bad_request": 400,
+                 "unauthorized": 401, "forbidden": 403,
+                 "not_found": 404, "method_not_allowed": 405,
+                 "not_acceptable": 406, "request_timeout": 408,
+                 "conflict": 409, "gone": 410,
+                 "unprocessable_entity": 422,
+                 "too_many_requests": 429,
+                 "internal_server_error": 500,
+                 "not_implemented": 501, "bad_gateway": 502,
+                 "service_unavailable": 503,
+                 "gateway_timeout": 504}
+        if name in table:
+            return table[name]
+        raise AttributeError(name)
+
+
+codes = _Codes()
+
+
+class CaseInsensitiveDict(_core.CIMultiDict):
+    pass
+
+
+class Response:
+    def __init__(self, raw: Any = None):
+        self._raw = raw
+        if raw is None:
+            self.status_code = 0
+            self.reason = ""
+            self.headers = CaseInsensitiveDict()
+            self._content: bytes = b""
+            self.url = ""
+            self.history: list[Any] = []
+            self.cookies: dict[str, str] = {}
+        else:
+            self.status_code = int(raw.status)
+            self.reason = str(raw.reason)
+            self.headers = CaseInsensitiveDict(raw.headers._pairs)
+            self._content: bytes = bytes(raw.body)
+            self.url = str(raw.url)
+            self.history = [Response(item) for item in raw.history]
+            self.cookies = {str(pair[0]): str(pair[1])
+                            for pair in raw.cookies}
+        self.encoding: Any = None
+        self.request: Any = None
+        self._closed = False
+
+    @property
+    def ok(self) -> bool:
+        return self.status_code < 400
+
+    @property
+    def content(self) -> bytes:
+        return self._content
+
+    @property
+    def apparent_encoding(self) -> str:
+        return self.encoding or "utf-8"
+
+    @property
+    def text(self) -> str:
+        enc = self.encoding
+        if not enc:
+            ctype = str(self.headers.get("Content-Type", ""))
+            for part in ctype.split(";"):
+                part = part.strip()
+                if part.lower().startswith("charset="):
+                    enc = part[8:].strip().strip("\"'")
+        return self._content.decode(str(enc or "utf-8"),
+                                     "replace")
+
+    def json(self, **kwargs: Any) -> Any:
+        try:
+            return json.loads(str(self.text))
+        except ValueError as exc:
+            raise JSONDecodeError(str(exc))
+
+    def raise_for_status(self) -> None:
+        if 400 <= self.status_code < 500:
+            raise HTTPError(
+                str(self.status_code) + " Client Error: " +
+                self.reason + " for url: " + self.url,
+                response=self)
+        if 500 <= self.status_code < 600:
+            raise HTTPError(
+                str(self.status_code) + " Server Error: " +
+                self.reason + " for url: " + self.url,
+                response=self)
+
+    def iter_content(self, chunk_size: int = 8192,
+                     decode_unicode: bool = False) -> list:
+        # List, not a generator (documented shim deviation).
+        chunks: list = []
+        pos = 0
+        while pos < len(self._content):
+            end = pos + int(chunk_size)
+            if end > len(self._content):
+                end = len(self._content)
+            chunk = bytes([self._content[i]
+                           for i in range(pos, end)])
+            pos = end
+            if decode_unicode:
+                chunks.append(chunk.decode("utf-8", "replace"))
+            else:
+                chunks.append(chunk)
+        return chunks
+
+    def iter_lines(self, chunk_size: int = 512,
+                   decode_unicode: bool = False,
+                   delimiter: Any = None) -> Any:
+        sep: bytes = b"\n"
+        if delimiter is not None:
+            sep = bytes(delimiter)
+        lines = self._content.split(sep)
+        if lines and lines[-1] == b"":
+            lines = lines[:-1]
+        if decode_unicode:
+            return [line.decode("utf-8", "replace")
+                    for line in lines]
+        return lines
+
+    def close(self) -> None:
+        self._closed = True
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        self.close()
+        return False
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+    def __repr__(self) -> str:
+        return "<Response [" + str(self.status_code) + "]>"
+
+
+class PreparedRequest:
+    def __init__(self, method: str = "", url: str = "",
+                 headers: Any = None, body: Any = None):
+        self.method = method
+        self.url = url
+        self.headers = headers
+        self.body = body
+
+
+class Request:
+    def __init__(self, method: Any = None, url: Any = None,
+                 headers: Any = None, files: Any = None,
+                 data: Any = None, params: Any = None,
+                 auth: Any = None, cookies: Any = None,
+                 hooks: Any = None, json: Any = None):
+        self.method = method
+        self.url = url
+        self.headers = headers
+        self.data = data
+        self.json = json
+        self.params = params
+        self.auth = auth
+        self.cookies = cookies
+        self.files = files
+
+    def prepare(self) -> Any:
+        return PreparedRequest(str(self.method), str(self.url),
+                               self.headers, self.data)
+
+
+def _encode_body(data: Any, json_data: Any, files: Any,
+                 headers: Any) -> Any:
+    if json_data is not None:
+        if headers.get("Content-Type") is None:
+            headers["Content-Type"] = "application/json"
+        return json.dumps(json_data).encode()
+    if files:
+        boundary = "----pyaotRequestsBoundary7MA4YWxkTrZu0gW"
+        chunks: list[Any] = []
+        fields: list[Any] = []
+        if data and hasattr(data, "items"):
+            for key, value in data.items():
+                fields.append((str(key), value, None, None))
+        file_items: Any = []
+        if hasattr(files, "items"):
+            file_items = list(files.items())
+        else:
+            file_items = list(files)
+        for item in file_items:
+            name = str(item[0])
+            value = item[1]
+            filename = None
+            content = value
+            content_type = None
+            if isinstance(value, (list, tuple)):
+                if len(value) >= 1:
+                    filename = value[0]
+                if len(value) >= 2:
+                    content = value[1]
+                if len(value) >= 3:
+                    content_type = value[2]
+            fields.append((name, content, filename, content_type))
+        for field in fields:
+            head = ("--" + boundary + "\r\n"
+                    "Content-Disposition: form-data; name=\"" +
+                    field[0] + "\"")
+            if field[2] is not None:
+                head += "; filename=\"" + str(field[2]) + "\""
+            head += "\r\n"
+            if field[3]:
+                head += "Content-Type: " + str(field[3]) + "\r\n"
+            head += "\r\n"
+            chunks.append(head.encode())
+            value = field[1]
+            if isinstance(value, (bytes, bytearray)):
+                chunks.append(bytes(value))
+            elif hasattr(value, "read"):
+                raw_data = value.read()
+                chunks.append(raw_data
+                              if isinstance(raw_data, bytes)
+                              else str(raw_data).encode())
+            else:
+                chunks.append(str(value).encode())
+            chunks.append(b"\r\n")
+        chunks.append(("--" + boundary + "--\r\n").encode())
+        if headers.get("Content-Type") is None:
+            headers["Content-Type"] = \
+                "multipart/form-data; boundary=" + boundary
+        return b"".join(chunks)
+    if data is None:
+        return None
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    if isinstance(data, str):
+        return data.encode()
+    if hasattr(data, "items") or isinstance(data, (list, tuple)):
+        if headers.get("Content-Type") is None:
+            headers["Content-Type"] = \
+                "application/x-www-form-urlencoded"
+        return _core.encode_params(data).encode()
+    if hasattr(data, "read"):
+        raw_data = data.read()
+        return raw_data if isinstance(raw_data, bytes) \
+            else str(raw_data).encode()
+    return str(data).encode()
+
+
+class Session:
+    def __init__(self) -> None:
+        self.headers = CaseInsensitiveDict([
+            ("User-Agent", "python-requests-pyaot"),
+            ("Accept-Encoding", "gzip"),
+            ("Accept", "*/*"),
+            ("Connection", "keep-alive")])
+        self.cookies: dict[str, str] = {}
+        self.params: Any = {}
+        self.auth: Any = None
+        self.proxies: Any = {}
+        self.verify: Any = True
+        self.cert: Any = None
+        self.max_redirects = 30
+        self.trust_env = True
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        self.close()
+        return False
+
+    def close(self) -> None:
+        pass
+
+    def request(self, method: str, url: str,
+                **kwargs: Any) -> Any:
+        params = kwargs.get("params", self.params)
+        full_url = str(url)
+        if params:
+            encoded = _core.encode_params(params)
+            if encoded:
+                sep = "&" if "?" in full_url else "?"
+                full_url = full_url + sep + encoded
+        if "://" not in full_url:
+            raise MissingSchema(
+                "Invalid URL " + repr(full_url) +
+                ": No scheme supplied. Perhaps you meant "
+                "https://" + full_url + "?")
+        headers = _core.merge_headers(
+            self.headers, kwargs.get("headers"))
+        body = _encode_body(kwargs.get("data"),
+                            kwargs.get("json"),
+                            kwargs.get("files"), headers)
+        auth = kwargs.get("auth", self.auth)
+        if auth is not None and \
+                headers.get("Authorization") is None:
+            if isinstance(auth, (list, tuple)) and len(auth) == 2:
+                token = base64.b64encode(
+                    (str(auth[0]) + ":" +
+                     str(auth[1])).encode()).decode()
+                headers["Authorization"] = "Basic " + token
+        cookies = dict(self.cookies)
+        extra = kwargs.get("cookies")
+        if extra and hasattr(extra, "items"):
+            for key, value in extra.items():
+                cookies[str(key)] = str(value)
+        timeout = kwargs.get("timeout")
+        if isinstance(timeout, (list, tuple)):
+            timeout = timeout[1] if len(timeout) > 1 \
+                else timeout[0]
+        proxies = kwargs.get("proxies", self.proxies)
+        proxy = None
+        if proxies and hasattr(proxies, "get"):
+            scheme = full_url.split("://")[0]
+            proxy = proxies.get(scheme) or proxies.get("http")
+        allow_redirects = kwargs.get("allow_redirects", True)
+        try:
+            raw = _core.fetch(
+                method, full_url, headers=headers, body=body,
+                timeout=timeout,
+                allow_redirects=bool(allow_redirects),
+                max_redirects=int(self.max_redirects),
+                proxy=proxy, cookies=cookies)
+        except _core.TlsError as exc:
+            raise SSLError(str(exc))
+        except _core.TimeoutErr as exc:
+            raise ReadTimeout(str(exc))
+        except _core.RedirectError as exc:
+            raise TooManyRedirects(str(exc))
+        except _core.ConnError as exc:
+            raise ConnectionError(str(exc))
+        for pair in raw.cookies:
+            self.cookies[str(pair[0])] = str(pair[1])
+        resp = Response(raw)
+        resp.request = PreparedRequest(method.upper(), full_url,
+                                       headers, body)
+        return resp
+
+    def get(self, url: str, **kwargs: Any) -> Any:
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any) -> Any:
+        return self.request("POST", url, **kwargs)
+
+    def put(self, url: str, **kwargs: Any) -> Any:
+        return self.request("PUT", url, **kwargs)
+
+    def delete(self, url: str, **kwargs: Any) -> Any:
+        return self.request("DELETE", url, **kwargs)
+
+    def head(self, url: str, **kwargs: Any) -> Any:
+        if "allow_redirects" not in kwargs:
+            kwargs["allow_redirects"] = False
+        return self.request("HEAD", url, **kwargs)
+
+    def patch(self, url: str, **kwargs: Any) -> Any:
+        return self.request("PATCH", url, **kwargs)
+
+    def options(self, url: str, **kwargs: Any) -> Any:
+        return self.request("OPTIONS", url, **kwargs)
+
+
+def request(method: str, url: str, **kwargs: Any) -> Any:
+    session = Session()
+    return session.request(method, url, **kwargs)
+
+
+def get(url: str, **kwargs: Any) -> Any:
+    return request("GET", url, **kwargs)
+
+
+def post(url: str, **kwargs: Any) -> Any:
+    return request("POST", url, **kwargs)
+
+
+def put(url: str, **kwargs: Any) -> Any:
+    return request("PUT", url, **kwargs)
+
+
+def delete(url: str, **kwargs: Any) -> Any:
+    return request("DELETE", url, **kwargs)
+
+
+def head(url: str, **kwargs: Any) -> Any:
+    if "allow_redirects" not in kwargs:
+        kwargs["allow_redirects"] = False
+    return request("HEAD", url, **kwargs)
+
+
+def patch(url: str, **kwargs: Any) -> Any:
+    return request("PATCH", url, **kwargs)
+
+
+def options(url: str, **kwargs: Any) -> Any:
+    return request("OPTIONS", url, **kwargs)
+'''
+
+_REQUESTS_EXCEPTIONS = r'''
+# requests.exceptions (embedded pyaot shim): re-exports the
+# exception classes defined in the requests shim so identity
+# matches requests.RequestException etc.
+from requests import (
+    ChunkedEncodingError, ConnectTimeout, ConnectionError,
+    ContentDecodingError, HTTPError, InvalidHeader,
+    InvalidJSONError, InvalidSchema, InvalidURL, JSONDecodeError,
+    MissingSchema, ProxyError, ReadTimeout, RequestException,
+    RetryError, SSLError, StreamConsumedError, Timeout,
+    TooManyRedirects, URLRequired, UnrewindableBodyError)
+'''
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -20044,5 +21565,10 @@ SHIM_SOURCES = {
     "gzip": _GZIP,
     "zipfile": _ZIPFILE,
     "difflib": _DIFFLIB,
+    "_pyaot_httpcore": _HTTPCORE,
+    "aiohttp": _AIOHTTP,
+    "aiohttp.web": _AIOHTTP_WEB,
+    "requests": _REQUESTS,
+    "requests.exceptions": _REQUESTS_EXCEPTIONS,
     "_pyaot_builtin_bases": _BUILTIN_BASES,
 }

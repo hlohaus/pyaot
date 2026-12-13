@@ -71,7 +71,17 @@ def check_program(path, tmp):
     if build.returncode != 0:
         return f"compile failed:\n{build.stdout}{build.stderr}"
     native = run([binary])
-    cpython = run([sys.executable, path])
+    # Standalone aiohttp/requests shim cases diff against the
+    # real packages in the gpt4free test venv (not installed for
+    # the system interpreter).
+    interp = sys.executable
+    source = open(path).read()
+    if "import aiohttp" in source or "import requests" in source:
+        venv = os.path.expanduser(
+            "~/workspace/gpt4free-test/.venv/bin/python")
+        if os.path.isfile(venv):
+            interp = venv
+    cpython = run([interp, path])
     if native.returncode != 0:
         return f"native binary exited {native.returncode}:\n{native.stderr}"
     if name == "bundle_exclude":

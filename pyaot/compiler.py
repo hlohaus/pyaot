@@ -8608,7 +8608,7 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
     case PY_ANY_GEN:
         if (py_any_name_in(name, (const char *const []){
                 "__next__", "send", "throw", "close", "__iter__",
-                "__aiter__", "__anext__", "asend", "athrow",
+                "__await__", "__aiter__", "__anext__", "asend", "athrow",
                 "aclose", NULL}))
             return py_any_bound_builtin(a, name);
         break;
@@ -8858,6 +8858,12 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_method(PyAny *recv,
             ListEntry *entry = py_gen_throw_entry(
                 g, msg, obj, py_entry_none(), 0);
             return py_any_from_slot_desc(*entry, &desc);
+        }
+        if (strcmp(name, "__await__") == 0) {
+            /* The coroutine/generator itself is drivable by
+               py_any_await; CPython returns a distinct
+               iterator object. */
+            return recv;
         }
         if (strcmp(name, "close") == 0) {
             py_gen_close(g);
@@ -10079,6 +10085,17 @@ static PYAOT_UNUSED PyAny *py_any_await(PyGen *outer, PyAny *a) {
         ListEntry entry = py_gen_await_entry_in(outer, g);
         return py_any_from_slot_desc(entry, &desc);
     }
+    if (a->tag == PY_ANY_CLASS) {
+        /* Awaitable protocol: obj.__await__() returns an iterator
+           (usually a coroutine); drive it. */
+        int found = 0;
+        PyAny *fn = py_any_getattr_opt(a, "__await__", &found);
+        if (found && fn) {
+            PyAny *it = py_any_or_none(
+                py_any_call(fn, py_list_new(), NULL));
+            if (it != a) return py_any_await(outer, it);
+        }
+    }
     char *msg = py_str_concat("TypeError: object ", py_str_concat(
         py_any_type_name(a),
         " can't be used in 'await' expression"));
@@ -10178,6 +10195,58 @@ static PYAOT_UNUSED int py_any_aexit(PyGen *outer, PyAny *obj,
     py_list_append_p(args, py_any_none());
     PyAny *awaitable = py_any_or_none(py_any_call(fn, args, NULL));
     return py_any_truthy(py_any_await(outer, awaitable));
+}
+static PYAOT_UNUSED PyAny *py_any_aiter(PyAny *obj) {
+    obj = py_any_or_none(obj);
+    if (obj->tag == PY_ANY_GEN) return obj;
+    int found = 0;
+    PyAny *fn = py_any_getattr_opt(obj, "__aiter__", &found);
+    if (!found || !fn) {
+        char *msg = py_str_concat(
+            "TypeError: object of type '",
+            py_str_concat(py_any_type_name(obj),
+                          "' is not async iterable"));
+        py_die(msg);
+    }
+    return py_any_or_none(py_any_call(fn, py_list_new(), NULL));
+}
+static PYAOT_UNUSED int py_any_anext(PyGen *outer, PyAny *it,
+                                     PyAny **out) {
+    it = py_any_or_none(it);
+    jmp_buf buf; jmp_buf *prev = py_handler;
+    py_handler = &buf;
+    if (setjmp(buf) != 0) {
+        py_handler = prev;
+        if (py_exc_matches("StopAsyncIteration")) return 0;
+        py_reraise(py_exc_msg, py_exc_obj, py_exc_value,
+                   py_exc_has_value);
+    }
+    PyAny *result;
+    if (it->tag == PY_ANY_GEN) {
+        PyGen *g = (PyGen *)it->p;
+        ListEntry entry;
+        if (g->kind == 2) {  /* async generator */
+            if (!py_async_gen_next_in(outer, g, &entry)) {
+                py_handler = prev;
+                return 0;
+            }
+            const char *desc = g->elem_desc ? g->elem_desc : "any";
+            result = py_any_from_slot_desc(entry, &desc);
+        } else {
+            result = py_any_await(outer, it);
+        }
+    } else {
+        int found = 0;
+        PyAny *fn = py_any_getattr_opt(it, "__anext__", &found);
+        if (!found || !fn)
+            py_die("TypeError: object is not an async iterator");
+        PyAny *awaitable = py_any_or_none(
+            py_any_call(fn, py_list_new(), NULL));
+        result = py_any_await(outer, awaitable);
+    }
+    py_handler = prev;
+    *out = result;
+    return 1;
 }
 static PYAOT_UNUSED PyAny *py_any_next(PyAny *a, PyAny *def,
                                        int has_def) {
@@ -24066,7 +24135,8 @@ class Compiler:
                 "concurrent.futures", "xml", "xml.etree",
                 "xml.etree.ElementTree", "fnmatch",
                 "posixpath", "zlib", "gzip", "zipfile",
-                "difflib"):
+                "difflib", "aiohttp", "aiohttp.web",
+                "requests", "requests.exceptions"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -35833,11 +35903,15 @@ class CodeGenerator:
                 f"__aiter__ must return an async generator or an "
                 f"object with __anext__ in pyaot, not {rt}", node)
         if t == "any":
-            idx = self.temp("i")
-            value = self._elem_code(tmp, idx, elem_t)
-            bind = self._bind_target_str(target, [elem_t], [value], scope, node)
-            return (f"{{ List *{tmp} = py_any_iter_list({code}); "
-                    f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
+            elem = self.temp("elem")
+            bind = self._bind_target_str(
+                target, [elem_t],
+                [self.cast(elem, "any", elem_t)
+                 if elem_t != "any" else elem], scope, node)
+            return (f"{{ PyAny *{tmp} = py_any_aiter({code}); "
+                    f"PyAny *{elem} = NULL; "
+                    f"while (py_any_anext({self._gen_code(scope)}, "
+                    f"{tmp}, &{elem})) "
                     f"{{ {bind} {inner} }} }}")
         idx = self.temp("i")
         value = self._elem_code(tmp, idx, elem_t)
@@ -38508,7 +38582,10 @@ class CodeGenerator:
                     f"py_gen_await_entry_in({self._gen_code(scope)}, "
                     f"{code})", result_t),
                     result_t)
-            return self.cast(code, t, "any"), "any"
+            # Awaitable protocol (__await__) or TypeError, like
+            # CPython; previously this was an identity cast.
+            return (f"py_any_await({self._gen_code(scope)}, "
+                    f"{self.cast(code, t, 'any')})"), "any"
         if isinstance(node, ast.GeneratorExp):
             raise CompileError(
                 "generator expression in this position is not "
@@ -42517,8 +42594,12 @@ class CodeGenerator:
                         f"(void)py_gen_throw_entry({obj}, {_mt}, "
                         f"{exc_obj}, {value}, {has}); (void)0; }})",
                         "void")
-            if attr == "__await__" and self.c.ffi:
-                return self.cast(obj, obj_t, "foreign"), "foreign"
+            if attr == "__await__":
+                if self.c.ffi:
+                    return self.cast(obj, obj_t, "foreign"), "foreign"
+                # The coroutine itself is drivable by py_any_await;
+                # CPython returns a distinct iterator object.
+                return self.cast(obj, obj_t, "any"), "any"
             fn_code = f"py_any_getattr({self.cast(obj, obj_t, 'any')}, {c_escape(attr)})"
             return self.any_call_code(fn_code, node, scope), "any"
         if obj_t == "any":

@@ -803,6 +803,33 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     diff/grouped-opcode results are lists, not generators;
     sequences are materialised to lists. Under `--ffi` the
     real stdlib module is used.
+  - `aiohttp` client subset + `requests` subset (foreign
+    packages, shimmed standalone over the `socket`/`http`
+    shims): `ClientSession` get/post/put/delete/head/patch/
+    options/request (async context manager and awaitable),
+    `ClientResponse` status/reason/headers/url/cookies/
+    history/content (`StreamReader` read/readline/iter_any/
+    async-for lines)/ok/content_type, async `read`/`text`/
+    `json`, `raise_for_status`, `ClientTimeout`,
+    `TCPConnector`/`UnixConnector`/`BaseConnector` semantics,
+    `CookieJar`, `FormData` (urlencoded + multipart),
+    `WSMsgType`, and the `ClientError` hierarchy;
+    `requests` get/post/…/`Session`, `Response`
+    status_code/text/content/json/headers/cookies/history/
+    ok, `raise_for_status`, `iter_content`/`iter_lines`
+    (lists, not generators), `codes`, and the
+    `requests.exceptions` hierarchy. Shared core: real
+    HTTP/1.1, redirects with history, gzip decompression,
+    cookies, query params, Basic auth, `http://` proxy.
+    Limits: **HTTP only — HTTPS/WSS raise documented errors
+    (no TLS standalone; use `--ffi`/`--bundle` for the real
+    packages)**, bodies are fully buffered (streaming APIs
+    iterate the buffer), requests run synchronously inside
+    the coroutine (no concurrent I/O), no connection
+    pooling, no WebSocket client (`ws_connect` raises
+    `ClientError`), and `aiohttp.web` is a stub raising
+    `NotImplementedError` on use. Under `--ffi` the real
+    installed `aiohttp`/`requests` are used.
   - `os` process/fd primitives: `pipe`, `fork`, `execv`/`execve`,
     `_exit`, `waitpid`, `kill`, `dup`/`dup2`, `close`, `read`,
     `write`, `open`, `setsid`, `getppid`, `isatty`,
@@ -1409,7 +1436,8 @@ then `importlib`, `operator`, `ipaddress`, and `atexit`, then
 `tempfile`, `email`, `concurrent.futures`, `hmac`, `shlex`,
 `traceback`, `fnmatch`, and `posixpath`, then `zlib`, `gzip`,
 and `zipfile` (own DEFLATE in the C prelude, no libz),
-then `difflib`:
+then `difflib`, then `aiohttp` (client subset) and
+`requests`:
 standalone **35/264** compile (was 0/264 before the first eight
 shims, when `functools` alone blocked 68 files and
 `contextlib` 30). None of `subprocess` (36 files), `http` (28),
@@ -1418,14 +1446,16 @@ shims, when `functools` alone blocked 68 files and
 `tempfile` (3), `email` (3), `hmac` (2), `collections` (2),
 `concurrent` (2), `fnmatch` (6), or `zipfile`/`gzip` (5) block
 anything any more, but nearly every file they unblocked now
-fails on its next missing import deeper in the graph; 201
-files are blocked by 20 missing imports (16 top-level
-packages), largest `aiohttp` (147, up from 61 as more of the
-graph is reached), `requests` (18), `markitdown` (10, up from
-5 as the `zipfile` graph opened), `uvicorn`/`fastapi` (5
-each), `flask` (4). No pure-stdlib blockers remain; the rest
-are foreign packages (`aiohttp`,
-`requests`, `uvicorn`, `fastapi`, `flask`, …) that belong to
+fails on its next missing import deeper in the graph; 200
+files are blocked by 18 missing imports (14 top-level
+packages), largest `markitdown` (166, up from 10 as the
+`aiohttp`/`requests` graph opened — most provider files
+reach it transitively), `fastapi` (7), `flask` (6),
+`builtins`/`uvicorn` (5 each). `aiohttp` (147) and
+`requests` (18) no longer block anything. No pure-stdlib
+blockers remain except `builtins`/`signal` (5/1 files); the
+rest are foreign packages (`markitdown`, `uvicorn`,
+`fastapi`, `flask`, …) that belong to
 `--ffi`/`--bundle`. `--ffi`
 sampled every 6th file **44/44** compile (2026-12-12; a full
 `--ffi` recount is impractical because each entry point re-infers
@@ -1630,7 +1660,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
 | dynamic class creation `type(name, bases, dict)` | partial | under `--ffi` creates a real foreign class usable as a foreign value; native lambda/function members in the namespace cannot cross (runtime `TypeError`); standalone clear compile error |
