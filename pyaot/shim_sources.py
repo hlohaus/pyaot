@@ -31783,6 +31783,3454 @@ _MARKITDOWN_CONVERTERS = r'''
 # markitdown.converters package (pyaot shim stub).
 '''
 
+_BS4 = r'''
+# bs4 (BeautifulSoup) subset (embedded pyaot shim, standalone
+# only; under --ffi the real bs4 package is used).
+#
+# HTML parsing over a small built-in tokenizer (html.parser
+# tree-builder semantics: no implied end tags, void elements,
+# script/style raw text, textarea/title RCDATA, comments,
+# doctype, CDATA), Tag/NavigableString tree, find/find_all with
+# name/attrs/class_/string filters, CSS select subset
+# (tag/*, #id, .class, [attr] with = ^= $= *= ~= |=,
+# descendant/>/+/~ combinators, comma lists, :not/:has with
+# compound or complex arguments, :first-child/:last-child/
+# :nth-child/:first-of-type/:last-of-type/:nth-of-type,
+# :empty, :root, :contains), get_text/text/strings,
+# decompose/extract/unwrap/wrap/replace_with/insert/append/
+# extend/clear, new_tag/new_string, prettify/decode/encode.
+#
+# Limits (documented, not faked): only the "html.parser" and
+# "xml" tree builders (xml is the same tokenizer without void
+# elements/entity handling differences; no namespace
+# processing); other builders raise FeatureNotFound like a
+# missing parser library.  NavigableString is not a str
+# subclass standalone (isinstance(x, str) is False); it
+# delegates str methods and compares equal to str when typed.
+# Attribute values that are multi-valued in bs4 (class, rel,
+# rev, accesskey) are lists.  Serialization sorts attributes
+# alphabetically, like bs4.  SoupStrainer, builder=, and
+# parse_only are not supported (raise NotImplementedError).
+import html as _html
+import re as _re
+from typing import Any
+
+__all__ = ["BeautifulSoup", "Tag", "NavigableString", "Comment",
+           "Doctype", "CData", "Script", "Stylesheet",
+           "PageElement", "ResultSet", "FeatureNotFound",
+           "SelectorSyntaxError"]
+
+_VOID = ["area", "base", "br", "col", "embed", "hr", "img",
+         "input", "link", "meta", "param", "source", "track",
+         "wbr"]
+_MULTI = ["class", "rel", "rev", "accesskey"]
+_RAW = ["script", "style"]
+_RCDATA = ["textarea", "title"]
+
+
+class FeatureNotFound(Exception):
+    pass
+
+
+class SelectorSyntaxError(Exception):
+    pass
+
+
+class PageElement:
+    def __init__(self):
+        self.parent: Any = None
+
+    @property
+    def parents(self) -> Any:
+        result: list = []
+        node: Any = self.parent
+        while node is not None:
+            result.append(node)
+            node = node.parent
+        return result
+
+    @property
+    def next_sibling(self) -> Any:
+        if self.parent is None:
+            return None
+        siblings: list = self.parent.contents
+        for i in range(len(siblings)):
+            if siblings[i] is self:
+                if i + 1 < len(siblings):
+                    return siblings[i + 1]
+                return None
+        return None
+
+    @property
+    def previous_sibling(self) -> Any:
+        if self.parent is None:
+            return None
+        siblings: list = self.parent.contents
+        for i in range(len(siblings)):
+            if siblings[i] is self:
+                if i > 0:
+                    return siblings[i - 1]
+                return None
+        return None
+
+    @property
+    def next_siblings(self) -> Any:
+        result: list = []
+        node: Any = self.next_sibling
+        while node is not None:
+            result.append(node)
+            node = node.next_sibling
+        return result
+
+    @property
+    def previous_siblings(self) -> Any:
+        result: list = []
+        node: Any = self.previous_sibling
+        while node is not None:
+            result.append(node)
+            node = node.previous_sibling
+        return result
+
+    def _root(self) -> Any:
+        node: Any = self
+        while node.parent is not None:
+            node = node.parent
+        return node
+
+    def _all_elements(self) -> Any:
+        # Pre-order list of every node in the tree (root first).
+        result: list = []
+        stack: list = [self._root()]
+        while len(stack) > 0:
+            node: Any = stack.pop()
+            result.append(node)
+            if isinstance(node, Tag):
+                children: list = node.contents
+                i = len(children) - 1
+                while i >= 0:
+                    stack.append(children[i])
+                    i -= 1
+        return result
+
+    @property
+    def next_element(self) -> Any:
+        elements: list = self._all_elements()
+        for i in range(len(elements)):
+            if elements[i] is self:
+                if i + 1 < len(elements):
+                    return elements[i + 1]
+                return None
+        return None
+
+    @property
+    def previous_element(self) -> Any:
+        elements: list = self._all_elements()
+        for i in range(len(elements)):
+            if elements[i] is self:
+                if i > 0:
+                    return elements[i - 1]
+                return None
+        return None
+
+    @property
+    def next_elements(self) -> Any:
+        result: list = []
+        node: Any = self.next_element
+        while node is not None:
+            result.append(node)
+            node = node.next_element
+        return result
+
+    @property
+    def previous_elements(self) -> Any:
+        result: list = []
+        node: Any = self.previous_element
+        while node is not None:
+            result.append(node)
+            node = node.previous_element
+        return result
+
+    def extract(self) -> Any:
+        if self.parent is not None:
+            siblings: list = []
+            for node in self.parent.contents:
+                if node is not self:
+                    siblings.append(node)
+            self.parent.contents = siblings
+            self.parent = None
+        return self
+
+    def decompose(self) -> None:
+        self.extract()
+        if isinstance(self, Tag):
+            self.contents = []
+            self.attrs = {}
+
+    def replace_with(self, *args: list[Any]) -> Any:
+        parent: Any = self.parent
+        if parent is None:
+            return self
+        new_nodes: list = []
+        for arg in args:
+            new_nodes.append(_coerce_node(arg, parent))
+        siblings: list = []
+        for node in parent.contents:
+            if node is self:
+                for new_node in new_nodes:
+                    siblings.append(new_node)
+            else:
+                siblings.append(node)
+        parent.contents = siblings
+        self.parent = None
+        return self
+
+    def insert_before(self, *args: list[Any]) -> Any:
+        parent: Any = self.parent
+        if parent is None:
+            return self
+        siblings: list = []
+        for node in parent.contents:
+            if node is self:
+                for arg in args:
+                    siblings.append(_coerce_node(arg, parent))
+            siblings.append(node)
+        parent.contents = siblings
+        return self
+
+    def insert_after(self, *args: list[Any]) -> Any:
+        parent: Any = self.parent
+        if parent is None:
+            return self
+        siblings: list = []
+        for node in parent.contents:
+            siblings.append(node)
+            if node is self:
+                for arg in args:
+                    siblings.append(_coerce_node(arg, parent))
+        parent.contents = siblings
+        return self
+
+    def wrap(self, wrapper: Any) -> Any:
+        parent: Any = self.parent
+        if parent is None:
+            return wrapper
+        siblings: list = []
+        for node in parent.contents:
+            if node is self:
+                siblings.append(wrapper)
+            else:
+                siblings.append(node)
+        parent.contents = siblings
+        wrapper.parent = parent
+        wrapper.contents = [self]
+        self.parent = wrapper
+        return wrapper
+
+    def find_next(self, name: Any = None, attrs: Any = None,
+                  string: Any = None, **kwargs: dict[str, Any]) -> Any:
+        seen = False
+        for node in self._all_elements():
+            if node is self:
+                seen = True
+                continue
+            if not seen:
+                continue
+            if _matches(node, name, attrs, string, kwargs):
+                return node
+        return None
+
+    def find_all_next(self, name: Any = None, attrs: Any = None,
+                      string: Any = None,
+                      limit: int = 0,
+                      **kwargs: dict[str, Any]) -> Any:
+        result: list = []
+        seen = False
+        for node in self._all_elements():
+            if node is self:
+                seen = True
+                continue
+            if not seen:
+                continue
+            if _matches(node, name, attrs, string, kwargs):
+                result.append(node)
+                if limit > 0 and len(result) >= limit:
+                    break
+        rs: Any = ResultSet(result)
+        return rs
+
+    def find_previous(self, name: Any = None, attrs: Any = None,
+                      string: Any = None,
+                      **kwargs: dict[str, Any]) -> Any:
+        result: Any = None
+        for node in self._all_elements():
+            if node is self:
+                break
+            if _matches(node, name, attrs, string, kwargs):
+                result = node
+        return result
+
+    def find_all_previous(self, name: Any = None,
+                          attrs: Any = None, string: Any = None,
+                          limit: int = 0,
+                          **kwargs: dict[str, Any]) -> Any:
+        result: list = []
+        for node in self._all_elements():
+            if node is self:
+                break
+            if _matches(node, name, attrs, string, kwargs):
+                result.append(node)
+        result.reverse()
+        if limit > 0:
+            result = result[:limit]
+        rs: Any = ResultSet(result)
+        return rs
+
+    def find_next_sibling(self, name: Any = None,
+                          attrs: Any = None, string: Any = None,
+                          **kwargs: dict[str, Any]) -> Any:
+        node: Any = self.next_sibling
+        while node is not None:
+            if _matches(node, name, attrs, string, kwargs):
+                return node
+            node = node.next_sibling
+        return None
+
+    def find_next_siblings(self, name: Any = None,
+                           attrs: Any = None, string: Any = None,
+                           limit: int = 0,
+                           **kwargs: dict[str, Any]) -> Any:
+        result: list = []
+        node: Any = self.next_sibling
+        while node is not None:
+            if _matches(node, name, attrs, string, kwargs):
+                result.append(node)
+                if limit > 0 and len(result) >= limit:
+                    break
+            node = node.next_sibling
+        rs: Any = ResultSet(result)
+        return rs
+
+    def find_previous_sibling(self, name: Any = None,
+                              attrs: Any = None,
+                              string: Any = None,
+                              **kwargs: dict[str, Any]) -> Any:
+        node: Any = self.previous_sibling
+        while node is not None:
+            if _matches(node, name, attrs, string, kwargs):
+                return node
+            node = node.previous_sibling
+        return None
+
+    def find_previous_siblings(self, name: Any = None,
+                               attrs: Any = None,
+                               string: Any = None,
+                               limit: int = 0,
+                               **kwargs: dict[str, Any]) -> Any:
+        result: list = []
+        node: Any = self.previous_sibling
+        while node is not None:
+            if _matches(node, name, attrs, string, kwargs):
+                result.append(node)
+                if limit > 0 and len(result) >= limit:
+                    break
+            node = node.previous_sibling
+        rs: Any = ResultSet(result)
+        return rs
+
+    def find_parent(self, name: Any = None, attrs: Any = None,
+                    string: Any = None,
+                    **kwargs: dict[str, Any]) -> Any:
+        node: Any = self.parent
+        while node is not None:
+            if _matches(node, name, attrs, string, kwargs):
+                return node
+            node = node.parent
+        return None
+
+    def find_parents(self, name: Any = None, attrs: Any = None,
+                     string: Any = None, limit: int = 0,
+                     **kwargs: dict[str, Any]) -> Any:
+        result: list = []
+        node: Any = self.parent
+        while node is not None:
+            if _matches(node, name, attrs, string, kwargs):
+                result.append(node)
+                if limit > 0 and len(result) >= limit:
+                    break
+            node = node.parent
+        rs: Any = ResultSet(result)
+        return rs
+
+
+class NavigableString(PageElement):
+    def __init__(self, value: Any = ""):
+        super().__init__()
+        self.name: Any = None
+        self._v = str(value)
+
+    def __str__(self) -> str:
+        return self._v
+
+    def __repr__(self) -> str:
+        return repr(self._v)
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, NavigableString):
+            return self._v == other._v
+        if isinstance(other, str):
+            return self._v == other
+        return False
+
+    def __ne__(self, other: Any) -> bool:
+        return not self.__eq__(other)
+
+    def __hash__(self) -> int:
+        return hash(self._v)
+
+    def __len__(self) -> int:
+        return len(self._v)
+
+    def __contains__(self, item: Any) -> bool:
+        return str(item) in self._v
+
+    def __add__(self, other: Any) -> str:
+        return self._v + str(other)
+
+    def __radd__(self, other: Any) -> str:
+        return str(other) + self._v
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._v, name)
+
+    @property
+    def string(self) -> Any:
+        return self
+
+    @property
+    def text(self) -> str:
+        return self._v
+
+    def get_text(self, separator: str = "",
+                 strip: bool = False) -> str:
+        if strip:
+            return self._v.strip()
+        return self._v
+
+    def setup(self, parent: Any = None) -> None:
+        self.parent = parent
+
+
+class Comment(NavigableString):
+    pass
+
+
+class Doctype(NavigableString):
+    pass
+
+
+class CData(NavigableString):
+    pass
+
+
+class Script(NavigableString):
+    pass
+
+
+class Stylesheet(NavigableString):
+    pass
+
+
+class ResultSet(list):
+    def __init__(self, items: Any = None):
+        if items is not None:
+            for item in items:
+                self.append(item)
+
+
+def _coerce_node(value: Any, parent: Any) -> Any:
+    if isinstance(value, PageElement):
+        value.extract()
+        value.parent = parent
+        return value
+    node: Any = NavigableString(str(value))
+    node.parent = parent
+    return node
+
+
+def _escape_text(text: str) -> str:
+    return (text.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+def _escape_attr(text: str) -> str:
+    return (text.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+class Tag(PageElement):
+    def __init__(self, name: str = "", attrs: Any = None):
+        super().__init__()
+        self.name = name
+        self.attrs: dict = {}
+        if attrs is not None:
+            for key in attrs:
+                self.attrs[key] = attrs[key]
+        self.contents: list = []
+        self._xml = False
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return self.find(name)
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __len__(self) -> int:
+        return len(self.contents)
+
+    def __iter__(self) -> Any:
+        return iter(self.contents)
+
+    def __contains__(self, item: Any) -> bool:
+        for node in self.contents:
+            if node is item:
+                return True
+        return False
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self.attrs:
+            return self.attrs[key]
+        raise KeyError(key)
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self.attrs[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        del self.attrs[key]
+
+    def __call__(self, name: Any = None, attrs: Any = None,
+                 string: Any = None, limit: int = 0,
+                 **kwargs: dict[str, Any]) -> Any:
+        return self.find_all(name, attrs, string=string,
+                             limit=limit, **kwargs)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self.attrs:
+            return self.attrs[key]
+        return default
+
+    def has_attr(self, key: str) -> bool:
+        return key in self.attrs
+
+    @property
+    def children(self) -> Any:
+        return list(self.contents)
+
+    @property
+    def descendants(self) -> Any:
+        result: list = []
+        stack: list = []
+        i = len(self.contents) - 1
+        while i >= 0:
+            stack.append(self.contents[i])
+            i -= 1
+        while len(stack) > 0:
+            node: Any = stack.pop()
+            result.append(node)
+            if isinstance(node, Tag):
+                children: list = node.contents
+                j = len(children) - 1
+                while j >= 0:
+                    stack.append(children[j])
+                    j -= 1
+        return result
+
+    @property
+    def strings(self) -> Any:
+        result: list = []
+        for node in self.descendants:
+            if isinstance(node, NavigableString):
+                result.append(node)
+        return result
+
+    @property
+    def stripped_strings(self) -> Any:
+        result: list = []
+        for node in self.strings:
+            text = str(node).strip()
+            if text != "":
+                result.append(text)
+        return result
+
+    @property
+    def string(self) -> Any:
+        if len(self.contents) == 1:
+            only: Any = self.contents[0]
+            if isinstance(only, NavigableString):
+                return only
+            if isinstance(only, Tag):
+                return only.string
+        return None
+
+    @string.setter
+    def string(self, value: Any) -> None:
+        node: Any = NavigableString(str(value))
+        node.parent = self
+        self.contents = [node]
+
+    @property
+    def text(self) -> str:
+        return self.get_text()
+
+    def get_text(self, separator: str = "",
+                 strip: bool = False,
+                 types: Any = None) -> str:
+        parts: list = []
+        for node in self.descendants:
+            if isinstance(node, NavigableString):
+                text = str(node)
+                if strip:
+                    text = text.strip()
+                    if text == "":
+                        continue
+                parts.append(text)
+        return separator.join(parts)
+
+    def append(self, value: Any) -> Any:
+        node: Any = _coerce_node(value, self)
+        contents: list = list(self.contents)
+        contents.append(node)
+        self.contents = contents
+        return node
+
+    def extend(self, values: Any) -> None:
+        for value in values:
+            self.append(value)
+
+    def insert(self, index: int, value: Any) -> Any:
+        node: Any = _coerce_node(value, self)
+        contents: list = list(self.contents)
+        contents.insert(index, node)
+        self.contents = contents
+        return node
+
+    def clear(self) -> None:
+        for node in self.contents:
+            node.parent = None
+        self.contents = []
+
+    def unwrap(self) -> Any:
+        parent: Any = self.parent
+        if parent is None:
+            return self
+        siblings: list = []
+        for node in parent.contents:
+            if node is self:
+                for child in self.contents:
+                    child.parent = parent
+                    siblings.append(child)
+            else:
+                siblings.append(node)
+        parent.contents = siblings
+        self.contents = []
+        self.parent = None
+        return self
+
+    def find(self, name: Any = None, attrs: Any = None,
+             recursive: bool = True, string: Any = None,
+             **kwargs: dict[str, Any]) -> Any:
+        results: Any = self.find_all(
+            name, attrs, recursive=recursive, string=string,
+            limit=1, **kwargs)
+        if len(results) > 0:
+            return results[0]
+        return None
+
+    def find_all(self, name: Any = None, attrs: Any = None,
+                 recursive: bool = True, string: Any = None,
+                 limit: int = 0,
+                 **kwargs: dict[str, Any]) -> Any:
+        if isinstance(name, dict) and attrs is None:
+            attrs = name
+            name = None
+        result: list = []
+        candidates: list = []
+        if recursive:
+            candidates = self.descendants
+        else:
+            candidates = list(self.contents)
+        for node in candidates:
+            if _matches(node, name, attrs, string, kwargs):
+                result.append(node)
+                if limit > 0 and len(result) >= limit:
+                    break
+        rs: Any = ResultSet(result)
+        return rs
+
+    def select(self, selector: str, limit: int = 0) -> Any:
+        groups: list = _parse_selector(selector)
+        result: list = []
+        for node in self.descendants:
+            if not isinstance(node, Tag):
+                continue
+            for group in groups:
+                if _match_complex(node, group, self):
+                    result.append(node)
+                    break
+            if limit > 0 and len(result) >= limit:
+                break
+        rs: Any = ResultSet(result)
+        return rs
+
+    def select_one(self, selector: str) -> Any:
+        results: Any = self.select(selector, limit=1)
+        if len(results) > 0:
+            return results[0]
+        return None
+
+    def _serialize(self) -> str:
+        if self.name == "[document]":
+            out: str = ""
+            for node in self.contents:
+                out += _serialize_node(node, self._xml)
+            return out
+        out: str = "<" + self.name
+        keys: list = sorted(self.attrs.keys())
+        for key in keys:
+            value: Any = self.attrs[key]
+            if isinstance(value, list):
+                text = " ".join(value)
+            else:
+                text = str(value)
+            out += " " + key + '=\"' + _escape_attr(text) + '\"'
+        if len(self.contents) == 0 and (
+                self._xml or self.name in _VOID):
+            return out + "/>"
+        out += ">"
+        for node in self.contents:
+            out += _serialize_node(node, self._xml)
+        return out + "</" + self.name + ">"
+
+
+    def __str__(self) -> str:
+        return self._serialize()
+
+    def __repr__(self) -> str:
+        return str(self)
+
+    def decode_contents(self, indent_level: Any = None,
+                        eventual_encoding: str = "utf-8",
+                        formatter: str = "minimal") -> str:
+        out: str = ""
+        for node in self.contents:
+            out += _serialize_node(node, self._xml)
+        return out
+
+    def decode(self, indent_level: Any = None,
+               eventual_encoding: str = "utf-8",
+               formatter: str = "minimal") -> str:
+        return str(self)
+
+    def encode(self, encoding: str = "utf-8",
+               indent_level: Any = None,
+               formatter: str = "minimal") -> bytes:
+        return str(self).encode(encoding)
+
+    def prettify(self, encoding: Any = None,
+                 formatter: str = "minimal") -> Any:
+        lines: list = []
+        if self.name == "[document]":
+            for node in self.contents:
+                lines = lines + _prettify_node(
+                    node, 0, self._xml)
+        else:
+            lines = _prettify_node(self, 0, self._xml)
+        text = "\n".join(lines) + "\n"
+        if encoding is not None:
+            return text.encode(str(encoding))
+        return text
+
+
+
+def _serialize_node(node: Any, xml: bool) -> str:
+    if isinstance(node, Tag):
+        node._xml = xml
+        return str(node._serialize())
+    if isinstance(node, _XmlDecl):
+        return str(node) + "\n"
+    if isinstance(node, Comment):
+        return "<!--" + str(node) + "-->"
+    if isinstance(node, Doctype):
+        return "<!DOCTYPE " + str(node) + ">\n"
+    if isinstance(node, CData):
+        return "<![CDATA[" + str(node) + "]]>"
+    if isinstance(node, Script) or isinstance(node, Stylesheet):
+        return str(node)
+    if isinstance(node, NavigableString):
+        parent: Any = node.parent
+        if parent is not None and isinstance(parent, Tag) and \
+                parent.name in _RAW:
+            return str(node)
+        return _escape_text(str(node))
+    return ""
+
+
+def _prettify_node(node: Any, depth: int, xml: bool) -> Any:
+    indent = " " * depth
+    lines: list = []
+    if isinstance(node, NavigableString):
+        text = str(node).strip()
+        if isinstance(node, _XmlDecl):
+            lines.append(indent + str(node))
+        elif isinstance(node, Comment):
+            lines.append(indent + "<!--" + str(node) + "-->")
+        elif isinstance(node, Doctype):
+            lines.append(indent + "<!DOCTYPE " + str(node) + ">")
+        elif text != "":
+            if isinstance(node, Script) or \
+                    isinstance(node, Stylesheet):
+                lines.append(indent + text)
+            else:
+                lines.append(indent + _escape_text(text))
+        return lines
+    if not isinstance(node, Tag):
+        return lines
+    out = "<" + node.name
+    keys: list = sorted(node.attrs.keys())
+    for key in keys:
+        value: Any = node.attrs[key]
+        if isinstance(value, list):
+            text = " ".join(value)
+        else:
+            text = str(value)
+        out += " " + key + '=\"' + _escape_attr(text) + '\"'
+    if len(node.contents) == 0 and (xml or node.name in _VOID):
+        lines.append(indent + out + "/>")
+        return lines
+    lines.append(indent + out + ">")
+    for child in node.contents:
+        lines = lines + _prettify_node(child, depth + 1, xml)
+    lines.append(indent + "</" + node.name + ">")
+    return lines
+
+
+def _attr_values(tag: Any, key: str) -> Any:
+    if key not in tag.attrs:
+        return None
+    value: Any = tag.attrs[key]
+    if isinstance(value, list):
+        return value
+    return [str(value)]
+
+
+def _value_matches(actual: Any, expected: Any) -> bool:
+    if expected is True:
+        return actual is not None
+    if expected is False:
+        return actual is None
+    if actual is None:
+        return False
+    values: list = actual if isinstance(actual, list) \
+        else [str(actual)]
+    if isinstance(expected, list):
+        for item in expected:
+            if _value_matches(actual, item):
+                return True
+        return False
+    if hasattr(expected, "match"):
+        for value in values:
+            if expected.match(str(value)):
+                return True
+        return False
+    if callable(expected):
+        for value in values:
+            if expected(value):
+                return True
+        return False
+    for value in values:
+        if str(value) == str(expected):
+            return True
+    return False
+
+
+def _name_matches(node: Any, name: Any) -> bool:
+    if name is None:
+        return True
+    if name is True:
+        return isinstance(node, Tag)
+    if isinstance(name, list) or isinstance(name, tuple):
+        for item in name:
+            if _name_matches(node, item):
+                return True
+        return False
+    if isinstance(name, dict):
+        for key in name:
+            if _name_matches(node, key):
+                return True
+        return False
+    if not isinstance(node, Tag):
+        return False
+    if hasattr(name, "match"):
+        return bool(name.match(node.name))
+    if callable(name):
+        return bool(name(node))
+    return node.name == str(name).lower()
+
+
+def _string_matches(node: Any, string: Any) -> bool:
+    if string is None:
+        return True
+    if isinstance(node, Tag):
+        text: Any = node.string
+        if text is None:
+            return False
+        return _value_matches(str(text), string)
+    if isinstance(node, NavigableString):
+        if string is True:
+            return True
+        if hasattr(string, "match"):
+            return bool(string.match(str(node)))
+        if callable(string):
+            return bool(string(node))
+        return str(node) == str(string)
+    return False
+
+
+def _matches(node: Any, name: Any, attrs: Any, string: Any,
+             kwargs: Any) -> bool:
+    if string is not None and name is None and not kwargs \
+            and attrs is None:
+        return isinstance(node, NavigableString) and \
+            _string_matches(node, string)
+    if not isinstance(node, Tag):
+        return False
+    if node.name == "[document]":
+        return False
+    if not _name_matches(node, name):
+        return False
+    checks: dict = {}
+    if isinstance(attrs, dict):
+        for key in attrs:
+            checks[key] = attrs[key]
+    if kwargs:
+        for key in kwargs:
+            real_key = key
+            if key == "class_":
+                real_key = "class"
+            elif key.endswith("_"):
+                real_key = key[:-1]
+            checks[real_key] = kwargs[key]
+    for key in checks:
+        actual: Any = None
+        if key in node.attrs:
+            actual = node.attrs[key]
+        if not _value_matches(actual, checks[key]):
+            return False
+    if string is not None:
+        return _string_matches(node, string)
+    return True
+
+
+# ---- CSS selector subset ----
+
+def _split_top(text: str, sep: str) -> Any:
+    parts: list = []
+    depth = 0
+    quote = ""
+    start = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote != "":
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    parts.append(text[start:])
+    return parts
+
+
+def _parse_selector(selector: str) -> Any:
+    groups: list = []
+    for part in _split_top(selector.strip(), ","):
+        part = part.strip()
+        if part == "":
+            raise SelectorSyntaxError(
+                "empty selector in " + repr(selector))
+        groups.append(_parse_complex(part))
+    return groups
+
+
+def _parse_complex(text: str) -> Any:
+    # Returns list of (combinator, compound) left to right; the
+    # first combinator is "" (or ">" etc. for :has relative).
+    steps: list = []
+    i = 0
+    n = len(text)
+    combinator = ""
+    while i < n:
+        while i < n and text[i] in " \t\n":
+            i += 1
+        if i >= n:
+            break
+        if text[i] in ">+~":
+            combinator = text[i]
+            i += 1
+            continue
+        start = i
+        depth = 0
+        quote = ""
+        while i < n:
+            ch = text[i]
+            if quote != "":
+                if ch == quote:
+                    quote = ""
+            elif ch in "\"'":
+                quote = ch
+            elif ch in "[(":
+                depth += 1
+            elif ch in "])":
+                depth -= 1
+            elif depth == 0 and ch in " \t\n>+~":
+                break
+            i += 1
+        compound_text = text[start:i]
+        if compound_text == "":
+            raise SelectorSyntaxError(
+                "malformed selector " + repr(text))
+        steps.append((combinator,
+                      _parse_compound(compound_text)))
+        combinator = " "
+    if len(steps) == 0:
+        raise SelectorSyntaxError(
+            "empty selector " + repr(text))
+    return steps
+
+
+def _read_ident(text: str, i: int) -> Any:
+    start = i
+    while i < len(text) and (text[i].isalnum()
+                             or text[i] in "-_"):
+        i += 1
+    return (text[start:i], i)
+
+
+def _parse_compound(text: str) -> Any:
+    compound: dict = {"tag": None, "id": None, "classes": [],
+                      "attrs": [], "pseudos": []}
+    i = 0
+    n = len(text)
+    if i < n and text[i] == "*":
+        compound["tag"] = "*"
+        i += 1
+    elif i < n and (text[i].isalpha() or text[i] == "_"):
+        ident, i = _read_ident(text, i)
+        compound["tag"] = ident.lower()
+    while i < n:
+        ch = text[i]
+        if ch == "#":
+            ident, i = _read_ident(text, i + 1)
+            if ident == "":
+                raise SelectorSyntaxError(
+                    "malformed id selector " + repr(text))
+            compound["id"] = ident
+        elif ch == ".":
+            ident, i = _read_ident(text, i + 1)
+            if ident == "":
+                raise SelectorSyntaxError(
+                    "malformed class selector " + repr(text))
+            classes: list = compound["classes"]
+            classes.append(ident)
+            compound["classes"] = classes
+        elif ch == "[":
+            end = text.find("]", i)
+            if end < 0:
+                raise SelectorSyntaxError(
+                    "unclosed attribute selector " + repr(text))
+            inner = text[i + 1:end].strip()
+            compound["attrs"] = compound["attrs"] + \
+                [_parse_attr_selector(inner, text)]
+            i = end + 1
+        elif ch == ":":
+            if i + 1 < n and text[i + 1] == ":":
+                raise SelectorSyntaxError(
+                    "pseudo-elements are not supported: "
+                    + repr(text))
+            ident, j = _read_ident(text, i + 1)
+            if ident == "":
+                raise SelectorSyntaxError(
+                    "malformed pseudo-class " + repr(text))
+            arg: Any = None
+            if j < n and text[j] == "(":
+                depth = 1
+                k = j + 1
+                quote = ""
+                while k < n and depth > 0:
+                    if quote != "":
+                        if text[k] == quote:
+                            quote = ""
+                    elif text[k] in "\"'":
+                        quote = text[k]
+                    elif text[k] == "(":
+                        depth += 1
+                    elif text[k] == ")":
+                        depth -= 1
+                    k += 1
+                if depth != 0:
+                    raise SelectorSyntaxError(
+                        "unclosed pseudo-class " + repr(text))
+                arg = text[j + 1:k - 1]
+                j = k
+            pseudos: list = compound["pseudos"]
+            pseudos.append((ident.lower(), arg))
+            compound["pseudos"] = pseudos
+            i = j
+        else:
+            raise SelectorSyntaxError(
+                "malformed selector " + repr(text)
+                + " at " + repr(ch))
+    return compound
+
+
+def _parse_attr_selector(inner: str, whole: str) -> Any:
+    # (name, op, value); op "" means presence.
+    i = 0
+    while i < len(inner) and (inner[i].isalnum()
+                              or inner[i] in "-_:"):
+        i += 1
+    name = inner[:i].lower()
+    if name == "":
+        raise SelectorSyntaxError(
+            "malformed attribute selector " + repr(whole))
+    rest = inner[i:].strip()
+    if rest == "":
+        return (name, "", None)
+    op = ""
+    for candidate in ["^=", "$=", "*=", "~=", "|=", "="]:
+        if rest.startswith(candidate):
+            op = candidate
+            rest = rest[len(candidate):].strip()
+            break
+    if op == "":
+        raise SelectorSyntaxError(
+            "malformed attribute selector " + repr(whole))
+    if len(rest) >= 2 and rest[0] in "\"'" \
+            and rest[-1] == rest[0]:
+        value = rest[1:-1]
+    elif rest != "" and " " not in rest and "\t" not in rest:
+        value = rest
+    else:
+        # value with a case flag like [attr=val i]
+        parts = rest.split()
+        if len(parts) == 2 and parts[1] in ("i", "s"):
+            value = parts[0].strip("\"'")
+        else:
+            raise SelectorSyntaxError(
+                "malformed attribute selector " + repr(whole))
+    return (name, op, value)
+
+
+def _nth_matches(expr: str, index: int) -> bool:
+    # index is 1-based.
+    text = expr.strip().lower().replace(" ", "")
+    if text == "odd":
+        return index % 2 == 1
+    if text == "even":
+        return index % 2 == 0
+    if "n" not in text:
+        try:
+            return index == int(text)
+        except ValueError:
+            raise SelectorSyntaxError(
+                "bad nth expression " + repr(expr))
+    a_part, _, b_part = text.partition("n")
+    if a_part in ("", "+"):
+        a = 1
+    elif a_part == "-":
+        a = -1
+    else:
+        a = int(a_part)
+    b = int(b_part) if b_part != "" else 0
+    if a == 0:
+        return index == b
+    diff = index - b
+    if a > 0:
+        return diff >= 0 and diff % a == 0
+    return diff <= 0 and diff % a == 0
+
+
+def _element_siblings(node: Any) -> Any:
+    if node.parent is None:
+        return [node]
+    result: list = []
+    for sibling in node.parent.contents:
+        if isinstance(sibling, Tag):
+            result.append(sibling)
+    return result
+
+
+def _match_compound(node: Any, compound: dict,
+                    scope: Any) -> bool:
+    if not isinstance(node, Tag) or node.name == "[document]":
+        return False
+    tag: Any = compound["tag"]
+    if tag is not None and tag != "*" and node.name != tag:
+        return False
+    if compound["id"] is not None:
+        if node.get("id") != compound["id"]:
+            return False
+    for cls in compound["classes"]:
+        values: Any = _attr_values(node, "class")
+        if values is None or cls not in values:
+            return False
+    for attr_sel in compound["attrs"]:
+        name = attr_sel[0]
+        op = attr_sel[1]
+        value = attr_sel[2]
+        values = _attr_values(node, name)
+        if values is None:
+            return False
+        if op == "":
+            continue
+        joined = " ".join(values)
+        if op == "=":
+            if joined != value and value not in values:
+                return False
+        elif op == "^=":
+            if not joined.startswith(value):
+                return False
+        elif op == "$=":
+            if not joined.endswith(value):
+                return False
+        elif op == "*=":
+            if value not in joined:
+                return False
+        elif op == "~=":
+            if value not in values and \
+                    value not in joined.split():
+                return False
+        elif op == "|=":
+            if joined != value and \
+                    not joined.startswith(value + "-"):
+                return False
+    for pseudo in compound["pseudos"]:
+        if not _match_pseudo(node, pseudo[0], pseudo[1], scope):
+            return False
+    return True
+
+
+def _match_pseudo(node: Any, name: str, arg: Any,
+                  scope: Any) -> bool:
+    if name == "root":
+        return node.parent is not None and \
+            node.parent.name == "[document]"
+    if name == "empty":
+        for child in node.contents:
+            if isinstance(child, Tag):
+                return False
+            if isinstance(child, NavigableString) and \
+                    str(child) != "":
+                return False
+        return True
+    if name == "not":
+        if arg is None:
+            raise SelectorSyntaxError(":not needs an argument")
+        for group in _parse_selector(arg):
+            if _match_complex(node, group, scope):
+                return False
+        return True
+    if name == "has":
+        if arg is None:
+            raise SelectorSyntaxError(":has needs an argument")
+        for group in _parse_selector(arg):
+            for desc in node.descendants:
+                if isinstance(desc, Tag) and \
+                        _match_complex(desc, group, node):
+                    return True
+        return False
+    if name == "contains":
+        if arg is None:
+            raise SelectorSyntaxError(
+                ":contains needs an argument")
+        text = arg.strip().strip("\"'")
+        return text in node.get_text()
+    siblings: list = _element_siblings(node)
+    index = 0
+    for i in range(len(siblings)):
+        if siblings[i] is node:
+            index = i + 1
+    if name == "first-child":
+        return index == 1
+    if name == "last-child":
+        return index == len(siblings)
+    if name == "only-child":
+        return len(siblings) == 1
+    if name == "nth-child":
+        return _nth_matches(str(arg), index)
+    if name == "nth-last-child":
+        return _nth_matches(str(arg), len(siblings) - index + 1)
+    same: list = []
+    for sibling in siblings:
+        if sibling.name == node.name:
+            same.append(sibling)
+    type_index = 0
+    for i in range(len(same)):
+        if same[i] is node:
+            type_index = i + 1
+    if name == "first-of-type":
+        return type_index == 1
+    if name == "last-of-type":
+        return type_index == len(same)
+    if name == "only-of-type":
+        return len(same) == 1
+    if name == "nth-of-type":
+        return _nth_matches(str(arg), type_index)
+    if name == "nth-last-of-type":
+        return _nth_matches(str(arg),
+                            len(same) - type_index + 1)
+    raise SelectorSyntaxError(
+        "unsupported pseudo-class :" + name)
+
+
+def _match_complex(node: Any, steps: list, scope: Any) -> bool:
+    return _match_step(node, steps, len(steps) - 1, scope)
+
+
+def _match_step(node: Any, steps: list, pos: int,
+                scope: Any) -> bool:
+    combinator = steps[pos][0]
+    compound = steps[pos][1]
+    if not _match_compound(node, compound, scope):
+        return False
+    if pos == 0:
+        if combinator == ">":
+            return node.parent is scope
+        if combinator == "+":
+            prev: Any = node.previous_sibling
+            while prev is not None and \
+                    not isinstance(prev, Tag):
+                prev = prev.previous_sibling
+            return prev is scope
+        if combinator == "~":
+            prev = node.previous_sibling
+            while prev is not None:
+                if prev is scope:
+                    return True
+                prev = prev.previous_sibling
+            return False
+        return True
+    if combinator == ">":
+        parent: Any = node.parent
+        return parent is not None and \
+            _match_step(parent, steps, pos - 1, scope)
+    if combinator == "+":
+        prev = node.previous_sibling
+        while prev is not None and not isinstance(prev, Tag):
+            prev = prev.previous_sibling
+        return prev is not None and \
+            _match_step(prev, steps, pos - 1, scope)
+    if combinator == "~":
+        prev = node.previous_sibling
+        while prev is not None:
+            if isinstance(prev, Tag) and \
+                    _match_step(prev, steps, pos - 1, scope):
+                return True
+            prev = prev.previous_sibling
+        return False
+    # descendant
+    parent = node.parent
+    while parent is not None:
+        if isinstance(parent, Tag) and \
+                _match_step(parent, steps, pos - 1, scope):
+            return True
+        if parent is scope:
+            break
+        parent = parent.parent
+    return False
+
+
+# ---- HTML tokenizer ----
+
+def _parse_attrs(text: str) -> Any:
+    attrs: dict = {}
+    i = 0
+    n = len(text)
+    while i < n:
+        while i < n and text[i] in " \t\r\n/":
+            i += 1
+        if i >= n:
+            break
+        start = i
+        while i < n and text[i] not in " \t\r\n/=>":
+            i += 1
+        name = text[start:i].lower()
+        if name == "":
+            i += 1
+            continue
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        value: Any = ""
+        if i < n and text[i] == "=":
+            i += 1
+            while i < n and text[i] in " \t\r\n":
+                i += 1
+            if i < n and text[i] in "\"'":
+                quote = text[i]
+                i += 1
+                start = i
+                while i < n and text[i] != quote:
+                    i += 1
+                value = _html.unescape(text[start:i])
+                if i < n:
+                    i += 1
+            else:
+                start = i
+                while i < n and text[i] not in " \t\r\n>":
+                    i += 1
+                value = _html.unescape(text[start:i])
+        if name in _MULTI:
+            value = value.split()
+        if name not in attrs:
+            attrs[name] = value
+    return attrs
+
+
+def _append_text(parent: Any, text: str,
+                 cls: Any = None) -> None:
+    if text == "":
+        return
+    contents: list = list(parent.contents)
+    if cls is None and len(contents) > 0 and \
+            type(contents[-1]) is NavigableString:
+        merged: Any = NavigableString(
+            str(contents[-1]) + text)
+        merged.parent = parent
+        contents[-1] = merged
+        parent.contents = contents
+        return
+    node: Any = None
+    if cls is None:
+        node = NavigableString(text)
+    else:
+        node = cls(text)
+    node.parent = parent
+    contents.append(node)
+    parent.contents = contents
+
+
+def _parse_html(soup: Any, text: str, xml: bool) -> None:
+    stack: list = [soup]
+    i = 0
+    n = len(text)
+    while i < n:
+        lt = text.find("<", i)
+        if lt < 0:
+            _append_text(stack[-1],
+                         _html.unescape(text[i:]))
+            break
+        if lt > i:
+            _append_text(stack[-1],
+                         _html.unescape(text[i:lt]))
+            i = lt
+        if text.startswith("<!--", i):
+            end = text.find("-->", i + 4)
+            if end < 0:
+                _append_text(stack[-1], text[i + 4:], Comment)
+                break
+            _append_text(stack[-1], text[i + 4:end], Comment)
+            i = end + 3
+            continue
+        if text.startswith("<![CDATA[", i):
+            end = text.find("]]>", i + 9)
+            if end < 0:
+                _append_text(stack[-1], text[i + 9:], CData)
+                break
+            _append_text(stack[-1], text[i + 9:end], CData)
+            i = end + 3
+            continue
+        if text.startswith("<!", i) or text.startswith("<?", i):
+            gt = text.find(">", i)
+            if gt < 0:
+                break
+            inner = text[i + 2:gt]
+            if inner.lower().startswith("doctype"):
+                _append_text(stack[-1],
+                             inner[7:].strip(), Doctype)
+            i = gt + 1
+            continue
+        if text.startswith("</", i):
+            gt = text.find(">", i)
+            if gt < 0:
+                break
+            inner = text[i + 2:gt].strip()
+            name = inner.split()[0].lower() if inner != "" \
+                else ""
+            # Close the nearest matching open element (and
+            # anything opened inside it), like html.parser
+            # tree building in bs4.
+            pos = len(stack) - 1
+            while pos > 0 and stack[pos].name != name:
+                pos -= 1
+            if pos > 0:
+                stack = stack[:pos]
+            i = gt + 1
+            continue
+        if i + 1 >= n or not text[i + 1].isalpha():
+            _append_text(stack[-1], "<")
+            i += 1
+            continue
+        # start tag: find > respecting quotes
+        j = i + 1
+        quote = ""
+        gt = -1
+        while j < n:
+            ch = text[j]
+            if quote != "":
+                if ch == quote:
+                    quote = ""
+            elif ch in "\"'":
+                quote = ch
+            elif ch == ">":
+                gt = j
+                break
+            j += 1
+        if gt < 0:
+            _append_text(stack[-1],
+                         _html.unescape(text[i:]))
+            break
+        inner = text[i + 1:gt]
+        self_closing = inner.rstrip().endswith("/")
+        if self_closing:
+            inner = inner.rstrip()[:-1]
+        k = 0
+        while k < len(inner) and inner[k] not in " \t\r\n/":
+            k += 1
+        name = inner[:k].lower() if not xml else inner[:k]
+        attrs = _parse_attrs(inner[k:])
+        tag: Any = Tag(name, attrs)
+        tag._xml = xml
+        tag.parent = stack[-1]
+        contents: list = list(stack[-1].contents)
+        contents.append(tag)
+        stack[-1].contents = contents
+        i = gt + 1
+        if self_closing or (not xml and name in _VOID):
+            continue
+        if not xml and name in _RAW + _RCDATA:
+            close = text.lower().find("</" + name, i)
+            if close < 0:
+                raw = text[i:]
+                i = n
+            else:
+                raw = text[i:close]
+                gt2 = text.find(">", close)
+                i = n if gt2 < 0 else gt2 + 1
+            if name == "script":
+                _append_text(tag, raw, Script)
+            elif name == "style":
+                _append_text(tag, raw, Stylesheet)
+            else:
+                _append_text(tag, _html.unescape(raw))
+            continue
+        stack.append(tag)
+
+
+class BeautifulSoup(Tag):
+    def __init__(self, markup: Any = "",
+                 features: Any = None,
+                 builder: Any = None,
+                 parse_only: Any = None,
+                 from_encoding: Any = None,
+                 exclude_encodings: Any = None,
+                 element_classes: Any = None,
+                 **kwargs: dict[str, Any]):
+        super().__init__("[document]")
+        if builder is not None or parse_only is not None:
+            raise NotImplementedError(
+                "pyaot bs4 shim: builder=/parse_only= are "
+                "not supported")
+        feature = "html.parser"
+        if isinstance(features, str):
+            feature = features
+        elif isinstance(features, list) and len(features) > 0:
+            feature = str(features[0])
+        xml = False
+        if feature in ("xml", "lxml-xml"):
+            xml = True
+            self._xml = True
+        elif feature not in ("html.parser", "html", "html5",
+                             "fast", "permissive"):
+            raise FeatureNotFound(
+                "Couldn't find a tree builder with the "
+                "features you requested: " + feature
+                + ". Do you need to install a parser library?")
+        text = ""
+        if markup is None:
+            text = ""
+        elif isinstance(markup, bytes):
+            encoding = str(from_encoding) \
+                if from_encoding is not None else "utf-8"
+            text = markup.decode(encoding, "replace")
+        elif isinstance(markup, str):
+            text = markup
+        elif hasattr(markup, "read"):
+            data: Any = markup.read()
+            if isinstance(data, bytes):
+                encoding = str(from_encoding) \
+                    if from_encoding is not None else "utf-8"
+                text = data.decode(encoding, "replace")
+            else:
+                text = str(data)
+        else:
+            text = str(markup)
+        self.original_encoding: Any = from_encoding
+        if xml:
+            _append_text(self,
+                         'xml version="1.0" encoding="utf-8"?',
+                         Doctype)
+            # bs4 xml output starts with the declaration; the
+            # Doctype node above serializes as <!DOCTYPE ...>
+            # which is wrong for xml, so replace contents
+            # handling: mark declaration specially.
+            self.contents = []
+            decl: Any = _XmlDecl(
+                '<?xml version="1.0" encoding="utf-8"?>')
+            decl.parent = self
+            self.contents = [decl]
+        _parse_html(self, text, xml)
+
+    def new_tag(self, name: str, namespace: Any = None,
+                nsprefix: Any = None, attrs: Any = None,
+                **kwargs: dict[str, Any]) -> Any:
+        tag_attrs: dict = {}
+        if isinstance(attrs, dict):
+            for key in attrs:
+                tag_attrs[key] = attrs[key]
+        for key in kwargs:
+            real_key = "class" if key == "class_" else key
+            tag_attrs[real_key] = kwargs[key]
+        tag: Any = Tag(name, tag_attrs)
+        tag._xml = self._xml
+        return tag
+
+    def new_string(self, s: str,
+                   subclass: Any = None) -> Any:
+        if subclass is not None:
+            return subclass(s)
+        return NavigableString(s)
+
+
+class _XmlDecl(NavigableString):
+    pass
+
+'''
+
+_ASYNCIO = r'''
+# asyncio subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# Native async in pyaot is sequential: awaiting drives the
+# coroutine immediately on the current stack.  This shim keeps
+# that model and does not fake concurrency:
+# - create_task/ensure_future return a lazy Task: the coroutine
+#   runs when the task is awaited (or via gather/wait), not in
+#   the background.  cancel() before that await raises
+#   CancelledError at the await and the coroutine never runs;
+#   cancel() after it started cannot preempt it.
+# - wait_for cannot preempt a running coroutine: a timeout
+#   <= 0 raises TimeoutError immediately, otherwise the
+#   coroutine runs to completion and TimeoutError is raised
+#   afterwards if it took longer than the timeout.  Note
+#   asyncio.sleep() is a no-op awaitable in pyaot (compiler
+#   lowering), so wait_for(sleep(n), t) does not time out.
+# - Lock/Event/Condition/Semaphore/Queue implement their
+#   uncontended semantics; an acquire/wait/get that would
+#   block raises RuntimeError instead of deadlocking.
+# - get_running_loop()/get_event_loop() always return the
+#   single shim loop (there is no running-loop tracking in
+#   the sequential model); Loop.call_soon/call_later queue
+#   callbacks that run at run_until_complete boundaries, not
+#   between awaits.  run_in_executor/to_thread run the
+#   callable immediately in this thread.
+# - open_connection/start_server are real TCP over the socket
+#   shim; serving is sequential (one connection at a time).
+# asyncio.run()/asyncio.sleep() call sites are lowered by the
+# compiler (native coroutine driving / no-op awaitable); the
+# run()/sleep() definitions here cover use as values.
+import socket as _socket
+import time as _time
+from typing import Any
+
+__all__ = ["run", "sleep", "create_task", "ensure_future",
+           "gather", "wait", "wait_for", "shield",
+           "get_running_loop", "get_event_loop",
+           "new_event_loop", "set_event_loop",
+           "AbstractEventLoop", "Future", "Task",
+           "CancelledError", "TimeoutError",
+           "InvalidStateError", "IncompleteReadError",
+           "LimitOverrunError", "QueueEmpty", "QueueFull",
+           "Lock", "Event", "Condition", "Semaphore",
+           "BoundedSemaphore", "Queue", "PriorityQueue",
+           "LifoQueue", "StreamReader", "StreamWriter",
+           "Server", "open_connection", "start_server",
+           "iscoroutine", "iscoroutinefunction",
+           "isasyncgenfunction", "current_task", "all_tasks",
+           "to_thread", "FIRST_COMPLETED", "FIRST_EXCEPTION",
+           "ALL_COMPLETED"]
+
+FIRST_COMPLETED = "FIRST_COMPLETED"
+FIRST_EXCEPTION = "FIRST_EXCEPTION"
+ALL_COMPLETED = "ALL_COMPLETED"
+
+
+class CancelledError(Exception):
+    pass
+
+
+class TimeoutError(Exception):
+    pass
+
+
+class InvalidStateError(Exception):
+    pass
+
+
+class IncompleteReadError(Exception):
+    def __init__(self, partial: Any = b"",
+                 expected: Any = None):
+        super().__init__("incomplete read")
+        self.partial = partial
+        self.expected = expected
+
+
+class LimitOverrunError(Exception):
+    def __init__(self, message: str = "",
+                 consumed: int = 0):
+        super().__init__(message)
+        self.consumed = consumed
+
+
+class QueueEmpty(Exception):
+    pass
+
+
+class QueueFull(Exception):
+    pass
+
+
+async def sleep(delay: float, result: Any = None) -> Any:
+    return result
+
+
+async def _drive(coro: Any) -> Any:
+    return await coro
+
+
+def run(coro: Any, debug: Any = None) -> Any:
+    # Direct asyncio.run(...) call sites are compiler-lowered;
+    # reaching here means run was used as a value.  Drive the
+    # coroutine through its __await__ iterator; the sequential
+    # model has no separate loop thread.
+    task: Any = Task(coro)
+    it: Any = task._wait().__await__()
+    send_val: Any = None
+    while True:
+        try:
+            it.send(send_val)
+        except StopIteration:
+            break
+        send_val = None
+    return task.result()
+
+
+def iscoroutine(obj: Any) -> bool:
+    return hasattr(obj, "__await__") and \
+        not isinstance(obj, (Future, Task))
+
+
+def iscoroutinefunction(obj: Any) -> bool:
+    return bool(getattr(obj, "_is_coroutine", False))
+
+
+def isasyncgenfunction(obj: Any) -> bool:
+    return False
+
+
+class Future:
+    def __init__(self, loop: Any = None):
+        self._done = False
+        self._cancelled = False
+        self._result: Any = None
+        self._exc: Any = None
+        self._callbacks: list = []
+
+    def done(self) -> bool:
+        return self._done
+
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+    def cancel(self, msg: Any = None) -> bool:
+        if self._done:
+            return False
+        self._done = True
+        self._cancelled = True
+        self._exc = CancelledError()
+        self._run_callbacks()
+        return True
+
+    def set_result(self, result: Any) -> None:
+        if self._done:
+            raise InvalidStateError("invalid state")
+        self._done = True
+        self._result = result
+        self._run_callbacks()
+
+    def set_exception(self, exc: Any) -> None:
+        if self._done:
+            raise InvalidStateError("invalid state")
+        self._done = True
+        self._exc = exc
+        self._run_callbacks()
+
+    def result(self) -> Any:
+        if not self._done:
+            raise InvalidStateError("result is not ready")
+        if self._cancelled:
+            raise CancelledError()
+        if self._exc is not None:
+            raise self._exc
+        return self._result
+
+    def exception(self) -> Any:
+        if not self._done:
+            raise InvalidStateError("exception is not ready")
+        if self._cancelled:
+            raise CancelledError()
+        return self._exc
+
+    def add_done_callback(self, callback: Any,
+                          context: Any = None) -> None:
+        if self._done:
+            callback(self)
+        else:
+            callbacks: list = list(self._callbacks)
+            callbacks.append(callback)
+            self._callbacks = callbacks
+
+    def remove_done_callback(self, callback: Any) -> int:
+        kept: list = []
+        removed = 0
+        for cb in self._callbacks:
+            if cb is callback:
+                removed += 1
+            else:
+                kept.append(cb)
+        self._callbacks = kept
+        return removed
+
+    def _run_callbacks(self) -> None:
+        callbacks: list = self._callbacks
+        self._callbacks = []
+        for cb in callbacks:
+            cb(self)
+
+    async def _wait(self) -> Any:
+        if not self._done:
+            raise RuntimeError(
+                "pyaot: awaiting an unfinished Future would "
+                "deadlock in the sequential asyncio model")
+        return self.result()
+
+    def __await__(self) -> Any:
+        return self._wait().__await__()
+
+    def get_loop(self) -> Any:
+        return get_event_loop()
+
+    def __repr__(self) -> str:
+        state = "done" if self._done else "pending"
+        if self._cancelled:
+            state = "cancelled"
+        return "<Future " + state + ">"
+
+
+class Task(Future):
+    def __init__(self, coro: Any, loop: Any = None,
+                 name: Any = None, context: Any = None):
+        super().__init__(loop)
+        self._coro = coro
+        self._name = name
+        self._started = False
+
+    def cancel(self, msg: Any = None) -> bool:
+        if self._done or self._cancelled:
+            return False
+        self._cancelled = True
+        return True
+
+    def cancelling(self) -> int:
+        return 1 if self._cancelled and not self._done else 0
+
+    def uncancel(self) -> int:
+        self._cancelled = False
+        return 0
+
+    def get_name(self) -> Any:
+        return self._name if self._name is not None \
+            else "Task-1"
+
+    def set_name(self, name: Any) -> None:
+        self._name = name
+
+    def get_coro(self) -> Any:
+        return self._coro
+
+    async def _wait(self) -> Any:
+        if self._done:
+            return self.result()
+        if self._cancelled:
+            self._done = True
+            self._exc = CancelledError()
+            self._run_callbacks()
+            raise CancelledError()
+        self._started = True
+        try:
+            self._result = await self._coro
+        except BaseException as exc:
+            self._done = True
+            self._exc = exc
+            if isinstance(exc, CancelledError):
+                self._cancelled = True
+            self._run_callbacks()
+            raise
+        self._done = True
+        self._run_callbacks()
+        return self._result
+
+    def __await__(self) -> Any:
+        return self._wait().__await__()
+
+    def __repr__(self) -> str:
+        state = "done" if self._done else "pending"
+        if self._cancelled:
+            state = "cancelled"
+        return "<Task " + state + ">"
+
+
+def create_task(coro: Any, name: Any = None,
+                context: Any = None) -> Any:
+    return Task(coro, name=name)
+
+
+def ensure_future(coro_or_future: Any,
+                  loop: Any = None) -> Any:
+    if isinstance(coro_or_future, Future):
+        return coro_or_future
+    return Task(coro_or_future)
+
+
+def current_task(loop: Any = None) -> Any:
+    return None
+
+
+def all_tasks(loop: Any = None) -> Any:
+    return set()
+
+
+async def gather(*aws: list[Any],
+                 return_exceptions: bool = False) -> Any:
+    results: list = []
+    for aw in aws:
+        try:
+            results.append(await aw)
+        except BaseException as exc:
+            if not return_exceptions:
+                raise
+            results.append(exc)
+    return results
+
+
+async def wait_for(aw: Any, timeout: Any) -> Any:
+    if timeout is not None and timeout <= 0:
+        raise TimeoutError()
+    start = _time.monotonic()
+    result: Any = await aw
+    if timeout is not None and \
+            _time.monotonic() - start > timeout:
+        raise TimeoutError()
+    return result
+
+
+async def shield(aw: Any) -> Any:
+    return await aw
+
+
+async def wait(fs: Any, timeout: Any = None,
+               return_when: str = "ALL_COMPLETED") -> Any:
+    done: list = []
+    pending: list = []
+    for item in fs:
+        task: Any = ensure_future(item)
+        try:
+            await task
+        except BaseException:
+            if return_when == "FIRST_EXCEPTION":
+                done.append(task)
+                break
+            raise
+        done.append(task)
+        if return_when == "FIRST_COMPLETED":
+            break
+    for item in fs:
+        if item not in done:
+            pending.append(item)
+    return (set(done), set(pending))
+
+
+async def to_thread(func: Any, *args: list[Any],
+                    **kwargs: dict[str, Any]) -> Any:
+    return func(*args, **kwargs)
+
+
+class Lock:
+    def __init__(self):
+        self._locked = False
+
+    def locked(self) -> bool:
+        return self._locked
+
+    async def acquire(self) -> bool:
+        if self._locked:
+            raise RuntimeError(
+                "pyaot: asyncio.Lock.acquire() would "
+                "deadlock in the sequential model")
+        self._locked = True
+        return True
+
+    def release(self) -> None:
+        if not self._locked:
+            raise RuntimeError("lock is not acquired")
+        self._locked = False
+
+    async def __aenter__(self) -> Any:
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any,
+                        tb: Any) -> bool:
+        self.release()
+        return False
+
+
+class Event:
+    def __init__(self):
+        self._flag = False
+
+    def is_set(self) -> bool:
+        return self._flag
+
+    def set(self) -> None:
+        self._flag = True
+
+    def clear(self) -> None:
+        self._flag = False
+
+    async def wait(self) -> bool:
+        if not self._flag:
+            raise RuntimeError(
+                "pyaot: asyncio.Event.wait() would "
+                "deadlock in the sequential model")
+        return True
+
+
+class Condition:
+    def __init__(self, lock: Any = None):
+        self._lock = lock if lock is not None else Lock()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    async def acquire(self) -> bool:
+        return await self._lock.acquire()
+
+    def release(self) -> None:
+        self._lock.release()
+
+    async def wait(self) -> bool:
+        raise RuntimeError(
+            "pyaot: asyncio.Condition.wait() would "
+            "deadlock in the sequential model")
+
+    def notify(self, n: int = 1) -> None:
+        pass
+
+    def notify_all(self) -> None:
+        pass
+
+    async def __aenter__(self) -> Any:
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any,
+                        tb: Any) -> bool:
+        self.release()
+        return False
+
+
+class Semaphore:
+    def __init__(self, value: int = 1):
+        if value < 0:
+            raise ValueError(
+                "semaphore initial value must be >= 0")
+        self._value = value
+
+    def locked(self) -> bool:
+        return self._value == 0
+
+    async def acquire(self) -> bool:
+        if self._value == 0:
+            raise RuntimeError(
+                "pyaot: asyncio.Semaphore.acquire() would "
+                "deadlock in the sequential model")
+        self._value -= 1
+        return True
+
+    def release(self) -> None:
+        self._value += 1
+
+    async def __aenter__(self) -> Any:
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any,
+                        tb: Any) -> bool:
+        self.release()
+        return False
+
+
+class BoundedSemaphore(Semaphore):
+    def __init__(self, value: int = 1):
+        super().__init__(value)
+        self._initial = value
+
+    def release(self) -> None:
+        if self._value + 1 > self._initial:
+            raise ValueError(
+                "BoundedSemaphore released too many times")
+        self._value += 1
+
+
+class Queue:
+    def __init__(self, maxsize: int = 0):
+        self._maxsize = maxsize
+        self._items: list = []
+
+    def qsize(self) -> int:
+        return len(self._items)
+
+    def empty(self) -> bool:
+        return len(self._items) == 0
+
+    def full(self) -> bool:
+        return self._maxsize > 0 and \
+            len(self._items) >= self._maxsize
+
+    def put_nowait(self, item: Any) -> None:
+        if self.full():
+            raise QueueFull()
+        items: list = list(self._items)
+        items.append(item)
+        self._items = items
+
+    def get_nowait(self) -> Any:
+        if self.empty():
+            raise QueueEmpty()
+        item: Any = self._items[0]
+        self._items = self._items[1:]
+        return item
+
+    async def put(self, item: Any) -> None:
+        self.put_nowait(item)
+
+    async def get(self) -> Any:
+        if self.empty():
+            raise RuntimeError(
+                "pyaot: asyncio.Queue.get() on an empty "
+                "queue would deadlock in the sequential "
+                "model")
+        return self.get_nowait()
+
+    def task_done(self) -> None:
+        pass
+
+    async def join(self) -> None:
+        pass
+
+
+class PriorityQueue(Queue):
+    def put_nowait(self, item: Any) -> None:
+        if self.full():
+            raise QueueFull()
+        items: list = list(self._items)
+        items.append(item)
+        items.sort()
+        self._items = items
+
+
+class LifoQueue(Queue):
+    def get_nowait(self) -> Any:
+        if self.empty():
+            raise QueueEmpty()
+        item: Any = self._items[-1]
+        self._items = self._items[:-1]
+        return item
+
+
+class StreamReader:
+    def __init__(self, sock: Any = None):
+        self._sock = sock
+        self._buf = b""
+        self._eof = False
+
+    def _fill(self, want: int) -> None:
+        while len(self._buf) < want and not self._eof:
+            data: Any = self._sock.recv(65536)
+            if not data:
+                self._eof = True
+                break
+            self._buf = self._buf + data
+
+    def at_eof(self) -> bool:
+        return self._eof and len(self._buf) == 0
+
+    async def read(self, n: int = -1) -> bytes:
+        if n < 0:
+            self._fill(1 << 62)
+            data = self._buf
+            self._buf = b""
+            return data
+        if n == 0:
+            return b""
+        self._fill(n)
+        data = self._buf[:n]
+        self._buf = self._buf[n:]
+        return data
+
+    async def readline(self) -> bytes:
+        while b"\n" not in self._buf and not self._eof:
+            data: Any = self._sock.recv(65536)
+            if not data:
+                self._eof = True
+                break
+            self._buf = self._buf + data
+        idx = self._buf.find(b"\n")
+        if idx < 0:
+            data = self._buf
+            self._buf = b""
+            return data
+        data = self._buf[:idx + 1]
+        self._buf = self._buf[idx + 1:]
+        return data
+
+    async def readexactly(self, n: int) -> bytes:
+        data: bytes = await self.read(n)
+        if len(data) < n:
+            raise IncompleteReadError(data, n)
+        return data
+
+    async def readuntil(self, separator: bytes = b"\n") -> bytes:
+        while separator not in self._buf and not self._eof:
+            data: Any = self._sock.recv(65536)
+            if not data:
+                self._eof = True
+                break
+            self._buf = self._buf + data
+        idx = self._buf.find(separator)
+        if idx < 0:
+            data = self._buf
+            self._buf = b""
+            raise IncompleteReadError(data, None)
+        end = idx + len(separator)
+        data = self._buf[:end]
+        self._buf = self._buf[end:]
+        return data
+
+    def feed_data(self, data: bytes) -> None:
+        self._buf = self._buf + data
+
+    def feed_eof(self) -> None:
+        self._eof = True
+
+
+class StreamWriter:
+    def __init__(self, sock: Any = None,
+                 reader: Any = None):
+        self._sock = sock
+        self._reader = reader
+        self._closing = False
+
+    def write(self, data: bytes) -> None:
+        self._sock.sendall(data)
+
+    def writelines(self, data: Any) -> None:
+        for chunk in data:
+            self.write(chunk)
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self._closing = True
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+    async def wait_closed(self) -> None:
+        pass
+
+    def is_closing(self) -> bool:
+        return self._closing
+
+    def get_extra_info(self, name: str,
+                       default: Any = None) -> Any:
+        if name == "peername":
+            try:
+                return self._sock.getpeername()
+            except Exception:
+                return default
+        if name == "sockname":
+            try:
+                return self._sock.getsockname()
+            except Exception:
+                return default
+        if name == "socket":
+            return self._sock
+        return default
+
+    def can_write_eof(self) -> bool:
+        return True
+
+    def write_eof(self) -> None:
+        try:
+            self._sock.shutdown(_socket.SHUT_WR)
+        except Exception:
+            pass
+
+
+async def open_connection(host: Any = None,
+                          port: Any = None,
+                          ssl: Any = None,
+                          **kwargs: dict[str, Any]) -> Any:
+    if ssl:
+        raise NotImplementedError(
+            "pyaot: asyncio.open_connection(ssl=...) is "
+            "not supported; use the ssl shim directly")
+    sock: Any = _socket.create_connection((str(host), int(port)))
+    reader: Any = StreamReader(sock)
+    writer: Any = StreamWriter(sock, reader)
+    return (reader, writer)
+
+
+class Server:
+    def __init__(self, sock: Any, callback: Any):
+        self._sock = sock
+        self._callback = callback
+        self._closing = False
+
+    @property
+    def sockets(self) -> Any:
+        return [self._sock]
+
+    def close(self) -> None:
+        self._closing = True
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+    async def wait_closed(self) -> None:
+        pass
+
+    def is_serving(self) -> bool:
+        return not self._closing
+
+    async def serve_forever(self) -> None:
+        while not self._closing:
+            conn: Any = None
+            addr: Any = None
+            try:
+                accepted: Any = self._sock.accept()
+                conn = accepted[0]
+                addr = accepted[1]
+            except Exception:
+                if self._closing:
+                    break
+                raise
+            reader: Any = StreamReader(conn)
+            writer: Any = StreamWriter(conn, reader)
+            result: Any = self._callback(reader, writer)
+            if hasattr(result, "__await__"):
+                await result
+
+    async def start_serving(self) -> None:
+        await self.serve_forever()
+
+
+async def start_server(client_connected_cb: Any,
+                       host: Any = None, port: Any = None,
+                       **kwargs: dict[str, Any]) -> Any:
+    sock: Any = _socket.socket(_socket.AF_INET,
+                                _socket.SOCK_STREAM)
+    sock.setsockopt(_socket.SOL_SOCKET,
+                    _socket.SO_REUSEADDR, 1)
+    sock.bind((str(host) if host else "127.0.0.1",
+               int(port) if port else 0))
+    sock.listen(128)
+    return Server(sock, client_connected_cb)
+
+
+class AbstractEventLoop:
+    pass
+
+
+class _Loop(AbstractEventLoop):
+    def __init__(self):
+        self._callbacks: list = []
+        self._closed = False
+        self._running = False
+
+    def time(self) -> float:
+        return _time.monotonic()
+
+    def is_running(self) -> bool:
+        return True
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        self._closed = True
+
+    def create_future(self) -> Any:
+        return Future()
+
+    def create_task(self, coro: Any, name: Any = None,
+                    context: Any = None) -> Any:
+        return Task(coro, name=name)
+
+    def call_soon(self, callback: Any,
+                  *args: list[Any]) -> Any:
+        callbacks: list = list(self._callbacks)
+        callbacks.append((0.0, callback, args))
+        self._callbacks = callbacks
+        return _Handle(callback)
+
+    def call_later(self, delay: float, callback: Any,
+                   *args: list[Any]) -> Any:
+        callbacks: list = list(self._callbacks)
+        callbacks.append(
+            (_time.monotonic() + delay, callback, args))
+        self._callbacks = callbacks
+        return _Handle(callback)
+
+    def call_at(self, when: float, callback: Any,
+                *args: list[Any]) -> Any:
+        callbacks: list = list(self._callbacks)
+        callbacks.append((when, callback, args))
+        self._callbacks = callbacks
+        return _Handle(callback)
+
+    def _run_due_callbacks(self) -> None:
+        now = _time.monotonic()
+        due: list = []
+        kept: list = []
+        for entry in self._callbacks:
+            if entry[0] <= now:
+                due.append(entry)
+            else:
+                kept.append(entry)
+        self._callbacks = kept
+        for entry in due:
+            entry[1](*entry[2])
+
+    def run_until_complete(self, future: Any) -> Any:
+        self._run_due_callbacks()
+        task: Any = ensure_future(future)
+        result: Any = run(task._wait())
+        self._run_due_callbacks()
+        return result
+
+    def run_forever(self) -> None:
+        raise RuntimeError(
+            "pyaot: Loop.run_forever() is not supported "
+            "in the sequential asyncio model")
+
+    def stop(self) -> None:
+        pass
+
+    async def run_in_executor(self, executor: Any,
+                              func: Any,
+                              *args: list[Any]) -> Any:
+        return func(*args)
+
+    def set_exception_handler(self, handler: Any) -> None:
+        pass
+
+    def get_exception_handler(self) -> Any:
+        return None
+
+    def default_exception_handler(self,
+                                  context: Any) -> None:
+        pass
+
+    def get_debug(self) -> bool:
+        return False
+
+    def set_debug(self, enabled: bool) -> None:
+        pass
+
+    async def shutdown_asyncgens(self) -> None:
+        pass
+
+    async def shutdown_default_executor(self) -> None:
+        pass
+
+
+class _Handle:
+    def __init__(self, callback: Any):
+        self._callback = callback
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+
+_loop: Any = _Loop()
+
+
+def get_running_loop() -> Any:
+    return _loop
+
+
+def get_event_loop() -> Any:
+    return _loop
+
+
+def new_event_loop() -> Any:
+    return _Loop()
+
+
+def set_event_loop(loop: Any) -> None:
+    global _loop
+    if loop is not None:
+        _loop = loop
+
+
+def get_event_loop_policy() -> Any:
+    return _Policy()
+
+
+class _Policy:
+    def get_event_loop(self) -> Any:
+        return _loop
+
+    def new_event_loop(self) -> Any:
+        return _Loop()
+
+    def set_event_loop(self, loop: Any) -> None:
+        set_event_loop(loop)
+'''
+
+_BUILTINS = r'''
+# builtins subset (embedded pyaot shim, standalone only;
+# under --ffi the real builtins module is used).
+#
+# Functions delegate to the pyaot builtin of the same name
+# (captured before definition).  Exception classes mirror the
+# builtin hierarchy by name, so except clauses match in both
+# directions (pyaot matches exceptions by type name).
+# Limits: type objects (int/str/list/...) are constructor
+# functions, not the builtin type objects, so
+# isinstance(x, builtins.int) is False standalone and
+# builtins.int is not int; __import__ resolves only modules
+# compiled into the program (like importlib.import_module).
+import importlib as _importlib
+from typing import Any
+
+__all__ = ["print", "len", "int", "float", "str", "bool",
+           "abs", "min", "max", "range", "round", "isinstance",
+           "issubclass", "dict", "list", "set", "frozenset",
+           "tuple", "sum", "any", "all", "sorted", "reversed",
+           "enumerate", "zip", "map", "filter", "chr", "ord",
+           "hex", "oct", "bin", "open", "input", "type",
+           "getattr", "hasattr", "setattr", "delattr", "vars",
+           "eval", "exec", "compile", "id", "hash", "iter",
+           "next", "callable", "globals", "locals", "bytes",
+           "bytearray", "complex", "divmod", "repr", "format",
+           "pow", "slice", "object", "super", "property",
+           "staticmethod", "classmethod", "__import__",
+           "True", "False", "None", "NotImplemented",
+           "Ellipsis"]
+
+_print: Any = print
+_len: Any = len
+_int: Any = int
+_float: Any = float
+_str: Any = str
+_bool: Any = bool
+_abs: Any = abs
+_min: Any = min
+_max: Any = max
+_range: Any = range
+_round: Any = round
+_isinstance: Any = isinstance
+_issubclass: Any = issubclass
+_dict: Any = dict
+_list: Any = list
+_set: Any = set
+_frozenset: Any = frozenset
+_tuple: Any = tuple
+_sum: Any = sum
+_any: Any = any
+_all: Any = all
+_sorted: Any = sorted
+_reversed: Any = reversed
+_enumerate: Any = enumerate
+_zip: Any = zip
+_map: Any = map
+_filter: Any = filter
+_chr: Any = chr
+_ord: Any = ord
+_hex: Any = hex
+_oct: Any = oct
+_bin: Any = bin
+_open: Any = open
+_input: Any = input
+_type: Any = type
+_getattr: Any = getattr
+_hasattr: Any = hasattr
+_setattr: Any = setattr
+_delattr: Any = delattr
+_vars: Any = vars
+_eval: Any = eval
+_exec: Any = exec
+_compile: Any = compile
+_id: Any = id
+_hash: Any = hash
+_iter: Any = iter
+_next: Any = next
+_callable: Any = callable
+_globals: Any = globals
+_locals: Any = locals
+_bytes: Any = bytes
+_bytearray: Any = bytearray
+_complex: Any = complex
+_divmod: Any = divmod
+_repr: Any = repr
+_format: Any = format
+_pow: Any = pow
+_slice: Any = slice
+_object: Any = object
+_super: Any = super
+_property: Any = property
+_staticmethod: Any = staticmethod
+_classmethod: Any = classmethod
+
+
+def print(*args: list[Any],
+          **kwargs: dict[str, Any]) -> Any:
+    return _print(*args, **kwargs)
+
+
+def len(obj: Any) -> Any:
+    return _len(obj)
+
+
+def int(*args: list[Any], **kwargs: dict[str, Any]) -> Any:
+    return _int(*args, **kwargs)
+
+
+def float(*args: list[Any],
+          **kwargs: dict[str, Any]) -> Any:
+    return _float(*args, **kwargs)
+
+
+def str(*args: list[Any], **kwargs: dict[str, Any]) -> Any:
+    return _str(*args, **kwargs)
+
+
+def bool(*args: list[Any],
+         **kwargs: dict[str, Any]) -> Any:
+    return _bool(*args, **kwargs)
+
+
+def abs(obj: Any) -> Any:
+    return _abs(obj)
+
+
+def min(*args: list[Any], **kwargs: dict[str, Any]) -> Any:
+    return _min(*args, **kwargs)
+
+
+def max(*args: list[Any], **kwargs: dict[str, Any]) -> Any:
+    return _max(*args, **kwargs)
+
+
+def range(*args: list[Any]) -> Any:
+    return _range(*args)
+
+
+def round(*args: list[Any]) -> Any:
+    return _round(*args)
+
+
+def isinstance(obj: Any, cls: Any) -> Any:
+    return _isinstance(obj, cls)
+
+
+def issubclass(cls: Any, base: Any) -> Any:
+    return _issubclass(cls, base)
+
+
+def dict(*args: list[Any],
+         **kwargs: dict[str, Any]) -> Any:
+    return _dict(*args, **kwargs)
+
+
+def list(*args: list[Any]) -> Any:
+    return _list(*args)
+
+
+def set(*args: list[Any]) -> Any:
+    return _set(*args)
+
+
+def frozenset(*args: list[Any]) -> Any:
+    return _frozenset(*args)
+
+
+def tuple(*args: list[Any]) -> Any:
+    return _tuple(*args)
+
+
+def sum(*args: list[Any], **kwargs: dict[str, Any]) -> Any:
+    return _sum(*args, **kwargs)
+
+
+def any(iterable: Any) -> Any:
+    return _any(iterable)
+
+
+def all(iterable: Any) -> Any:
+    return _all(iterable)
+
+
+def sorted(*args: list[Any],
+           **kwargs: dict[str, Any]) -> Any:
+    return _sorted(*args, **kwargs)
+
+
+def reversed(obj: Any) -> Any:
+    return _reversed(obj)
+
+
+def enumerate(*args: list[Any]) -> Any:
+    return _enumerate(*args)
+
+
+def zip(*args: list[Any]) -> Any:
+    return _zip(*args)
+
+
+def map(*args: list[Any]) -> Any:
+    return _map(*args)
+
+
+def filter(*args: list[Any]) -> Any:
+    return _filter(*args)
+
+
+def chr(i: Any) -> Any:
+    return _chr(i)
+
+
+def ord(c: Any) -> Any:
+    return _ord(c)
+
+
+def hex(i: Any) -> Any:
+    return _hex(i)
+
+
+def oct(i: Any) -> Any:
+    return _oct(i)
+
+
+def bin(i: Any) -> Any:
+    return _bin(i)
+
+
+def open(*args: list[Any],
+         **kwargs: dict[str, Any]) -> Any:
+    return _open(*args, **kwargs)
+
+
+def input(*args: list[Any]) -> Any:
+    return _input(*args)
+
+
+def type(*args: list[Any]) -> Any:
+    return _type(*args)
+
+
+def getattr(*args: list[Any]) -> Any:
+    return _getattr(*args)
+
+
+def hasattr(obj: Any, name: Any) -> Any:
+    return _hasattr(obj, name)
+
+
+def setattr(obj: Any, name: Any, value: Any) -> Any:
+    return _setattr(obj, name, value)
+
+
+def delattr(obj: Any, name: Any) -> Any:
+    return _delattr(obj, name)
+
+
+def vars(*args: list[Any]) -> Any:
+    return _vars(*args)
+
+
+def eval(*args: list[Any]) -> Any:
+    return _eval(*args)
+
+
+def exec(*args: list[Any]) -> Any:
+    return _exec(*args)
+
+
+def compile(*args: list[Any]) -> Any:
+    return _compile(*args)
+
+
+def id(obj: Any) -> Any:
+    return _id(obj)
+
+
+def hash(obj: Any) -> Any:
+    return _hash(obj)
+
+
+def iter(*args: list[Any]) -> Any:
+    return _iter(*args)
+
+
+def next(*args: list[Any]) -> Any:
+    return _next(*args)
+
+
+def callable(obj: Any) -> Any:
+    return _callable(obj)
+
+
+def globals() -> Any:
+    return _globals()
+
+
+def locals() -> Any:
+    return _locals()
+
+
+def bytes(*args: list[Any],
+          **kwargs: dict[str, Any]) -> Any:
+    return _bytes(*args, **kwargs)
+
+
+def bytearray(*args: list[Any],
+              **kwargs: dict[str, Any]) -> Any:
+    return _bytearray(*args, **kwargs)
+
+
+def complex(*args: list[Any]) -> Any:
+    return _complex(*args)
+
+
+def divmod(a: Any, b: Any) -> Any:
+    return _divmod(a, b)
+
+
+def repr(obj: Any) -> Any:
+    return _repr(obj)
+
+
+def format(*args: list[Any]) -> Any:
+    return _format(*args)
+
+
+def pow(*args: list[Any]) -> Any:
+    return _pow(*args)
+
+
+def slice(*args: list[Any]) -> Any:
+    return _slice(*args)
+
+
+def object(*args: list[Any]) -> Any:
+    return _object(*args)
+
+
+def super(*args: list[Any]) -> Any:
+    return _super(*args)
+
+
+def property(*args: list[Any],
+             **kwargs: dict[str, Any]) -> Any:
+    return _property(*args, **kwargs)
+
+
+def staticmethod(func: Any) -> Any:
+    return _staticmethod(func)
+
+
+def classmethod(func: Any) -> Any:
+    return _classmethod(func)
+
+
+def __import__(name: str, globals: Any = None,
+               locals: Any = None, fromlist: Any = (),
+               level: int = 0) -> Any:
+    if level != 0:
+        raise ImportError(
+            "pyaot: builtins.__import__ with level != 0 "
+            "is not supported standalone")
+    module: Any = _importlib.import_module(name)
+    if fromlist:
+        return module
+    # CPython returns the top-level package.
+    top = name.split(".")[0]
+    if top != name:
+        return _importlib.import_module(top)
+    return module
+
+
+class BaseException:
+    def __init__(self, *args: Any):
+        self.args: Any = args
+
+    def __str__(self) -> str:
+        if len(self.args) == 1:
+            text: str = str(self.args[0])
+            return text
+        if len(self.args) == 0:
+            return ""
+        text2: str = str(self.args)
+        return text2
+
+
+class GeneratorExit(BaseException):
+    pass
+
+
+class KeyboardInterrupt(BaseException):
+    pass
+
+
+class SystemExit(BaseException):
+    pass
+
+
+class Exception(BaseException):
+    pass
+
+
+class ArithmeticError(Exception):
+    pass
+
+
+class FloatingPointError(ArithmeticError):
+    pass
+
+
+class OverflowError(ArithmeticError):
+    pass
+
+
+class ZeroDivisionError(ArithmeticError):
+    pass
+
+
+class AssertionError(Exception):
+    pass
+
+
+class AttributeError(Exception):
+    pass
+
+
+class BufferError(Exception):
+    pass
+
+
+class EOFError(Exception):
+    pass
+
+
+class ImportError(Exception):
+    pass
+
+
+class ModuleNotFoundError(ImportError):
+    pass
+
+
+class LookupError(Exception):
+    pass
+
+
+class IndexError(LookupError):
+    pass
+
+
+class KeyError(LookupError):
+    pass
+
+
+class MemoryError(Exception):
+    pass
+
+
+class NameError(Exception):
+    pass
+
+
+class UnboundLocalError(NameError):
+    pass
+
+
+class OSError(Exception):
+    pass
+
+
+class BlockingIOError(OSError):
+    pass
+
+
+class ChildProcessError(OSError):
+    pass
+
+
+class ConnectionError(OSError):
+    pass
+
+
+class BrokenPipeError(ConnectionError):
+    pass
+
+
+class ConnectionAbortedError(ConnectionError):
+    pass
+
+
+class ConnectionRefusedError(ConnectionError):
+    pass
+
+
+class ConnectionResetError(ConnectionError):
+    pass
+
+
+class FileExistsError(OSError):
+    pass
+
+
+class FileNotFoundError(OSError):
+    pass
+
+
+class InterruptedError(OSError):
+    pass
+
+
+class IsADirectoryError(OSError):
+    pass
+
+
+class NotADirectoryError(OSError):
+    pass
+
+
+class PermissionError(OSError):
+    pass
+
+
+class ProcessLookupError(OSError):
+    pass
+
+
+class TimeoutError(OSError):
+    pass
+
+
+class ReferenceError(Exception):
+    pass
+
+
+class RuntimeError(Exception):
+    pass
+
+
+class NotImplementedError(RuntimeError):
+    pass
+
+
+class RecursionError(RuntimeError):
+    pass
+
+
+class StopAsyncIteration(Exception):
+    pass
+
+
+class StopIteration(Exception):
+    pass
+
+
+class SyntaxError(Exception):
+    pass
+
+
+class IndentationError(SyntaxError):
+    pass
+
+
+class TabError(IndentationError):
+    pass
+
+
+class SystemError(Exception):
+    pass
+
+
+class TypeError(Exception):
+    pass
+
+
+class ValueError(Exception):
+    pass
+
+
+class UnicodeError(ValueError):
+    pass
+
+
+class UnicodeDecodeError(UnicodeError):
+    pass
+
+
+class UnicodeEncodeError(UnicodeError):
+    pass
+
+
+class UnicodeTranslateError(UnicodeError):
+    pass
+
+
+class Warning(Exception):
+    pass
+
+
+class BytesWarning(Warning):
+    pass
+
+
+class DeprecationWarning(Warning):
+    pass
+
+
+class EncodingWarning(Warning):
+    pass
+
+
+class FutureWarning(Warning):
+    pass
+
+
+class ImportWarning(Warning):
+    pass
+
+
+class PendingDeprecationWarning(Warning):
+    pass
+
+
+class ResourceWarning(Warning):
+    pass
+
+
+class RuntimeWarning(Warning):
+    pass
+
+
+class SyntaxWarning(Warning):
+    pass
+
+
+class UnicodeWarning(Warning):
+    pass
+
+
+class UserWarning(Warning):
+    pass
+
+
+class IOError(OSError):
+    pass
+
+
+class EnvironmentError(OSError):
+    pass
+'''
+
+_SIGNAL = r'''
+# signal subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# Real POSIX signal registration via the native _pyaot_signal
+# layer: signal(sig, handler) installs a C handler that calls
+# the Python handler with (signum, None) directly from signal
+# context (CPython defers to the main thread between
+# bytecodes; pyaot has no such checkpoint, so handlers should
+# be small -- set a flag, raise, or exit).  SIG_DFL/SIG_IGN
+# restore/ignore for real.  Limits: no sigwait/sigtimedwait/
+# pthread_kill/set_wakeup_fd/itimer; getsignal() for a signal
+# never set through this shim returns SIG_DFL (CPython returns
+# default_int_handler for SIGINT); frame argument is None.
+import os as _os
+import sys as _sys
+from typing import Any
+
+import _pyaot_signal
+
+__all__ = ["signal", "getsignal", "raise_signal", "SIG_DFL",
+           "SIG_IGN", "SIGINT", "SIGTERM", "SIGKILL",
+           "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2",
+           "SIGPIPE", "SIGALRM", "SIGCHLD", "SIGCONT",
+           "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU",
+           "SIGBUS", "SIGFPE", "SIGILL", "SIGSEGV",
+           "SIGSYS", "SIGTRAP", "SIGXCPU", "SIGXFSZ",
+           "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO",
+           "SIGPWR", "NSIG", "strsignal", "valid_signals",
+           "default_int_handler", "Handlers", "Signals"]
+
+SIG_DFL = 0
+SIG_IGN = 1
+
+if _sys.platform == "darwin":
+    SIGHUP = 1
+    SIGINT = 2
+    SIGQUIT = 3
+    SIGILL = 4
+    SIGTRAP = 5
+    SIGABRT = 6
+    SIGBUS = 10
+    SIGFPE = 8
+    SIGKILL = 9
+    SIGUSR1 = 30
+    SIGSEGV = 11
+    SIGUSR2 = 31
+    SIGPIPE = 13
+    SIGALRM = 14
+    SIGTERM = 15
+    SIGCHLD = 20
+    SIGCONT = 19
+    SIGSTOP = 17
+    SIGTSTP = 18
+    SIGTTIN = 21
+    SIGTTOU = 22
+    SIGXCPU = 24
+    SIGXFSZ = 25
+    SIGVTALRM = 26
+    SIGPROF = 27
+    SIGWINCH = 28
+    SIGIO = 23
+    SIGSYS = 12
+    SIGPWR = 0
+    NSIG = 32
+else:
+    SIGHUP = 1
+    SIGINT = 2
+    SIGQUIT = 3
+    SIGILL = 4
+    SIGTRAP = 5
+    SIGABRT = 6
+    SIGBUS = 7
+    SIGFPE = 8
+    SIGKILL = 9
+    SIGUSR1 = 10
+    SIGSEGV = 11
+    SIGUSR2 = 12
+    SIGPIPE = 13
+    SIGALRM = 14
+    SIGTERM = 15
+    SIGCHLD = 17
+    SIGCONT = 18
+    SIGSTOP = 19
+    SIGTSTP = 20
+    SIGTTIN = 21
+    SIGTTOU = 22
+    SIGXCPU = 24
+    SIGXFSZ = 25
+    SIGVTALRM = 26
+    SIGPROF = 27
+    SIGWINCH = 28
+    SIGIO = 29
+    SIGPWR = 30
+    SIGSYS = 31
+    NSIG = 65
+
+_NAMES = {
+    1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 4: "SIGILL",
+    5: "SIGTRAP", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE",
+    9: "SIGKILL", 10: "SIGUSR1", 11: "SIGSEGV",
+    12: "SIGUSR2", 13: "SIGPIPE", 14: "SIGALRM",
+    15: "SIGTERM", 17: "SIGCHLD", 18: "SIGCONT",
+    19: "SIGSTOP", 20: "SIGTSTP", 21: "SIGTTIN",
+    22: "SIGTTOU", 24: "SIGXCPU", 25: "SIGXFSZ",
+    26: "SIGVTALRM", 27: "SIGPROF", 28: "SIGWINCH",
+    29: "SIGIO", 30: "SIGPWR", 31: "SIGSYS",
+}
+
+_handlers: Any = {}
+
+
+def default_int_handler(signum: int, frame: Any) -> None:
+    raise KeyboardInterrupt()
+
+
+def signal(signalnum: int, handler: Any) -> Any:
+    sig = int(signalnum)
+    if sig in (SIGKILL, SIGSTOP):
+        raise OSError(
+            "[Errno 22] Invalid argument")
+    previous: Any = _handlers.get(sig, SIG_DFL)
+    if handler is SIG_DFL or handler == SIG_DFL:
+        _pyaot_signal.set_default(sig)
+        _handlers[sig] = SIG_DFL
+    elif handler is SIG_IGN or handler == SIG_IGN:
+        _pyaot_signal.set_ignore(sig)
+        _handlers[sig] = SIG_IGN
+    elif callable(handler):
+        _pyaot_signal.set_handler(sig, handler)
+        _handlers[sig] = handler
+    else:
+        raise TypeError(
+            "signal handler must be signal.SIG_IGN, "
+            "signal.SIG_DFL, or a callable object")
+    return previous
+
+
+def getsignal(signalnum: int) -> Any:
+    return _handlers.get(int(signalnum), SIG_DFL)
+
+
+def raise_signal(signalnum: int) -> None:
+    _os.kill(_os.getpid(), int(signalnum))
+
+
+_DESCRIPTIONS = {
+    1: "Hangup", 2: "Interrupt", 3: "Quit",
+    4: "Illegal instruction", 5: "Trace/breakpoint trap",
+    6: "Aborted", 7: "Bus error", 8: "Floating point exception",
+    9: "Killed", 10: "User defined signal 1",
+    11: "Segmentation fault", 12: "User defined signal 2",
+    13: "Broken pipe", 14: "Alarm clock", 15: "Terminated",
+    16: "Stack fault", 17: "Child exited", 18: "Continued",
+    19: "Stopped (signal)", 20: "Stopped", 21: "Stopped (tty input)",
+    22: "Stopped (tty output)", 23: "Urgent I/O condition",
+    24: "CPU time limit exceeded", 25: "File size limit exceeded",
+    26: "Virtual timer expired", 27: "Profiling timer expired",
+    28: "Window changed", 29: "I/O possible", 30: "Power failure",
+    31: "Bad system call",
+}
+
+
+def strsignal(signalnum: int) -> Any:
+    sig = int(signalnum)
+    if sig in _DESCRIPTIONS:
+        return _DESCRIPTIONS[sig]
+    if sig in _NAMES:
+        return _NAMES[sig]
+    return None
+
+
+def valid_signals() -> Any:
+    result: list = []
+    for sig in _NAMES:
+        result.append(sig)
+    return set(result)
+
+
+class Handlers:
+    SIG_DFL = 0
+    SIG_IGN = 1
+
+
+class Signals:
+    pass
+'''
+
+_ASYNCIO_RUNNERS = r'''
+# asyncio.runners subset (embedded pyaot shim).
+from typing import Any
+
+
+def _cancel_all_tasks(loop: Any) -> None:
+    pass
+
+
+class Runner:
+    def __init__(self, *, debug: Any = None):
+        self._closed = False
+
+    def run(self, coro: Any, *, context: Any = None) -> Any:
+        import asyncio as _asyncio
+        return _asyncio.run(coro)
+
+    def close(self) -> None:
+        self._closed = True
+
+    def get_loop(self) -> Any:
+        import asyncio as _asyncio
+        return _asyncio.get_event_loop()
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> bool:
+        self.close()
+        return False
+'''
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -31888,4 +35336,9 @@ SHIM_SOURCES = {
     "markitdown.converters._exiftool": _MARKITDOWN_CONVERTERS_EXIFTOOL,
     "fastapi.middleware": _FASTAPI_MIDDLEWARE,
     "markitdown.converters": _MARKITDOWN_CONVERTERS,
+    "bs4": _BS4,
+    "asyncio": _ASYNCIO,
+    "asyncio.runners": _ASYNCIO_RUNNERS,
+    "builtins": _BUILTINS,
+    "signal": _SIGNAL,
 }

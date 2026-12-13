@@ -77,7 +77,7 @@ EXCEPTIONS = {"Exception", "BaseException", "ValueError", "TypeError",
               "BufferError", "FloatingPointError", "ProcessLookupError",
               "ConnectionResetError", "UnboundLocalError",
               "ReferenceError", "SystemError", "SystemExit",
-              "KeyboardInterrupt", "ValueError"}
+              "KeyboardInterrupt", "ValueError", "CancelledError"}
 BINOP_DUNDERS = {
     ast.Add: ("__add__", "__radd__", "__iadd__"),
     ast.Sub: ("__sub__", "__rsub__", "__isub__"),
@@ -151,10 +151,11 @@ CMATH_CONSTS = {
 # Standard-library shims. A shim module is not loaded from a file; calls
 # and constants are recognised statically and lowered to C runtime
 # helpers (see C_RUNTIME). Anything not listed here is a compile error.
-SHIM_MODULES = {"math", "cmath", "typing", "__future__", "asyncio", "dataclasses",
+SHIM_MODULES = {"math", "cmath", "typing", "__future__", "dataclasses",
                 "json", "os", "os.path", "time", "random", "uuid", "sys",
                 "base64", "re", "hashlib", "warnings", "_pyaot_io",
-                "_pyaot_import", "_pyaot_zlib", "_pyaot_ssl"}
+                "_pyaot_import", "_pyaot_zlib", "_pyaot_ssl",
+                "_pyaot_signal"}
 SHIM_FUNCS = {
     "json": {"dumps", "loads", "dump", "load"},
     "os": {"getenv", "getcwd", "listdir", "makedirs", "mkdir", "remove",
@@ -190,6 +191,9 @@ SHIM_FUNCS = {
     # Private native DEFLATE primitives for the zlib/gzip/zipfile
     # shims (own implementation in the C prelude, no libz).
     "_pyaot_zlib": {"deflate", "inflate", "crc32", "adler32"},
+    # Private native signal registration for the signal shim.
+    "_pyaot_signal": {"set_handler", "set_default",
+                      "set_ignore"},
     "os.path": {"join", "basename", "dirname", "splitext", "split",
                 "exists", "isfile", "isdir", "abspath", "expanduser",
                 "normpath", "getsize", "getmtime", "getatime",
@@ -6569,6 +6573,7 @@ struct PyAny {
 #define PY_ANY_GEN 23            /* p = PyGen*, i = gen kind */
 #define PY_ANY_ELLIPSIS 24
 #define PY_ANY_NOTIMPL 25
+#define PY_ANY_BOUND_DYN 26    /* p = receiver PyAny*, s = name, attrs = function PyAny* */
 static PYAOT_UNUSED const char *const *py_any_class_names = NULL;
 static PYAOT_UNUSED const char *const *py_any_class_bases = NULL;
 static PYAOT_UNUSED const int *py_any_class_has_dict = NULL;
@@ -6619,6 +6624,8 @@ static PYAOT_UNUSED char *(*py_any_foreign_json_hook)(PyAny *, int, int,
 static PYAOT_UNUSED const char *(*py_any_foreign_type_hook)(PyAny *) = NULL;
 static PYAOT_UNUSED void *(*py_any_to_foreign_hook)(PyAny *) = NULL;
 static PYAOT_UNUSED List *(*py_any_foreign_iter_hook)(PyAny *) = NULL;
+int (*py_any_issubclass_foreign_hook)(PyAny *, PyAny *) = NULL;
+int (*py_any_foreign_callable_hook)(PyAny *) = NULL;
 static PYAOT_UNUSED int py_any_eq(PyAny *a, PyAny *b);
 static PYAOT_UNUSED int py_any_compare_op(PyAny *a, PyAny *b, int op);
 static PYAOT_UNUSED char *py_any_repr(PyAny *a);
@@ -6769,7 +6776,10 @@ static PYAOT_UNUSED PyAny *py_any_container(int tag, void *p,
     a->s = desc ? py_strdup(desc) : NULL;
     return a;
 }
+static PYAOT_UNUSED PyAny *py_dynclass_of_obj(void *obj);
 static PYAOT_UNUSED const char *py_any_class_name_of(void *obj) {
+    PyAny *_dc = py_dynclass_of_obj(obj);
+    if (_dc && _dc->s) return _dc->s;
     int tid = obj ? *(int *)obj : 0;
     if (py_any_class_names && tid > 0 && tid < py_any_class_count &&
             py_any_class_names[tid])
@@ -7304,6 +7314,179 @@ static PYAOT_UNUSED int py_class_dyn_del(long long tid, const char *name) {
     py_dict_del_s(d, name);
     return 1;
 }
+/* ---- dynamic classes: type(name, bases, dict) ----
+   A dynamic class is a PY_ANY_CLASSOBJ whose p points at a
+   PyDynClass (static class objects have p == NULL); i is the
+   first native base tid (0 for object/no base).  Instances are
+   native instances of the base struct (tid = base tid, so base
+   method dispatch and isinstance against the base work) carrying
+   a "__pyaot_dynclass__" entry in their dynamic dict pointing at
+   the class object; attribute lookup checks the dynamic class
+   namespace between the instance dict and the base class
+   namespace, and methods defined in the dict override base
+   methods when accessed through the instance or the class.
+   Statically-typed calls on a base-typed variable still dispatch
+   to the base implementation (the dynamic class is a runtime
+   value); access through Any (the usual provider-registry
+   pattern) sees the overrides. */
+typedef struct PyDynClass {
+    char *name;
+    char *module;
+    List *bases;   /* PyAny* class objects */
+    Dict *attrs;   /* str -> PyAny* */
+    long long base_tid;
+} PyDynClass;
+static PYAOT_UNUSED PyAny *py_dynclass_of_obj(void *obj) {
+    if (!obj) return NULL;
+    int found = 0;
+    PyAny *v = py_dyn_get(obj, "__pyaot_dynclass__", &found);
+    return found ? v : NULL;
+}
+static PYAOT_UNUSED const char *py_dynclass_name_or(void *obj,
+                                                    const char *def) {
+    PyAny *dc = py_dynclass_of_obj(obj);
+    return dc && dc->s ? dc->s : def;
+}
+static PYAOT_UNUSED PyAny *py_any_bound_dyn(PyAny *recv,
+                                            const char *name,
+                                            PyAny *fn) {
+    PyAny *a = py_any_new(PY_ANY_BOUND_DYN);
+    a->p = recv;
+    a->s = py_strdup(name);
+    a->attrs = fn;
+    return a;
+}
+/* Raw namespace lookup (no descriptor binding): dynamic attrs,
+   then bases in order (dynamic bases recursively, static bases
+   through the monkey-patch table and class-object hook). */
+static PYAOT_UNUSED PyAny *py_dynclass_raw_getattr(PyAny *cls,
+                                                   const char *name,
+                                                   int *found);
+static PYAOT_UNUSED PyAny *py_dynclass_raw_getattr(PyAny *cls,
+                                                   const char *name,
+                                                   int *found) {
+    *found = 0;
+    if (!cls || cls->tag != PY_ANY_CLASSOBJ) return NULL;
+    if (cls->p) {
+        PyDynClass *dc = (PyDynClass *)cls->p;
+        long long i = py_dict_find_s(dc->attrs, name);
+        if (i >= 0) {
+            *found = 1;
+            return (PyAny *)dc->attrs->data[i].p;
+        }
+        for (long long b = 0; b < dc->bases->len; b++) {
+            PyAny *base = (PyAny *)dc->bases->data[b].p;
+            PyAny *v = py_dynclass_raw_getattr(base, name, found);
+            if (*found) return v;
+        }
+        return NULL;
+    }
+    int f2 = 0;
+    PyAny *v = py_class_dyn_get(cls->i, name, &f2);
+    if (f2) { *found = 1; return v; }
+    if (py_any_classobj_getattr_hook) {
+        int handled = 0;
+        v = py_any_classobj_getattr_hook(cls->i, name, &handled);
+        if (handled) { *found = 1; return py_any_or_none(v); }
+    }
+    return NULL;
+}
+/* Namespace lookup restricted to dynamic classes in the chain
+   (not native bases): used by the generated instance hooks,
+   which handle native base members themselves; including them
+   here would recurse through the method-call hook. */
+static PYAOT_UNUSED PyAny *py_dynclass_own_raw(PyAny *cls,
+                                               const char *name,
+                                               int *found) {
+    *found = 0;
+    if (!cls || cls->tag != PY_ANY_CLASSOBJ || !cls->p)
+        return NULL;
+    PyDynClass *dc = (PyDynClass *)cls->p;
+    long long i = py_dict_find_s(dc->attrs, name);
+    if (i >= 0) {
+        *found = 1;
+        return (PyAny *)dc->attrs->data[i].p;
+    }
+    for (long long b = 0; b < dc->bases->len; b++) {
+        PyAny *v = py_dynclass_own_raw(
+            (PyAny *)dc->bases->data[b].p, name, found);
+        if (*found) return v;
+    }
+    return NULL;
+}
+static PYAOT_UNUSED PyAny *py_dynclass_instance_getattr(PyAny *, const char *, int *);
+static PyAny *py_dynclass_registry = NULL;  /* list Any */
+static PYAOT_UNUSED PyAny *py_dynclass_lookup_name(const char *name) {
+    if (!py_dynclass_registry || !name) return NULL;
+    List *items = (List *)py_dynclass_registry->p;
+    for (long long i = items->len - 1; i >= 0; i--) {
+        PyAny *cls = (PyAny *)items->data[i].p;
+        if (cls->s && strcmp(cls->s, name) == 0) return cls;
+    }
+    return NULL;
+}
+static PYAOT_UNUSED int py_dynclass_has_own(void *obj,
+                                            const char *name) {
+    PyAny *cls = py_dynclass_of_obj(obj);
+    if (!cls) return 0;
+    int found = 0;
+    (void)py_dynclass_own_raw(cls, name, &found);
+    return found;
+}
+static PYAOT_UNUSED PyAny *py_dynclass_own_getattr_obj(
+        void *obj, const char *name, int *found) {
+    return py_dynclass_instance_getattr(py_any_classval(obj),
+                                        name, found);
+}
+static PYAOT_UNUSED int py_dynclass_is_subclass(PyAny *sub,
+                                                PyAny *sup) {
+    if (!sub || !sup) return 0;
+    if (sup->tag == PY_ANY_TYPEOBJ)
+        return strcmp(sup->s, "object") == 0;
+    if (sub->tag != PY_ANY_CLASSOBJ ||
+            sup->tag != PY_ANY_CLASSOBJ)
+        return 0;
+    if (sub == sup) return 1;
+    if (sub->p && sup->p && sub->p == sup->p) return 1;
+    if (!sub->p && !sup->p) {
+        if (py_any_subclass_tids && sup->i >= 0 &&
+                py_any_subclass_tids[sup->i]) {
+            const char *tids = py_any_subclass_tids[sup->i];
+            const char *q = tids;
+            while (*q) {
+                long long v = strtoll(q, (char **)&q, 10);
+                if (v == sub->i) return 1;
+                if (*q == ',') q++;
+            }
+            return 0;
+        }
+        return sub->i == sup->i;
+    }
+    if (sub->p) {
+        PyDynClass *dc = (PyDynClass *)sub->p;
+        for (long long b = 0; b < dc->bases->len; b++)
+            if (py_dynclass_is_subclass(
+                    (PyAny *)dc->bases->data[b].p, sup))
+                return 1;
+        /* A dynamic class with a native base tid but no explicit
+           base list entry matching still subclasses that base. */
+        if (!sup->p && dc->base_tid) {
+            PyAny base = {0};
+            base.tag = PY_ANY_CLASSOBJ;
+            base.i = dc->base_tid;
+            if (py_dynclass_is_subclass(&base, sup)) return 1;
+        }
+    }
+    return 0;
+}
+static PYAOT_UNUSED PyAny *py_dynclass_instance_getattr(
+    PyAny *inst, const char *name, int *found);
+static PYAOT_UNUSED PyAny *py_dynclass_class_getattr(
+    PyAny *cls, const char *name, int *found);
+static PYAOT_UNUSED PyAny *py_any_type_create(PyAny *name,
+                                              PyAny *bases,
+                                              PyAny *ns,
+                                              const char *module);
 /* ---- truthiness / len / str / repr ---- */
 static PYAOT_UNUSED int py_any_truthy(PyAny *a) {
     a = py_any_or_none(a);
@@ -7433,8 +7616,20 @@ static PYAOT_UNUSED char *py_any_repr(PyAny *a) {
     case PY_ANY_GEN:
         return py_str_concat("<", py_str_concat(
             py_any_type_name(a), " object>"));
-    case PY_ANY_TYPEOBJ: case PY_ANY_CLASSOBJ:
+    case PY_ANY_TYPEOBJ: case PY_ANY_CLASSOBJ: {
+        if (a->tag == PY_ANY_CLASSOBJ && a->p) {
+            PyDynClass *dc = (PyDynClass *)a->p;
+            if (dc->module && dc->module[0]
+                    && strcmp(dc->module, "builtins") != 0)
+                return py_str_concat("<class '", py_str_concat(
+                    dc->module, py_str_concat(".",
+                    py_str_concat(a->s, "'>"))));
+        }
         return py_type_repr(a->s);
+    }
+    case PY_ANY_BOUND_DYN:
+        return py_str_concat("<bound method ",
+            py_str_concat(a->s ? a->s : "?", ">"));
     case PY_ANY_FUNCTION:
         return py_str_concat("<function ",
             py_str_concat(a->s ? a->s : "?", ">"));
@@ -8589,14 +8784,30 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
             }
             return py_any_container(PY_ANY_DICT, d, "str;any");
         }
+        if (strcmp(name, "__class__") == 0) {
+            PyAny *dc = py_dynclass_of_obj(a->p);
+            if (dc) return dc;
+        }
         int handled = 0;
         if (py_any_class_getattr_hook) {
             PyAny *r = py_any_class_getattr_hook(a->p, name, &handled);
             if (handled) return py_any_or_none(r);
         }
+        {
+            int found3 = 0;
+            PyAny *r = py_dynclass_instance_getattr(a, name,
+                                                    &found3);
+            if (found3) return py_any_or_none(r);
+        }
         break;
     }
     case PY_ANY_CLASSOBJ: {
+        if (a->p) {
+            int found4 = 0;
+            PyAny *r = py_dynclass_class_getattr(a, name, &found4);
+            if (found4) return py_any_or_none(r);
+            break;
+        }
         if (strcmp(name, "__name__") == 0)
             return py_any_strval(a->s);
         if (strcmp(name, "__new__") == 0)
@@ -8637,6 +8848,17 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
             return py_any_container(PY_ANY_TUPLE, items, "any");
         }
         break;
+    case PY_ANY_BOUND_DYN: {
+        PyAny *fn = (PyAny *)a->attrs;
+        if (fn) {
+            int found5 = 0;
+            PyAny *r = py_any_getattr_opt(fn, name, &found5);
+            if (found5) return r;
+        }
+        if (strcmp(name, "__self__") == 0)
+            return py_any_or_none((PyAny *)a->p);
+        break;
+    }
     case PY_ANY_FUNCTION:
     case PY_ANY_BOUND_METHOD: {
         if (a->attrs) {
@@ -8715,6 +8937,11 @@ static PYAOT_UNUSED void py_any_setattr(PyAny *a, const char *name,
         py_any_attr_error(a, name);
     }
     if (a->tag == PY_ANY_CLASSOBJ) {
+        if (a->p) {
+            PyDynClass *dc = (PyDynClass *)a->p;
+            py_dict_set_sp(dc->attrs, py_strdup(name), (void *)v);
+            return;
+        }
         if (py_any_classobj_setattr_hook
                 && py_any_classobj_setattr_hook(a->i, name, v))
             return;
@@ -8743,6 +8970,14 @@ static PYAOT_UNUSED void py_any_delattr(PyAny *a, const char *name) {
         py_any_attr_error(a, name);
     }
     if (a->tag == PY_ANY_CLASSOBJ) {
+        if (a->p) {
+            PyDynClass *dc = (PyDynClass *)a->p;
+            if (py_dict_find_s(dc->attrs, name) >= 0) {
+                py_dict_del_s(dc->attrs, name);
+                return;
+            }
+            py_any_attr_error(a, name);
+        }
         if (py_class_dyn_del(a->i, name)) return;
         py_any_attr_error(a, name);
     }
@@ -9751,7 +9986,19 @@ static PYAOT_UNUSED PyAny *py_any_call(PyAny *fn, List *args, Dict *kwargs) {
                                                          kwargs));
         return py_any_or_none(tramp(args, kwargs));
     }
+    case PY_ANY_BOUND_DYN: {
+        List *a2 = py_list_new();
+        py_list_append_p(a2, fn->p);
+        for (long long i = 0; i < args->len; i++)
+            py_list_append_p(a2, args->data[i].p);
+        return py_any_call((PyAny *)fn->attrs, a2, kwargs);
+    }
     case PY_ANY_CLASSOBJ:
+        if (fn->p) {
+            extern PyAny *py_dynclass_construct(PyAny *, List *,
+                                                Dict *);
+            return py_dynclass_construct(fn, args, kwargs);
+        }
         if (py_any_construct_hook)
             return py_any_or_none(py_any_construct_hook(fn->i, args,
                                                         kwargs));
@@ -9782,7 +10029,8 @@ static PYAOT_UNUSED int py_any_callable(PyAny *a) {
     a = py_any_or_none(a);
     if (a->tag == PY_ANY_FUNCTION || a->tag == PY_ANY_CLASSOBJ ||
             a->tag == PY_ANY_TYPEOBJ || a->tag == PY_ANY_BOUND_BUILTIN ||
-            a->tag == PY_ANY_BOUND_METHOD)
+            a->tag == PY_ANY_BOUND_METHOD ||
+            a->tag == PY_ANY_BOUND_DYN)
         return 1;
     if (a->tag == PY_ANY_CLASS) {
         int handled = 0;
@@ -10075,6 +10323,11 @@ static PYAOT_UNUSED int py_any_isinstance_any(PyAny *a, PyAny *cls) {
     }
     if (cls->tag == PY_ANY_TYPEOBJ)
         return py_any_isinstance_builtin(a, cls->s);
+    if (cls->tag == PY_ANY_CLASSOBJ && cls->p) {
+        if (a->tag != PY_ANY_CLASS || !a->p) return 0;
+        PyAny *dc = py_dynclass_of_obj(a->p);
+        return dc && py_dynclass_is_subclass(dc, cls);
+    }
     if (cls->tag == PY_ANY_CLASSOBJ) {
         /* tid of the class object; subclass tids are not known here,
            so also accept via the class-name table walk in generated
@@ -10100,6 +10353,283 @@ static PYAOT_UNUSED int py_any_isinstance_any(PyAny *a, PyAny *cls) {
     }
     py_die("TypeError: isinstance() arg 2 must be a type or tuple of types");
     return 0;
+}
+/* ---- dynamic class attribute binding / construction ---- */
+static PYAOT_UNUSED PyAny *py_dynclass_bind(PyAny *value,
+                                            PyAny *receiver,
+                                            PyAny *cls,
+                                            const char *name) {
+    value = py_any_or_none(value);
+    if (value->tag == PY_ANY_FUNCTION ||
+            (value->tag == PY_ANY_FOREIGN &&
+             py_any_foreign_callable_hook &&
+             py_any_foreign_callable_hook(value))) {
+        if (receiver)
+            return py_any_bound_dyn(receiver, name, value);
+        return value;  /* unbound function on the class */
+    }
+    if (value->tag == PY_ANY_BOUND_METHOD && cls && cls->p
+            && value->p) {
+        /* Classmethod of a native base accessed through the
+           dynamic subclass: the dummy instance carries the
+           dynamic class so cls.__name__ is the subclass name. */
+        py_dyn_set(value->p, "__pyaot_dynclass__", cls);
+        return value;
+    }
+    if (value->tag == PY_ANY_CLASS) {
+        int found = 0;
+        PyAny *get = py_any_getattr_opt(value, "__get__", &found);
+        if (found && get) {
+            List *args = py_list_new();
+            py_list_append_p(args, receiver
+                                 ? receiver : py_any_none());
+            py_list_append_p(args, cls ? cls : py_any_none());
+            return py_any_or_none(py_any_call(get, args, NULL));
+        }
+    }
+    return value;
+}
+static PYAOT_UNUSED PyAny *py_dynclass_instance_getattr(
+        PyAny *inst, const char *name, int *found) {
+    *found = 0;
+    if (!inst || inst->tag != PY_ANY_CLASS || !inst->p)
+        return NULL;
+    PyAny *cls = py_dynclass_of_obj(inst->p);
+    if (!cls) return NULL;
+    if (strcmp(name, "__class__") == 0) {
+        *found = 1;
+        return cls;
+    }
+    PyAny *v = py_dynclass_own_raw(cls, name, found);
+    if (!*found) return NULL;
+    return py_dynclass_bind(v, inst, cls, name);
+}
+static PYAOT_UNUSED PyAny *py_dynclass_class_getattr(
+        PyAny *cls, const char *name, int *found) {
+    *found = 0;
+    PyDynClass *dc = (PyDynClass *)cls->p;
+    if (strcmp(name, "__name__") == 0 ||
+            strcmp(name, "__qualname__") == 0) {
+        *found = 1;
+        return py_any_strval(cls->s);
+    }
+    if (strcmp(name, "__module__") == 0) {
+        *found = 1;
+        return py_any_strval(dc->module ? dc->module
+                                        : "__main__");
+    }
+    if (strcmp(name, "__bases__") == 0) {
+        *found = 1;
+        List *items = py_list_new();
+        if (!dc->bases->len)
+            py_list_append_p(items,
+                             py_any_typeobjval("object"));
+        for (long long i = 0; i < dc->bases->len; i++)
+            py_list_append_p(items, dc->bases->data[i].p);
+        return py_any_container(PY_ANY_TUPLE, items, NULL);
+    }
+    if (strcmp(name, "__mro__") == 0) {
+        *found = 1;
+        List *items = py_list_new();
+        py_list_append_p(items, cls);
+        for (long long i = 0; i < dc->bases->len; i++)
+            py_list_append_p(items, dc->bases->data[i].p);
+        return py_any_container(PY_ANY_TUPLE, items, NULL);
+    }
+    if (strcmp(name, "__dict__") == 0) {
+        *found = 1;
+        return py_any_container(PY_ANY_DICT, dc->attrs,
+                                "str;any");
+    }
+    if (strcmp(name, "__new__") == 0) {
+        int f2 = 0;
+        PyAny *v = py_dynclass_raw_getattr(cls, name, &f2);
+        if (!f2) {
+            *found = 1;
+            return py_any_bound_builtin(cls, "__new__");
+        }
+    }
+    PyAny *v = py_dynclass_raw_getattr(cls, name, found);
+    if (!*found) return NULL;
+    return py_dynclass_bind(v, NULL, cls, name);
+}
+PyAny *py_dynclass_construct(PyAny *cls, List *args, Dict *kwargs) {
+    PyDynClass *dc = (PyDynClass *)cls->p;
+    if (!args) args = py_list_new();
+    /* __new__ defined in the dynamic namespace (or a dynamic
+       base): call it with the class; if it returns an instance
+       of this class, __init__ runs on it. */
+    int found = 0;
+    PyAny *new_fn = py_dynclass_raw_getattr(cls, "__new__",
+                                            &found);
+    PyAny *inst = NULL;
+    if (found && new_fn &&
+            (new_fn->tag == PY_ANY_FUNCTION ||
+             new_fn->tag == PY_ANY_FOREIGN)) {
+        List *a2 = py_list_new();
+        py_list_append_p(a2, cls);
+        for (long long i = 0; i < args->len; i++)
+            py_list_append_p(a2, args->data[i].p);
+        inst = py_any_or_none(py_any_call(new_fn, a2, kwargs));
+        if (inst->tag != PY_ANY_CLASS || !inst->p)
+            return inst;
+        if (!py_dynclass_of_obj(inst->p))
+            py_dyn_set(inst->p, "__pyaot_dynclass__", cls);
+    } else if (dc->base_tid && py_any_new_instance_hook) {
+        inst = py_any_new_instance_hook(dc->base_tid);
+        py_dyn_set(inst->p, "__pyaot_dynclass__", cls);
+    } else if (dc->base_tid && py_any_construct_hook) {
+        inst = py_any_construct_hook(dc->base_tid, args, kwargs);
+        py_dyn_set(inst->p, "__pyaot_dynclass__", cls);
+        return inst;
+    } else {
+        void *obj = calloc(1, sizeof(int) + sizeof(void *));
+        if (!obj) py_die("MemoryError");
+        inst = py_any_classval(obj);
+        py_dyn_set(obj, "__pyaot_dynclass__", cls);
+    }
+    /* __init__: dynamic namespace first, then the native base
+       implementation through the method-call hook (so overrides
+       in the namespace dispatch during base __init__). */
+    int ifound = 0;
+    PyAny *init_fn = py_dynclass_raw_getattr(cls, "__init__",
+                                             &ifound);
+    if (ifound && init_fn &&
+            (init_fn->tag == PY_ANY_FUNCTION ||
+             init_fn->tag == PY_ANY_FOREIGN)) {
+        List *a2 = py_list_new();
+        py_list_append_p(a2, inst);
+        for (long long i = 0; i < args->len; i++)
+            py_list_append_p(a2, args->data[i].p);
+        PyAny *r = py_any_or_none(
+            py_any_call(init_fn, a2, kwargs));
+        if (r->tag != PY_ANY_NONE)
+            py_die("TypeError: __init__() should return None");
+        return inst;
+    }
+    if (py_any_method_call_hook && dc->base_tid) {
+        int handled = 0;
+        (void)py_any_method_call_hook(inst->p, "__init__", args,
+                                      kwargs, &handled);
+        if (handled) return inst;
+    }
+    if (args->len || (kwargs && kwargs->len)) {
+        char *msg = py_str_concat("TypeError: ",
+            py_str_concat(cls->s,
+                          "() takes no arguments"));
+        py_die(msg);
+    }
+    return inst;
+}
+static PYAOT_UNUSED PyAny *py_any_type_create(PyAny *name,
+                                              PyAny *bases,
+                                              PyAny *ns,
+                                              const char *module) {
+    name = py_any_or_none(name);
+    bases = py_any_or_none(bases);
+    ns = py_any_or_none(ns);
+    if (name->tag != PY_ANY_STR)
+        py_die("TypeError: type() argument 1 must be str");
+    if (bases->tag != PY_ANY_TUPLE && bases->tag != PY_ANY_LIST)
+        py_die("TypeError: type() argument 2 must be a tuple");
+    if (ns->tag != PY_ANY_DICT)
+        py_die("TypeError: type() argument 3 must be a dict");
+    PyDynClass *dc = (PyDynClass *)calloc(1, sizeof(PyDynClass));
+    if (!dc) py_die("MemoryError");
+    dc->name = py_strdup(name->s);
+    dc->module = py_strdup(module ? module : "__main__");
+    dc->bases = py_list_new();
+    dc->attrs = py_dict_new();
+    dc->base_tid = 0;
+    List *base_items = py_any_iter_list(bases);
+    for (long long i = 0; i < base_items->len; i++) {
+        PyAny *base = py_any_or_none(
+            (PyAny *)base_items->data[i].p);
+        if (base->tag == PY_ANY_TYPEOBJ &&
+                strcmp(base->s, "object") == 0)
+            continue;
+        if (base->tag != PY_ANY_CLASSOBJ) {
+            char *msg = py_str_concat(
+                "TypeError: type() bases must be classes, got ",
+                py_any_type_name(base));
+            py_die(msg);
+        }
+        py_list_append_p(dc->bases, base);
+        if (!dc->base_tid && base->i) dc->base_tid = base->i;
+    }
+    List *keys = py_any_iter_list(ns);
+    for (long long i = 0; i < keys->len; i++) {
+        PyAny *k = (PyAny *)keys->data[i].p;
+        if (!k || k->tag != PY_ANY_STR) continue;
+        py_dict_set_sp(dc->attrs, py_strdup(k->s),
+                       (void *)py_any_getitem(ns, k));
+    }
+    long long mi = py_dict_find_s(dc->attrs, "__module__");
+    if (mi >= 0) {
+        PyAny *mv = (PyAny *)dc->attrs->data[mi].p;
+        if (mv && mv->tag == PY_ANY_STR)
+            dc->module = py_strdup(mv->s);
+    } else {
+        py_dict_set_sp(dc->attrs, "__module__",
+                       (void *)py_any_strval(dc->module));
+    }
+    if (py_dict_find_s(dc->attrs, "__qualname__") < 0)
+        py_dict_set_sp(dc->attrs, "__qualname__",
+                       (void *)py_any_strval(dc->name));
+    PyAny *cls = py_any_new(PY_ANY_CLASSOBJ);
+    cls->i = dc->base_tid;
+    cls->s = dc->name;
+    cls->p = dc;
+    if (!py_dynclass_registry)
+        py_dynclass_registry = py_any_container(
+            PY_ANY_LIST, py_list_new(), "any");
+    py_list_append_p((List *)py_dynclass_registry->p, cls);
+    /* __set_name__ hooks, as CPython calls them. */
+    for (long long i = 0; i < dc->attrs->len; i++) {
+        PyAny *v = (PyAny *)dc->attrs->data[i].p;
+        if (v && v->tag == PY_ANY_CLASS) {
+            int f2 = 0;
+            PyAny *hook = py_any_getattr_opt(v, "__set_name__",
+                                             &f2);
+            if (f2 && hook) {
+                List *a2 = py_list_new();
+                py_list_append_p(a2, cls);
+                py_list_append_p(a2, py_any_strval(
+                    dc->attrs->data[i].key));
+                (void)py_any_call(hook, a2, NULL);
+            }
+        }
+    }
+    return cls;
+}
+static PYAOT_UNUSED int py_any_issubclass_any(PyAny *sub,
+                                              PyAny *sup) {
+    sup = py_any_or_none(sup);
+    if (sup->tag == PY_ANY_TUPLE || sup->tag == PY_ANY_LIST) {
+        List *items = py_any_iter_list(sup);
+        for (long long i = 0; i < items->len; i++)
+            if (py_any_issubclass_any(
+                    sub, (PyAny *)items->data[i].p))
+                return 1;
+        return 0;
+    }
+    sub = py_any_or_none(sub);
+    if (sub->tag == PY_ANY_FOREIGN || sup->tag == PY_ANY_FOREIGN) {
+        extern int (*py_any_issubclass_foreign_hook)(PyAny *,
+                                                     PyAny *);
+        if (py_any_issubclass_foreign_hook)
+            return py_any_issubclass_foreign_hook(sub, sup);
+        py_die("TypeError: issubclass() arg 1 must be a class");
+    }
+    if (sub->tag != PY_ANY_CLASSOBJ &&
+            sub->tag != PY_ANY_TYPEOBJ)
+        py_die("TypeError: issubclass() arg 1 must be a class");
+    if (sup->tag == PY_ANY_TYPEOBJ)
+        return strcmp(sup->s, "object") == 0 ||
+               (sub->tag == PY_ANY_TYPEOBJ &&
+                strcmp(sub->s, sup->s) == 0);
+    if (sub->tag == PY_ANY_TYPEOBJ) return 0;
+    return py_dynclass_is_subclass(sub, sup);
 }
 static PYAOT_UNUSED long long py_any_id(PyAny *a) {
     a = py_any_or_none(a);
@@ -10134,6 +10664,39 @@ static PYAOT_UNUSED PyAny *py_any_await(PyGen *outer, PyAny *a) {
         " can't be used in 'await' expression"));
     py_die(msg);
     return NULL;
+}
+/* signal shim: real POSIX handler registration.  The C
+   handler calls the Python handler directly from signal
+   context (no main-thread checkpoint exists in pyaot). */
+static PyAny *py_signal_handlers[128];
+static PYAOT_UNUSED void py_signal_dispatch(int sig) {
+    if (sig < 0 || sig >= 128) return;
+    PyAny *fn = py_signal_handlers[sig];
+    if (!fn) return;
+    List *args = py_list_new();
+    py_list_append_p(args, py_any_int(sig));
+    py_list_append_p(args, py_any_none());
+    py_any_call(fn, args, NULL);
+}
+static PYAOT_UNUSED void py_signal_set_handler(
+        long long sig, PyAny *fn) {
+    if (sig <= 0 || sig >= 128)
+        py_die("OSError: [Errno 22] Invalid argument");
+    py_signal_handlers[sig] = fn;
+    if (signal((int)sig, py_signal_dispatch) == SIG_ERR)
+        py_die("OSError: [Errno 22] Invalid argument");
+}
+static PYAOT_UNUSED void py_signal_set_default(long long sig) {
+    if (sig <= 0 || sig >= 128)
+        py_die("OSError: [Errno 22] Invalid argument");
+    py_signal_handlers[sig] = NULL;
+    signal((int)sig, SIG_DFL);
+}
+static PYAOT_UNUSED void py_signal_set_ignore(long long sig) {
+    if (sig <= 0 || sig >= 128)
+        py_die("OSError: [Errno 22] Invalid argument");
+    py_signal_handlers[sig] = NULL;
+    signal((int)sig, SIG_IGN);
 }
 /* Descriptor protocol for Any-typed class variables: if the
    value's class defines __get__, call it with (instance, type). */
@@ -18845,6 +19408,110 @@ static PYAOT_UNUSED PyObject *pyffi_type_create(PyObject *name,
     pyffi_tuple_set(args, 2, ns);
     return pyffi_check(PyObject_Call(type_fn, args, NULL));
 }
+static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a);
+/* type(name, bases, dict) under --ffi: native bases get the same
+   dynamic-class semantics as standalone (attrs, method overrides,
+   isinstance/issubclass, classmethod cls); a foreign base makes
+   a real CPython class via type(). */
+static PyAny *pyffi_native_from_token(PyObject *token);
+static PYAOT_UNUSED PyAny *pyffi_type_create_any(PyAny *name,
+                                                 PyAny *bases,
+                                                 PyAny *ns,
+                                                 const char *module) {
+    bases = py_any_or_none(bases);
+    ns = py_any_or_none(ns);
+    name = py_any_or_none(name);
+    if (name->tag == PY_ANY_FOREIGN)
+        name = pyffi_to_any((PyObject *)name->p);
+    /* Native class names reach here as foreign wrapper classes
+       under --ffi; unwrap them back to native class objects so
+       the dynamic class gets native semantics. */
+    int foreign = 0;
+    if (bases->tag == PY_ANY_TUPLE || bases->tag == PY_ANY_LIST) {
+        List *items = py_any_iter_list(bases);
+        List *unwrapped = py_list_new();
+        for (long long i = 0; i < items->len; i++) {
+            PyAny *b = py_any_or_none(
+                (PyAny *)items->data[i].p);
+            if (b->tag == PY_ANY_FOREIGN) {
+                /* A native class with a foreign base is a real
+                   CPython subclass: type() over it must stay
+                   foreign, not become a dynamic native class. */
+                int has_foreign_base = 0;
+                PyObject *fbases = PyObject_GetAttrString(
+                    (PyObject *)b->p, "__bases__");
+                if (fbases && PyTuple_Check(fbases)) {
+                    for (Py_ssize_t j = 0;
+                         j < PyTuple_Size(fbases); j++) {
+                        PyObject *fb = PyTuple_GET_ITEM(fbases, j);
+                        if (fb == (PyObject *)&PyBaseObject_Type)
+                            continue;
+                        PyObject *ops = PyObject_GetAttrString(
+                            fb, "_pyaot_ops");
+                        if (ops) { Py_DECREF(ops); continue; }
+                        PyErr_Clear();
+                        has_foreign_base = 1;
+                    }
+                }
+                Py_XDECREF(fbases);
+                PyErr_Clear();
+                PyObject *token = has_foreign_base ? NULL
+                    : PyObject_GetAttrString(
+                        (PyObject *)b->p, "_pyaot_class_token");
+                if (token) {
+                    PyAny *native =
+                        pyffi_native_from_token(token);
+                    Py_DECREF(token);
+                    if (native) {
+                        PyAny *copy = py_any_new(native->tag);
+                        *copy = *native;
+                        py_list_append_p(unwrapped, copy);
+                        continue;
+                    }
+                }
+                PyErr_Clear();
+                foreign = 1;
+            }
+            py_list_append_p(unwrapped, b);
+        }
+        bases = py_any_container(PY_ANY_TUPLE, unwrapped, NULL);
+    }
+    if (!foreign) {
+        if (ns->tag == PY_ANY_DICT) {
+            Dict *clean = py_dict_new();
+            List *keys = py_any_iter_list(ns);
+            for (long long i = 0; i < keys->len; i++) {
+                PyAny *k = (PyAny *)keys->data[i].p;
+                PyAny *v = py_any_getitem(ns, k);
+                if (k && k->tag == PY_ANY_FOREIGN)
+                    k = pyffi_to_any((PyObject *)k->p);
+                if (v && v->tag == PY_ANY_FOREIGN)
+                    v = pyffi_to_any((PyObject *)v->p);
+                if (k && k->tag == PY_ANY_STR)
+                    py_dict_set_sp(clean, py_strdup(k->s),
+                                   (void *)v);
+            }
+            ns = py_any_container(PY_ANY_DICT, clean, "str;any");
+        }
+        return py_any_type_create(name, bases, ns, module);
+    }
+    PyObject *cls = pyffi_type_create(pyffi_from_any(name),
+                                      pyffi_from_any(bases),
+                                      pyffi_from_any(ns));
+    if (module && !PyObject_HasAttrString(cls, "__module__"))
+        PyObject_SetAttrString(cls, "__module__",
+                               pyffi_from_str(module));
+    PyErr_Clear();
+    return pyffi_to_any(cls);
+}
+static int pyffi_foreign_callable_hook(PyAny *a) {
+    return a && a->tag == PY_ANY_FOREIGN &&
+           PyCallable_Check((PyObject *)a->p);
+}
+static int pyffi_issubclass_any_hook(PyAny *sub, PyAny *sup) {
+    return pyffi_issubclass(pyffi_from_any(sub),
+                            pyffi_from_any(sup));
+}
 /* ---- foreign subclassing / foreign decorators ----
    A pyaot class with a foreign base becomes a real CPython class:
    the compiler emits prepare -> namespace assignments (methods are
@@ -19817,6 +20484,66 @@ static PyObject *pyffi_cb_native_op(PyObject *capsule,
     return result;
 }
 static PyObject *pyffi_native_class(PyAny *a) {
+    if (a->p) {
+        /* Dynamic class passed to foreign code: a real subclass
+           of the native base wrappers carrying the namespace. */
+        PyDynClass *dc = (PyDynClass *)a->p;
+        static PyObject *dyn_cache = NULL;
+        if (!dyn_cache) dyn_cache = PyDict_New();
+        PyObject *dkey = PyLong_FromVoidPtr(dc);
+        PyObject *dcls = PyDict_GetItemWithError(dyn_cache, dkey);
+        if (dcls) { Py_INCREF(dcls); return dcls; }
+        PyObject *bases = pyffi_check(PyList_New(0));
+        for (long long i = 0; i < dc->bases->len; i++) {
+            PyObject *b = pyffi_from_any(
+                (PyAny *)dc->bases->data[i].p);
+            if (PyList_Append(bases, b) < 0) pyffi_die_exc();
+        }
+        if (!dc->bases->len) {
+            PyAny obj_cls = {0};
+            obj_cls.tag = PY_ANY_CLASSOBJ;
+            obj_cls.i = 0;
+            obj_cls.s = (char *)"object";
+            if (PyList_Append(bases,
+                    pyffi_native_class(&obj_cls)) < 0)
+                pyffi_die_exc();
+        }
+        PyObject *base_tuple = pyffi_check(
+            PyList_AsTuple(bases));
+        Py_DECREF(bases);
+        PyObject *ns_dict = PyDict_New();
+        for (long long i = 0; i < dc->attrs->len; i++) {
+            PyObject *v = pyffi_from_any(
+                (PyAny *)dc->attrs->data[i].p);
+            if (PyCallable_Check(v) && !PyType_Check(v)) {
+                /* Callback trampolines are builtin functions,
+                   not descriptors: wrap in a real function so
+                   attribute access on instances binds self. */
+                PyObject *wrap = pyffi_factory(
+                    "_pyaot_wrap_descriptor",
+                    "def _pyaot_wrap_descriptor(cb, name):\n"
+                    "    def wrapper(*args, **kwargs):\n"
+                    "        return cb(*args, **kwargs)\n"
+                    "    wrapper.__name__ = name\n"
+                    "    wrapper.__qualname__ = name\n"
+                    "    return wrapper\n");
+                PyObject *wargs = PyTuple_Pack(2, v,
+                    pyffi_from_str(dc->attrs->data[i].key));
+                v = pyffi_check(
+                    PyObject_CallObject(wrap, wargs));
+            }
+            PyDict_SetItemString(ns_dict,
+                                 dc->attrs->data[i].key, v);
+        }
+        PyObject *cls = pyffi_type_create(
+            pyffi_from_str(dc->name), base_tuple, ns_dict);
+        if (dc->module)
+            PyObject_SetAttrString(cls, "__module__",
+                                   pyffi_from_str(dc->module));
+        PyDict_SetItem(dyn_cache, dkey, cls);
+        Py_INCREF(cls);
+        return cls;
+    }
     static PyObject *cache = NULL;
     if (!cache) cache = PyDict_New();
     PyObject *key = PyLong_FromLongLong(a->i);
@@ -19994,6 +20721,7 @@ static PyObject *pyffi_native_class(PyAny *a) {
         "    _PyaotNative._pyaot_class_token = class_token\n"
         "    _PyaotNative.__name__ = name\n"
         "    _PyaotNative.__qualname__ = name\n"
+        "    _PyaotNative.__module__ = '__main__'\n"
         "    return _PyaotNative\n");
     static const char *const op_names[] = {
         "getattr", "setattr", "delattr", "call", "bool", "len",
@@ -20149,7 +20877,9 @@ static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a) {
             cls_any.f = 0.0;
             cls_any.s = (char *)name;
             cls_any.p = NULL;
-            PyObject *cls = pyffi_native_class(&cls_any);
+            PyAny *dyn_cls = py_dynclass_of_obj(a->p);
+            PyObject *cls = pyffi_native_class(
+                dyn_cls ? dyn_cls : &cls_any);
             PyObject *wrap = pyffi_getattr(cls, "_wrap");
             PyObject *args = PyTuple_Pack(1, pyffi_native_token(a));
             inst = pyffi_check(PyObject_CallObject(wrap, args));
@@ -20176,6 +20906,7 @@ static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a) {
         return pyffi_getattr(recv, a->s);
     }
     case PY_ANY_BOUND_METHOD:
+    case PY_ANY_BOUND_DYN:
     case PY_ANY_FUNCTION: {
         /* Identity-stable: frameworks (Flask) reject re-registering
            an endpoint with a different function object. */
@@ -20370,6 +21101,8 @@ static PYAOT_UNUSED void pyffi_install_any_hooks(void) {
     py_any_to_foreign_hook = pyffi_any_to_foreign_hook;
     py_foreign_await_hook = pyffi_foreign_await_hook;
     py_any_foreign_to_slot_hook = pyffi_foreign_to_slot_hook;
+    py_any_issubclass_foreign_hook = pyffi_issubclass_any_hook;
+    py_any_foreign_callable_hook = pyffi_foreign_callable_hook;
 }
 """
 
@@ -24892,11 +25625,17 @@ class Compiler:
                 "markitdown._stream_info", "markitdown._exceptions",
                 "markitdown.converters",
                 "markitdown.converters._llm_caption",
-                "markitdown.converters._exiftool"):
+                "markitdown.converters._exiftool", "bs4", "builtins",
+                "signal"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
             return "ffi:" + mod_name
+        if mod_name == "asyncio" and self.ffi:
+            # Under --ffi keep compiler-lowered run/sleep plus
+            # real asyncio objects for other attributes; the
+            # embedded asyncio shim is standalone-only.
+            return mod_name
         if mod_name in SHIM_SOURCES:
             if mod_name in self.modules:
                 return mod_name
@@ -25168,7 +25907,9 @@ class Compiler:
                     continue
                 if is_foreign_module(target):
                     pass  # foreign name; bound at runtime via FFI
-                elif target in ("typing", "__future__", "asyncio", "dataclasses"):
+                elif target in ("typing", "__future__", "dataclasses") or (
+                        target == "asyncio"
+                        and target not in self.modules):
                     pass  # shim: names are annotations/no-ops
                 elif target == "cmath":
                     if alias.name not in CMATH_FUNCS and alias.name not in CMATH_CONSTS:
@@ -25343,6 +26084,12 @@ class Compiler:
     def _resolve_bases(self, module):
         # Resolve direct base class keys for every class in module.
         for info in list(module.classes.values()):
+            if module.name == "builtins" and str(
+                    module.path or "").startswith("<pyaot-shim:") \
+                    and info.name in EXCEPTIONS:
+                info.is_exception = True
+                if info.exc_base is None:
+                    info.exc_base = info.name
             stmt = info.node
             for base in stmt.bases:
                 base_key = None
@@ -26389,7 +27136,7 @@ class Compiler:
                 return "any" if self.ffi else "environ"
             if orig in SHIM_CONSTS.get(target, {}):
                 return SHIM_CONSTS[target][orig][0]
-            if target in SHIM_MODULES:
+            if target in SHIM_MODULES or target not in self.modules:
                 return "unknown"
             dep = self.modules[target]
             if orig in dep.module_vars:
@@ -29811,6 +30558,13 @@ class Compiler:
                 return make_tuple([make_list("int"),
                                    make_list("int")])
             return "void"
+        if mod == "_pyaot_signal":
+            arity = {"set_handler": (2, 2),
+                     "set_default": (1, 1),
+                     "set_ignore": (1, 1)}[name]
+            self._shim_arg_types(mod, name, node, scope,
+                                 arity[0], arity[1], None)
+            return "void"
         if mod == "_pyaot_ssl":
             arity = {"available": (0, 0), "version": (0, 0),
                      "error": (0, 0), "error_kind": (0, 0),
@@ -30187,6 +30941,14 @@ class Compiler:
                     for kw in node.keywords:
                         self._foreign_arg_type(kw.value, scope)
                     return "foreign"
+                dep = self.modules.get("asyncio")
+                if dep is not None and orig in dep.functions:
+                    fn = dep.functions[orig]
+                    self._check_call_args(fn, node, scope)
+                    return fn.return_type
+                if dep is not None and orig in dep.classes:
+                    return self._constructor_type(
+                        f"{dep.prefix}.{orig}", node, scope)
                 raise CompileError(f"asyncio.{orig} is not supported", node)
             if target in SHIM_MODULES:
                 return self._shim_call_type(target, orig, node, scope)
@@ -30378,9 +31140,16 @@ class Compiler:
                     for kw in node.keywords:
                         self._foreign_arg_type(kw.value, scope)
                     return "foreign"
+                dep = self.modules.get("asyncio")
+                if dep is not None and attr in dep.functions:
+                    fn = dep.functions[attr]
+                    self._check_call_args(fn, node, scope)
+                    return fn.return_type
+                if dep is not None and attr in dep.classes:
+                    return self._constructor_type(
+                        f"{dep.prefix}.{attr}", node, scope)
                 raise CompileError(
-                    f"asyncio.{attr} is not supported (only run/sleep, "
-                    "executed synchronously)", node)
+                    f"asyncio.{attr} is not supported", node)
             dep = self.modules[mod_name]
             if attr in dep.functions:
                 fn = dep.functions[attr]
@@ -31205,14 +31974,9 @@ class Compiler:
             return "bool"
         if name == "type":
             if len(args) == 3:
-                if not self.ffi:
-                    raise CompileError(
-                        "type(name, bases, dict) dynamic class creation "
-                        "needs a Python runtime; use --ffi (standalone "
-                        "pyaot has no runtime class creation)", node)
                 for a in args:
                     self.expr_type(a, scope)
-                return "foreign"
+                return "any"
             if len(args) != 1:
                 pass
             self.expr_type(args[0], scope)
@@ -33016,6 +33780,10 @@ class CodeGenerator:
                         f"py_dict_del_s(_d, {c_escape(fname)}); }} "
                         f"else py_dict_set_sp(_d, {c_escape(fname)}, "
                         f"(void *)({val}));")
+                L.append('            if (py_dict_contains_s(_d, '
+                         '"__pyaot_dynclass__")) '
+                         'py_dict_del_s(_d, '
+                         '"__pyaot_dynclass__");')
                 L.append('            return py_any_container('
                          'PY_ANY_DICT, _d, "str;any");')
                 L.append("        }")
@@ -33086,6 +33854,13 @@ class CodeGenerator:
             # instance dynamic dict
             L.append("        { int _f = 0; PyAny *_v = "
                      "py_dyn_get(_obj, _name, &_f);")
+            L.append("          if (_f && strcmp(_name, "
+                     "\"__pyaot_dynclass__\") != 0) return _v; }")
+            # dynamic class namespace (type(name, bases, dict)
+            # subclass): overrides base class vars/methods
+            L.append("        { int _f = 0; PyAny *_v = "
+                     "py_dynclass_instance_getattr("
+                     "py_any_classval(_obj), _name, &_f);")
             L.append("          if (_f) return _v; }")
             # monkey-patch table (MRO)
             for klass in c.class_hierarchy(info.key):
@@ -33367,6 +34142,12 @@ class CodeGenerator:
         L.append("    *_handled = 1;")
         L.append("    { int _f = 0; PyAny *_v = "
                  "py_dyn_get(_obj, _name, &_f);")
+        L.append("      if (_f && strcmp(_name, "
+                 "\"__pyaot_dynclass__\") != 0) "
+                 "return py_any_call(_v, _args, _kwargs); }")
+        L.append("    { int _f = 0; PyAny *_v = "
+                 "py_dynclass_instance_getattr("
+                 "py_any_classval(_obj), _name, &_f);")
         L.append("      if (_f) return py_any_call(_v, _args, "
                  "_kwargs); }")
         L.append("    switch (*(int *)_obj) {")
@@ -33392,7 +34173,8 @@ class CodeGenerator:
                         expr = self._any_call_expr(
                             impl, f"(struct {defining.struct_name} *)"
                                   f"_obj",
-                            c_escape(info.name))
+                            f"py_dynclass_name_or(_obj, "
+                            f"{c_escape(info.name)})")
                     else:
                         expr = self._any_call_expr(
                             impl, f"(struct {defining.struct_name} *)"
@@ -33783,6 +34565,22 @@ class CodeGenerator:
 
     def generate(self):
         c = self.c
+        # Dynamic type(name, bases, dict) anywhere: statically
+        # typed method/class-var access must check the dynamic
+        # namespace at runtime (provider pattern: base methods
+        # read self.url / call self.describe() overridden in the
+        # dict).  Without it, codegen is unchanged.
+        c.uses_dyn_type = False
+        for _mod in c.module_order:
+            if _mod.tree is None:
+                continue
+            for _node in ast.walk(_mod.tree):
+                if isinstance(_node, ast.Call) and \
+                        isinstance(_node.func, ast.Name) and \
+                        _node.func.id == "type" and \
+                        len(_node.args) == 3:
+                    c.uses_dyn_type = True
+                    break
         self.lines.append("/* Generated by pyaot from Python source. */")
         self.lines.append(C_RUNTIME)
         if c.ffi:
@@ -39140,14 +39938,58 @@ class CodeGenerator:
                 f"g_default_{method.c_name}_{p}"
                 if p in method.defaults else c_zero(method.param_types[p])
                 for p in params[len(codes):]]
+        if (key, attr) in self.dispatches and not method.is_static:
+            pass  # handled below (classmethod dispatch included)
+        elif method.is_static or method.is_classmethod:
+            return f"{method.c_name}({', '.join(codes)})"
         if (key, attr) in self.dispatches:
             info = self.c.classes[key]
-            return (f"dispatch_{info.module.prefix}_{info.name}_{attr}"
-                    f"({', '.join([obj_code] + list(codes))})")
-        if method.is_static or method.is_classmethod:
-            return f"{method.c_name}({', '.join(codes)})"
-        args = [f"(struct {defining.struct_name} *)({obj_code})"] + list(codes)
-        return f"{method.c_name}({', '.join(args)})"
+            direct = (f"dispatch_{info.module.prefix}_{info.name}_{attr}"
+                      f"({', '.join([obj_code] + list(codes))})")
+        else:
+            args = [f"(struct {defining.struct_name} *)({obj_code})"] \
+                + list(codes)
+            direct = f"{method.c_name}({', '.join(args)})"
+        if getattr(self.c, "uses_dyn_type", False) and \
+                not attr.startswith("__pyaot_"):
+            # Dynamic subclass override in the type() dict wins
+            # over the statically resolved implementation.
+            tmp = self.temp("dynobj")
+            self.extra_decl(f"void *{tmp};")
+            any_args = []
+            for i, code in enumerate(codes):
+                pt = method.param_types.get(params[i], "any") \
+                    if i < len(params) else "any"
+                try:
+                    any_args.append(self.cast(code, pt, "any"))
+                except CompileError:
+                    any_args = None
+                    break
+            if any_args is not None:
+                lst = self.temp("dynargs")
+                self.extra_decl(f"List *{lst};")
+                build = [f"{lst} = py_list_new()"]
+                for ac in any_args:
+                    build.append(
+                        f"py_list_append_p({lst}, (void *)({ac}))")
+                dyn_call = (
+                    f"py_any_call(py_dynclass_own_getattr_obj("
+                    f"{tmp}, {c_escape(attr)}, "
+                    f"&(int){{0}}), {lst}, NULL)")
+                try:
+                    dyn_expr = self.cast(
+                        f"({', '.join(build)}, {dyn_call})",
+                        "any", method.return_type)
+                except CompileError:
+                    dyn_expr = None
+                if dyn_expr is not None:
+                    direct2 = direct.replace(obj_code, tmp, 1) \
+                        if obj_code in direct else direct
+                    return (f"({{ {tmp} = (void *)({obj_code}); "
+                            f"py_dynclass_has_own({tmp}, "
+                            f"{c_escape(attr)}) ? {dyn_expr} "
+                            f": {direct2}; }})")
+        return direct
 
     def dunder_call_code(self, obj_code, obj_type, attr, arg_codes,
                          arg_types, result_t, fallback_code, node,
@@ -39544,6 +40386,19 @@ class CodeGenerator:
                     and node.id not in module.from_imports:
                 return c_escape(node.id), "typeobj"
             if not shadowed and node.id not in module.module_vars:
+                if module.name == "builtins" and \
+                        str(module.path or "").startswith(
+                            "<pyaot-shim:") and \
+                        (node.id in BUILTINS or node.id in (
+                            "format", "pow", "slice", "object",
+                            "super", "property", "staticmethod",
+                            "classmethod")):
+                    # Capture of the real builtin inside the
+                    # builtins shim itself (_print = print before
+                    # def print): the module function of the same
+                    # name is not defined yet at capture time.
+                    return (f"py_any_builtin_fn({c_escape(node.id)})",
+                            "any")
                 if node.id in module.functions:
                     fn = module.functions[node.id]
                     check = self.defined_check(
@@ -39807,6 +40662,30 @@ class CodeGenerator:
                     obj_code, _ = self.gen_expr(node.value, scope)
                     return (f"py_dyn_getattr_obj((void *)({obj_code}), "
                             f"{c_escape(node.attr)})"), "any"
+                _cv_owner = c.find_class_var(class_key(obj_t0),
+                                             node.attr)
+                if _cv_owner is not None and \
+                        node.attr not in _fields and \
+                        getattr(c, "uses_dyn_type", False):
+                    # Dynamic subclass namespace overrides the
+                    # class variable (self.url in a provider).
+                    obj_code, _ = self.gen_expr(node.value, scope)
+                    _vt = _cv_owner.class_vars[node.attr]
+                    tmp = self.temp("dynobj")
+                    self.extra_decl(f"void *{tmp};")
+                    try:
+                        _dyn = self.cast(
+                            f"py_dynclass_own_getattr_obj({tmp}, "
+                            f"{c_escape(node.attr)}, &(int){{0}})",
+                            "any", _vt)
+                    except CompileError:
+                        _dyn = None
+                    if _dyn is not None:
+                        return (f"({{ {tmp} = (void *)({obj_code}); "
+                                f"py_dynclass_has_own({tmp}, "
+                                f"{c_escape(node.attr)}) ? {_dyn} "
+                                f": g_{_cv_owner.module.prefix}_"
+                                f"{_cv_owner.name}_{node.attr}; }})"), _vt
             if obj_t0 is not None and is_stopiter_type(obj_t0):
                 obj_code, _ = self.gen_expr(node.value, scope)
                 value_t = stopiter_value_type(obj_t0)
@@ -40905,21 +41784,33 @@ class CodeGenerator:
                             f"pyffi_issubclass({sub_code}, "
                             f"pyffi_builtin_type(\"{sup_node.id}\"))")
                     else:
-                        raise CompileError(
-                            "issubclass() with a foreign first argument "
-                            "needs foreign/builtin second argument", node)
-                return "(" + " || ".join(checks) + ")", "bool"
+                        checks = None
+                        break
+                if checks is not None:
+                    return "(" + " || ".join(checks) + ")", "bool"
             sub_key = cls_key_of(node.args[0])
             if sub_key is None or sub_key not in c.classes:
-                if c.ffi:
-                    sub_code, _ = self.gen_expr(node.args[0], scope)
-                    sup_code, _ = self.gen_expr(node.args[1], scope)
-                    return f"pyffi_issubclass({sub_code}, {sup_code})", "bool"
-                for a in node.args:
-                    self.gen_expr(a, scope)
-                return "0", "bool"
+                sub_code, sub_t = self.gen_expr(node.args[0], scope)
+                sup_code, sup_t = self.gen_expr(node.args[1], scope)
+                return (f"py_any_issubclass_any("
+                        f"{self.cast(sub_code, sub_t, 'any')}, "
+                        f"{self.cast(sup_code, sup_t, 'any')})",
+                        "bool")
             sup_nodes = node.args[1].elts \
                 if isinstance(node.args[1], ast.Tuple) else [node.args[1]]
+            if any(cls_key_of(n) not in c.classes and not (
+                    isinstance(n, ast.Name) and (
+                        n.id == "object" or n.id in EXCEPTIONS or
+                        n.id in ("int", "float", "bool", "str",
+                                 "list", "dict", "set", "tuple",
+                                 "bytes", "bytearray")))
+                   for n in sup_nodes):
+                sub_code, sub_t = self.gen_expr(node.args[0], scope)
+                sup_code, sup_t = self.gen_expr(node.args[1], scope)
+                return (f"py_any_issubclass_any("
+                        f"{self.cast(sub_code, sub_t, 'any')}, "
+                        f"{self.cast(sup_code, sup_t, 'any')})",
+                        "bool")
             result = 0
             for sup_node in sup_nodes:
                 if isinstance(sup_node, ast.Name) and \
@@ -41096,11 +41987,17 @@ class CodeGenerator:
                 return f"({tmp} = {obj_code}, ({joined}))", "bool"
             return f"((void)({obj_code}), ({joined}))", "bool"
         if name == "type" and len(node.args) == 3:
-            if not c.ffi:
-                raise CompileError(
-                    "type(name, bases, dict) dynamic class creation "
-                    "needs a Python runtime; use --ffi", node)
-            return self.ffi_type_create_code(node, scope), "foreign"
+            parts = []
+            for a in node.args:
+                ac, at = self.gen_expr(a, scope)
+                parts.append(self.cast(ac, at, "any"))
+            if c.ffi:
+                return (f"pyffi_type_create_any({parts[0]}, "
+                        f"{parts[1]}, {parts[2]}, "
+                        f"{c_escape(module.name)})", "any")
+            return (f"py_any_type_create({parts[0]}, {parts[1]}, "
+                    f"{parts[2]}, {c_escape(module.name)})",
+                    "any")
         if name in ("eval", "exec", "compile"):
             if not c.ffi:
                 raise CompileError(
@@ -41528,6 +42425,15 @@ class CodeGenerator:
                                f"{c_escape(orig)})")
                     return (self.foreign_call_code(fn_code, node, scope),
                             "foreign")
+                dep = c.modules.get("asyncio")
+                if dep is not None and orig in dep.functions:
+                    fn = dep.functions[orig]
+                    call_args = self.build_call_codes(fn, node, scope)
+                    return (f"{fn.c_name}({', '.join(call_args)})",
+                            fn.return_type)
+                if dep is not None and orig in dep.classes:
+                    return self.constructor_call(
+                        f"{dep.prefix}.{orig}", node, scope)
                 raise CompileError(f"asyncio.{orig} is not supported",
                                    node)
         if name == "print":
@@ -42596,6 +43502,9 @@ class CodeGenerator:
             ("_pyaot_io", "sock_resolve"): ["str", "int"],
             ("_pyaot_io", "poll"):
                 [make_list("int"), make_list("int"), "int"],
+            ("_pyaot_signal", "set_handler"): ["int", "any"],
+            ("_pyaot_signal", "set_default"): ["int"],
+            ("_pyaot_signal", "set_ignore"): ["int"],
             ("_pyaot_ssl", "ctx_new"): ["int"],
             ("_pyaot_ssl", "ctx_free"): ["int"],
             ("_pyaot_ssl", "ctx_load_verify"):
@@ -42855,6 +43764,15 @@ class CodeGenerator:
             if name == "sock_settimeout":
                 call_codes[1] = self.cast(codes[1], types[1], "float")
             return f"{fn}({', '.join(call_codes)})", rtype
+        if mod == "_pyaot_signal":
+            fn = {"set_handler": "py_signal_set_handler",
+                  "set_default": "py_signal_set_default",
+                  "set_ignore": "py_signal_set_ignore"}[name]
+            call_codes = list(codes)
+            if name == "set_handler":
+                call_codes[1] = self.cast(codes[1], types[1],
+                                          "any")
+            return f"{fn}({', '.join(call_codes)})", "void"
         if mod == "_pyaot_ssl":
             fn = {"available": "py_ssl_available",
                   "version": "py_ssl_version",
@@ -43818,8 +44736,17 @@ class CodeGenerator:
                                f"{c_escape(attr)})")
                     return (self.foreign_call_code(fn_code, node, scope),
                             "foreign")
+                dep = c.modules.get("asyncio")
+                if dep is not None and attr in dep.functions:
+                    fn = dep.functions[attr]
+                    call_args = self.build_call_codes(fn, node, scope)
+                    return (f"{fn.c_name}({', '.join(call_args)})",
+                            fn.return_type)
+                if dep is not None and attr in dep.classes:
+                    return self.constructor_call(
+                        f"{dep.prefix}.{attr}", node, scope)
                 raise CompileError(f"asyncio.{attr} is not supported", node)
-            if mod_name in ("typing", "__future__", "asyncio"):
+            if mod_name in ("typing", "__future__"):
                 raise CompileError(f"{mod_name}.{attr}() is not supported", node)
             if mod_name not in c.modules:
                 real = mod_name[4:] if mod_name.startswith("ffi:") else mod_name

@@ -83,7 +83,7 @@ def check_program(path, tmp):
            ("import aiohttp", "import requests", "import fastapi",
             "from fastapi", "import flask", "from flask",
             "import uvicorn", "from pydantic", "import starlette",
-            "from starlette")):
+            "from starlette", "import bs4", "from bs4")):
         venv = os.path.expanduser(
             "~/workspace/gpt4free-test/.venv/bin/python")
         if os.path.isfile(venv):
@@ -113,7 +113,7 @@ def check_ffi_program(path, tmp):
     interp = sys.executable
     if any(pkg in source for pkg in
            ("aiohttp", "requests", "fastapi", "flask", "pydantic",
-            "cryptography")):
+            "cryptography", "bs4")):
         venv = os.path.expanduser(
             "~/workspace/gpt4free-test/.venv/bin/python")
         if os.path.isfile(venv):

@@ -882,6 +882,65 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     unsigned session cookie; `uvicorn` `reload=True` raises
     and `workers>1` is ignored with a note; no TLS in Flask
     `run()`.
+  - `bs4` (BeautifulSoup subset, standalone; real package under
+    `--ffi`): `BeautifulSoup(markup, "html.parser"/"xml")`,
+    `Tag`/`NavigableString`/`Comment`/`Doctype`/`ResultSet`,
+    `find`/`find_all` (name/list/callable/regex, attrs dict,
+    `class_`/kwargs, `string=`, limit, recursive), `select`/
+    `select_one` (selector lists, descendant/`>`/`+`/`~`,
+    `#id`/`.class`, attribute operators, `:not`/`:has`/
+    `:contains`/`:root`/`:empty`/nth-child family), `attrs`/
+    `get`/`has_attr`/item access, multi-valued `class`/`rel`
+    lists, `get_text`/`text`/`string`/`strings`, `title`-style
+    dynamic tag access, `soup(["meta"])`, `extract`/`decompose`/
+    `unwrap`/`replace_with`/`append`/`insert`, `new_tag`/
+    `new_string`, serialization with alphabetically sorted
+    attributes, `decode_contents`/`prettify`. Limits: only the
+    `html.parser` and `xml` tree builders (others raise
+    `FeatureNotFound`; `xml` is the same tokenizer without void
+    elements, no namespace processing), no implied end tags
+    (`<p>one<p>two` nests, unlike html.parser), `SoupStrainer`/
+    `builder=`/`parse_only` raise `NotImplementedError`,
+    `NavigableString` is not a `str` subclass standalone
+    (`isinstance(x, str)` is `False`; it compares equal to
+    `str` and delegates `str` methods), unknown entities keep
+    their trailing semicolon.
+  - `builtins` (standalone; real module under `--ffi`):
+    constructor/function delegates (`print`, `len`, `int`,
+    `sorted`, `isinstance`, `getattr`, …), the exception
+    hierarchy by name (so `raise builtins.ValueError` is caught
+    by `except ValueError`), and `__import__` resolving only
+    modules compiled into the program. Limits: type objects
+    are constructor functions, not the builtin types
+    (`isinstance(x, builtins.int)` is `False` standalone).
+  - `signal` (standalone; real module under `--ffi`): Linux/
+    Darwin signal constants, `signal`/`getsignal` with real
+    POSIX handler registration, `SIG_IGN`/`SIG_DFL`,
+    `raise_signal`, `strsignal`, `valid_signals`. Limits: the
+    handler runs directly from signal context with
+    `(signum, None)` (no frame; CPython defers to the main
+    thread between bytecodes, pyaot has no checkpoint, so
+    handlers should be small), and `getsignal` for a never-set
+    signal returns `SIG_DFL` (not `default_int_handler`).
+  - `asyncio` extras (standalone; real module under `--ffi`
+    apart from compiler-lowered `run`/`sleep`):
+    `create_task`/`ensure_future`/`Task`/`Future`, `gather`,
+    `wait_for`, `shield`, `wait`, `get_running_loop`/
+    `get_event_loop`/`new_event_loop` with `create_future`,
+    `call_soon`/`call_later`, `run_in_executor`, `to_thread`,
+    `Lock`/`Event`/`Condition`/`Semaphore`/`Queue` family,
+    and real TCP `open_connection`/`start_server` over the
+    `socket` shim. Sequential semantics, honestly: a task runs
+    when awaited (not in the background), cancel-before-await
+    raises `CancelledError` at the await and the coroutine
+    never runs, `wait_for` cannot preempt (timeout ≤ 0 raises
+    immediately; otherwise the coroutine runs to completion
+    and `TimeoutError` is raised afterwards if it overran —
+    `wait_for(sleep(n), t)` never times out since `sleep` is a
+    no-op), blocking lock/event/queue waits raise
+    `RuntimeError` instead of deadlocking, loop callbacks run
+    at `run_until_complete` boundaries, and `run_in_executor`/
+    `to_thread` run the callable immediately in this thread.
   - `os` process/fd primitives: `pipe`, `fork`, `execv`/`execve`,
     `_exit`, `waitpid`, `kill`, `dup`/`dup2`, `close`, `read`,
     `write`, `open`, `setsid`, `getppid`, `isatty`,
@@ -976,9 +1035,35 @@ compiled with `-std=c11 -Wall -Wextra -lm`
   native coroutine; `asyncio.sleep(...)` is an awaitable no-op.
   Native async is still sequential: awaiting drives the coroutine
   to its next yield/completion in the current thread — there is no
-  native event loop, task concurrency, or cancellation. Foreign
-  coroutines under `--ffi` run on the embedded CPython loop as
-  before.
+  native task concurrency or preemptive cancellation. The
+  `asyncio` shim (see above) adds `create_task`/`gather`/
+  `wait_for`/`get_running_loop`/`open_connection` etc. with
+  sequential semantics. Foreign coroutines under `--ffi` run on
+  the embedded CPython loop as before.
+- **Dynamic class creation:** `type(name, (Base,), attrs)` —
+  the g4f provider pattern
+  (`CustomProvider = type(name, (OpenaiTemplate,), class_attrs)`)
+  — creates a runtime subclass of a native class in both
+  standalone and `--ffi` modes (under `--ffi`, a foreign base
+  instead makes a real CPython class). Namespace attributes and
+  methods override the base for instance/class access through
+  `Any`, for base methods reading `self.url`-style class
+  variables, and for `self.method()` dispatch from base code;
+  instantiation runs the namespace `__init__` if present, else
+  the base `__init__` (kwargs included); `isinstance`/
+  `issubclass` against both the dynamic class and its bases,
+  classmethod `cls.__name__`, `__name__`/`__qualname__`/
+  `__module__`/`__bases__`/`__mro__`/`__dict__`, class-attribute
+  mutation, subclassing a dynamic class, and `__set_name__`
+  hooks work. Passing a dynamic class/instance to foreign code
+  under `--ffi` materializes a real subclass of the base
+  wrappers carrying the namespace. Limits: instances share the
+  base struct layout (no new typed fields; namespace data lives
+  in the class namespace), a lambda used as a namespace method
+  does not bind `self` (use a named function), and statically
+  typed access that the compiler resolves without the dynamic
+  check (e.g. `cls.attr` inside a classmethod) can still see
+  the base value.
 - **Builtins:** `print` (`sep=`/`end=`/`file=`/`flush=`), `len int float str bool repr
   abs min max round range isinstance list dict set frozenset tuple
   bytes bytearray sum any all sorted reversed enumerate zip map
@@ -1035,10 +1120,10 @@ CPython objects; operations dispatch in CPython), and bytes regex
 works via foreign `re`. `eval`/`exec`/`compile` run in the embedded
 CPython with real semantics (optional globals/locals dicts; a native
 `dict[str, V]` globals/locals argument is written back after the
-call, except `__builtins__`), and `type(name, bases, dict)` creates
-a real foreign class usable as a foreign callable/value. Standalone,
-`eval`/`exec`/`compile` and three-argument `type(...)` are clear
-compile errors (no Python runtime in the binary).
+call, except `__builtins__`). Standalone, `eval`/`exec`/`compile`
+are clear compile errors (no Python runtime in the binary).
+`type(name, bases, dict)` works in both modes (see dynamic class
+creation below).
 
 **Subclassing foreign classes (`--ffi`).** `class Foo(ForeignBase)`
 creates a real CPython subclass: the metaclass is resolved like
@@ -1491,25 +1576,30 @@ and `zipfile` (own DEFLATE in the C prelude, no libz),
 then `difflib`, then `aiohttp` (client subset) and
 `requests`, then `ssl`/HTTPS (real TLS over runtime-loaded
 OpenSSL), `starlette`, `fastapi`, `flask`, `uvicorn`,
-`pydantic`, `a2wsgi`, and a `markitdown` stub:
-standalone **40/264** compile (was 0/264 before the first eight
+`pydantic`, `a2wsgi`, and a `markitdown` stub, then `bs4`,
+`builtins`, `signal`, and the `asyncio` extras
+(`create_task`/`wait_for`/`get_running_loop`/`open_connection`):
+standalone **50/264** compile (was 0/264 before the first eight
 shims, when `functools` alone blocked 68 files and
-`contextlib` 30; 35/264 before the web-framework tranche).
+`contextlib` 30; 35/264 before the web-framework tranche,
+40/264 before `bs4`).
 None of `subprocess` (36 files), `http` (28), `socket` (8),
 `importlib` (47), `operator` (14), `ipaddress` (7), `atexit`
 (5), `weakref` (6), `webbrowser` (4), `xml` (4), `tempfile`
 (3), `email` (3), `hmac` (2), `collections` (2), `concurrent`
 (2), `fnmatch` (6), `zipfile`/`gzip` (5), `aiohttp` (147),
 `requests` (18), `markitdown` (166), `fastapi` (7), `flask`
-(6), or `uvicorn` (5) block anything any more, but nearly
-every file they unblocked now fails on its next missing
-import deeper in the graph; 188 files are blocked by 9
-missing imports (9 top-level packages), largest `bs4`
-(174 — BeautifulSoup, reached transitively by most provider
-files), `builtins` (5), `Crypto`/`gpt4all` (2 each). No
-pure-stdlib blockers remain except `builtins`/`signal`
-(5/1 files); the rest are foreign packages (`bs4`, …) that
-belong to `--ffi`/`--bundle`. `--ffi`
+(6), `uvicorn` (5), `bs4` (174), `builtins` (5), or `signal`
+(1) block anything any more, but nearly every file they
+unblocked now fails on its next missing import deeper in the
+graph; 185 files are blocked by 7 missing imports (6
+top-level packages), largest `cryptography` (178, reached
+transitively by most provider files), `Crypto`/`gpt4all`
+(2 each). No pure-stdlib blockers remain; the rest are
+foreign packages (`cryptography`, …) that belong to
+`--ffi`/`--bundle`. The remaining non-import failures are
+mostly relative imports in script-style entry files (11) and
+foreign base classes (7). `--ffi`
 sampled every 6th file **44/44** compile (2026-12-12; a full
 `--ffi` recount is impractical because each entry point re-infers
 its whole dependency graph, ~14 s for large-graph files even
@@ -1705,7 +1795,7 @@ never silent miscompilation). "Support every language feature" is
 | operator dunders | partial | arithmetic/reflected/in-place + NotImplemented, comparisons, get/set/delitem, contains, call, hash, int/float; identity dict/set keys only |
 | iterator protocol (`__iter__`/`__next__`, `iter()`/`next()`) | partial | list/generator/iterator/sequence-protocol iteration; `next(it[, default])`; `range` is a reusable range value, `enumerate`/`zip` are lazy iterators |
 | generators (`yield`/`yield from`) | partial | truly lazy via POSIX ucontext stacks: send/throw/close/StopIteration.value/yield-from delegation/genexp; 512 KiB stack per live generator, no GC finalisation, static yield/send/return types |
-| `async`/`await`/`asyncio.run` | partial | lazy coroutines, sequential execution, sleep is a no-op awaitable; no native concurrency/cancellation (foreign coroutines use the embedded loop) |
+| `async`/`await`/`asyncio.run` | partial | lazy coroutines, sequential execution, sleep is a no-op awaitable; asyncio shim adds create_task/gather/wait_for/get_running_loop/open_connection with sequential semantics; no native concurrency/preemption (foreign coroutines use the embedded loop) |
 | async generators / `async for` / `async with` | partial | `__anext__`/`asend`/`athrow`/`aclose`, user `__aiter__`/`__anext__`, native + foreign `__aenter__`/`__aexit__`; sequential, no concurrency |
 | dynamic attributes (`__dict__`, computed setattr) | partial | per-instance dynamic attributes via computed-name `getattr`/`setattr`/`hasattr`/`delattr`, `vars(obj)`, `obj.__dict__` (live dynamic dict with field values merged at access; writes to field names through it do not update field slots, merged field entries can go stale), `__getattr__`/`__setattr__`/`__delattr__`, property/data-descriptor precedence, slots-only classes reject dynamic attributes; `__getattribute__` is a clear compile error; a literal known-method call `obj.method()` uses static dispatch and does not see an instance attribute shadowing that method (getattr/Any dispatch does) |
 | `getattr`/`hasattr`/`setattr`/`delattr` | partial | literal or computed names on class instances, `Any` values, and foreign objects under `--ffi` |
@@ -1713,10 +1803,10 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
-| dynamic class creation `type(name, bases, dict)` | partial | under `--ffi` creates a real foreign class usable as a foreign value; native lambda/function members in the namespace cannot cross (runtime `TypeError`); standalone clear compile error |
+| dynamic class creation `type(name, bases, dict)` | partial | runtime subclass of a native base in both modes (attrs/methods override, instantiation, isinstance/issubclass, classmethod cls); foreign base under `--ffi` makes a real CPython class; lambda namespace methods do not bind self |
 | monkey-patching compiled code | partial | foreign class/object attributes under `--ffi`; native instance attributes shadow methods for getattr/Any dispatch; `setattr(NativeClass, name, value)` is visible to instance getattr/Any method dispatch via a class dynamic table, but a literal known-method call `obj.method()` and `Class.attr()` for class-variable assignment do not see every patch (see dynamic-attributes row) |
 | C-extension imports | partial | unsupported standalone; with `--ffi` via embedded CPython |
 | recursion / mutual recursion | supported |  |
@@ -1731,9 +1821,10 @@ attributes (see the audit rows), and the opt-in `--ffi` layer
 (embedded CPython, see above) covers importing C-extension and
 third-party packages, `eval`/`exec`/`compile`, and dynamic class
 creation as foreign classes, subclassing foreign classes, and
-foreign decorators (see the FFI section). Still not covered:
-`eval`/`exec` *as pyaot code* standalone, dynamic
-class creation as pyaot classes, and monkey-patching that every
+foreign decorators (see the FFI section). Dynamic class
+creation over native bases is covered standalone (see above).
+Still not covered: `eval`/`exec` *as pyaot code* standalone and
+monkey-patching that every
 statically dispatched call site can see. A full runtime layer would
 need, at minimum: reference counting or GC for the tagged values,
 runtime class objects with mutable method/field dictionaries and an
