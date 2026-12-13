@@ -12755,6 +12755,4710 @@ class SourceLoader(ExecutionLoader):
         return {"mtime": stat.st_mtime, "size": stat.st_size}
 '''
 
+_WEAKREF = r'''
+# weakref subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# HONEST GC SEMANTICS: the pyaot native runtime is leak-mostly --
+# it has no reference counting and no garbage collector, so
+# objects are never freed during the program's life.  A weak
+# reference therefore never dies: ref() always returns the
+# referent, callbacks are never called for object death, and
+# WeakKeyDictionary/WeakValueDictionary/WeakSet entries are never
+# removed automatically.  This is memory-safe (nothing dangles)
+# and functionally correct for caches keyed by long-lived objects
+# (the common g4f pattern), but programs that rely on prompt
+# collection for correctness will observe CPython-different
+# behaviour.  finalize() callbacks DO run at process exit (via
+# the atexit shim), matching CPython's exit behaviour for
+# still-live objects.  Use --ffi for real weakref semantics.
+import atexit
+from typing import Any
+
+__all__ = [
+    "ref", "proxy", "CallableProxyType", "ProxyType",
+    "ReferenceType", "WeakKeyDictionary", "WeakValueDictionary",
+    "WeakSet", "finalize", "getweakrefcount", "getweakrefs",
+    "ReferenceError",
+]
+
+class ReferenceType:
+    """weakref.ref: callable returning the referent (never dead
+    in the leak-mostly native runtime; see module notes)."""
+
+    def __init__(self, obj: Any, callback: Any = None):
+        self._obj: Any = obj
+        self._callback: Any = callback
+        self._hash: Any = None
+        try:
+            self._hash = hash(obj)
+        except TypeError:
+            self._hash = None
+
+    def __call__(self) -> Any:
+        return self._obj
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, ReferenceType):
+            return self._obj is other._obj or self._obj == other._obj
+        return NotImplemented
+
+    def __ne__(self, other: Any) -> bool:
+        result: Any = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __hash__(self) -> int:
+        if self._hash is not None:
+            return self._hash
+        return hash(self._obj)
+
+    def __repr__(self) -> str:
+        return "<weakref at " + hex(id(self)) + "; to " + \
+            repr(type(self._obj).__name__) + " at " + \
+            hex(id(self._obj)) + ">"
+
+
+def ref(obj: Any, callback: Any = None) -> Any:
+    return ReferenceType(obj, callback)
+
+
+class ProxyType:
+    """weakref.proxy: forwards attribute access, calls, and the
+    common operators to the referent.  The referent never dies
+    (see module notes), so ReferenceError is never raised."""
+
+    def __init__(self, obj: Any, callback: Any = None):
+        self.__dict__["_obj"] = obj
+        self.__dict__["_callback"] = callback
+
+    def _referent(self) -> Any:
+        return self.__dict__["_obj"]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._referent(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("_obj", "_callback"):
+            self.__dict__[name] = value
+        else:
+            setattr(self._referent(), name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(self._referent(), name)
+
+    def __call__(self, *args: list[Any],
+                 **kwargs: dict[str, Any]) -> Any:
+        return self._referent()(*args, **kwargs)
+
+    def __repr__(self) -> str:
+        referent = self._referent()
+        return "<weakproxy at " + hex(id(self)) + " to " \
+            + type(referent).__name__ + " at " \
+            + hex(id(referent)) + ">"
+
+    def __str__(self) -> str:
+        return str(self._referent())
+
+    def __bool__(self) -> bool:
+        return bool(self._referent())
+
+    def __len__(self) -> int:
+        return len(self._referent())
+
+    def __iter__(self) -> Any:
+        return iter(self._referent())
+
+    def __contains__(self, item: Any) -> bool:
+        return item in self._referent()
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._referent()[key]
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._referent()[key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        del self._referent()[key]
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, ProxyType):
+            other = other._referent()
+        return self._referent() == other
+
+    def __ne__(self, other: Any) -> bool:
+        if isinstance(other, ProxyType):
+            other = other._referent()
+        return self._referent() != other
+
+    def __lt__(self, other: Any) -> bool:
+        if isinstance(other, ProxyType):
+            other = other._referent()
+        return self._referent() < other
+
+    def __le__(self, other: Any) -> bool:
+        if isinstance(other, ProxyType):
+            other = other._referent()
+        return self._referent() <= other
+
+    def __gt__(self, other: Any) -> bool:
+        if isinstance(other, ProxyType):
+            other = other._referent()
+        return self._referent() > other
+
+    def __ge__(self, other: Any) -> bool:
+        if isinstance(other, ProxyType):
+            other = other._referent()
+        return self._referent() >= other
+
+    def __hash__(self) -> int:
+        return hash(self._referent())
+
+    def __add__(self, other: Any) -> Any:
+        return self._referent() + other
+
+    def __radd__(self, other: Any) -> Any:
+        return other + self._referent()
+
+    def __sub__(self, other: Any) -> Any:
+        return self._referent() - other
+
+    def __rsub__(self, other: Any) -> Any:
+        return other - self._referent()
+
+    def __mul__(self, other: Any) -> Any:
+        return self._referent() * other
+
+    def __rmul__(self, other: Any) -> Any:
+        return other * self._referent()
+
+
+CallableProxyType = ProxyType
+
+
+def proxy(obj: Any, callback: Any = None) -> Any:
+    return ProxyType(obj, callback)
+
+
+class WeakKeyDictionary:
+    """Mapping keyed by objects; entries are never removed
+    automatically (referents never die, see module notes)."""
+
+    def __init__(self, dict: Any = None, **kwargs: dict[str, Any]):
+        self._data: Any = {}
+        if dict is not None:
+            self.update(dict)
+        if kwargs:
+            self.update(kwargs)
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._data[key]
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._data[key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        del self._data[key]
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self._data
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __iter__(self):
+        return list(self._data.keys())
+
+    def __repr__(self) -> str:
+        return repr(self._data)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self._data.get(key, default)
+
+    def pop(self, key: Any, default: Any = None) -> Any:
+        if key in self._data:
+            return self._data.pop(key)
+        return default
+
+    def popitem(self) -> Any:
+        return self._data.popitem()
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        return self._data.setdefault(key, default)
+
+    def update(self, other: Any = None,
+               **kwargs: dict[str, Any]) -> None:
+        if other is not None:
+            if hasattr(other, "keys"):
+                for key in other.keys():
+                    self._data[key] = other[key]
+            else:
+                for key, value in other:
+                    self._data[key] = value
+        for key in kwargs:
+            self._data[key] = kwargs[key]
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def copy(self) -> Any:
+        return WeakKeyDictionary(self._data)
+
+    def keys(self) -> Any:
+        return list(self._data.keys())
+
+    def values(self) -> Any:
+        return list(self._data.values())
+
+    def items(self) -> Any:
+        return list(self._data.items())
+
+    def keyrefs(self) -> Any:
+        return [ref(key) for key in self._data.keys()]
+
+
+class WeakValueDictionary:
+    """Mapping with object values; entries are never removed
+    automatically (referents never die, see module notes)."""
+
+    def __init__(self, dict: Any = None, **kwargs: dict[str, Any]):
+        self._data: Any = {}
+        if dict is not None:
+            self.update(dict)
+        if kwargs:
+            self.update(kwargs)
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._data[key]
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._data[key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        del self._data[key]
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self._data
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __iter__(self):
+        return list(self._data.keys())
+
+    def __repr__(self) -> str:
+        return repr(self._data)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self._data.get(key, default)
+
+    def pop(self, key: Any, default: Any = None) -> Any:
+        if key in self._data:
+            return self._data.pop(key)
+        return default
+
+    def popitem(self) -> Any:
+        return self._data.popitem()
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        return self._data.setdefault(key, default)
+
+    def update(self, other: Any = None,
+               **kwargs: dict[str, Any]) -> None:
+        if other is not None:
+            if hasattr(other, "keys"):
+                for key in other.keys():
+                    self._data[key] = other[key]
+            else:
+                for key, value in other:
+                    self._data[key] = value
+        for key in kwargs:
+            self._data[key] = kwargs[key]
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def copy(self) -> Any:
+        return WeakValueDictionary(self._data)
+
+    def keys(self) -> Any:
+        return list(self._data.keys())
+
+    def values(self) -> Any:
+        return list(self._data.values())
+
+    def items(self) -> Any:
+        return list(self._data.items())
+
+    def valuerefs(self) -> Any:
+        return [(key, ref(value))
+                for key, value in self._data.items()]
+
+
+class WeakSet:
+    """Set of objects; entries are never removed automatically
+    (referents never die, see module notes)."""
+
+    def __init__(self, data: Any = None):
+        self._data: Any = set()
+        if data is not None:
+            for item in data:
+                self._data.add(item)
+
+    def add(self, item: Any) -> None:
+        self._data.add(item)
+
+    def discard(self, item: Any) -> None:
+        self._data.discard(item)
+
+    def remove(self, item: Any) -> None:
+        self._data.remove(item)
+
+    def pop(self) -> Any:
+        return self._data.pop()
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def copy(self) -> Any:
+        return WeakSet(self._data)
+
+    def __contains__(self, item: Any) -> bool:
+        return item in self._data
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __iter__(self):
+        return list(self._data)
+
+    def __repr__(self) -> str:
+        if not self._data:
+            return "WeakSet()"
+        return "WeakSet(" + repr(self._data) + ")"
+
+    def union(self, other: Any) -> Any:
+        return WeakSet(self._data.union(set(other)))
+
+    def intersection(self, other: Any) -> Any:
+        return WeakSet(self._data.intersection(set(other)))
+
+    def difference(self, other: Any) -> Any:
+        return WeakSet(self._data.difference(set(other)))
+
+    def issubset(self, other: Any) -> bool:
+        return self._data.issubset(set(other))
+
+    def issuperset(self, other: Any) -> bool:
+        return self._data.issuperset(set(other))
+
+
+_finalizers: Any = []
+
+
+class finalize:
+    """finalize(obj, func, *args, **kwargs): func runs at process
+    exit (the object never dies earlier; see module notes), or
+    when detach()/__call__() is invoked explicitly."""
+
+    def __init__(self, obj: Any, func: Any,
+                 *args: list[Any], **kwargs: dict[str, Any]):
+        self._obj: Any = obj
+        self._func: Any = func
+        self._args: Any = tuple(args)
+        self._kwargs: Any = dict(kwargs)
+        self._alive = True
+        self.atexit = True
+        _finalizers.append(self)
+        atexit.register(self._run_at_exit)
+
+    @property
+    def alive(self) -> bool:
+        return self._alive
+
+    def detach(self) -> Any:
+        if not self._alive:
+            return None
+        self._alive = False
+        return (self._obj, self._func, self._args, self._kwargs)
+
+    def __call__(self) -> Any:
+        if not self._alive:
+            return None
+        self._alive = False
+        return self._func(*self._args, **self._kwargs)
+
+    def _run_at_exit(self) -> None:
+        if self._alive and self.atexit:
+            self.__call__()
+
+    @staticmethod
+    def _exitfunc() -> None:
+        for fin in list(_finalizers):
+            fin._run_at_exit()
+
+
+def getweakrefcount(obj: Any) -> int:
+    # Weak references are not tracked (see module notes).
+    return 0
+
+
+def getweakrefs(obj: Any) -> Any:
+    return []
+'''
+
+_WEBBROWSER = r'''
+# webbrowser subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# open()/open_new()/open_new_tab() launch a real browser/opener
+# via the subprocess shim: $BROWSER (colon-separated command
+# list, %s placeholder like CPython), else xdg-open, else
+# sensible-browser/www-browser, else macOS `open`.  Background
+# launch (Popen, not waited on), matching CPython returning True
+# once the opener started.  Returns False when no opener exists.
+# Limits: no per-browser controller classes beyond a generic
+# BackgroundBrowser/GenericBrowser; register() stores custom
+# controllers and get() returns them.
+import os
+import shutil
+import subprocess
+from typing import Any
+
+__all__ = ["Error", "open", "open_new", "open_new_tab", "get",
+           "register", "BackgroundBrowser", "GenericBrowser"]
+
+
+class Error(Exception):
+    pass
+
+
+class BackgroundBrowser:
+    """Controller running a command in the background."""
+
+    def __init__(self, name: str = ""):
+        self.name = name
+        self.args: Any = []
+
+    def open(self, url: str, new: int = 0,
+             autoraise: bool = True) -> bool:
+        cmd: Any = [self.name]
+        replaced = False
+        for arg in self.args:
+            if "%s" in arg:
+                cmd.append(arg.replace("%s", url))
+                replaced = True
+            else:
+                cmd.append(arg)
+        if not replaced:
+            cmd.append(url)
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        except OSError:
+            return False
+        return True
+
+    def open_new(self, url: str) -> bool:
+        return self.open(url, 1)
+
+    def open_new_tab(self, url: str) -> bool:
+        return self.open(url, 2)
+
+
+GenericBrowser = BackgroundBrowser
+
+_browsers: Any = {}
+_tryorder: Any = []
+_registered = False
+
+
+def register(name: str, klass: Any, instance: Any = None,
+             *, preferred: bool = False) -> None:
+    if instance is None:
+        instance = klass(name)
+    _browsers[name.lower()] = instance
+    if preferred:
+        _tryorder.insert(0, name.lower())
+    else:
+        _tryorder.append(name.lower())
+
+
+def _register_defaults() -> None:
+    global _registered
+    if _registered:
+        return None
+    _registered = True
+    browser_env = os.environ.get("BROWSER", "")
+    if browser_env:
+        for entry in browser_env.split(os.pathsep):
+            entry = entry.strip()
+            if not entry:
+                continue
+            parts = entry.split()
+            controller = BackgroundBrowser(parts[0])
+            controller.args = parts[1:]
+            _browsers[parts[0].lower()] = controller
+            _tryorder.append(parts[0].lower())
+        return None
+    for candidate in ("xdg-open", "sensible-browser",
+                      "www-browser", "open"):
+        path = shutil.which(candidate)
+        if path:
+            controller = BackgroundBrowser(path)
+            _browsers[candidate] = controller
+            _tryorder.append(candidate)
+
+
+def get(using: str = None) -> Any:
+    _register_defaults()
+    if using is not None:
+        key = using.lower()
+        if key in _browsers:
+            return _browsers[key]
+        path = shutil.which(using)
+        if path:
+            return BackgroundBrowser(path)
+        raise Error("could not locate runnable browser")
+    for name in _tryorder:
+        return _browsers[name]
+    raise Error("could not locate runnable browser")
+
+
+def open(url: str, new: int = 0, autoraise: bool = True) -> bool:
+    _register_defaults()
+    for name in _tryorder:
+        if _browsers[name].open(url, new, autoraise):
+            return True
+    return False
+
+
+def open_new(url: str) -> bool:
+    return open(url, 1)
+
+
+def open_new_tab(url: str) -> bool:
+    return open(url, 2)
+'''
+
+_HMAC = r'''
+# hmac subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  RFC 2104 HMAC over the
+# hashlib shim; compare_digest is constant-time for equal-length
+# inputs.  Implemented over one-shot digest bytes (no hash-object
+# factories) for the native runtime.
+import hashlib
+from typing import Any
+
+__all__ = ["new", "HMAC", "digest", "compare_digest",
+           "digest_size", "block_size"]
+
+digest_size = None
+block_size = 64
+
+
+def _digest_bytes(name: str, data: bytes) -> bytes:
+    if name == "md5":
+        return hashlib.md5(data).digest()
+    if name == "sha1":
+        return hashlib.sha1(data).digest()
+    if name == "sha224":
+        return hashlib.sha224(data).digest()
+    if name == "sha256":
+        return hashlib.sha256(data).digest()
+    if name == "sha384":
+        return hashlib.sha384(data).digest()
+    if name == "sha512":
+        return hashlib.sha512(data).digest()
+    raise ValueError("unsupported digestmod: " + name)
+
+
+def _digest_name(digestmod: Any) -> str:
+    if isinstance(digestmod, str):
+        name = digestmod.lower().replace("-", "").replace("_", "")
+        if name in ("md5", "sha1", "sha224", "sha256", "sha384",
+                    "sha512"):
+            return name
+        raise ValueError("unsupported digestmod: " + digestmod)
+    func_name = getattr(digestmod, "__name__", "")
+    if func_name in ("md5", "sha1", "sha224", "sha256", "sha384",
+                     "sha512"):
+        return func_name
+    raise TypeError(
+        "digestmod: expected a string or hashlib constructor")
+
+
+def _block_size(name: str) -> int:
+    if name in ("sha384", "sha512"):
+        return 128
+    return 64
+
+
+def _digest_size(name: str) -> int:
+    if name == "md5":
+        return 16
+    if name == "sha1":
+        return 20
+    if name == "sha224":
+        return 28
+    if name == "sha256":
+        return 32
+    if name == "sha384":
+        return 48
+    return 64
+
+
+class HMAC:
+    def __init__(self, key: Any, msg: Any = None,
+                 digestmod: Any = ""):
+        if not isinstance(key, (bytes, bytearray)):
+            raise TypeError(
+                "key: expected bytes or bytearray, but got "
+                + repr(type(key).__name__))
+        if not digestmod:
+            raise TypeError(
+                "Missing required parameter 'digestmod'.")
+        self._name: str = _digest_name(digestmod)
+        self.block_size: int = _block_size(self._name)
+        self.digest_size: int = _digest_size(self._name)
+        self.name: str = "hmac-" + self._name
+        key_bytes = bytes(key)
+        if len(key_bytes) > self.block_size:
+            key_bytes = _digest_bytes(self._name, key_bytes)
+        key_bytes = key_bytes + b"\x00" * (
+            self.block_size - len(key_bytes))
+        ipad = bytearray()
+        opad = bytearray()
+        for byte in key_bytes:
+            ipad.append(byte ^ 0x36)
+            opad.append(byte ^ 0x5C)
+        self._ipad: bytes = bytes(ipad)
+        self._opad: bytes = bytes(opad)
+        self._data = bytearray()
+        if msg is not None:
+            self.update(msg)
+
+    def update(self, msg: Any) -> None:
+        if isinstance(msg, str):
+            raise TypeError("Strings must be encoded before hashing")
+        self._data += bytes(msg)
+
+    def digest(self) -> bytes:
+        inner = _digest_bytes(self._name,
+                              self._ipad + bytes(self._data))
+        return _digest_bytes(self._name, self._opad + inner)
+
+    def hexdigest(self) -> str:
+        digits = "0123456789abcdef"
+        result = ""
+        for byte in self.digest():
+            result += digits[byte // 16] + digits[byte % 16]
+        return result
+
+    def copy(self) -> Any:
+        other = HMAC(b"", None, self._name)
+        other._ipad = self._ipad
+        other._opad = self._opad
+        other._data = bytearray(self._data)
+        return other
+
+
+def new(key: Any, msg: Any = None, digestmod: Any = "") -> Any:
+    return HMAC(key, msg, digestmod)
+
+
+def digest(key: Any, msg: Any, digestmod: Any) -> bytes:
+    return HMAC(key, msg, digestmod).digest()
+
+
+def compare_digest(a: Any, b: Any) -> bool:
+    if isinstance(a, str) and isinstance(b, str):
+        a_bytes = a.encode("ascii")
+        b_bytes = b.encode("ascii")
+    elif isinstance(a, (bytes, bytearray)) and \
+            isinstance(b, (bytes, bytearray)):
+        a_bytes = bytes(a)
+        b_bytes = bytes(b)
+    else:
+        raise TypeError(
+            "unsupported operand types(s) or combination of types: "
+            + repr(type(a).__name__) + " and "
+            + repr(type(b).__name__))
+    if len(a_bytes) != len(b_bytes):
+        return False
+    result = 0
+    for index in range(len(a_bytes)):
+        result |= a_bytes[index] ^ b_bytes[index]
+    return result == 0
+
+
+'''
+
+_SHLEX = r'''
+# shlex subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  POSIX shell lexing:
+# split/quote/join with CPython-compatible quoting, plus a
+# shlex class with punctuation_chars/comments support basics.
+import os
+import re
+from typing import Any
+
+__all__ = ["split", "join", "quote", "shlex"]
+
+_SAFE_RE = re.compile(r"^[a-zA-Z0-9_@%+=:,./-]+$")
+
+
+def quote(s: str) -> str:
+    if not s:
+        return "''"
+    if _SAFE_RE.match(s) is not None:
+        return s
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+
+def join(split_command: Any) -> str:
+    return " ".join(quote(arg) for arg in split_command)
+
+
+def split(s: str, comments: bool = False,
+          posix: bool = True) -> Any:
+    lex = shlex(s, posix=posix)
+    lex.whitespace_split = True
+    if not comments:
+        lex.commenters = ""
+    return list(lex)
+
+
+class shlex:
+    def __init__(self, instream: Any = None, infile: str = None,
+                 posix: bool = False,
+                 punctuation_chars: Any = False):
+        if instream is None:
+            instream = ""
+        if isinstance(instream, str):
+            self.instream: Any = instream
+        else:
+            self.instream = instream.read()
+        self.infile = infile
+        self.posix = posix
+        self.eof: Any = "" if posix else None
+        self.commenters = "#"
+        self.wordchars = (
+            "abcdfeghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "0123456789_")
+        self.whitespace = " \t\r\n"
+        self.whitespace_split = False
+        self.quotes = "\"'"
+        self.escape = "\\"
+        self.escapedquotes = "\""
+        self.state: Any = " "
+        self.token: Any = ""
+        self._pos = 0
+        self.lineno = 1
+        self.debug = 0
+        if punctuation_chars:
+            if punctuation_chars is True:
+                self.punctuation_chars = "();<>|&"
+            else:
+                self.punctuation_chars = punctuation_chars
+            self.wordchars = self.wordchars + "~-./?*=:"
+        else:
+            self.punctuation_chars = ""
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> str:
+        token = self.get_token()
+        if token == self.eof:
+            raise StopIteration
+        return token
+
+    def get_token(self) -> Any:
+        while True:
+            if self._pos >= len(self.instream):
+                if self.state == " ":
+                    return self.eof
+                if self.state in self.quotes:
+                    raise ValueError("No closing quotation")
+                if self.state == self.escape:
+                    raise ValueError("No escaped character")
+                token = self.token
+                self.token = ""
+                self.state = " "
+                return token
+            nextchar = self.instream[self._pos]
+            self._pos += 1
+            if nextchar == "\n":
+                self.lineno += 1
+            if self.state is None:
+                self.token = ""
+                if not nextchar:
+                    self.state = " "
+                    return self.eof
+                elif nextchar in self.whitespace:
+                    if self.debug >= 2:
+                        pass
+                elif nextchar in self.commenters:
+                    self._skip_comment()
+                elif self.posix and nextchar in self.escape:
+                    self.state = self.escape
+                elif nextchar in self.wordchars:
+                    self.token = nextchar
+                    self.state = "a"
+                elif nextchar in self.punctuation_chars:
+                    self.token = nextchar
+                    self.state = "c"
+                elif nextchar in self.quotes:
+                    if not self.posix:
+                        self.token = nextchar
+                    self.state = nextchar
+                elif self.whitespace_split:
+                    self.token = nextchar
+                    self.state = "a"
+                else:
+                    self.token = nextchar
+                    self.state = " "
+                    return self.token
+            elif self.state == " ":
+                self.token = ""
+                if not nextchar:
+                    self.state = " "
+                    return self.eof
+                elif nextchar in self.whitespace:
+                    pass
+                elif nextchar in self.commenters:
+                    self._skip_comment()
+                elif self.posix and nextchar in self.escape:
+                    self.state = self.escape
+                elif nextchar in self.wordchars:
+                    self.token = nextchar
+                    self.state = "a"
+                elif nextchar in self.punctuation_chars:
+                    self.token = nextchar
+                    self.state = "c"
+                elif nextchar in self.quotes:
+                    if not self.posix:
+                        self.token = nextchar
+                    self.state = nextchar
+                elif self.whitespace_split:
+                    self.token = nextchar
+                    self.state = "a"
+                else:
+                    self.token = nextchar
+                    self.state = " "
+                    return self.token
+            elif self.state in self.quotes:
+                if not nextchar:
+                    raise ValueError("No closing quotation")
+                if nextchar == self.state:
+                    if not self.posix:
+                        self.token = self.token + nextchar
+                        self.state = " "
+                        return self.token
+                    else:
+                        self.state = "a"
+                elif self.posix and nextchar in self.escape and \
+                        self.state in self.escapedquotes:
+                    self.state = self.escape
+                else:
+                    self.token = self.token + nextchar
+            elif self.state == self.escape:
+                if not nextchar:
+                    raise ValueError("No escaped character")
+                if self.token or not self.whitespace_split:
+                    self.token = self.token + nextchar
+                self.state = "a"
+            elif self.state in ("a", "c"):
+                if not nextchar:
+                    self.state = " "
+                    return self.token
+                elif nextchar in self.whitespace:
+                    if self.debug >= 2:
+                        pass
+                    self.state = " "
+                    if self.token or (self.posix and
+                                       self.state in self.quotes):
+                        return self.token
+                elif nextchar in self.commenters:
+                    self._skip_comment()
+                    if self.posix:
+                        self.state = " "
+                        if self.token:
+                            return self.token
+                elif self.state == "c":
+                    if nextchar in self.punctuation_chars:
+                        self.token = self.token + nextchar
+                    else:
+                        self._pos -= 1
+                        if nextchar == "\n":
+                            self.lineno -= 1
+                        self.state = " "
+                        return self.token
+                elif self.posix and nextchar in self.quotes:
+                    self.state = nextchar
+                elif self.posix and nextchar in self.escape:
+                    self.state = self.escape
+                elif nextchar in self.wordchars or \
+                        nextchar in self.punctuation_chars or \
+                        self.whitespace_split:
+                    self.token = self.token + nextchar
+                else:
+                    if self.punctuation_chars:
+                        self._pos -= 1
+                        if nextchar == "\n":
+                            self.lineno -= 1
+                    self.state = " "
+                    if self.token:
+                        return self.token
+
+    def _skip_comment(self) -> None:
+        while self._pos < len(self.instream):
+            ch = self.instream[self._pos]
+            self._pos += 1
+            if ch == "\n":
+                self.lineno += 1
+                break
+
+    def push_token(self, tok: str) -> None:
+        # Simplified: re-lex the pushed token first.
+        self.instream = tok + " " + self.instream[self._pos:]
+        self._pos = 0
+'''
+
+_TRACEBACK = r'''
+# traceback subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# Limits: compiled programs carry no Python frame stack, so no
+# file/line frames can be shown.  format_exc()/print_exc() render
+# the current exception as "TypeName: message" (the same
+# documented subset the logging shim uses for exc_info), and
+# format_exception() does the same for an explicit exception.
+# extract_tb()/format_tb() return empty lists.  This is honest
+# degradation, not a fabricated traceback.
+import sys
+from typing import Any
+
+__all__ = [
+    "format_exc", "print_exc", "format_exception",
+    "print_exception", "format_exception_only", "extract_tb",
+    "format_tb", "print_tb", "extract_stack", "format_stack",
+    "print_stack", "StackSummary", "TracebackException",
+]
+
+
+def _render(name: str, message: str) -> str:
+    if name == "None" or name == "NoneType":
+        return "NoneType: None\n"
+    if message:
+        return name + ": " + message + "\n"
+    return name + "\n"
+
+
+def format_exc(limit: Any = None, chain: bool = True) -> str:
+    info: Any = sys.exc_info()
+    return _render(info[0], info[1])
+
+
+def print_exc(limit: Any = None, file: Any = None,
+              chain: bool = True) -> None:
+    text = format_exc(limit, chain)
+    if file is None:
+        sys.stderr.write(text)
+    else:
+        file.write(text)
+
+
+def format_exception_only(exc: Any = None, *,
+                          _compact: bool = False) -> Any:
+    if exc is None:
+        info: Any = sys.exc_info()
+        return [_render(info[0], info[1])]
+    return [_render(type(exc).__name__, str(exc))]
+
+
+def format_exception(exc: Any = None, /, value: Any = None,
+                     tb: Any = None, limit: Any = None,
+                     chain: bool = True, **kwargs: dict[str, Any]) -> Any:
+    # Accept both format_exception(exc) and the legacy
+    # format_exception(etype, value, tb) call shapes.
+    if value is not None:
+        name = getattr(exc, "__name__", str(exc))
+        return [_render(name, str(value))]
+    if exc is None:
+        info: Any = sys.exc_info()
+        return [_render(info[0], info[1])]
+    return [_render(type(exc).__name__, str(exc))]
+
+
+def print_exception(exc: Any = None, /, value: Any = None,
+                    tb: Any = None, limit: Any = None,
+                    file: Any = None, chain: bool = True,
+                    **kwargs: dict[str, Any]) -> None:
+    text = "".join(format_exception(exc, value, tb, limit, chain))
+    if file is None:
+        sys.stderr.write(text)
+    else:
+        file.write(text)
+
+
+def extract_tb(tb: Any = None, limit: Any = None) -> Any:
+    return []
+
+
+def format_tb(tb: Any = None, limit: Any = None) -> Any:
+    return []
+
+
+def print_tb(tb: Any = None, limit: Any = None,
+             file: Any = None) -> None:
+    return None
+
+
+def extract_stack(f: Any = None, limit: Any = None) -> Any:
+    return []
+
+
+def format_stack(f: Any = None, limit: Any = None) -> Any:
+    return []
+
+
+def print_stack(f: Any = None, limit: Any = None,
+                file: Any = None) -> None:
+    return None
+
+
+class StackSummary:
+    @staticmethod
+    def extract(frame_gen: Any, *,
+                capture_locals: bool = False) -> Any:
+        return StackSummary()
+
+    @staticmethod
+    def from_list(a_list: Any) -> Any:
+        return StackSummary()
+
+    def format(self) -> Any:
+        return []
+
+    def __iter__(self) -> Any:
+        return iter([])
+
+    def __len__(self) -> int:
+        return 0
+
+
+class TracebackException:
+    def __init__(self, exc_type: Any, exc_value: Any, exc_tb: Any,
+                 *, limit: Any = None, lookup_lines: bool = True,
+                 capture_locals: bool = False, compact: bool = False,
+                 max_group_width: int = 15,
+                 max_group_depth: int = 10):
+        self.exc_type: Any = exc_type
+        self._exc_value: Any = exc_value
+        name = getattr(exc_type, "__name__", str(exc_type))
+        self._text = _render(name, str(exc_value))
+
+    @classmethod
+    def from_exception(cls, exc: Any, **kwargs: dict[str, Any]) -> Any:
+        return cls(type(exc), exc, None)
+
+    def format(self, *, chain: bool = True) -> Any:
+        return [self._text]
+
+    def format_exception_only(self) -> Any:
+        return [self._text]
+'''
+
+_COLLECTIONS = r'''
+# collections subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).
+#
+# OrderedDict (insertion-ordered, move_to_end, popitem(last)),
+# defaultdict, Counter, deque, ChainMap, UserDict/UserList/
+# UserString, namedtuple.  Limits: namedtuple classes are built
+# dynamically over a tuple subclass; _fields/_asdict/_replace/
+# _make work, pickle support does not.  deque maxlen is honored;
+# deque rotate/index/count/remove work.
+from typing import Any
+
+__all__ = [
+    "OrderedDict", "defaultdict", "Counter", "deque", "ChainMap",
+    "UserDict", "UserList", "UserString", "namedtuple",
+]
+
+
+class OrderedDict:
+    def __init__(self, *args: Any,
+                 **kwargs: dict[str, Any]):
+        self._data: Any = {}
+        if args:
+            self.update(args[0])
+        if kwargs:
+            self.update(kwargs)
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._data[key]
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._data[key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        del self._data[key]
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self._data
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __iter__(self):
+        return list(self._data.keys())
+
+    def __reversed__(self) -> Any:
+        return iter(list(reversed(list(self._data.keys()))))
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, OrderedDict):
+            return list(self._data.items()) == \
+                list(other._data.items())
+        if isinstance(other, dict):
+            return self._data == other
+        return NotImplemented
+
+    def __ne__(self, other: Any) -> bool:
+        result: Any = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __repr__(self) -> str:
+        if not self._data:
+            return "OrderedDict()"
+        parts: Any = []
+        for k in self._data:
+            parts.append(repr(k) + ": " + repr(self._data[k]))
+        return "OrderedDict({" + ", ".join(parts) + "})"
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self._data.get(key, default)
+
+    def pop(self, key: Any, default: Any = None) -> Any:
+        if key in self._data:
+            return self._data.pop(key)
+        if default is not None:
+            return default
+        raise KeyError(key)
+
+    def popitem(self, last: bool = True) -> Any:
+        if not self._data:
+            raise KeyError("dictionary is empty")
+        keys = list(self._data.keys())
+        key = keys[-1] if last else keys[0]
+        return (key, self._data.pop(key))
+
+    def move_to_end(self, key: Any, last: bool = True) -> None:
+        if key not in self._data:
+            raise KeyError(key)
+        value = self._data.pop(key)
+        if last:
+            self._data[key] = value
+        else:
+            rebuilt: Any = {key: value}
+            for k in self._data:
+                rebuilt[k] = self._data[k]
+            self._data = rebuilt
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        return self._data.setdefault(key, default)
+
+    def update(self, other: Any = None,
+               **kwargs: dict[str, Any]) -> None:
+        if other is not None:
+            if hasattr(other, "keys"):
+                for key in other.keys():
+                    self._data[key] = other[key]
+            else:
+                for pair in other:
+                    self._data[pair[0]] = pair[1]
+        for key in kwargs:
+            self._data[key] = kwargs[key]
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def copy(self) -> Any:
+        return OrderedDict(self._data)
+
+    def keys(self) -> Any:
+        return list(self._data.keys())
+
+    def values(self) -> Any:
+        return list(self._data.values())
+
+    def items(self) -> Any:
+        return list(self._data.items())
+
+    def __or__(self, other: Any) -> Any:
+        result = OrderedDict(self._data)
+        result.update(other)
+        return result
+
+    def __ior__(self, other: Any) -> Any:
+        self.update(other)
+        return self
+
+
+class defaultdict:
+    def __init__(self, default_factory: Any = None,
+                 *args: Any, **kwargs: dict[str, Any]):
+        if default_factory is not None and \
+                not callable(default_factory):
+            raise TypeError("first argument must be callable or None")
+        self.default_factory: Any = default_factory
+        self._data: Any = {}
+        if args:
+            self.update(args[0])
+        if kwargs:
+            self.update(kwargs)
+
+    def __missing__(self, key: Any) -> Any:
+        if self.default_factory is None:
+            raise KeyError(key)
+        value = self.default_factory()
+        self._data[key] = value
+        return value
+
+    def __getitem__(self, key: Any) -> Any:
+        if key not in self._data:
+            return self.__missing__(key)
+        return self._data[key]
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._data[key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        del self._data[key]
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self._data
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __iter__(self):
+        return list(self._data.keys())
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, defaultdict):
+            return self._data == other._data
+        if isinstance(other, dict):
+            return self._data == other
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return "defaultdict(" + repr(self.default_factory) + ", " \
+            + repr(self._data) + ")"
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self._data.get(key, default)
+
+    def pop(self, key: Any, default: Any = None) -> Any:
+        if key in self._data:
+            return self._data.pop(key)
+        return default
+
+    def popitem(self) -> Any:
+        return self._data.popitem()
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        return self._data.setdefault(key, default)
+
+    def update(self, other: Any = None,
+               **kwargs: dict[str, Any]) -> None:
+        if other is not None:
+            if hasattr(other, "keys"):
+                for key in other.keys():
+                    self._data[key] = other[key]
+            else:
+                for pair in other:
+                    self._data[pair[0]] = pair[1]
+        for key in kwargs:
+            self._data[key] = kwargs[key]
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def copy(self) -> Any:
+        return defaultdict(self.default_factory, self._data)
+
+    def keys(self) -> Any:
+        return list(self._data.keys())
+
+    def values(self) -> Any:
+        return list(self._data.values())
+
+    def items(self) -> Any:
+        return list(self._data.items())
+
+
+class Counter:
+    def __init__(self, iterable: Any = None,
+                 **kwargs: dict[str, Any]):
+        self._data: Any = {}
+        if iterable is not None:
+            self.update(iterable)
+        if kwargs:
+            self.update(kwargs)
+
+    def __getitem__(self, key: Any) -> int:
+        return self._data.get(key, 0)
+
+    def __setitem__(self, key: Any, value: int) -> None:
+        self._data[key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        if key in self._data:
+            del self._data[key]
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self._data
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __iter__(self):
+        return list(self._data.keys())
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, Counter):
+            keys = set(self._data.keys())
+            keys.update(other._data.keys())
+            for key in keys:
+                if self[key] != other[key]:
+                    return False
+            return True
+        if isinstance(other, dict):
+            return self._data == other
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        if not self._data:
+            return "Counter()"
+        items = ", ".join(
+            repr(k) + ": " + repr(v)
+            for k, v in self.most_common())
+        return "Counter({" + items + "})"
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self._data.get(key, default)
+
+    def update(self, iterable: Any = None,
+               **kwargs: dict[str, Any]) -> None:
+        if iterable is not None:
+            if hasattr(iterable, "items"):
+                for key in iterable:
+                    self._data[key] = self._data.get(key, 0) \
+                        + iterable[key]
+            else:
+                for key in iterable:
+                    self._data[key] = self._data.get(key, 0) + 1
+        for key in kwargs:
+            self._data[key] = self._data.get(key, 0) + kwargs[key]
+
+    def subtract(self, iterable: Any = None,
+                 **kwargs: dict[str, Any]) -> None:
+        if iterable is not None:
+            if hasattr(iterable, "items"):
+                for key in iterable:
+                    self._data[key] = self._data.get(key, 0) \
+                        - iterable[key]
+            else:
+                for key in iterable:
+                    self._data[key] = self._data.get(key, 0) - 1
+        for key in kwargs:
+            self._data[key] = self._data.get(key, 0) - kwargs[key]
+
+    def most_common(self, n: Any = None) -> Any:
+        pairs = sorted(self._data.items(),
+                       key=lambda kv: kv[1], reverse=True)
+        if n is None:
+            return pairs
+        return pairs[:n]
+
+    def elements(self) -> Any:
+        result: Any = []
+        for key in self._data:
+            for _ in range(self._data[key]):
+                result.append(key)
+        return iter(result)
+
+    def total(self) -> int:
+        return sum(self._data.values())
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def copy(self) -> Any:
+        return Counter(self._data)
+
+    def keys(self) -> Any:
+        return list(self._data.keys())
+
+    def values(self) -> Any:
+        return list(self._data.values())
+
+    def items(self) -> Any:
+        return list(self._data.items())
+
+    def pop(self, key: Any, default: Any = None) -> Any:
+        if key in self._data:
+            return self._data.pop(key)
+        return default
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        return self._data.setdefault(key, default)
+
+    def _combine(self, other: Any, op: str) -> Any:
+        result = Counter()
+        keys: Any = list(self._data.keys())
+        if isinstance(other, Counter):
+            for key in other._data:
+                if key not in keys:
+                    keys.append(key)
+            for key in keys:
+                if op == "add":
+                    value = self[key] + other[key]
+                elif op == "sub":
+                    value = self[key] - other[key]
+                elif op == "and":
+                    value = min(self[key], other[key])
+                else:
+                    value = max(self[key], other[key])
+                if value > 0:
+                    result[key] = value
+            return result
+        return NotImplemented
+
+    def __add__(self, other: Any) -> Any:
+        return self._combine(other, "add")
+
+    def __sub__(self, other: Any) -> Any:
+        return self._combine(other, "sub")
+
+    def __and__(self, other: Any) -> Any:
+        return self._combine(other, "and")
+
+    def __or__(self, other: Any) -> Any:
+        return self._combine(other, "or")
+
+    def __neg__(self) -> Any:
+        result = Counter()
+        for key in self._data:
+            if self._data[key] < 0:
+                result[key] = -self._data[key]
+        return result
+
+    def __pos__(self) -> Any:
+        result = Counter()
+        for key in self._data:
+            if self._data[key] > 0:
+                result[key] = self._data[key]
+        return result
+
+
+class deque:
+    def __init__(self, iterable: Any = None,
+                 maxlen: Any = None):
+        if maxlen is not None and maxlen < 0:
+            raise ValueError("maxlen must be non-negative")
+        self.maxlen: Any = maxlen
+        self._data: Any = []
+        if iterable is not None:
+            self.extend(iterable)
+
+    def _trim(self) -> None:
+        if self.maxlen is not None:
+            while len(self._data) > self.maxlen:
+                self._data.pop(0)
+
+    def append(self, item: Any) -> None:
+        if self.maxlen == 0:
+            return None
+        self._data.append(item)
+        self._trim()
+
+    def appendleft(self, item: Any) -> None:
+        if self.maxlen == 0:
+            return None
+        self._data.insert(0, item)
+        if self.maxlen is not None:
+            while len(self._data) > self.maxlen:
+                self._data.pop()
+
+    def extend(self, iterable: Any) -> None:
+        for item in iterable:
+            self.append(item)
+
+    def extendleft(self, iterable: Any) -> None:
+        for item in iterable:
+            self.appendleft(item)
+
+    def pop(self) -> Any:
+        if not self._data:
+            raise IndexError("pop from an empty deque")
+        return self._data.pop()
+
+    def popleft(self) -> Any:
+        if not self._data:
+            raise IndexError("pop from an empty deque")
+        return self._data.pop(0)
+
+    def rotate(self, n: int = 1) -> None:
+        if not self._data:
+            return None
+        n = n % len(self._data)
+        if n:
+            self._data = self._data[-n:] + self._data[:-n]
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def copy(self) -> Any:
+        return deque(self._data, self.maxlen)
+
+    def count(self, item: Any) -> int:
+        return self._data.count(item)
+
+    def index(self, item: Any, start: int = 0,
+              stop: Any = None) -> int:
+        if stop is None:
+            return self._data.index(item, start)
+        return self._data.index(item, start, stop)
+
+    def insert(self, index: int, item: Any) -> None:
+        if self.maxlen is not None and \
+                len(self._data) >= self.maxlen:
+            raise IndexError("deque already at its maximum size")
+        self._data.insert(index, item)
+
+    def remove(self, item: Any) -> None:
+        self._data.remove(item)
+
+    def reverse(self) -> None:
+        self._data.reverse()
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __iter__(self):
+        return list(self._data)
+
+    def __reversed__(self) -> Any:
+        return iter(list(reversed(self._data)))
+
+    def __contains__(self, item: Any) -> bool:
+        return item in self._data
+
+    def __getitem__(self, index: Any) -> Any:
+        if type(index).__name__ == "slice":
+            return deque(self._data[index])
+        return self._data[index]
+
+    def __setitem__(self, index: int, value: Any) -> None:
+        self._data[index] = value
+
+    def __delitem__(self, index: Any) -> None:
+        del self._data[index]
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, deque):
+            return self._data == other._data
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        if self.maxlen is not None:
+            return "deque(" + repr(self._data) + ", maxlen=" + \
+                repr(self.maxlen) + ")"
+        return "deque(" + repr(self._data) + ")"
+
+    def __add__(self, other: Any) -> Any:
+        if not isinstance(other, deque):
+            return NotImplemented
+        return deque(self._data + other._data, self.maxlen)
+
+    def __mul__(self, n: int) -> Any:
+        return deque(self._data * n, self.maxlen)
+
+    def __rmul__(self, n: int) -> Any:
+        return self.__mul__(n)
+
+    def __bool__(self) -> bool:
+        return bool(self._data)
+
+
+class ChainMap:
+    def __init__(self, *maps: list[Any]):
+        self.maps: Any = list(maps) if maps else [{}]
+
+    def __getitem__(self, key: Any) -> Any:
+        for mapping in self.maps:
+            if key in mapping:
+                return mapping[key]
+        return self.__missing__(key)
+
+    def __missing__(self, key: Any) -> Any:
+        raise KeyError(key)
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self.maps[0][key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        if key in self.maps[0]:
+            del self.maps[0][key]
+        else:
+            raise KeyError(
+                "Key not found in the first mapping: "
+                + repr(key))
+
+    def __contains__(self, key: Any) -> bool:
+        for mapping in self.maps:
+            if key in mapping:
+                return True
+        return False
+
+    def __len__(self) -> int:
+        return len(set().union(
+            *[set(m.keys()) for m in self.maps]))
+
+    def __iter__(self):
+        seen: Any = set()
+        result: Any = []
+        for mapping in reversed(self.maps):
+            for key in mapping:
+                if key not in seen:
+                    seen.add(key)
+                    result.append(key)
+        return iter(result)
+
+    def __repr__(self) -> str:
+        return "ChainMap(" + ", ".join(
+            repr(m) for m in self.maps) + ")"
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, ChainMap):
+            return dict(self.items()) == dict(other.items())
+        if isinstance(other, dict):
+            return dict(self.items()) == other
+        return NotImplemented
+
+    def __bool__(self) -> bool:
+        return any(bool(m) for m in self.maps)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        for mapping in self.maps:
+            if key in mapping:
+                return mapping[key]
+        return default
+
+    def pop(self, key: Any, default: Any = None) -> Any:
+        if key in self.maps[0]:
+            return self.maps[0].pop(key)
+        return default
+
+    def popitem(self) -> Any:
+        return self.maps[0].popitem()
+
+    def clear(self) -> None:
+        self.maps[0].clear()
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        if key not in self:
+            self.maps[0][key] = default
+        return self[key]
+
+    def update(self, other: Any = None,
+               **kwargs: dict[str, Any]) -> None:
+        self.maps[0].update(other if other is not None else {},
+                            **kwargs)
+
+    def keys(self) -> Any:
+        return list(self.__iter__())
+
+    def values(self) -> Any:
+        return [self[key] for key in self]
+
+    def items(self) -> Any:
+        return [(key, self[key]) for key in self]
+
+    def new_child(self, m: Any = None) -> Any:
+        if m is None:
+            m = {}
+        return ChainMap(m, *self.maps)
+
+    @property
+    def parents(self) -> Any:
+        return ChainMap(*self.maps[1:])
+
+
+class UserDict:
+    def __init__(self, dict: Any = None,
+                 **kwargs: dict[str, Any]):
+        self.data: Any = {}
+        if dict is not None:
+            self.update(dict)
+        if kwargs:
+            self.update(kwargs)
+
+    def __getitem__(self, key: Any) -> Any:
+        return self.data[key]
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self.data[key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        del self.data[key]
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self.data
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __iter__(self):
+        return iter(list(self.data.keys()))
+
+    def __repr__(self) -> str:
+        return repr(self.data)
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, UserDict):
+            return self.data == other.data
+        if isinstance(other, dict):
+            return self.data == other
+        return NotImplemented
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self.data.get(key, default)
+
+    def pop(self, key: Any, default: Any = None) -> Any:
+        if key in self.data:
+            return self.data.pop(key)
+        return default
+
+    def popitem(self) -> Any:
+        return self.data.popitem()
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        return self.data.setdefault(key, default)
+
+    def update(self, other: Any = None,
+               **kwargs: dict[str, Any]) -> None:
+        if other is not None:
+            if hasattr(other, "keys"):
+                for key in other.keys():
+                    self.data[key] = other[key]
+            else:
+                for key, value in other:
+                    self.data[key] = value
+        for key in kwargs:
+            self.data[key] = kwargs[key]
+
+    def clear(self) -> None:
+        self.data.clear()
+
+    def copy(self) -> Any:
+        result = UserDict()
+        result.data = dict(self.data)
+        return result
+
+    def keys(self) -> Any:
+        return list(self.data.keys())
+
+    def values(self) -> Any:
+        return list(self.data.values())
+
+    def items(self) -> Any:
+        return list(self.data.items())
+
+
+class UserList:
+    def __init__(self, initlist: Any = None):
+        self.data: Any = list(initlist) if initlist else []
+
+    def __getitem__(self, index: Any) -> Any:
+        return self.data[index]
+
+    def __setitem__(self, index: Any, value: Any) -> None:
+        self.data[index] = value
+
+    def __delitem__(self, index: Any) -> None:
+        del self.data[index]
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __iter__(self):
+        return iter(list(self.data))
+
+    def __contains__(self, item: Any) -> bool:
+        return item in self.data
+
+    def __repr__(self) -> str:
+        return repr(self.data)
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, UserList):
+            return self.data == other.data
+        if isinstance(other, list):
+            return self.data == other
+        return NotImplemented
+
+    def __add__(self, other: Any) -> Any:
+        if isinstance(other, UserList):
+            return UserList(self.data + other.data)
+        if isinstance(other, list):
+            return UserList(self.data + other)
+        return NotImplemented
+
+    def __radd__(self, other: Any) -> Any:
+        if isinstance(other, list):
+            return UserList(other + self.data)
+        return NotImplemented
+
+    def __mul__(self, n: int) -> Any:
+        return UserList(self.data * n)
+
+    def __rmul__(self, n: int) -> Any:
+        return UserList(self.data * n)
+
+    def append(self, item: Any) -> None:
+        self.data.append(item)
+
+    def extend(self, other: Any) -> None:
+        self.data.extend(other)
+
+    def insert(self, index: int, item: Any) -> None:
+        self.data.insert(index, item)
+
+    def remove(self, item: Any) -> None:
+        self.data.remove(item)
+
+    def pop(self, index: int = -1) -> Any:
+        return self.data.pop(index)
+
+    def clear(self) -> None:
+        self.data.clear()
+
+    def copy(self) -> Any:
+        return UserList(self.data)
+
+    def count(self, item: Any) -> int:
+        return self.data.count(item)
+
+    def index(self, item: Any, start: int = 0,
+              stop: Any = None) -> int:
+        if stop is None:
+            return self.data.index(item, start)
+        return self.data.index(item, start, stop)
+
+    def reverse(self) -> None:
+        self.data.reverse()
+
+    def sort(self, key: Any = None,
+             reverse: bool = False) -> None:
+        self.data.sort(key=key, reverse=reverse)
+
+
+class UserString:
+    def __init__(self, seq: Any = ""):
+        self.data: str = str(seq)
+
+    def __getitem__(self, index: Any) -> Any:
+        return self.data[index]
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __iter__(self):
+        return iter(self.data)
+
+    def __contains__(self, item: Any) -> bool:
+        return item in self.data
+
+    def __str__(self) -> str:
+        return self.data
+
+    def __repr__(self) -> str:
+        return repr(self.data)
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, UserString):
+            return self.data == other.data
+        if isinstance(other, str):
+            return self.data == other
+        return NotImplemented
+
+    def __lt__(self, other: Any) -> bool:
+        if isinstance(other, UserString):
+            return self.data < other.data
+        return self.data < other
+
+    def __le__(self, other: Any) -> bool:
+        if isinstance(other, UserString):
+            return self.data <= other.data
+        return self.data <= other
+
+    def __gt__(self, other: Any) -> bool:
+        if isinstance(other, UserString):
+            return self.data > other.data
+        return self.data > other
+
+    def __ge__(self, other: Any) -> bool:
+        if isinstance(other, UserString):
+            return self.data >= other.data
+        return self.data >= other
+
+    def __add__(self, other: Any) -> Any:
+        if isinstance(other, UserString):
+            return UserString(self.data + other.data)
+        if isinstance(other, str):
+            return UserString(self.data + other)
+        return NotImplemented
+
+    def __radd__(self, other: Any) -> Any:
+        if isinstance(other, str):
+            return UserString(other + self.data)
+        return NotImplemented
+
+    def __mul__(self, n: int) -> Any:
+        return UserString(self.data * n)
+
+    def __rmul__(self, n: int) -> Any:
+        return UserString(self.data * n)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.data, name)
+
+
+class _FieldDescriptor:
+    def __init__(self, index: int):
+        self._index = index
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        return obj._values[self._index]
+
+
+def namedtuple(typename: str, field_names: Any,
+               defaults: Any = None, module: Any = None,
+               rename: bool = False) -> Any:
+    if isinstance(field_names, str):
+        fields = field_names.replace(",", " ").split()
+    else:
+        fields = [str(f) for f in field_names]
+    if rename:
+        seen: Any = set()
+        renamed: Any = []
+        for index, name in enumerate(fields):
+            if not name.isidentifier() or name in seen or \
+                    name.startswith("_"):
+                name = "_" + str(index)
+            seen.add(name)
+            renamed.append(name)
+        fields = renamed
+    for name in fields:
+        if name.startswith("_") and not rename:
+            raise ValueError(
+                "Field names cannot start with an underscore: "
+                + repr(name))
+    if len(set(fields)) != len(fields):
+        raise ValueError(
+            "Encountered duplicate field name: "
+            + repr(fields))
+    field_defaults: Any = {}
+    if defaults is not None:
+        default_values = list(defaults)
+        if len(default_values) > len(fields):
+            raise TypeError(
+                "Got more defaults than field names")
+        for name, value in zip(
+                fields[len(fields) - len(default_values):],
+                default_values):
+            field_defaults[name] = value
+
+    # Not a tuple subclass (the native runtime cannot subclass
+    # builtin containers); tuple behaviour is provided via
+    # __getitem__/__iter__/__len__/__eq__/__hash__ over _values.
+    # isinstance(point, tuple) is therefore False standalone.
+    class _NamedTuple:
+        _fields: Any = ()
+        _field_defaults: Any = {}
+
+        def __init__(self, *args: Any,
+                     **kwargs: dict[str, Any]):
+            values: Any = list(args)
+            if len(values) > len(self._fields):
+                raise TypeError(
+                    self._arity_error.replace(
+                        "{given}", str(len(values) + 1)))
+            for index in range(len(values), len(self._fields)):
+                name = self._fields[index]
+                if name in kwargs:
+                    values.append(kwargs.pop(name))
+                elif name in self._field_defaults:
+                    values.append(self._field_defaults[name])
+                else:
+                    raise TypeError(
+                        "Missing required argument: " + repr(name))
+            for name in kwargs:
+                if name in self._fields:
+                    raise TypeError(
+                        "Got multiple values for argument: "
+                        + repr(name))
+                raise TypeError(
+                    "Got unexpected field name: " + repr(name))
+            self._values: Any = tuple(values)
+
+        def __getattr__(self, name: str) -> Any:
+            fields = self._fields
+            for index in range(len(fields)):
+                if fields[index] == name:
+                    return self._values[index]
+            raise AttributeError(name)
+
+        def __repr__(self) -> str:
+            parts = ", ".join(
+                name + "=" + repr(value)
+                for name, value in zip(self._fields, self._values))
+            return self._typename + "(" + parts + ")"
+
+        def __getitem__(self, index: Any) -> Any:
+            return self._values[index]
+
+        def __len__(self) -> int:
+            return len(self._values)
+
+        def __iter__(self):
+            return list(self._values)
+
+        def __contains__(self, item: Any) -> bool:
+            return item in self._values
+
+        def __eq__(self, other: Any) -> bool:
+            other_values = getattr(other, "_values", None)
+            if other_values is not None:
+                return self._values == other_values
+            return self._values == other
+
+        def __ne__(self, other: Any) -> bool:
+            result: Any = self.__eq__(other)
+            if result is NotImplemented:
+                return result
+            return not result
+
+        def __hash__(self) -> int:
+            return hash(self._values)
+
+        def __bool__(self) -> bool:
+            return bool(self._values)
+
+        def count(self, item: Any) -> int:
+            return self._values.count(item)
+
+        def index(self, item: Any) -> int:
+            return self._values.index(item)
+
+        def _asdict(self) -> Any:
+            return {name: value
+                    for name, value in zip(self._fields, self._values)}
+
+        def _replace(self, **kwargs: dict[str, Any]) -> Any:
+            values = self._asdict()
+            for name in kwargs:
+                if name not in values:
+                    raise ValueError(
+                        "Got unexpected field name: " + repr(name))
+                values[name] = kwargs[name]
+            return self._factory(
+                *[values[name] for name in self._fields])
+
+        @classmethod
+        def _make(cls, iterable: Any) -> Any:
+            values = list(iterable)
+            if len(values) != len(cls._fields):
+                raise TypeError(
+                    "Expected " + str(len(cls._fields))
+                    + " arguments, got " + str(len(values)))
+            return cls(*values)
+
+    _NamedTuple._factory = _NamedTuple
+    _NamedTuple._typename = typename
+    _NamedTuple._required = len(fields) - len(field_defaults)
+    _NamedTuple._arity_error = (
+        typename + ".__new__() takes from "
+        + str(len(fields) - len(field_defaults) + 1) + " to "
+        + str(len(fields) + 1)
+        + " positional arguments but {given} were given")
+    _NamedTuple._fields = tuple(fields)
+    _NamedTuple._field_defaults = field_defaults
+    _NamedTuple.__name__ = typename
+    _NamedTuple.__qualname__ = typename
+    if module is not None:
+        _NamedTuple.__module__ = module
+    # Field access via __getattr__ (descriptors set dynamically
+    # are not invoked by the native runtime).
+    return _NamedTuple
+'''
+
+_COLLECTIONS_ABC = r'''
+# collections.abc subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).  Abstract base
+# classes with the usual mixin methods; isinstance checks against
+# builtin containers work via __instancecheck__ where the native
+# runtime supports it, subclassing works for user classes.
+from typing import Any
+
+__all__ = [
+    "Container", "Hashable", "Iterable", "Iterator", "Generator",
+    "Sized", "Callable", "Collection", "Sequence",
+    "MutableSequence", "Mapping", "MutableMapping", "Set",
+    "MutableSet", "MappingView", "KeysView", "ItemsView",
+    "ValuesView", "Awaitable", "Coroutine", "AsyncIterable",
+    "AsyncIterator", "AsyncGenerator", "Reversible",
+    "ByteString", "Buffer",
+]
+
+
+class Hashable:
+    __slots__ = ()
+
+    def __hash__(self) -> int:
+        raise NotImplementedError
+
+
+class Iterable:
+    __slots__ = ()
+
+    def __iter__(self) -> Any:
+        raise NotImplementedError
+
+
+class Iterator(Iterable):
+    __slots__ = ()
+
+    def __next__(self) -> Any:
+        raise NotImplementedError
+
+    def __iter__(self) -> Any:
+        return self
+
+
+class Sized:
+    __slots__ = ()
+
+    def __len__(self) -> int:
+        raise NotImplementedError
+
+
+class Container:
+    __slots__ = ()
+
+    def __contains__(self, item: Any) -> bool:
+        raise NotImplementedError
+
+
+class Callable:
+    __slots__ = ()
+
+    def __call__(self, *args: list[Any],
+                 **kwargs: dict[str, Any]) -> Any:
+        raise NotImplementedError
+
+
+class Collection(Sized, Iterable, Container):
+    __slots__ = ()
+
+
+class Reversible(Iterable):
+    __slots__ = ()
+
+    def __reversed__(self) -> Any:
+        raise NotImplementedError
+
+
+class Generator(Iterator):
+    __slots__ = ()
+
+    def send(self, value: Any) -> Any:
+        raise NotImplementedError
+
+    def throw(self, typ: Any, val: Any = None,
+              tb: Any = None) -> Any:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        try:
+            self.throw(GeneratorExit)
+        except (GeneratorExit, StopIteration):
+            pass
+
+
+class Sequence(Collection, Reversible):
+    __slots__ = ()
+
+    def __getitem__(self, index: Any) -> Any:
+        raise NotImplementedError
+
+    def __iter__(self) -> Any:
+        index = 0
+        while True:
+            try:
+                value = self[index]
+            except IndexError:
+                return
+            yield value
+            index += 1
+
+    def __contains__(self, value: Any) -> bool:
+        for item in self:
+            if item is value or item == value:
+                return True
+        return False
+
+    def __reversed__(self) -> Any:
+        for index in range(len(self) - 1, -1, -1):
+            yield self[index]
+
+    def index(self, value: Any, start: int = 0,
+              stop: Any = None) -> int:
+        if stop is None:
+            stop = len(self)
+        index = start
+        while index < stop:
+            if self[index] is value or self[index] == value:
+                return index
+            index += 1
+        raise ValueError(repr(value) + " is not in sequence")
+
+    def count(self, value: Any) -> int:
+        total = 0
+        for item in self:
+            if item is value or item == value:
+                total += 1
+        return total
+
+
+class MutableSequence(Sequence):
+    __slots__ = ()
+
+    def __setitem__(self, index: Any, value: Any) -> None:
+        raise NotImplementedError
+
+    def __delitem__(self, index: Any) -> None:
+        raise NotImplementedError
+
+    def insert(self, index: int, value: Any) -> None:
+        raise NotImplementedError
+
+    def append(self, value: Any) -> None:
+        self.insert(len(self), value)
+
+    def extend(self, values: Any) -> None:
+        for value in values:
+            self.append(value)
+
+    def pop(self, index: int = -1) -> Any:
+        value = self[index]
+        del self[index]
+        return value
+
+    def remove(self, value: Any) -> None:
+        del self[self.index(value)]
+
+    def clear(self) -> None:
+        try:
+            while True:
+                self.pop()
+        except IndexError:
+            pass
+
+    def reverse(self) -> None:
+        left = 0
+        right = len(self) - 1
+        while left < right:
+            self[left], self[right] = self[right], self[left]
+            left += 1
+            right -= 1
+
+    def __iadd__(self, values: Any) -> Any:
+        self.extend(values)
+        return self
+
+
+class Mapping(Collection):
+    __slots__ = ()
+
+    def __getitem__(self, key: Any) -> Any:
+        raise NotImplementedError
+
+    def __contains__(self, key: Any) -> bool:
+        try:
+            self[key]
+        except KeyError:
+            return False
+        return True
+
+    def keys(self) -> Any:
+        return KeysView(self)
+
+    def items(self) -> Any:
+        return ItemsView(self)
+
+    def values(self) -> Any:
+        return ValuesView(self)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, Mapping):
+            return dict(self.items()) == dict(other.items())
+        return NotImplemented
+
+    def __ne__(self, other: Any) -> bool:
+        result: Any = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+
+class MutableMapping(Mapping):
+    __slots__ = ()
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        raise NotImplementedError
+
+    def __delitem__(self, key: Any) -> None:
+        raise NotImplementedError
+
+    def pop(self, key: Any, default: Any = None) -> Any:
+        try:
+            value = self[key]
+        except KeyError:
+            return default
+        del self[key]
+        return value
+
+    def popitem(self) -> Any:
+        key = next(iter(self))
+        value = self[key]
+        del self[key]
+        return (key, value)
+
+    def clear(self) -> None:
+        try:
+            while True:
+                self.popitem()
+        except (KeyError, StopIteration):
+            pass
+
+    def update(self, other: Any = None,
+               **kwargs: dict[str, Any]) -> None:
+        if other is not None:
+            if hasattr(other, "keys"):
+                for key in other.keys():
+                    self[key] = other[key]
+            else:
+                for key, value in other:
+                    self[key] = value
+        for key in kwargs:
+            self[key] = kwargs[key]
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            self[key] = default
+            return default
+
+
+class Set(Collection):
+    __slots__ = ()
+
+    def __le__(self, other: Any) -> bool:
+        if not isinstance(other, Set):
+            return NotImplemented
+        if len(self) > len(other):
+            return False
+        for item in self:
+            if item not in other:
+                return False
+        return True
+
+    def __lt__(self, other: Any) -> bool:
+        if not isinstance(other, Set):
+            return NotImplemented
+        return len(self) < len(other) and self.__le__(other)
+
+    def __ge__(self, other: Any) -> bool:
+        if not isinstance(other, Set):
+            return NotImplemented
+        if len(self) < len(other):
+            return False
+        for item in other:
+            if item not in self:
+                return False
+        return True
+
+    def __gt__(self, other: Any) -> bool:
+        if not isinstance(other, Set):
+            return NotImplemented
+        return len(self) > len(other) and self.__ge__(other)
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, Set):
+            return NotImplemented
+        return len(self) == len(other) and self.__le__(other)
+
+    def __ne__(self, other: Any) -> bool:
+        result: Any = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def _from_iterable(self, iterable: Any) -> Any:
+        return set(iterable)
+
+    def __and__(self, other: Any) -> Any:
+        return self._from_iterable(
+            item for item in self if item in other)
+
+    def __or__(self, other: Any) -> Any:
+        result = set(self)
+        result.update(other)
+        return self._from_iterable(result)
+
+    def __sub__(self, other: Any) -> Any:
+        return self._from_iterable(
+            item for item in self if item not in other)
+
+    def __xor__(self, other: Any) -> Any:
+        return (self - other) | (other - self)
+
+    def isdisjoint(self, other: Any) -> bool:
+        for item in other:
+            if item in self:
+                return False
+        return True
+
+
+class MutableSet(Set):
+    __slots__ = ()
+
+    def add(self, value: Any) -> None:
+        raise NotImplementedError
+
+    def discard(self, value: Any) -> None:
+        raise NotImplementedError
+
+    def remove(self, value: Any) -> None:
+        if value not in self:
+            raise KeyError(value)
+        self.discard(value)
+
+    def pop(self) -> Any:
+        value = next(iter(self))
+        self.discard(value)
+        return value
+
+    def clear(self) -> None:
+        try:
+            while True:
+                self.pop()
+        except (KeyError, StopIteration):
+            pass
+
+    def __ior__(self, other: Any) -> Any:
+        for item in other:
+            self.add(item)
+        return self
+
+    def __iand__(self, other: Any) -> Any:
+        for item in list(self):
+            if item not in other:
+                self.discard(item)
+        return self
+
+    def __ixor__(self, other: Any) -> Any:
+        for item in other:
+            if item in self:
+                self.discard(item)
+            else:
+                self.add(item)
+        return self
+
+    def __isub__(self, other: Any) -> Any:
+        for item in other:
+            self.discard(item)
+        return self
+
+
+class MappingView(Sized):
+    __slots__ = ("_mapping",)
+
+    def __init__(self, mapping: Any):
+        self._mapping: Any = mapping
+
+    def __len__(self) -> int:
+        return len(self._mapping)
+
+    def __repr__(self) -> str:
+        return type(self).__name__ + "(" + repr(self._mapping) + ")"
+
+
+class KeysView(MappingView, Set):
+    __slots__ = ()
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self._mapping
+
+    def __iter__(self) -> Any:
+        return iter(self._mapping)
+
+
+class ItemsView(MappingView, Set):
+    __slots__ = ()
+
+    def __contains__(self, item: Any) -> bool:
+        key, value = item
+        try:
+            found = self._mapping[key]
+        except KeyError:
+            return False
+        return found is value or found == value
+
+    def __iter__(self) -> Any:
+        for key in self._mapping:
+            yield (key, self._mapping[key])
+
+
+class ValuesView(MappingView, Collection):
+    __slots__ = ()
+
+    def __contains__(self, value: Any) -> bool:
+        for key in self._mapping:
+            item = self._mapping[key]
+            if item is value or item == value:
+                return True
+        return False
+
+    def __iter__(self) -> Any:
+        for key in self._mapping:
+            yield self._mapping[key]
+
+
+class Awaitable:
+    __slots__ = ()
+
+    def __await__(self) -> Any:
+        raise NotImplementedError
+
+
+class Coroutine(Awaitable):
+    __slots__ = ()
+
+    def send(self, value: Any) -> Any:
+        raise NotImplementedError
+
+    def throw(self, typ: Any, val: Any = None,
+              tb: Any = None) -> Any:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        try:
+            self.throw(GeneratorExit)
+        except (GeneratorExit, StopIteration):
+            pass
+
+
+class AsyncIterable:
+    __slots__ = ()
+
+    def __aiter__(self) -> Any:
+        raise NotImplementedError
+
+
+class AsyncIterator(AsyncIterable):
+    __slots__ = ()
+
+    def __anext__(self) -> Any:
+        raise NotImplementedError
+
+    def __aiter__(self) -> Any:
+        return self
+
+
+class AsyncGenerator(AsyncIterator):
+    __slots__ = ()
+
+    def asend(self, value: Any) -> Any:
+        raise NotImplementedError
+
+    def athrow(self, typ: Any, val: Any = None,
+               tb: Any = None) -> Any:
+        raise NotImplementedError
+
+    def aclose(self) -> Any:
+        raise NotImplementedError
+
+
+class ByteString(Sequence):
+    __slots__ = ()
+
+
+class Buffer:
+    __slots__ = ()
+'''
+
+_TEMPFILE = r'''
+# tempfile subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  Real files/directories
+# under $TMPDIR (or /tmp), created with O_EXCL and random names
+# from os.urandom.  NamedTemporaryFile/TemporaryFile return real
+# file objects; delete=True removes on close, delete=False keeps.
+# SpooledTemporaryFile keeps data in memory (io.BytesIO/TextIO
+# behaviour via a real temp file once rolled over is simplified:
+# it is always a real file, documented).
+import os
+import shutil
+from typing import Any
+
+__all__ = [
+    "gettempdir", "gettempprefix", "mkstemp", "mkdtemp",
+    "mktemp", "NamedTemporaryFile", "TemporaryFile",
+    "SpooledTemporaryFile", "TemporaryDirectory", "tempdir",
+]
+
+tempdir: str = ""
+_counter = 0
+_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
+
+
+def gettempdir() -> str:
+    global tempdir
+    if tempdir:
+        return tempdir
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        value = os.environ.get(name)
+        if value and os.path.isdir(value):
+            tempdir = value
+            return value
+    tempdir = "/tmp"
+    return tempdir
+
+
+def gettempprefix() -> str:
+    return "tmp"
+
+
+def _random_name() -> str:
+    global _counter
+    _counter += 1
+    raw = os.urandom(6)
+    suffix = "".join(_CHARS[b % len(_CHARS)] for b in raw)
+    return suffix + str(os.getpid() % 1000) + str(_counter)
+
+
+def _make_candidate(prefix: str, suffix: str,
+                    dir: str) -> str:
+    dir_text: str = gettempdir() if not dir else dir
+    name: str = prefix + _random_name() + suffix
+    return os.path.join(dir_text, name)
+
+
+def mkstemp(suffix: str = "", prefix: str = "tmp",
+            dir: str = "", text: bool = False) -> tuple[int, str]:
+    for _attempt in range(100):
+        path = _make_candidate(prefix, suffix, dir)
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                         0o600)
+        except FileExistsError:
+            continue
+        return (fd, path)
+    raise FileExistsError("No usable temporary file name found")
+
+
+def mkdtemp(suffix: str = "", prefix: str = "tmp",
+            dir: str = "") -> str:
+    for _attempt in range(100):
+        path = _make_candidate(prefix, suffix, dir)
+        try:
+            os.mkdir(path)
+            os.chmod(path, 0o700)
+        except FileExistsError:
+            continue
+        return path
+    raise FileExistsError(
+        "No usable temporary directory name found")
+
+
+def mktemp(suffix: str = "", prefix: str = "tmp",
+           dir: str = "") -> str:
+    # Unsafe like CPython's; kept for compatibility.
+    return _make_candidate(prefix, suffix, dir)
+
+
+class _TemporaryFileWrapper:
+    def __init__(self, file, name: str, delete: bool):
+        self._file = file
+        self.name = name
+        self._delete = delete
+        self._closed = False
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._file, attr)
+
+    def __enter__(self) -> _TemporaryFileWrapper:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> None:
+        self.close()
+
+    def __iter__(self) -> Any:
+        return iter(self._file)
+
+    def write(self, data: Any) -> Any:
+        return self._file.write(data)
+
+    def writelines(self, lines: Any) -> None:
+        self._file.writelines(lines)
+
+    def read(self, size: int = -1) -> Any:
+        return self._file.read(size)
+
+    def readline(self, size: int = -1) -> Any:
+        return self._file.readline(size)
+
+    def readlines(self) -> Any:
+        return self._file.readlines()
+
+    def flush(self) -> None:
+        self._file.flush()
+
+    def seek(self, offset: int, whence: int = 0) -> Any:
+        return self._file.seek(offset, whence)
+
+    def tell(self) -> Any:
+        return self._file.tell()
+
+    def truncate(self, size: Any = None) -> Any:
+        if size is None:
+            return self._file.truncate()
+        return self._file.truncate(size)
+
+    def fileno(self) -> Any:
+        return self._file.fileno()
+
+    def isatty(self) -> bool:
+        return self._file.isatty()
+
+    def close(self) -> None:
+        if self._closed:
+            return None
+        self._closed = True
+        try:
+            self._file.close()
+        finally:
+            if self._delete:
+                try:
+                    os.unlink(self.name)
+                except OSError:
+                    pass
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+
+def NamedTemporaryFile(mode: str = "w+b", buffering: int = -1,
+                       encoding: Any = None, newline: Any = None,
+                       suffix: str = "", prefix: str = "tmp",
+                       dir: str = "", delete: bool = True,
+                       errors: Any = None) -> _TemporaryFileWrapper:
+    fd, path = mkstemp(suffix, prefix, dir)
+    os.close(fd)
+    if encoding is None and errors is None and newline is None:
+        file = open(path, mode)
+    else:
+        file = open(path, mode, encoding=encoding, errors=errors,
+                    newline=newline)
+    return _TemporaryFileWrapper(file, path, delete)
+
+
+def TemporaryFile(mode: str = "w+b", buffering: int = -1,
+                  encoding: Any = None, newline: Any = None,
+                  suffix: str = "", prefix: str = "tmp",
+                  dir: str = "", errors: Any = None) -> _TemporaryFileWrapper:
+    # CPython unlinks immediately; we delete on close instead
+    # (observable only via the directory listing).
+    return NamedTemporaryFile(mode, buffering, encoding, newline,
+                              suffix, prefix, dir, True, errors)
+
+
+def SpooledTemporaryFile(max_size: int = 0, mode: str = "w+b",
+                         buffering: int = -1,
+                         encoding: Any = None,
+                         newline: Any = None,
+                         suffix: str = "", prefix: str = "tmp",
+                         dir: str = "",
+                         errors: Any = None) -> _TemporaryFileWrapper:
+    return NamedTemporaryFile(mode, buffering, encoding, newline,
+                              suffix, prefix, dir, True, errors)
+
+
+class TemporaryDirectory:
+    def __init__(self, suffix: str = "", prefix: str = "tmp",
+                 dir: str = "", ignore_cleanup_errors: bool = False):
+        self._ignore = ignore_cleanup_errors
+        self.name = mkdtemp(suffix, prefix, dir)
+        self._closed = False
+
+    def __enter__(self) -> str:
+        return self.name
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> None:
+        self.cleanup()
+
+    def cleanup(self) -> None:
+        if self._closed:
+            return None
+        self._closed = True
+        try:
+            shutil.rmtree(self.name)
+        except OSError:
+            if not self._ignore:
+                raise
+'''
+
+_EMAIL = r'''
+# email subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib package is used).  Only the submodules
+# email.utils and email.message (basic) are provided; importing
+# other email.* submodules raises ModuleNotFoundError standalone.
+__all__: list = []
+'''
+
+_EMAIL_UTILS = r'''
+# email.utils subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).
+#
+# formatdate/parsedate/parsedate_tz/parsedate_to_datetime/
+# mktime_tz (RFC 2822 dates), parseaddr/formataddr/getaddresses,
+# make_msgid, quote.  Date parsing accepts the common RFC 2822
+# forms (optional weekday, 2/4-digit year, named/numeric zones,
+# comments stripped); obsolete zone names map like CPython.
+import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+__all__ = [
+    "formatdate", "parsedate", "parsedate_tz",
+    "parsedate_to_datetime", "mktime_tz", "parseaddr",
+    "formataddr", "getaddresses", "make_msgid", "quote",
+    "format_datetime", "localtime",
+]
+
+_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul",
+           "Aug", "Sep", "Oct", "Nov", "Dec"]
+_WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+_ZONE_OFFSETS = {
+    "UT": 0, "UTC": 0, "GMT": 0, "Z": 0,
+    "EST": -5 * 3600, "EDT": -4 * 3600,
+    "CST": -6 * 3600, "CDT": -5 * 3600,
+    "MST": -7 * 3600, "MDT": -6 * 3600,
+    "PST": -8 * 3600, "PDT": -7 * 3600,
+}
+
+
+def formatdate(timeval: Any = None, localtime: bool = False,
+               usegmt: bool = False) -> str:
+    if timeval is None:
+        timeval = time.time()
+    if usegmt:
+        localtime = False
+    if localtime:
+        parts: Any = time.localtime(timeval)
+        offset = -time.timezone
+        if time.daylight and parts[8]:
+            offset = -time.altzone
+        sign = "+" if offset >= 0 else "-"
+        offset = abs(offset)
+        zone = sign + "%02d%02d" % (offset // 3600,
+                                     (offset % 3600) // 60)
+    else:
+        parts = time.gmtime(timeval)
+        zone = "-0000"
+        if usegmt:
+            zone = "GMT"
+    return "%s, %02d %s %04d %02d:%02d:%02d %s" % (
+        _WEEKDAYS[parts[6]], parts[2],
+        _MONTHS[parts[1] - 1], parts[0],
+        parts[3], parts[4], parts[5], zone)
+
+
+def format_datetime(dt: Any, usegmt: bool = False) -> str:
+    if dt.tzinfo is None:
+        zone = "-0000"
+    else:
+        offset = dt.utcoffset()
+        seconds = int(offset.total_seconds()) if offset else 0
+        if usegmt and seconds == 0:
+            zone = "GMT"
+        else:
+            sign = "+" if seconds >= 0 else "-"
+            seconds = abs(seconds)
+            zone = sign + "%02d%02d" % (seconds // 3600,
+                                         (seconds % 3600) // 60)
+    return "%s, %02d %s %04d %02d:%02d:%02d %s" % (
+        _WEEKDAYS[dt.weekday()], dt.day, _MONTHS[dt.month - 1],
+        dt.year, dt.hour, dt.minute, dt.second, zone)
+
+
+def localtime(dt: Any = None) -> Any:
+    if dt is None:
+        return datetime.now(timezone.utc).astimezone()
+    if dt.tzinfo is None:
+        raise ValueError("localtime() cannot be applied to a "
+                         "naive datetime")
+    return dt.astimezone()
+
+
+def _strip_comments(text: str) -> str:
+    out: Any = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def parsedate_tz(data: str) -> Any:
+    if not data:
+        return None
+    text = _strip_comments(data).strip()
+    # Drop weekday prefix.
+    if "," in text:
+        head, _sep, rest = text.partition(",")
+        if head.strip()[:3].title() in _WEEKDAYS:
+            text = rest.strip()
+    fields = text.split()
+    if len(fields) < 4:
+        return None
+    try:
+        day = int(fields[0])
+        month_name = fields[1][:3].title()
+        if month_name not in _MONTHS:
+            return None
+        month = _MONTHS.index(month_name) + 1
+        year = int(fields[2])
+        if year < 100:
+            year += 2000 if year < 70 else 1900
+        time_parts = fields[3].split(":")
+        hour = int(time_parts[0])
+        minute = int(time_parts[1]) if len(time_parts) > 1 else 0
+        second = int(time_parts[2]) if len(time_parts) > 2 else 0
+    except (ValueError, IndexError):
+        return None
+    offset: Any = None
+    if len(fields) > 4:
+        zone = fields[4].upper()
+        if zone in _ZONE_OFFSETS:
+            offset = _ZONE_OFFSETS[zone]
+        elif len(zone) == 5 and zone[0] in "+-" and \
+                zone[1:].isdigit():
+            sign = 1 if zone[0] == "+" else -1
+            offset = sign * (int(zone[1:3]) * 3600
+                             + int(zone[3:5]) * 60)
+        elif len(zone) == 1 and zone.isalpha():
+            offset = 0
+    return (year, month, day, hour, minute, second, 0, 1, -1,
+            offset)
+
+
+def parsedate(data: str) -> Any:
+    result = parsedate_tz(data)
+    if result is None:
+        return None
+    return result[:9]
+
+
+def mktime_tz(data: Any) -> Any:
+    if data[9] is None:
+        return time.mktime(data[:9])
+    utc = datetime(data[0], data[1], data[2], data[3], data[4],
+                   data[5], tzinfo=timezone.utc)
+    result = utc.timestamp() - data[9]
+    if result == int(result):
+        return int(result)
+    return result
+
+
+def parsedate_to_datetime(data: str) -> Any:
+    result = parsedate_tz(data)
+    if result is None:
+        raise ValueError("Invalid date value or format "
+                         + repr(data))
+    offset = result[9]
+    if offset is None:
+        return datetime(result[0], result[1], result[2],
+                        result[3], result[4], result[5])
+    tz = timezone(timedelta(seconds=offset))
+    return datetime(result[0], result[1], result[2], result[3],
+                    result[4], result[5], tzinfo=tz)
+
+
+def quote(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def parseaddr(addr: str) -> Any:
+    if not addr:
+        return ("", "")
+    text = _strip_comments(addr).strip()
+    match = re.match(r"^(.*?)<([^<>]*)>\s*$", text)
+    if match is not None:
+        name = match.group(1).strip()
+        if len(name) >= 2 and name[0] == '"' and name[-1] == '"':
+            name = name[1:-1].replace('\\"', '"').replace(
+                "\\\\", "\\")
+        return (name, match.group(2).strip())
+    if "@" in text and " " not in text:
+        return ("", text)
+    parts = text.rsplit(None, 1)
+    if len(parts) == 2 and "@" in parts[1]:
+        return (parts[0].strip().strip('"'), parts[1].strip())
+    return ("", text)
+
+
+def formataddr(pair: Any, charset: str = "utf-8") -> str:
+    name, address = pair
+    if name:
+        if re.search(r'[][\\()<>@,:;".]', name) is not None:
+            name = '"' + quote(name) + '"'
+        return name + " <" + address + ">"
+    return address
+
+
+def getaddresses(fieldvalues: Any) -> Any:
+    result: Any = []
+    for value in fieldvalues:
+        for part in value.split(","):
+            part = part.strip()
+            if part:
+                result.append(parseaddr(part))
+    return result
+
+
+def make_msgid(idstring: Any = None, domain: Any = None) -> str:
+    if domain is None:
+        domain = "pyaot.local"
+    unique = str(time.time()) + "." + str(os.getpid()) + "." \
+        + os.urandom(4).hex()
+    if idstring:
+        unique = idstring + "." + unique
+    return "<" + unique + "@" + domain + ">"
+'''
+
+_EMAIL_MESSAGE = r'''
+# email.message subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).  Basic Message:
+# header storage (case-insensitive lookup, multi-value), payload
+# get/set, walk/is_multipart for list payloads, as_string.
+# Full MIME parsing/generation is not provided standalone.
+from typing import Any
+
+__all__ = ["Message"]
+
+
+class Message:
+    def __init__(self, policy: Any = None):
+        self._names: Any = []
+        self._values: Any = []
+        self._payload: Any = None
+        self.policy: Any = policy
+        self.preamble: Any = None
+        self.epilogue: Any = None
+        self.defects: Any = []
+
+    def __setitem__(self, name: str, value: str) -> None:
+        self._names.append(name)
+        self._values.append(value)
+
+    def __getitem__(self, name: str) -> Any:
+        return self.get(name)
+
+    def __delitem__(self, name: str) -> None:
+        lower = name.lower()
+        names: Any = []
+        values: Any = []
+        for index in range(len(self._names)):
+            if self._names[index].lower() != lower:
+                names.append(self._names[index])
+                values.append(self._values[index])
+        self._names = names
+        self._values = values
+
+    def __contains__(self, name: str) -> bool:
+        lower = name.lower()
+        for n in self._names:
+            if n.lower() == lower:
+                return True
+        return False
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+    def __iter__(self):
+        return list(self._names)
+
+    def keys(self) -> Any:
+        return list(self._names)
+
+    def values(self) -> Any:
+        return list(self._values)
+
+    def items(self) -> Any:
+        result: Any = []
+        for index in range(len(self._names)):
+            result.append((self._names[index],
+                           self._values[index]))
+        return result
+
+    def get(self, name: str, failobj: Any = None) -> Any:
+        lower = name.lower()
+        for index in range(len(self._names)):
+            if self._names[index].lower() == lower:
+                return self._values[index]
+        return failobj
+
+    def get_all(self, name: str, failobj: Any = None) -> Any:
+        lower = name.lower()
+        result: Any = []
+        for index in range(len(self._names)):
+            if self._names[index].lower() == lower:
+                result.append(self._values[index])
+        return result if result else failobj
+
+    def add_header(self, name: str, value: str,
+                   **params: dict[str, Any]) -> None:
+        parts = [value]
+        for key in params:
+            parts.append(key.replace("_", "-") + '="'
+                         + str(params[key]) + '"')
+        self[name] = "; ".join(parts)
+
+    def replace_header(self, name: str, value: str) -> None:
+        lower = name.lower()
+        found = False
+        names: Any = []
+        values: Any = []
+        for index in range(len(self._names)):
+            if self._names[index].lower() == lower:
+                if not found:
+                    names.append(self._names[index])
+                    values.append(value)
+                    found = True
+            else:
+                names.append(self._names[index])
+                values.append(self._values[index])
+        if not found:
+            raise KeyError(name)
+        self._names = names
+        self._values = values
+
+    def get_payload(self, i: Any = None, decode: bool = False) -> Any:
+        if i is None:
+            return self._payload
+        return self._payload[i]
+
+    def set_payload(self, payload: Any,
+                    charset: Any = None) -> None:
+        self._payload = payload
+
+    def is_multipart(self) -> bool:
+        return isinstance(self._payload, list)
+
+    def attach(self, payload: Any) -> None:
+        if self._payload is None:
+            self._payload = []
+        self._payload.append(payload)
+
+    def walk(self) -> Any:
+        yield self
+        if self.is_multipart():
+            for part in self._payload:
+                for sub in part.walk():
+                    yield sub
+
+    def get_content_type(self) -> str:
+        value = self.get("Content-Type", "text/plain")
+        return value.split(";")[0].strip().lower()
+
+    def get_content_maintype(self) -> str:
+        return self.get_content_type().split("/")[0]
+
+    def get_content_subtype(self) -> str:
+        parts = self.get_content_type().split("/")
+        return parts[1] if len(parts) > 1 else ""
+
+    def get_params(self, failobj: Any = None,
+                   header: str = "content-type",
+                   unquote: bool = True) -> Any:
+        value = self.get(header)
+        if value is None:
+            return failobj
+        parts = value.split(";")
+        result: Any = [(parts[0].strip().lower(), "")]
+        for part in parts[1:]:
+            if "=" in part:
+                key, _sep, val = part.partition("=")
+                val = val.strip()
+                if unquote and len(val) >= 2 and \
+                        val[0] == '"' and val[-1] == '"':
+                    val = val[1:-1]
+                result.append((key.strip().lower(), val))
+        return result
+
+    def get_param(self, param: str, failobj: Any = None,
+                  header: str = "content-type",
+                  unquote: bool = True) -> Any:
+        params = self.get_params(None, header, unquote)
+        if params is None:
+            return failobj
+        for pair in params[1:]:
+            if pair[0] == param.lower():
+                return pair[1]
+        return failobj
+
+    def get_filename(self, failobj: Any = None) -> Any:
+        name = self.get_param("filename", None,
+                              "content-disposition")
+        if name is not None:
+            return name
+        return self.get_param("name", failobj)
+
+    def get_charset(self) -> Any:
+        return self.get_param("charset")
+
+    def set_charset(self, charset: Any) -> None:
+        self.replace_header(
+            "Content-Type",
+            self.get_content_type() + '; charset="'
+            + str(charset) + '"')
+
+    def as_string(self, unixfrom: bool = False,
+                  maxheaderlen: int = 0,
+                  policy: Any = None) -> str:
+        lines: Any = []
+        for index in range(len(self._names)):
+            lines.append(self._names[index] + ": "
+                         + self._values[index])
+        lines.append("")
+        if self.is_multipart():
+            for part in self._payload:
+                lines.append(part.as_string())
+        elif self._payload is not None:
+            lines.append(str(self._payload))
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.as_string()
+'''
+
+_CONCURRENT = r'''
+# concurrent subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib package is used).  See
+# concurrent.futures for the sequential-executor limits.
+__all__: list = []
+'''
+
+_CONCURRENT_FUTURES = r'''
+# concurrent.futures subset (embedded pyaot shim, standalone
+# only; under --ffi the real stdlib module is used).
+#
+# HONEST LIMIT: the native runtime is single-threaded, so
+# ThreadPoolExecutor runs submitted work SEQUENTIALLY in the
+# submitting thread and returns already-completed Futures.
+# Results, exceptions, as_completed/wait ordering by submission,
+# and map() semantics match CPython for pure functions; there is
+# no parallelism and no speedup, and work that blocks waiting
+# for another submitted task will deadlock-free complete in
+# order instead.  ProcessPoolExecutor raises NotImplementedError
+# (no fake processes).  Future itself is a real state machine
+# with callbacks, cancellation of pending futures, and
+# result/exception timeouts (already-done futures never block).
+import time
+from typing import Any
+
+__all__ = [
+    "Future", "Executor", "ThreadPoolExecutor",
+    "ProcessPoolExecutor", "wait", "as_completed",
+    "CancelledError", "TimeoutError", "BrokenExecutor",
+    "ALL_COMPLETED", "FIRST_COMPLETED", "FIRST_EXCEPTION",
+]
+
+ALL_COMPLETED = "ALL_COMPLETED"
+FIRST_COMPLETED = "FIRST_COMPLETED"
+FIRST_EXCEPTION = "FIRST_EXCEPTION"
+
+class CancelledError(Exception):
+    pass
+
+
+class TimeoutError(Exception):
+    pass
+
+
+class BrokenExecutor(RuntimeError):
+    pass
+
+
+class Future:
+    def __init__(self):
+        self._state = "PENDING"
+        self._result: Any = None
+        self._exception: Any = None
+        self._callbacks: Any = []
+
+    def cancel(self) -> bool:
+        if self._state in ("RUNNING", "FINISHED"):
+            return False
+        if self._state == "CANCELLED":
+            return True
+        self._state = "CANCELLED"
+        self._invoke_callbacks()
+        return True
+
+    def cancelled(self) -> bool:
+        return self._state == "CANCELLED"
+
+    def running(self) -> bool:
+        return self._state == "RUNNING"
+
+    def done(self) -> bool:
+        return self._state in ("CANCELLED", "FINISHED")
+
+    def _invoke_callbacks(self) -> None:
+        callbacks = self._callbacks
+        self._callbacks = []
+        for callback in callbacks:
+            callback(self)
+
+    def add_done_callback(self, fn: Any) -> None:
+        if self.done():
+            fn(self)
+        else:
+            self._callbacks.append(fn)
+
+    def result(self, timeout: Any = None) -> Any:
+        if self._state == "CANCELLED":
+            raise CancelledError()
+        if self._state == "FINISHED":
+            if self._exception is not None:
+                raise self._exception
+            return self._result
+        raise TimeoutError()
+
+    def exception(self, timeout: Any = None) -> Any:
+        if self._state == "CANCELLED":
+            raise CancelledError()
+        if self._state == "FINISHED":
+            return self._exception
+        raise TimeoutError()
+
+    def set_running_or_notify_cancel(self) -> bool:
+        if self._state == "CANCELLED":
+            return False
+        if self._state == "PENDING":
+            self._state = "RUNNING"
+            return True
+        raise RuntimeError(
+            "Future in unexpected state: " + self._state)
+
+    def set_result(self, result: Any) -> None:
+        if self._state in ("CANCELLED", "FINISHED"):
+            raise RuntimeError(
+                "Future in unexpected state: " + self._state)
+        self._result = result
+        self._state = "FINISHED"
+        self._invoke_callbacks()
+
+    def set_exception(self, exception: Any) -> None:
+        if self._state in ("CANCELLED", "FINISHED"):
+            raise RuntimeError(
+                "Future in unexpected state: " + self._state)
+        self._exception = exception
+        self._state = "FINISHED"
+        self._invoke_callbacks()
+
+    def __repr__(self) -> str:
+        if self._state == "FINISHED":
+            if self._exception is not None:
+                return "<Future at " + hex(id(self)) \
+                    + " state=finished raised " \
+                    + type(self._exception).__name__ + ">"
+            return "<Future at " + hex(id(self)) \
+                + " state=finished returned " \
+                + type(self._result).__name__ + ">"
+        return "<Future at " + hex(id(self)) + " state=" \
+            + self._state.lower() + ">"
+
+
+class Executor:
+    def submit(self, fn: Any, /, *args: list[Any],
+               **kwargs: dict[str, Any]) -> Any:
+        raise NotImplementedError
+
+    def map(self, fn: Any, *iterables: list[Any],
+            timeout: Any = None, chunksize: int = 1) -> Any:
+        columns: Any = [list(iterable) for iterable in iterables]
+        futures: Any = []
+        if columns:
+            for index in range(len(columns[0])):
+                args = [column[index] for column in columns]
+                futures.append(self.submit(fn, *args))
+        return iter([future.result(timeout)
+                     for future in futures])
+
+    def shutdown(self, wait: bool = True,
+                 cancel_futures: bool = False) -> None:
+        return None
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any,
+                 tb: Any) -> None:
+        self.shutdown(wait=True)
+
+
+class ThreadPoolExecutor(Executor):
+    """Sequential executor (see module notes): submit() runs the
+    callable immediately in this thread."""
+
+    def __init__(self, max_workers: Any = None,
+                 thread_name_prefix: str = "",
+                 initializer: Any = None,
+                 initargs: Any = ()):
+        self._max_workers = max_workers
+        self._shutdown = False
+        if initializer is not None:
+            initializer(*initargs)
+
+    def submit(self, fn: Any, /, *args: list[Any],
+               **kwargs: dict[str, Any]) -> Any:
+        if self._shutdown:
+            raise RuntimeError(
+                "cannot schedule new futures after shutdown")
+        future = Future()
+        future.set_running_or_notify_cancel()
+        try:
+            result = fn(*args, **kwargs)
+        except BaseException as exc:
+            future.set_exception(exc)
+        else:
+            future.set_result(result)
+        return future
+
+    def shutdown(self, wait: bool = True,
+                 cancel_futures: bool = False) -> None:
+        self._shutdown = True
+
+
+class ProcessPoolExecutor(Executor):
+    def __init__(self, max_workers: Any = None,
+                 mp_context: Any = None,
+                 initializer: Any = None,
+                 initargs: Any = (),
+                 max_tasks_per_child: Any = None):
+        raise NotImplementedError(
+            "ProcessPoolExecutor is not available in the "
+            "standalone pyaot runtime; use --ffi")
+
+
+def wait(fs: Any, timeout: Any = None,
+         return_when: str = ALL_COMPLETED) -> Any:
+    done: Any = set()
+    not_done: Any = set()
+    for future in fs:
+        if future.done():
+            done.add(future)
+        else:
+            not_done.add(future)
+    return (done, not_done)
+
+
+def as_completed(fs: Any, timeout: Any = None) -> Any:
+    # Sequential executor: futures complete in submission order.
+    for future in fs:
+        yield future
+'''
+
+_XML = r'''
+# xml subset (embedded pyaot shim, standalone only; under --ffi
+# the real stdlib package is used).  Only xml.etree.ElementTree
+# is provided; xml.sax/xml.dom are not (g4f does not use them).
+__all__: list = []
+'''
+
+_XML_ETREE = r'''
+# xml.etree subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib package is used).  See
+# xml.etree.ElementTree for the supported surface.
+__all__: list = []
+'''
+
+_XML_ETREE_ELEMENTTREE = r'''
+# xml.etree.ElementTree subset (embedded pyaot shim, standalone
+# only; under --ffi the real stdlib module is used).
+#
+# A real XML parser: elements/attributes/text/tail, namespaces
+# (tags and attribute names become "{uri}local" like CPython),
+# CDATA, character/entity references (the five predefined plus
+# numeric), comments and processing instructions (skipped unless
+# insert_comments/insert_pis via XMLParser), DOCTYPE skipped
+# (internal entities are NOT expanded -- undefined entities are
+# a ParseError, like expat without external DTD).
+# Element API: append/extend/insert/remove/clear, get/set/keys/
+# items, find/findall/findtext/iterfind with the common path
+# forms (tag, ./tag, .//tag, *, {uri}tag, prefix:tag with a
+# namespaces dict, tag[@attr], tag[@attr='value'], tag[n],
+# tag[last()]), iter/itertext, tostring/tostringlist, indent,
+# ElementTree parse/write, SubElement, Comment,
+# ProcessingInstruction, register_namespace.
+# Limits: no DTD validation/entity expansion, no incremental
+# pull parser (XMLPullParser raises NotImplementedError),
+# iterparse reads the whole input, default-namespace
+# serialization uses ns0:-style prefixes unless registered.
+import re
+from typing import Any
+
+__all__ = [
+    "Element", "SubElement", "ElementTree", "Comment",
+    "ProcessingInstruction", "PI", "ParseError", "XMLParser",
+    "XMLPullParser", "TreeBuilder", "fromstring",
+    "fromstringlist", "XML", "tostring", "tostringlist",
+    "parse", "iterparse", "indent", "register_namespace",
+    "dump", "QName", "canonicalize",
+]
+
+_namespace_map: Any = {}
+_namespace_prefixes: Any = {}
+
+
+def register_namespace(prefix: str, uri: str) -> None:
+    if re.match(r"ns\d+$", prefix) is not None:
+        raise ValueError("Prefix format reserved for internal use")
+    _namespace_map[uri] = prefix
+    _namespace_prefixes[prefix] = uri
+
+
+class ParseError(SyntaxError):
+    # Message stored explicitly: the native runtime does not
+    # preserve SyntaxError args for str().
+    def __init__(self, message: str = ""):
+        self._message = message
+
+    def __str__(self) -> str:
+        return self._message
+
+
+class QName:
+    def __init__(self, text_or_uri: Any, tag: Any = None):
+        if tag is not None:
+            self.text = "{" + text_or_uri + "}" + tag
+        else:
+            self.text = text_or_uri
+
+    def __str__(self) -> str:
+        return self.text
+
+    def __repr__(self) -> str:
+        return "<QName " + repr(self.text) + ">"
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, QName):
+            return self.text == other.text
+        if isinstance(other, str):
+            return self.text == other
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self.text)
+
+
+def _qname_text(value: Any) -> str:
+    if isinstance(value, QName):
+        return value.text
+    return value
+
+
+class Element:
+    def __init__(self, tag: Any, attrib: Any = None,
+                 **extra: dict[str, Any]):
+        self.tag: Any = _qname_text(tag)
+        self.attrib: Any = {}
+        if attrib:
+            for key in attrib:
+                self.attrib[_qname_text(key)] = attrib[key]
+        for key in extra:
+            self.attrib[key] = extra[key]
+        self.text: Any = None
+        self.tail: Any = None
+        self._children: Any = []
+
+    def __repr__(self) -> str:
+        return "<Element " + repr(self.tag) + " at " \
+            + hex(id(self)) + ">"
+
+    def __len__(self) -> int:
+        return len(self._children)
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._children[index]
+
+    def __setitem__(self, index: Any, element: Any) -> None:
+        self._children[index] = element
+
+    def __delitem__(self, index: Any) -> None:
+        del self._children[index]
+
+    def __iter__(self) -> Any:
+        return iter(list(self._children))
+
+    def __bool__(self) -> bool:
+        return True
+
+    def append(self, element: Any) -> None:
+        self._children.append(element)
+
+    def extend(self, elements: Any) -> None:
+        for element in elements:
+            self._children.append(element)
+
+    def insert(self, index: int, element: Any) -> None:
+        self._children.insert(index, element)
+
+    def remove(self, element: Any) -> None:
+        self._children.remove(element)
+
+    def clear(self) -> None:
+        self.attrib.clear()
+        self._children.clear()
+        self.text = None
+        self.tail = None
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self.attrib.get(_qname_text(key), default)
+
+    def set(self, key: Any, value: Any) -> None:
+        self.attrib[_qname_text(key)] = value
+
+    def keys(self) -> Any:
+        return list(self.attrib.keys())
+
+    def items(self) -> Any:
+        return list(self.attrib.items())
+
+    def iter(self, tag: Any = None) -> Any:
+        wanted = _qname_text(tag) if tag is not None else None
+        if wanted is None or wanted == "*" or self.tag == wanted:
+            yield self
+        for child in self._children:
+            for descendant in child.iter(tag):
+                yield descendant
+
+    def itertext(self) -> Any:
+        if self.text:
+            yield self.text
+        for child in self._children:
+            for text in child.itertext():
+                yield text
+            if child.tail:
+                yield child.tail
+
+    def find(self, path: str, namespaces: Any = None) -> Any:
+        for element in self.iterfind(path, namespaces):
+            return element
+        return None
+
+    def findall(self, path: str, namespaces: Any = None) -> Any:
+        return list(self.iterfind(path, namespaces))
+
+    def findtext(self, path: str, default: Any = None,
+                 namespaces: Any = None) -> Any:
+        element = self.find(path, namespaces)
+        if element is None:
+            return default
+        return element.text if element.text is not None else ""
+
+    def iterfind(self, path: str,
+                 namespaces: Any = None) -> Any:
+        for element in _find_path(self, path, namespaces):
+            yield element
+
+    def makeelement(self, tag: Any, attrib: Any) -> Any:
+        return Element(tag, attrib)
+
+
+def SubElement(parent: Any, tag: Any, attrib: Any = None,
+               **extra: dict[str, Any]) -> Any:
+    element = Element(tag, attrib, **extra)
+    parent.append(element)
+    return element
+
+
+def Comment(text: Any = None) -> Any:
+    element = Element(Comment)
+    element.text = text
+    return element
+
+
+def ProcessingInstruction(target: str, text: Any = None) -> Any:
+    element = Element(ProcessingInstruction)
+    element.text = target + (" " + text if text else "")
+    return element
+
+
+PI = ProcessingInstruction
+
+
+def _split_tag(tag: str) -> Any:
+    if tag.startswith("{"):
+        uri, _sep, local = tag[1:].partition("}")
+        return (uri, local)
+    return (None, tag)
+
+
+def _resolve_path_tag(tag: str, namespaces: Any) -> str:
+    if tag == "*" or tag.startswith("{"):
+        return tag
+    if ":" in tag:
+        prefix, _sep, local = tag.partition(":")
+        if namespaces and prefix in namespaces:
+            return "{" + namespaces[prefix] + "}" + local
+        if prefix in _namespace_prefixes:
+            return "{" + _namespace_prefixes[prefix] + "}" + local
+        raise SyntaxError("prefix " + repr(prefix)
+                          + " not found in prefix map")
+    if namespaces and "" in namespaces:
+        return "{" + namespaces[""] + "}" + tag
+    return tag
+
+
+def _match_step(element: Any, step: str, namespaces: Any) -> bool:
+    # step forms: tag, *, tag[@attr], tag[@attr='v'], tag[n],
+    # tag[last()], tag[.='text'] handled by caller for position.
+    predicate = None
+    tag = step
+    if "[" in step and step.endswith("]"):
+        tag, _sep, rest = step.partition("[")
+        predicate = rest[:-1]
+    wanted = _resolve_path_tag(tag, namespaces) if tag else "*"
+    if wanted != "*" and element.tag != wanted:
+        return False
+    if predicate is None:
+        return True
+    if predicate.startswith("@"):
+        body = predicate[1:]
+        if "=" in body:
+            name, _sep, value = body.partition("=")
+            value = value.strip().strip("'\"")
+            name = _resolve_path_tag(name.strip(), namespaces)
+            return element.get(name) == value
+        name = _resolve_path_tag(body.strip(), namespaces)
+        return name in element.attrib
+    if predicate.startswith(".="):
+        value = predicate[2:].strip().strip("'\"")
+        return (element.text or "") == value
+    if predicate.isdigit() or predicate == "last()":
+        return True
+    return True
+
+
+def _find_path(root: Any, path: str, namespaces: Any) -> Any:
+    if path.startswith("/"):
+        raise SyntaxError(
+            "absolute paths are not supported by this subset")
+    steps: Any = []
+    current_step = ""
+    brace_depth = 0
+    for ch in path:
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+        if ch == "/" and brace_depth == 0:
+            if current_step:
+                steps.append(current_step)
+            current_step = ""
+        else:
+            current_step += ch
+    if current_step:
+        steps.append(current_step)
+    descendant_first = path.startswith(".//")
+    if steps and steps[0] == ".":
+        steps = steps[1:]
+    current: Any = [root]
+    for index, step in enumerate(steps):
+        descendant = descendant_first and index == 0
+        if step == "..":
+            raise SyntaxError(
+                "parent axis is not supported by this subset")
+        matched: Any = []
+        for element in current:
+            if descendant:
+                candidates = []
+                for node in element.iter():
+                    if node is not element:
+                        candidates.append(node)
+            else:
+                candidates = list(element._children)
+            step_matched = [c for c in candidates
+                            if _match_step(c, step, namespaces)]
+            # Positional predicates apply per parent.
+            if "[" in step and step.endswith("]"):
+                predicate = step[step.index("[") + 1:-1]
+                if predicate.isdigit():
+                    position = int(predicate) - 1
+                    step_matched = step_matched[position:position + 1] \
+                        if 0 <= position < len(step_matched) else []
+                elif predicate == "last()":
+                    step_matched = step_matched[-1:] \
+                        if step_matched else []
+            matched.extend(step_matched)
+        current = matched
+        descendant_first = False
+        if path.startswith(".//") and index == 0:
+            pass
+    # ".//" between steps: re-split handling for a//b
+    if "//" in path and "{" not in path and not path.startswith(".//"):
+        parts = path.split("//")
+        current = [root]
+        for part_index, part in enumerate(parts):
+            if part_index == 0:
+                current = _find_path(root, part, namespaces) \
+                    if part else [root]
+            else:
+                collected: Any = []
+                for element in current:
+                    collected.extend(
+                        _find_path(element, ".//" + part,
+                                   namespaces))
+                current = collected
+    return current
+
+
+_ENTITIES = {
+    "amp": "&", "lt": "<", "gt": ">", "apos": "'", "quot": '"',
+}
+_ENTITY_RE = re.compile(r"&(#x[0-9a-fA-F]+|#\d+|[A-Za-z]+);")
+
+
+def _error_at(text: str, pos: int,
+              message: str) -> ParseError:
+    before = text[:pos]
+    line = before.count("\n") + 1
+    last_newline = before.rfind("\n")
+    column = pos - last_newline - 1
+    return ParseError(message + ": line " + str(line)
+                      + ", column " + str(column))
+
+
+def _unescape(text: str, full: str = "",
+              offset: int = 0) -> str:
+    if "&" not in text:
+        return text
+    parts: Any = []
+    pos = 0
+    while True:
+        amp = text.find("&", int(pos))
+        if amp < 0:
+            parts.append(text[pos:])
+            break
+        semi = text.find(";", int(amp) + 1)
+        if semi < 0 or semi - amp > 12:
+            raise ParseError("not well-formed (invalid token)")
+        body = text[amp + 1:semi]
+        parts.append(text[pos:amp])
+        if body.startswith("#x"):
+            parts.append(chr(int(body[2:], 16)))
+        elif body.startswith("#"):
+            parts.append(chr(int(body[1:])))
+        elif body in _ENTITIES:
+            parts.append(_ENTITIES[body])
+        else:
+            raise _error_at(full if full else text,
+                            offset + amp, "undefined entity")
+        pos = semi + 1
+    return "".join(parts)
+
+
+class TreeBuilder:
+    def __init__(self, element_factory: Any = None,
+                 comment_factory: Any = None,
+                 pi_factory: Any = None,
+                 insert_comments: bool = False,
+                 insert_pis: bool = False):
+        self._factory: Any = element_factory or Element
+        self._comment_factory: Any = comment_factory
+        self._pi_factory: Any = pi_factory
+        self.insert_comments = insert_comments
+        self.insert_pis = insert_pis
+        self._stack: Any = []
+        self._root: Any = None
+        self._last: Any = None
+
+    def start(self, tag: str, attrs: Any) -> Any:
+        element = self._factory(tag, attrs)
+        if self._stack:
+            self._stack[-1].append(element)
+        elif self._root is None:
+            self._root = element
+        self._stack.append(element)
+        self._last = element
+        return element
+
+    def end(self, tag: str) -> Any:
+        element = self._stack.pop()
+        self._last = element
+        return element
+
+    def data(self, data: str) -> None:
+        if not self._stack:
+            return None
+        current = self._stack[-1]
+        if len(current._children) == 0:
+            current.text = (current.text or "") + data
+        else:
+            last_child = current._children[-1]
+            last_child.tail = (last_child.tail or "") + data
+
+    def comment(self, text: str) -> Any:
+        if self._comment_factory is not None:
+            element = self._comment_factory(text)
+        elif self.insert_comments:
+            element = Comment(text)
+        else:
+            return None
+        if self._stack:
+            self._stack[-1].append(element)
+        self._last = element
+        return element
+
+    def pi(self, target: str, text: Any = None) -> Any:
+        if self._pi_factory is not None:
+            element = self._pi_factory(target, text)
+        elif self.insert_pis:
+            element = ProcessingInstruction(target, text)
+        else:
+            return None
+        if self._stack:
+            self._stack[-1].append(element)
+        self._last = element
+        return element
+
+    def close(self) -> Any:
+        return self._root
+
+
+class XMLParser:
+    def __init__(self, *, target: Any = None,
+                 encoding: Any = None):
+        self._target: Any = target or TreeBuilder()
+        self._buffer = ""
+
+    def feed(self, data: Any) -> None:
+        if isinstance(data, (bytes, bytearray)):
+            data = bytes(data).decode("utf-8")
+        self._buffer += data
+
+    def close(self) -> Any:
+        _parse_into(self._buffer, self._target)
+        self._buffer = ""
+        return self._target.close()
+
+    def flush(self) -> None:
+        return None
+
+
+class XMLPullParser:
+    def __init__(self, events: Any = None, *,
+                 _parser: Any = None):
+        raise NotImplementedError(
+            "XMLPullParser is not available in the standalone "
+            "pyaot runtime; use --ffi")
+
+
+_NAME_RE = r"[^\s<>/=]+"
+_START_TAG_RE = re.compile(
+    r"<(" + _NAME_RE + r")((?:\s+" + _NAME_RE +
+    r"\s*=\s*(?:\"[^\"]*\"|'[^']*'))*)\s*(/?)>", re.DOTALL)
+_ATTR_RE = re.compile(
+    r"(" + _NAME_RE + r")\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
+
+
+def _parse_into(source: str, builder: Any) -> None:
+    text: str = source
+    pos = 0
+    length = len(text)
+    ns_stack: Any = [{}]
+    open_tags: Any = []
+    root_seen = False
+    while pos < length:
+        lt = text.find("<", int(pos))
+        if lt < 0:
+            data = text[pos:]
+            if data.strip() and not open_tags:
+                if root_seen:
+                    raise ParseError(
+                        "junk after document element")
+                raise _error_at(text, pos, "syntax error")
+            if open_tags:
+                builder.data(_unescape(data, text, pos))
+            break
+        if lt > pos:
+            data = text[pos:lt]
+            if open_tags:
+                builder.data(_unescape(data, text, pos))
+            elif data.strip():
+                raise _error_at(text, pos, "syntax error")
+        if text.startswith("<!--", lt):
+            end = text.find("-->", int(lt) + 4)
+            if end < 0:
+                raise ParseError("unclosed comment")
+            builder.comment(text[lt + 4:end])
+            pos = end + 3
+        elif text.startswith("<![CDATA[", lt):
+            end = text.find("]]>", int(lt) + 9)
+            if end < 0:
+                raise ParseError("unclosed CDATA section")
+            if open_tags:
+                builder.data(text[lt + 9:end])
+            pos = end + 3
+        elif text.startswith("<!", lt):
+            # DOCTYPE or other declaration: skip, honoring an
+            # internal subset in brackets.
+            depth = 0
+            cursor = lt + 2
+            while cursor < length:
+                ch = text[cursor]
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                elif ch == ">" and depth <= 0:
+                    break
+                cursor += 1
+            if cursor >= length:
+                raise ParseError("unclosed declaration")
+            pos = cursor + 1
+        elif text.startswith("<?", lt):
+            end = text.find("?>", int(lt) + 2)
+            if end < 0:
+                raise ParseError(
+                    "unclosed processing instruction")
+            body = text[lt + 2:end].strip()
+            parts = body.split(None, 1)
+            target = parts[0] if parts else ""
+            if target.lower() != "xml":
+                builder.pi(target,
+                           parts[1] if len(parts) > 1 else None)
+            pos = end + 2
+        elif text.startswith("</", lt):
+            end = text.find(">", int(lt) + 2)
+            if end < 0:
+                raise ParseError("unclosed end tag")
+            name = text[lt + 2:end].strip()
+            if not open_tags or open_tags[-1] != name:
+                raise _error_at(text, lt + 2, "mismatched tag")
+            open_tags.pop()
+            builder.end(_qualified(name, ns_stack))
+            ns_stack.pop()
+            pos = end + 1
+        else:
+            match = _START_TAG_RE.match(text, lt)
+            if match is None:
+                raise ParseError(
+                    "not well-formed (invalid token)")
+            name = match.group(1)
+            attr_text = match.group(2)
+            self_closing = match.group(3) == "/"
+            if not open_tags:
+                if root_seen:
+                    raise ParseError(
+                        "junk after document element")
+                root_seen = True
+            # Namespace declarations first.
+            scope = dict(ns_stack[-1])
+            raw_names: Any = []
+            raw_values: Any = []
+            for attr_match in _ATTR_RE.finditer(attr_text):
+                attr_name = attr_match.group(1)
+                attr_value = attr_match.group(2)
+                if attr_value is None:
+                    attr_value = attr_match.group(3)
+                attr_value = _unescape(attr_value, text, lt)
+                if attr_name == "xmlns":
+                    scope[""] = attr_value
+                elif attr_name.startswith("xmlns:"):
+                    scope[attr_name[6:]] = attr_value
+                else:
+                    raw_names.append(attr_name)
+                    raw_values.append(attr_value)
+            attrs: Any = {}
+            for raw_index in range(len(raw_names)):
+                attrs[_qualified(raw_names[raw_index], [scope],
+                                 attribute=True)] = \
+                    raw_values[raw_index]
+            tag = _qualified(name, [scope])
+            builder.start(tag, attrs)
+            if self_closing:
+                builder.end(tag)
+            else:
+                open_tags.append(name)
+                ns_stack.append(scope)
+            pos = match.end()
+    if open_tags:
+        raise ParseError("no element found: unclosed tag "
+                         + open_tags[-1])
+    if not root_seen:
+        raise ParseError("no element found: line 1, column 0")
+
+
+def _split_qname(name: str, _unused: Any, _stack: Any) -> Any:
+    if ":" in name:
+        prefix, _sep, local = name.partition(":")
+        return (prefix, local)
+    return (None, name)
+
+
+def _qualified(name: str, ns_stack: Any,
+               attribute: bool = False) -> str:
+    scope = ns_stack[-1] if ns_stack else {}
+    if ":" in name:
+        prefix, _sep, local = name.partition(":")
+        if prefix == "xml":
+            return "{http://www.w3.org/XML/1998/namespace}" + local
+        uri = scope.get(prefix)
+        if uri is None:
+            raise ParseError("unbound prefix: " + prefix)
+        return "{" + uri + "}" + local
+    if not attribute:
+        uri = scope.get("")
+        if uri:
+            return "{" + uri + "}" + name
+    return name
+
+
+def fromstring(text: Any, parser: Any = None) -> Any:
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8")
+    if parser is None:
+        parser = XMLParser()
+    parser.feed(text)
+    return parser.close()
+
+
+XML = fromstring
+
+
+def fromstringlist(sequence: Any, parser: Any = None) -> Any:
+    return fromstring("".join(sequence), parser)
+
+
+def parse(source: Any, parser: Any = None) -> Any:
+    if hasattr(source, "read"):
+        text = source.read()
+    else:
+        with open(source, "rb") as handle:
+            text = handle.read()
+    root = fromstring(text, parser)
+    return ElementTree(root)
+
+
+def iterparse(source: Any, events: Any = None,
+              parser: Any = None) -> Any:
+    tree = parse(source, parser)
+    root = tree.getroot()
+    wanted = events or ("end",)
+    for element in root.iter():
+        if "start" in wanted:
+            yield ("start", element)
+        if "end" in wanted:
+            yield ("end", element)
+
+
+class ElementTree:
+    def __init__(self, element: Any = None, file: Any = None):
+        self._root: Any = element
+        if file is not None:
+            self.parse(file)
+
+    def getroot(self) -> Any:
+        return self._root
+
+    def _setroot(self, element: Any) -> None:
+        self._root = element
+
+    def parse(self, source: Any, parser: Any = None) -> Any:
+        tree = parse(source, parser)
+        self._root = tree.getroot()
+        return self._root
+
+    def write(self, file_or_filename: Any,
+              encoding: Any = None, xml_declaration: Any = None,
+              default_namespace: Any = None,
+              method: str = "xml",
+              short_empty_elements: bool = True) -> None:
+        data = tostring(self._root, encoding=encoding,
+                        xml_declaration=xml_declaration,
+                        default_namespace=default_namespace,
+                        method=method,
+                        short_empty_elements=short_empty_elements)
+        if hasattr(file_or_filename, "write"):
+            file_or_filename.write(data)
+        else:
+            mode = "wb" if isinstance(data, bytes) else "w"
+            with open(file_or_filename, mode) as handle:
+                handle.write(data)
+
+    def find(self, path: str, namespaces: Any = None) -> Any:
+        return self._root.find(path, namespaces)
+
+    def findall(self, path: str, namespaces: Any = None) -> Any:
+        return self._root.findall(path, namespaces)
+
+    def findtext(self, path: str, default: Any = None,
+                 namespaces: Any = None) -> Any:
+        return self._root.findtext(path, default, namespaces)
+
+    def iterfind(self, path: str,
+                 namespaces: Any = None) -> Any:
+        return self._root.iterfind(path, namespaces)
+
+    def iter(self, tag: Any = None) -> Any:
+        return self._root.iter(tag)
+
+
+def _escape_text(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;") \
+        .replace(">", "&gt;")
+
+
+def _escape_attr(text: str) -> str:
+    return _escape_text(text).replace('"', "&quot;") \
+        .replace("\n", "&#10;").replace("\r", "&#13;") \
+        .replace("\t", "&#09;")
+
+
+def _collect_namespaces(element: Any, found: Any) -> None:
+    for name in [element.tag] + list(element.attrib.keys()):
+        if isinstance(name, str) and name.startswith("{"):
+            uri, _local = _split_tag(name)
+            if uri not in found:
+                found.append(uri)
+    for child in element._children:
+        _collect_namespaces(child, found)
+
+
+def tostring(element: Any, encoding: Any = None,
+             method: str = "xml", *,
+             xml_declaration: Any = None,
+             default_namespace: Any = None,
+             short_empty_elements: bool = True) -> Any:
+    if method == "text":
+        text = "".join(element.itertext())
+        if encoding is None or encoding == "unicode":
+            return text
+        return text.encode(encoding)
+    if method not in ("xml", "html"):
+        raise ValueError("unknown method " + repr(method))
+    namespaces: Any = []
+    _collect_namespaces(element, namespaces)
+    prefixes: Any = {}
+    declarations: Any = []
+    counter = 0
+    for uri in namespaces:
+        if default_namespace is not None and \
+                uri == default_namespace:
+            prefixes[uri] = ""
+            declarations.append('xmlns="' + _escape_attr(uri)
+                                + '"')
+        elif uri in _namespace_map:
+            prefix = _namespace_map[uri]
+            prefixes[uri] = prefix
+            declarations.append("xmlns:" + prefix + '="'
+                                + _escape_attr(uri) + '"')
+        else:
+            prefix = "ns" + str(counter)
+            counter += 1
+            prefixes[uri] = prefix
+            declarations.append("xmlns:" + prefix + '="'
+                                + _escape_attr(uri) + '"')
+    parts: Any = []
+    _serialize(element, parts, prefixes, method,
+               short_empty_elements, declarations)
+    text = "".join(parts)
+    if xml_declaration or (xml_declaration is None and
+                           encoding not in (None, "unicode",
+                                            "us-ascii")):
+        decl_encoding = encoding if encoding not in (
+            None, "unicode") else "utf-8"
+        text = "<?xml version='1.0' encoding='" \
+            + decl_encoding + "'?>\n" + text
+    if encoding is None or encoding == "unicode":
+        return text
+    return text.encode(encoding)
+
+
+def _qualified_name(name: Any, prefixes: Any) -> str:
+    if not isinstance(name, str):
+        return str(name)
+    if name.startswith("{"):
+        uri, local = _split_tag(name)
+        prefix = prefixes.get(uri, "")
+        if prefix:
+            return prefix + ":" + local
+        return local
+    return name
+
+
+def _serialize(element: Any, parts: Any, prefixes: Any,
+               method: str, short_empty: bool,
+               declarations: Any = None) -> None:
+    if element.tag is Comment:
+        parts.append("<!--" + (element.text or "") + "-->")
+        if element.tail:
+            parts.append(_escape_text(element.tail))
+        return None
+    if element.tag is ProcessingInstruction:
+        parts.append("<?" + (element.text or "") + "?>")
+        if element.tail:
+            parts.append(_escape_text(element.tail))
+        return None
+    tag = _qualified_name(element.tag, prefixes)
+    parts.append("<" + tag)
+    if declarations:
+        for declaration in declarations:
+            parts.append(" " + declaration)
+    for key in element.attrib:
+        parts.append(" " + _qualified_name(key, prefixes)
+                     + '="' + _escape_attr(
+                         str(element.attrib[key])) + '"')
+    children = element._children
+    if not children and not element.text:
+        if method == "html" or not short_empty:
+            parts.append("></" + tag + ">")
+        else:
+            parts.append(" />")
+    else:
+        parts.append(">")
+        if element.text:
+            parts.append(_escape_text(element.text))
+        for child in children:
+            _serialize(child, parts, prefixes, method,
+                       short_empty)
+        parts.append("</" + tag + ">")
+    if element.tail:
+        parts.append(_escape_text(element.tail))
+
+
+def tostringlist(element: Any, encoding: Any = None,
+                 method: str = "xml", **kwargs: dict[str, Any]) -> Any:
+    return [tostring(element, encoding, method, **kwargs)]
+
+
+def dump(element: Any) -> None:
+    import sys
+    sys.stdout.write(tostring(element, encoding="unicode"))
+    sys.stdout.write("\n")
+
+
+def indent(tree: Any, space: str = "  ",
+           level: int = 0) -> None:
+    root = tree.getroot() if isinstance(tree, ElementTree) \
+        else tree
+    _indent(root, space, level)
+
+
+def _indent(element: Any, space: str, level: int) -> None:
+    children = element._children
+    if not children:
+        return None
+    if not element.text or not element.text.strip():
+        element.text = "\n" + space * (level + 1)
+    for index, child in enumerate(children):
+        _indent(child, space, level + 1)
+        if not child.tail or not child.tail.strip():
+            if index == len(children) - 1:
+                child.tail = "\n" + space * level
+            else:
+                child.tail = "\n" + space * (level + 1)
+
+
+def canonicalize(xml_data: Any = None, *, out: Any = None,
+                 from_file: Any = None, **kwargs: dict[str, Any]) -> Any:
+    raise NotImplementedError(
+        "canonicalize is not available in the standalone "
+        "pyaot runtime; use --ffi")
+'''
+
+_FNMATCH = r'''
+# fnmatch subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  fnmatch/fnmatchcase/
+# filter/translate with CPython pattern semantics (* ? [seq]
+# [!seq]), case-normalized via os.path.normcase.
+import os
+import re
+from typing import Any
+
+__all__ = ["fnmatch", "fnmatchcase", "filter", "translate"]
+
+
+def translate(pat: str) -> str:
+    i = 0
+    n = len(pat)
+    res = ""
+    while i < n:
+        c = pat[i]
+        i += 1
+        if c == "*":
+            if i < n and pat[i] == "*":
+                # collapse consecutive stars (pathlib-style ** is
+                # not special in fnmatch)
+                while i < n and pat[i] == "*":
+                    i += 1
+            res += ".*"
+        elif c == "?":
+            res += "."
+        elif c == "[":
+            j = i
+            if j < n and pat[j] == "!":
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                res += "\\["
+            else:
+                stuff = pat[i:j].replace("\\", "\\\\")
+                i = j + 1
+                if stuff[0] == "!":
+                    stuff = "^" + stuff[1:]
+                elif stuff[0] == "^":
+                    stuff = "\\" + stuff
+                res += "[" + stuff + "]"
+        else:
+            res += re.escape(c)
+    return "(?s:" + res + ")\\Z"
+
+
+def fnmatchcase(name: str, pat: str) -> bool:
+    return re.match(translate(pat), name) is not None
+
+
+def fnmatch(name: str, pat: str) -> bool:
+    # os.path.normcase is the identity on POSIX.
+    return fnmatchcase(name, pat)
+
+
+def filter(names: list[str], pat: str) -> list[str]:
+    result: list[str] = []
+    translated = translate(pat)
+    for name in names:
+        if re.match(translated, name) is not None:
+            result.append(name)
+    return result
+'''
+
+_POSIXPATH = r'''
+# posixpath subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  POSIX path string
+# operations; abspath/realpath use os.getcwd/os.path where the
+# filesystem is involved.
+import os
+from typing import Any
+
+__all__ = ["basename", "dirname", "join", "split", "splitext",
+           "normpath", "abspath", "isabs", "exists", "isdir",
+           "isfile", "expanduser", "expandvars", "normcase",
+           "commonpath", "relpath", "sep", "altsep", "curdir",
+           "pardir", "extsep", "pathsep", "defpath", "devnull"]
+
+sep = "/"
+altsep = None
+curdir = "."
+pardir = ".."
+extsep = "."
+pathsep = ":"
+defpath = "/bin:/usr/bin"
+devnull = "/dev/null"
+
+
+def normcase(s: str) -> str:
+    return s
+
+
+def isabs(s: str) -> bool:
+    return s.startswith("/")
+
+
+def join(a: str, *p: Any) -> str:
+    result = a
+    for part in p:
+        part_text: str = str(part)
+        if part_text.startswith("/"):
+            result = part_text
+        elif not result or result.endswith("/"):
+            result += part_text
+        else:
+            result += "/" + part_text
+    return result
+
+
+def split(p: str) -> Any:
+    index = p.rfind("/") + 1
+    head = p[:index]
+    tail = p[index:]
+    if head and head != "/" * len(head):
+        head = head.rstrip("/")
+    return (head, tail)
+
+
+def basename(p: str) -> str:
+    return split(p)[1]
+
+
+def dirname(p: str) -> str:
+    return split(p)[0]
+
+
+def splitext(p: str) -> Any:
+    index = p.rfind(".")
+    slash = p.rfind("/")
+    if index > slash:
+        # leading dots in the final component are not extensions
+        start = slash + 1
+        while start < index and p[start] == ".":
+            start += 1
+        if start < index:
+            return (p[:index], p[index:])
+    return (p, "")
+
+
+def normpath(path: str) -> str:
+    if not path:
+        return "."
+    initial_slashes = path.startswith("/")
+    if initial_slashes and path.startswith("//") \
+            and not path.startswith("///"):
+        initial_slashes = 2
+    parts: Any = []
+    for part in path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts and parts[-1] != "..":
+                parts.pop()
+            elif not initial_slashes:
+                parts.append(part)
+        else:
+            parts.append(part)
+    result = "/".join(parts)
+    if initial_slashes:
+        result = "/" * int(initial_slashes) + result
+    return result if result else "."
+
+
+def abspath(path: str) -> str:
+    if not isabs(path):
+        path = join(os.getcwd(), path)
+    return normpath(path)
+
+
+def exists(path: str) -> bool:
+    return os.path.exists(path)
+
+
+def isdir(path: str) -> bool:
+    return os.path.isdir(path)
+
+
+def isfile(path: str) -> bool:
+    return os.path.isfile(path)
+
+
+def expanduser(path: str) -> str:
+    if path.startswith("~"):
+        home = os.environ.get("HOME", "")
+        if home:
+            return home + path[1:]
+    return path
+
+
+def expandvars(path: str) -> str:
+    return os.path.expandvars(path)
+
+
+def commonpath(paths: Any) -> str:
+    split_paths: Any = []
+    for path in paths:
+        split_paths.append(abspath(str(path)).split("/"))
+    common: Any = []
+    index = 0
+    while True:
+        part = None
+        for split_path in split_paths:
+            if index >= len(split_path):
+                part = None
+                break
+            if part is None:
+                part = split_path[index]
+            elif split_path[index] != part:
+                part = None
+                break
+        if part is None:
+            break
+        common.append(part)
+        index += 1
+    result = "/".join(common)
+    return result if result else "/"
+
+
+def relpath(path: str, start: str = ".") -> str:
+    return os.path.relpath(path, start)
+'''
+
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -12796,5 +17500,23 @@ SHIM_SOURCES = {
     "importlib.metadata": _IMPORTLIB_METADATA,
     "importlib.resources": _IMPORTLIB_RESOURCES,
     "importlib.abc": _IMPORTLIB_ABC,
+    "weakref": _WEAKREF,
+    "webbrowser": _WEBBROWSER,
+    "hmac": _HMAC,
+    "shlex": _SHLEX,
+    "traceback": _TRACEBACK,
+    "collections": _COLLECTIONS,
+    "collections.abc": _COLLECTIONS_ABC,
+    "tempfile": _TEMPFILE,
+    "email": _EMAIL,
+    "email.utils": _EMAIL_UTILS,
+    "email.message": _EMAIL_MESSAGE,
+    "concurrent": _CONCURRENT,
+    "concurrent.futures": _CONCURRENT_FUTURES,
+    "xml": _XML,
+    "xml.etree": _XML_ETREE,
+    "xml.etree.ElementTree": _XML_ETREE_ELEMENTTREE,
+    "fnmatch": _FNMATCH,
+    "posixpath": _POSIXPATH,
     "_pyaot_builtin_bases": _BUILTIN_BASES,
 }

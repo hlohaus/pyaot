@@ -679,6 +679,80 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `ModuleNotFoundError` / `find_spec` returns `None`. Under
     `--ffi` the real stdlib is used for `operator`, `ipaddress`,
     `atexit`, and `importlib.*`.
+  - `weakref`: `ref`, `WeakKeyDictionary`, `WeakValueDictionary`,
+    `WeakSet`, `finalize`, `proxy`, `getweakrefcount`/
+    `getweakrefs`. Honest GC limit: the native runtime is
+    leak-mostly (objects are never freed), so `ref()` always
+    returns the referent, death callbacks never fire, and weak
+    containers never auto-remove entries; `finalize` callbacks
+    run at exit via the `atexit` shim. Correct for long-lived
+    caches (g4f's per-loop connector cache); code relying on
+    prompt collection behaves differently standalone. `--ffi`
+    uses real `weakref`.
+  - `webbrowser`: `open`/`open_new`/`open_new_tab`, `get`,
+    `register`, `Error`; `$BROWSER` (colon-separated, `%s`
+    placeholder) or `xdg-open`/`sensible-browser`/`www-browser`/
+    `open` found via `shutil.which`, launched in the background
+    through the `subprocess` shim.
+  - `xml.etree.ElementTree`: a real parser (elements, attributes,
+    text/tail, namespaces as `{uri}local`, CDATA, predefined and
+    numeric entities, comments/PIs skipped unless
+    `TreeBuilder(insert_comments/insert_pis)`), `Element`
+    append/extend/insert/remove/clear/get/set/keys/items,
+    `find`/`findall`/`findtext`/`iterfind` paths (`tag`, `./tag`,
+    `.//tag`, `a//b`, `*`, `{uri}tag`, `prefix:tag` with a
+    namespaces dict or `register_namespace`, `tag[@attr]`,
+    `tag[@attr='v']`, `tag[n]`, `tag[last()]`, `tag[.='text']`;
+    absolute/parent axes raise `SyntaxError`), `iter`/`itertext`,
+    `tostring`/`tostringlist` (xml/html/text methods, `ns0:`
+    prefixes unless registered, `default_namespace`,
+    `xml_declaration`), `indent`, `ElementTree` parse/write,
+    `SubElement`, `Comment`/`ProcessingInstruction`, `QName`,
+    `ParseError` (a `SyntaxError` with CPython-style
+    `line, column` messages), `XMLParser` feed/close,
+    `fromstring`/`fromstringlist`/`XML`/`parse`/`iterparse`
+    (whole input), `dump`. DOCTYPE internal entities are not
+    expanded (undefined entity is a `ParseError`);
+    `XMLPullParser` and `canonicalize` raise
+    `NotImplementedError`. `xml`/`xml.etree` package stubs.
+  - `collections`: `OrderedDict` (insertion-ordered,
+    `move_to_end`, `popitem(last)`), `defaultdict`, `Counter`
+    (`most_common`/`elements`/`total`, arithmetic), `deque`
+    (`maxlen`, `rotate`), `ChainMap`, `UserDict`/`UserList`/
+    `UserString`, and `namedtuple` (`_fields`/`_field_defaults`/
+    `_asdict`/`_replace`/`_make`, defaults, `rename`; not a
+    `tuple` subclass standalone, so `isinstance(point, tuple)` is
+    `False`). `collections.abc`: the ABC hierarchy with mixins.
+  - `tempfile`: `gettempdir`/`gettempprefix`, `mkstemp` (O_EXCL,
+    mode 0o600), `mkdtemp`, `mktemp`, `NamedTemporaryFile`/
+    `TemporaryFile`/`SpooledTemporaryFile` (delete on close;
+    `TemporaryFile` is not unlinked immediately, `Spooled` always
+    uses a real file), `TemporaryDirectory`.
+  - `email.utils`: `formatdate`/`format_datetime`/`localtime`,
+    `parsedate`/`parsedate_tz`/`parsedate_to_datetime`/
+    `mktime_tz` (RFC 2822, optional weekday, 2/4-digit years,
+    named/numeric zones, comments stripped),
+    `parseaddr`/`formataddr`/`getaddresses`, `make_msgid`,
+    `quote`. `email.message`: basic `Message` (case-insensitive
+    multi-value headers, payload, `walk`/`is_multipart`,
+    `as_string`, content-type/params/filename/charset); no MIME
+    parsing/generation standalone.
+  - `concurrent.futures`: `Future` (real state machine,
+    callbacks, cancel-while-pending) and a **sequential**
+    `ThreadPoolExecutor` (work runs immediately in the submitting
+    thread; `as_completed` yields in submission order — no
+    parallelism is faked), `wait`/`as_completed`;
+    `ProcessPoolExecutor` raises `NotImplementedError`.
+  - `hmac`: RFC 2104 over the `hashlib` shim (`new`/`HMAC`/
+    `digest`, constant-time `compare_digest` for equal lengths).
+    `shlex`: `split`/`quote`/`join` and the `shlex` class
+    (punctuation chars, comments). `traceback`: no frame stack
+    exists in compiled programs, so `format_exc`/`print_exc`
+    render the `TypeName: message` line and
+    `extract_tb`/`format_stack` are empty (honest degradation).
+    `fnmatch`: `fnmatch`/`fnmatchcase`/`filter`/`translate`.
+    `posixpath`: POSIX path string operations.
+    Under `--ffi` the real stdlib is used for all of these.
   - `os` process/fd primitives: `pipe`, `fork`, `execv`/`execve`,
     `_exit`, `waitpid`, `kill`, `dup`/`dup2`, `close`, `read`,
     `write`, `open`, `setsid`, `getppid`, `isatty`,
@@ -1280,17 +1354,25 @@ so re-recounts are incremental). Latest, 2026-12-13 against g4f
 upstream `1063c71` (264 files) after adding the `functools`,
 `contextlib`, `platform`, `binascii`, `secrets`, `copy`, `types`,
 and `mimetypes` shims, then `subprocess`, `socket`, and `http`,
-then `importlib`, `operator`, `ipaddress`, and `atexit`:
-standalone **35/264** compile (was 0/264 before the first eight
-shims, when `functools` alone blocked 68 files and `contextlib`
-30; 34/264 before the last four). None of `subprocess` (36
-files), `http` (28), `socket` (8), `importlib` (47), `operator`
-(14), `ipaddress` (7), or `atexit` (5) block anything any more,
-but nearly every file they unblocked now fails on its next
-missing import deeper in the graph; 205 files are blocked by 30
-missing imports (28 top-level packages), largest `aiohttp`
-(130, up from 61 as more of the graph is reached), `requests`
-(15), `weakref` (6), `uvicorn`/`markitdown` (5 each). `--ffi`
+then `importlib`, `operator`, `ipaddress`, and `atexit`, then
+`weakref`, `webbrowser`, `xml.etree.ElementTree`, `collections`,
+`tempfile`, `email`, `concurrent.futures`, `hmac`, `shlex`,
+`traceback`, `fnmatch`, and `posixpath`: standalone **35/264**
+compile (was 0/264 before the first eight shims, when
+`functools` alone blocked 68 files and `contextlib` 30). None of
+`subprocess` (36 files), `http` (28), `socket` (8), `importlib`
+(47), `operator` (14), `ipaddress` (7), `atexit` (5), `weakref`
+(6), `webbrowser` (4), `xml` (4), `tempfile` (3), `email` (3),
+`hmac` (2), `collections` (2), `concurrent` (2), or `fnmatch`
+(6, newly exposed by the previous round) block anything any
+more, but nearly every file they unblocked now fails on its next
+missing import deeper in the graph; 202 files are blocked by 22
+missing imports (19 top-level packages), largest `aiohttp`
+(147, up from 61 as more of the graph is reached), `requests`
+(18), `uvicorn`/`fastapi`/`markitdown`/`zipfile` (5 each). The
+remaining pure-stdlib blocker is `zipfile`/`gzip` (needs a zlib
+shim); the rest are foreign packages (`aiohttp`, `requests`,
+`uvicorn`, `fastapi`, `flask`, …) that belong to `--ffi`/`--bundle`. `--ffi`
 sampled every 6th file **44/44** compile (2026-12-12; a full
 `--ffi` recount is impractical because each entry point re-infers
 its whole dependency graph, ~14 s for large-graph files even
@@ -1494,7 +1576,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
 | dynamic class creation `type(name, bases, dict)` | partial | under `--ffi` creates a real foreign class usable as a foreign value; native lambda/function members in the namespace cannot cross (runtime `TypeError`); standalone clear compile error |

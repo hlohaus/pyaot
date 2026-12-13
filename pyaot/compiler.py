@@ -22875,7 +22875,14 @@ class Compiler:
                 "http.server", "http.client", "http.cookiejar",
                 "operator", "ipaddress", "atexit", "importlib",
                 "importlib.util", "importlib.metadata",
-                "importlib.resources", "importlib.abc"):
+                "importlib.resources", "importlib.abc",
+                "weakref", "webbrowser", "hmac", "shlex",
+                "traceback", "collections", "collections.abc",
+                "tempfile", "email", "email.utils",
+                "email.message", "concurrent",
+                "concurrent.futures", "xml", "xml.etree",
+                "xml.etree.ElementTree", "fnmatch",
+                "posixpath"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
