@@ -795,6 +795,14 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     encrypted entries raise `RuntimeError`; multi-disk
     archives raise `BadZipFile`. Under `--ffi` the real
     stdlib is used for `zlib`, `gzip`, and `zipfile`.
+  - `difflib`: `SequenceMatcher` (Ratcliff-Obershelp with
+    autojunk popular-element handling), `Differ`, `ndiff`,
+    `unified_diff`, `context_diff`, `get_close_matches`,
+    `restore`, `Match`, `IS_LINE_JUNK`/`IS_CHARACTER_JUNK`.
+    Limits: `HtmlDiff` raises `NotImplementedError`;
+    diff/grouped-opcode results are lists, not generators;
+    sequences are materialised to lists. Under `--ffi` the
+    real stdlib module is used.
   - `os` process/fd primitives: `pipe`, `fork`, `execv`/`execve`,
     `_exit`, `waitpid`, `kill`, `dup`/`dup2`, `close`, `read`,
     `write`, `open`, `setsid`, `getppid`, `isatty`,
@@ -1400,7 +1408,8 @@ then `importlib`, `operator`, `ipaddress`, and `atexit`, then
 `weakref`, `webbrowser`, `xml.etree.ElementTree`, `collections`,
 `tempfile`, `email`, `concurrent.futures`, `hmac`, `shlex`,
 `traceback`, `fnmatch`, and `posixpath`, then `zlib`, `gzip`,
-and `zipfile` (own DEFLATE in the C prelude, no libz):
+and `zipfile` (own DEFLATE in the C prelude, no libz),
+then `difflib`:
 standalone **35/264** compile (was 0/264 before the first eight
 shims, when `functools` alone blocked 68 files and
 `contextlib` 30). None of `subprocess` (36 files), `http` (28),
@@ -1409,13 +1418,13 @@ shims, when `functools` alone blocked 68 files and
 `tempfile` (3), `email` (3), `hmac` (2), `collections` (2),
 `concurrent` (2), `fnmatch` (6), or `zipfile`/`gzip` (5) block
 anything any more, but nearly every file they unblocked now
-fails on its next missing import deeper in the graph; 202
-files are blocked by 21 missing imports (17 top-level
+fails on its next missing import deeper in the graph; 201
+files are blocked by 20 missing imports (16 top-level
 packages), largest `aiohttp` (147, up from 61 as more of the
 graph is reached), `requests` (18), `markitdown` (10, up from
 5 as the `zipfile` graph opened), `uvicorn`/`fastapi` (5
-each), `flask` (4). The only remaining pure-stdlib blocker is
-`difflib` (1 file); the rest are foreign packages (`aiohttp`,
+each), `flask` (4). No pure-stdlib blockers remain; the rest
+are foreign packages (`aiohttp`,
 `requests`, `uvicorn`, `fastapi`, `flask`, …) that belong to
 `--ffi`/`--bundle`. `--ffi`
 sampled every 6th file **44/44** compile (2026-12-12; a full
@@ -1621,7 +1630,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
 | dynamic class creation `type(name, bases, dict)` | partial | under `--ffi` creates a real foreign class usable as a foreign value; native lambda/function members in the namespace cannot cross (runtime `TypeError`); standalone clear compile error |

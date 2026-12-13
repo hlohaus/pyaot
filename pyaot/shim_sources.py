@@ -19333,6 +19333,654 @@ def is_zipfile(filename: Any) -> bool:
         return False
 '''
 
+_DIFFLIB = r'''
+# difflib subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  SequenceMatcher with
+# CPython's Ratcliff-Obershelp algorithm (including autojunk
+# popular-element handling), Differ, ndiff, unified_diff,
+# context_diff, get_close_matches and restore.  Limits:
+# HtmlDiff is not provided (raises NotImplementedError);
+# sequences are materialised to lists on set_seqs.
+from typing import Any
+
+__all__ = ["get_close_matches", "SequenceMatcher", "Differ",
+           "ndiff", "unified_diff", "context_diff", "restore",
+           "IS_LINE_JUNK", "IS_CHARACTER_JUNK", "Match",
+           "HtmlDiff"]
+
+
+def IS_LINE_JUNK(line: str) -> bool:
+    return line == "\n" or line.strip() == ""
+
+
+def IS_CHARACTER_JUNK(ch: str) -> bool:
+    return ch in " \t"
+
+
+class Match:
+    def __init__(self, a: int, b: int, size: int):
+        self.a = a
+        self.b = b
+        self.size = size
+
+    def __repr__(self) -> str:
+        return ("Match(a=" + str(self.a) + ", b=" + str(self.b)
+                + ", size=" + str(self.size) + ")")
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, Match):
+            return (self.a == other.a and self.b == other.b
+                    and self.size == other.size)
+        if isinstance(other, tuple):
+            return (self.a, self.b, self.size) == other
+        return False
+
+    def __iter__(self):
+        yield self.a
+        yield self.b
+        yield self.size
+
+    def __getitem__(self, index: int) -> int:
+        if index == 0 or index == -3:
+            return self.a
+        if index == 1 or index == -2:
+            return self.b
+        if index == 2 or index == -1:
+            return self.size
+        raise IndexError("tuple index out of range")
+
+    def __len__(self) -> int:
+        return 3
+
+
+def _to_list(seq: Any) -> list:
+    result: list = []
+    for item in seq:
+        result.append(item)
+    return result
+
+
+class SequenceMatcher:
+    def __init__(self, isjunk: Any = None, a: Any = "",
+                 b: Any = "", autojunk: bool = True):
+        self.isjunk = isjunk
+        self.autojunk = autojunk
+        self.a: list = []
+        self.b: list = []
+        self.b2j: dict = {}
+        self.isbjunk: dict = {}
+        self.isbpopular: dict = {}
+        self.matching_blocks: Any = None
+        self.opcodes: Any = None
+        self.fullbcount: Any = None
+        self.set_seqs(a, b)
+
+    def set_seqs(self, a: Any, b: Any):
+        self.set_seq1(a)
+        self.set_seq2(b)
+
+    def set_seq1(self, a: Any):
+        if a is self.a:
+            return
+        self.a = _to_list(a)
+        self.matching_blocks = None
+        self.opcodes = None
+
+    def set_seq2(self, b: Any):
+        if b is self.b:
+            return
+        self.b = _to_list(b)
+        self.matching_blocks = None
+        self.opcodes = None
+        self.fullbcount = None
+        self._chain_b()
+
+    def _chain_b(self):
+        b = self.b
+        # Build locally and assign whole: mutating a dict read
+        # back from a field does not write through in pyaot.
+        b2j: dict = {}
+        for i in range(len(b)):
+            elt = b[i]
+            indices = b2j.get(elt)
+            if indices is None:
+                b2j[elt] = [i]
+            else:
+                # Reassign: a list read out of an Any dict is a
+                # copy, appending to it would not write through.
+                b2j[elt] = indices + [i]
+        isbjunk: dict = {}
+        isjunk = self.isjunk
+        if isjunk is not None:
+            for elt in list(b2j.keys()):
+                if isjunk(elt):
+                    isbjunk[elt] = 1
+                    del b2j[elt]
+        isbpopular: dict = {}
+        n = len(b)
+        if self.autojunk and n >= 200:
+            ntest = n // 100 + 1
+            for elt in list(b2j.keys()):
+                indices = b2j[elt]
+                if len(indices) > ntest:
+                    isbpopular[elt] = 1
+                    del b2j[elt]
+        self.b2j = b2j
+        self.isbjunk = isbjunk
+        self.isbpopular = isbpopular
+
+    def find_longest_match(self, alo: int = 0, ahi: Any = None,
+                           blo: int = 0, bhi: Any = None) -> Match:
+        a = self.a
+        b = self.b
+        b2j = self.b2j
+        isbjunk = self.isbjunk
+        if ahi is None:
+            ahi = len(a)
+        if bhi is None:
+            bhi = len(b)
+        besti = alo
+        bestj = blo
+        bestsize = 0
+        j2len: dict = {}
+        for i in range(alo, ahi):
+            newj2len: dict = {}
+            indices = b2j.get(a[i])
+            if indices is not None:
+                for j in indices:
+                    if j < blo:
+                        continue
+                    if j >= bhi:
+                        break
+                    k = j2len.get(j - 1, 0) + 1
+                    newj2len[j] = k
+                    if k > bestsize:
+                        besti = i - k + 1
+                        bestj = j - k + 1
+                        bestsize = k
+            j2len = newj2len
+        while (besti > alo and bestj > blo
+               and not isbjunk.get(b[bestj - 1], 0)
+               and a[besti - 1] == b[bestj - 1]):
+            besti -= 1
+            bestj -= 1
+            bestsize += 1
+        while (besti + bestsize < ahi and bestj + bestsize < bhi
+               and not isbjunk.get(b[bestj + bestsize], 0)
+               and a[besti + bestsize] == b[bestj + bestsize]):
+            bestsize += 1
+        while (besti > alo and bestj > blo
+               and isbjunk.get(b[bestj - 1], 0)
+               and a[besti - 1] == b[bestj - 1]):
+            besti -= 1
+            bestj -= 1
+            bestsize += 1
+        while (besti + bestsize < ahi and bestj + bestsize < bhi
+               and isbjunk.get(b[bestj + bestsize], 0)
+               and a[besti + bestsize] == b[bestj + bestsize]):
+            bestsize += 1
+        return Match(besti, bestj, bestsize)
+
+    def get_matching_blocks(self) -> list:
+        if self.matching_blocks is not None:
+            return self.matching_blocks
+        la = len(self.a)
+        lb = len(self.b)
+        queue = [(0, la, 0, lb)]
+        matching_blocks: list = []
+        while queue:
+            _q = queue.pop()
+            alo = int(_q[0])
+            ahi = int(_q[1])
+            blo = int(_q[2])
+            bhi = int(_q[3])
+            match = self.find_longest_match(alo, ahi, blo, bhi)
+            if match.size:
+                matching_blocks.append(match)
+                if alo < match.a and blo < match.b:
+                    queue.append((alo, match.a, blo, match.b))
+                if (match.a + match.size < ahi
+                        and match.b + match.size < bhi):
+                    queue.append((match.a + match.size, ahi,
+                                  match.b + match.size, bhi))
+        matching_blocks.sort(key=lambda m: (m.a, m.b, m.size))
+        i1 = 0
+        j1 = 0
+        k1 = 0
+        non_adjacent: list = []
+        for match in matching_blocks:
+            if i1 + k1 == match.a and j1 + k1 == match.b:
+                k1 += match.size
+            else:
+                if k1:
+                    non_adjacent.append(Match(i1, j1, k1))
+                i1 = match.a
+                j1 = match.b
+                k1 = match.size
+        if k1:
+            non_adjacent.append(Match(i1, j1, k1))
+        non_adjacent.append(Match(la, lb, 0))
+        self.matching_blocks = non_adjacent
+        return non_adjacent
+
+    def get_opcodes(self) -> list:
+        if self.opcodes is not None:
+            return self.opcodes
+        i = 0
+        j = 0
+        opcodes: list = []
+        for match in self.get_matching_blocks():
+            tag = ""
+            if i < match.a and j < match.b:
+                tag = "replace"
+            elif i < match.a:
+                tag = "delete"
+            elif j < match.b:
+                tag = "insert"
+            if tag:
+                opcodes.append((tag, i, match.a, j, match.b))
+            i = match.a + match.size
+            j = match.b + match.size
+            if match.size:
+                opcodes.append(("equal", match.a, i, match.b, j))
+        self.opcodes = opcodes
+        return opcodes
+
+    def get_grouped_opcodes(self, n: int = 3) -> list:
+        codes = self.get_opcodes()
+        if not codes:
+            codes = [("equal", 0, 1, 0, 1)]
+        if codes[0][0] == "equal":
+            _c = codes[0]
+            tag = _c[0]
+            i1 = int(_c[1])
+            i2 = int(_c[2])
+            j1 = int(_c[3])
+            j2 = int(_c[4])
+            codes[0] = (tag, max(i1, i2 - n), i2,
+                        max(j1, j2 - n), j2)
+        if codes[-1][0] == "equal":
+            _c = codes[-1]
+            tag = _c[0]
+            i1 = int(_c[1])
+            i2 = int(_c[2])
+            j1 = int(_c[3])
+            j2 = int(_c[4])
+            codes[-1] = (tag, i1, min(i2, i1 + n),
+                         j1, min(j2, j1 + n))
+        nn = n + n
+        group: list = []
+        groups: list = []
+        for _c in codes:
+            tag = _c[0]
+            i1 = int(_c[1])
+            i2 = int(_c[2])
+            j1 = int(_c[3])
+            j2 = int(_c[4])
+            if tag == "equal" and i2 - i1 > nn:
+                group.append((tag, i1, min(i2, i1 + n),
+                              j1, min(j2, j1 + n)))
+                groups.append(group)
+                group = [(tag, max(i1, i2 - n), i2,
+                          max(j1, j2 - n), j2)]
+                continue
+            group.append((tag, i1, i2, j1, j2))
+        if group and not (len(group) == 1 and group[0][0] == "equal"):
+            groups.append(group)
+        return groups
+
+    def ratio(self) -> float:
+        matches = 0
+        for match in self.get_matching_blocks():
+            matches += match.size
+        return _calculate_ratio(matches, len(self.a) + len(self.b))
+
+    def quick_ratio(self) -> float:
+        if self.fullbcount is None:
+            fullbcount: dict = {}
+            for elt in self.b:
+                fullbcount[elt] = fullbcount.get(elt, 0) + 1
+            self.fullbcount = fullbcount
+        avail: dict = {}
+        matches = 0
+        for elt in self.a:
+            numb = self.fullbcount.get(elt, 0)
+            if numb == 0:
+                continue
+            have = avail.get(elt, 0)
+            if have < numb:
+                matches += 1
+                avail[elt] = have + 1
+        return _calculate_ratio(matches, len(self.a) + len(self.b))
+
+    def real_quick_ratio(self) -> float:
+        la = len(self.a)
+        lb = len(self.b)
+        return _calculate_ratio(min(la, lb), la + lb)
+
+
+def _calculate_ratio(matches: int, length: int) -> float:
+    if length:
+        return 2.0 * matches / length
+    return 1.0
+
+
+def get_close_matches(word: Any, possibilities: Any, n: int = 3,
+                      cutoff: float = 0.6) -> list:
+    if n <= 0:
+        raise ValueError("n must be > 0: " + str(n))
+    if not 0.0 <= cutoff <= 1.0:
+        raise ValueError("cutoff must be in [0.0, 1.0]: "
+                         + str(cutoff))
+    result: list = []
+    matcher = SequenceMatcher()
+    matcher.set_seq2(word)
+    for possibility in possibilities:
+        matcher.set_seq1(possibility)
+        if (matcher.real_quick_ratio() >= cutoff
+                and matcher.quick_ratio() >= cutoff
+                and matcher.ratio() >= cutoff):
+            result.append((matcher.ratio(), possibility))
+    result.sort(key=lambda item: item[0], reverse=True)
+    close: list = []
+    for ratio, possibility in result[:n]:
+        close.append(possibility)
+    return close
+
+
+class Differ:
+    def __init__(self, linejunk: Any = None, charjunk: Any = None):
+        self.linejunk = linejunk
+        self.charjunk = charjunk
+
+    def compare(self, a: Any, b: Any) -> list:
+        cruncher = SequenceMatcher(self.linejunk, a, b)
+        result: list = []
+        for _op in cruncher.get_opcodes():
+            tag = _op[0]
+            alo = int(_op[1])
+            ahi = int(_op[2])
+            blo = int(_op[3])
+            bhi = int(_op[4])
+            if tag == "replace":
+                for line in self._fancy_replace(a, alo, ahi,
+                                                b, blo, bhi):
+                    result.append(line)
+            elif tag == "delete":
+                for line in self._dump("-", a, alo, ahi):
+                    result.append(line)
+            elif tag == "insert":
+                for line in self._dump("+", b, blo, bhi):
+                    result.append(line)
+            elif tag == "equal":
+                for line in self._dump(" ", a, alo, ahi):
+                    result.append(line)
+        return result
+
+    def _dump(self, tag: str, x: Any, lo: int, hi: int) -> list:
+        result: list = []
+        for i in range(lo, hi):
+            result.append(tag + " " + x[i])
+        return result
+
+    def _plain_replace(self, a: Any, alo: int, ahi: int,
+                       b: Any, blo: int, bhi: int) -> list:
+        result: list = []
+        # Dump the shorter block first (CPython order).
+        if bhi - blo < ahi - alo:
+            for line in self._dump("+", b, blo, bhi):
+                result.append(line)
+            for line in self._dump("-", a, alo, ahi):
+                result.append(line)
+        else:
+            for line in self._dump("-", a, alo, ahi):
+                result.append(line)
+            for line in self._dump("+", b, blo, bhi):
+                result.append(line)
+        return result
+
+    def _fancy_replace(self, a: Any, alo: int, ahi: int,
+                       b: Any, blo: int, bhi: int) -> list:
+        best_ratio = 0.74
+        cutoff = 0.75
+        cruncher = SequenceMatcher(self.charjunk)
+        # -1 sentinels: None-initialised int locals do not
+        # keep None in pyaot inference.
+        eqi = -1
+        eqj = -1
+        besti = -1
+        bestj = -1
+        for j in range(blo, bhi):
+            bj = b[j]
+            cruncher.set_seq2(bj)
+            for i in range(alo, ahi):
+                ai = a[i]
+                if ai == bj:
+                    if eqi < 0:
+                        eqi = i
+                        eqj = j
+                    continue
+                cruncher.set_seq1(ai)
+                if (cruncher.real_quick_ratio() > best_ratio
+                        and cruncher.quick_ratio() > best_ratio
+                        and cruncher.ratio() > best_ratio):
+                    best_ratio = cruncher.ratio()
+                    besti = i
+                    bestj = j
+        if best_ratio < cutoff:
+            if eqi < 0:
+                return self._plain_replace(a, alo, ahi, b, blo, bhi)
+            result: list = []
+            for line in self._fancy_helper(a, alo, eqi, b, blo, eqj):
+                result.append(line)
+            result.append("  " + a[eqi])
+            for line in self._fancy_helper(a, eqi + 1, ahi,
+                                           b, eqj + 1, bhi):
+                result.append(line)
+            return result
+        result = []
+        for line in self._fancy_helper(a, alo, besti, b, blo, bestj):
+            result.append(line)
+        aelt = a[besti]
+        belt = b[bestj]
+        atags = ""
+        btags = ""
+        cruncher.set_seqs(aelt, belt)
+        for _op in cruncher.get_opcodes():
+            tag = _op[0]
+            ai1 = int(_op[1])
+            ai2 = int(_op[2])
+            bj1 = int(_op[3])
+            bj2 = int(_op[4])
+            la = ai2 - ai1
+            lb = bj2 - bj1
+            if tag == "replace":
+                atags += "^" * la
+                btags += "^" * lb
+            elif tag == "delete":
+                atags += "-" * la
+            elif tag == "insert":
+                btags += "+" * lb
+            elif tag == "equal":
+                atags += " " * la
+                btags += " " * lb
+        result.append("- " + aelt)
+        if atags.strip():
+            result.append("? " + atags + "\n")
+        result.append("+ " + belt)
+        if btags.strip():
+            result.append("? " + btags + "\n")
+        for line in self._fancy_helper(a, besti + 1, ahi,
+                                       b, bestj + 1, bhi):
+            result.append(line)
+        return result
+
+    def _fancy_helper(self, a: Any, alo: int, ahi: int,
+                      b: Any, blo: int, bhi: int) -> list:
+        result: list = []
+        if alo < ahi:
+            if blo < bhi:
+                for line in self._fancy_replace(a, alo, ahi,
+                                                b, blo, bhi):
+                    result.append(line)
+            else:
+                for line in self._dump("-", a, alo, ahi):
+                    result.append(line)
+        elif blo < bhi:
+            for line in self._dump("+", b, blo, bhi):
+                result.append(line)
+        return result
+
+
+def ndiff(a: Any, b: Any, linejunk: Any = None,
+          charjunk: Any = IS_CHARACTER_JUNK) -> list:
+    return Differ(linejunk, charjunk).compare(a, b)
+
+
+def restore(delta: Any, which: int) -> list:
+    if which not in (1, 2):
+        raise ValueError("unknown delta choice (must be 1 or 2): "
+                         + str(which))
+    result: list = []
+    for line in delta:
+        if line[:2] == "? ":
+            continue
+        if which == 1 and line[:2] in ("- ", "  "):
+            result.append(line[2:])
+        elif which == 2 and line[:2] in ("+ ", "  "):
+            result.append(line[2:])
+    return result
+
+
+def _format_range_unified(start: int, stop: int) -> str:
+    beginning = start + 1
+    length = stop - start
+    if length == 1:
+        return str(beginning)
+    if not length:
+        beginning -= 1
+    return str(beginning) + "," + str(length)
+
+
+def unified_diff(a: Any, b: Any, fromfile: str = "",
+                 tofile: str = "", fromfiledate: str = "",
+                 tofiledate: str = "", n: int = 3,
+                 lineterm: str = "\n") -> list:
+    result: list = []
+    started = False
+    matcher = SequenceMatcher(None, a, b)
+    for group in matcher.get_grouped_opcodes(n):
+        if not started:
+            started = True
+            fromdate = "\t" + fromfiledate if fromfiledate else ""
+            todate = "\t" + tofiledate if tofiledate else ""
+            result.append("--- " + fromfile + fromdate + lineterm)
+            result.append("+++ " + tofile + todate + lineterm)
+        first = group[0]
+        last = group[-1]
+        file1_range = _format_range_unified(int(first[1]),
+                                            int(last[2]))
+        file2_range = _format_range_unified(int(first[3]),
+                                            int(last[4]))
+        result.append("@@ -" + file1_range + " +" + file2_range
+                      + " @@" + lineterm)
+        for _op in group:
+            tag = _op[0]
+            i1 = int(_op[1])
+            i2 = int(_op[2])
+            j1 = int(_op[3])
+            j2 = int(_op[4])
+            if tag == "equal":
+                for line in a[i1:i2]:
+                    result.append(" " + line)
+                continue
+            if tag in ("replace", "delete"):
+                for line in a[i1:i2]:
+                    result.append("-" + line)
+            if tag in ("replace", "insert"):
+                for line in b[j1:j2]:
+                    result.append("+" + line)
+    return result
+
+
+def _format_range_context(start: int, stop: int) -> str:
+    beginning = start + 1
+    length = stop - start
+    if not length:
+        beginning -= 1
+    if length <= 1:
+        return str(beginning)
+    return str(beginning) + "," + str(beginning + length - 1)
+
+
+def context_diff(a: Any, b: Any, fromfile: str = "",
+                 tofile: str = "", fromfiledate: str = "",
+                 tofiledate: str = "", n: int = 3,
+                 lineterm: str = "\n") -> list:
+    result: list = []
+    started = False
+    matcher = SequenceMatcher(None, a, b)
+    for group in matcher.get_grouped_opcodes(n):
+        if not started:
+            started = True
+            fromdate = "\t" + fromfiledate if fromfiledate else ""
+            todate = "\t" + tofiledate if tofiledate else ""
+            result.append("*** " + fromfile + fromdate + lineterm)
+            result.append("--- " + tofile + todate + lineterm)
+        first = group[0]
+        last = group[-1]
+        result.append("***************" + lineterm)
+        result.append("*** " + _format_range_context(int(first[1]),
+                                                     int(last[2]))
+                      + " ****" + lineterm)
+        has_change = False
+        for _op in group:
+            tag = _op[0]
+            i1 = int(_op[1])
+            i2 = int(_op[2])
+            j1 = int(_op[3])
+            j2 = int(_op[4])
+            if tag == "insert":
+                continue
+            has_change = True
+            if tag == "equal":
+                for line in a[i1:i2]:
+                    result.append("  " + line)
+                continue
+            marker = "! " if tag == "replace" else "- "
+            for line in a[i1:i2]:
+                result.append(marker + line)
+        if not has_change:
+            pass
+        result.append("--- " + _format_range_context(int(first[3]),
+                                                     int(last[4]))
+                      + " ----" + lineterm)
+        for _op in group:
+            tag = _op[0]
+            i1 = int(_op[1])
+            i2 = int(_op[2])
+            j1 = int(_op[3])
+            j2 = int(_op[4])
+            if tag == "delete":
+                continue
+            if tag == "equal":
+                for line in b[j1:j2]:
+                    result.append("  " + line)
+                continue
+            marker = "! " if tag == "replace" else "+ "
+            for line in b[j1:j2]:
+                result.append(marker + line)
+    return result
+
+
+class HtmlDiff:
+    def __init__(self, tabsize: int = 8, wrapcolumn: Any = None,
+                 linejunk: Any = None, charjunk: Any = None):
+        raise NotImplementedError(
+            "difflib.HtmlDiff is not supported in pyaot standalone; "
+            "use --ffi for the real stdlib module")
+'''
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -19395,5 +20043,6 @@ SHIM_SOURCES = {
     "zlib": _ZLIB,
     "gzip": _GZIP,
     "zipfile": _ZIPFILE,
+    "difflib": _DIFFLIB,
     "_pyaot_builtin_bases": _BUILTIN_BASES,
 }

@@ -19013,7 +19013,7 @@ static PyObject *pyffi_native_class(PyAny *a) {
     if (!cache) cache = PyDict_New();
     PyObject *key = PyLong_FromLongLong(a->i);
     PyObject *cls = PyDict_GetItemWithError(cache, key);
-    if (cls) return cls;
+    if (cls) { Py_INCREF(cls); return cls; }
     PyObject *make = pyffi_factory("_pyaot_make_native_class",
         "import abc as _abc\n"
         "class _PyaotNativeMeta(_abc.ABCMeta):\n"
@@ -19221,6 +19221,7 @@ static PyObject *pyffi_native_class(PyAny *a) {
         construct, ops, pyffi_native_token(a), base_tuple);
     cls = pyffi_check(PyObject_CallObject(make, args));
     PyDict_SetItem(cache, key, cls);
+    Py_INCREF(cls);
     return cls;
 }
 /* Any(foreign) -> typed slot: convert the foreign value with the
@@ -19354,6 +19355,12 @@ static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a) {
             PyErr_Clear();
             PyDict_SetItem(cache, key, inst);
         }
+        /* Cached wrapper: return a new reference.  Returning the
+           borrowed cache reference let foreign callers decref it
+           to zero after a couple of uses (zipfile calling
+           tell() on a native BytesIO segfaulted on the third
+           lookup of the cached bound method). */
+        Py_INCREF(inst);
         return inst;
     }
     case PY_ANY_BOUND_BUILTIN: {
@@ -19388,6 +19395,7 @@ static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a) {
             }
             PyDict_SetItem(cache, key, cb);
         }
+        Py_INCREF(cb);
         return cb;
     }
     default: {
@@ -24057,7 +24065,8 @@ class Compiler:
                 "email.message", "concurrent",
                 "concurrent.futures", "xml", "xml.etree",
                 "xml.etree.ElementTree", "fnmatch",
-                "posixpath", "zlib", "gzip", "zipfile"):
+                "posixpath", "zlib", "gzip", "zipfile",
+                "difflib"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -40760,6 +40769,10 @@ class CodeGenerator:
             return self.to_repr(codes[0], types[0], node), "str"
         if name == "open":
             path = codes[0]
+            if types[0] in ("any", "foreign"):
+                # Any holding a str path: unbox, do not pass the
+                # PyAny struct bits as char*.
+                path = self.cast(path, types[0], "str")
             if is_class(types[0]):
                 _, fspath = c.find_method(class_key(types[0]), "__fspath__")
                 if fspath is not None:
@@ -40768,12 +40781,16 @@ class CodeGenerator:
                             "open() requires __fspath__ to return str", node)
                     path = self.method_call_code(path, types[0], "__fspath__", None)
             mode = codes[1] if len(codes) == 2 else c_escape("r")
+            if len(codes) == 2 and types[1] in ("any", "foreign"):
+                mode = self.cast(mode, types[1], "str")
             binary = len(node.args) > 1 and isinstance(
                 node.args[1], ast.Constant) and isinstance(
                 node.args[1].value, str) and "b" in node.args[1].value
             for kw in node.keywords:
                 if kw.arg == "mode":
-                    mode = self.gen_expr(kw.value, scope)[0]
+                    _mc, _mt = self.gen_expr(kw.value, scope)
+                    mode = self.cast(_mc, _mt, "str") \
+                        if _mt in ("any", "foreign") else _mc
                     binary = isinstance(kw.value, ast.Constant) and \
                         isinstance(kw.value.value, str) and \
                         "b" in kw.value.value
@@ -41465,6 +41482,90 @@ class CodeGenerator:
         args = [self.gen_expr(a, scope) for a in node.args]
         codes = [a[0] for a in args]
         types = [a[1] for a in args]
+        # Unbox Any/foreign arguments to the native parameter
+        # types: the lowering below splices codes[] directly into
+        # C calls expecting char*/long long/etc., so an Any value
+        # (e.g. os.path.join(x, "b") with x: Any holding a str)
+        # would pass the PyAny struct bits as a pointer and
+        # corrupt memory.  Cast through the checked slot
+        # conversion instead.
+        _shim_arg_types = {
+            ("os", "getenv"): ["str"], ("os", "listdir"): ["str"],
+            ("os", "makedirs"): ["str"], ("os", "mkdir"): ["str"],
+            ("os", "remove"): ["str"], ("os", "unlink"): ["str"],
+            ("os", "rmdir"): ["str"], ("os", "chdir"): ["str"],
+            ("os", "readlink"): ["str"],
+            ("os", "rename"): ["str", "str"],
+            ("os", "replace"): ["str", "str"],
+            ("os", "symlink"): ["str", "str"],
+            ("os", "access"): ["str", "int"],
+            ("os", "chmod"): ["str", "int"],
+            ("os", "utime"): ["str"],
+            ("os", "stat"): ["str"], ("os", "lstat"): ["str"],
+            ("os", "urandom"): ["int"], ("os", "_exit"): ["int"],
+            ("os", "waitpid"): ["int", "int"],
+            ("os", "kill"): ["int", "int"],
+            ("os", "close"): ["int"], ("os", "dup"): ["int"],
+            ("os", "dup2"): ["int", "int"],
+            ("os", "read"): ["int", "int"],
+            ("os", "write"): ["int", "bytes"],
+            ("os", "open"): ["str", "int", "int"],
+            ("os", "isatty"): ["int"],
+            ("os", "get_blocking"): ["int"],
+            ("os", "get_inheritable"): ["int"],
+            ("os", "set_blocking"): ["int", "bool"],
+            ("os", "set_inheritable"): ["int", "bool"],
+            ("os", "strerror"): ["int"],
+            ("os", "umask"): ["int"],
+            ("os.environ", "get"): ["str"],
+            ("os.environ", "setdefault"): ["str", "str"],
+            ("os.environ", "pop"): ["str"],
+            ("os.path", "relpath"): ["str", "str"],
+            ("os.path", "commonpath"): [make_list("str")],
+            ("time", "sleep"): ["float"],
+            ("time", "localtime"): ["float"],
+            ("time", "gmtime"): ["float"],
+            ("time", "strftime"): ["str"],
+            ("time", "strptime"): ["str", "str"],
+            ("time", "ctime"): ["float"],
+            ("random", "seed"): ["int"],
+            ("random", "randint"): ["int", "int"],
+            ("random", "uniform"): ["float", "float"],
+            ("random", "randrange"): ["int", "int", "int"],
+            ("random", "getrandbits"): ["int"],
+            ("base64", "b64encode"): ["bytes"],
+            ("base64", "b64decode"): ["bytes"],
+            ("base64", "urlsafe_b64encode"): ["bytes"],
+            ("base64", "urlsafe_b64decode"): ["bytes"],
+            ("_pyaot_zlib", "deflate"): ["bytes", "int", "int"],
+            ("_pyaot_zlib", "inflate"): ["bytes", "int"],
+            ("_pyaot_zlib", "crc32"): ["bytes", "int"],
+            ("_pyaot_zlib", "adler32"): ["bytes", "int"],
+            ("_pyaot_io", "sock_create"): ["int", "int", "int"],
+            ("_pyaot_io", "sock_bind"): ["int", "str", "int"],
+            ("_pyaot_io", "sock_listen"): ["int", "int"],
+            ("_pyaot_io", "sock_accept"): ["int"],
+            ("_pyaot_io", "sock_connect"): ["int", "str", "int"],
+            ("_pyaot_io", "sock_send"): ["int", "bytes"],
+            ("_pyaot_io", "sock_recv"): ["int", "int"],
+            ("_pyaot_io", "sock_setsockopt_int"):
+                ["int", "int", "int", "int"],
+            ("_pyaot_io", "sock_getsockname"): ["int"],
+            ("_pyaot_io", "sock_getpeername"): ["int"],
+            ("_pyaot_io", "sock_shutdown"): ["int", "int"],
+            ("_pyaot_io", "sock_settimeout"): ["int", "float"],
+            ("_pyaot_io", "sock_resolve"): ["str", "int"],
+            ("_pyaot_io", "poll"):
+                [make_list("int"), make_list("int"), "int"],
+        }
+        _expected = _shim_arg_types.get((mod, name))
+        if _expected is None and mod == "os.path":
+            _expected = ["str"] * len(codes)
+        if _expected:
+            for _i, _want in enumerate(_expected):
+                if _i < len(codes) and types[_i] in ("any", "foreign"):
+                    codes[_i] = self.cast(codes[_i], types[_i], _want)
+                    types[_i] = _want
         if mod == "os.environ" and name == "copy":
             return "py_environ_copy()", make_dict("str", "str")
         if mod == "os.environ" and name == "setdefault":
