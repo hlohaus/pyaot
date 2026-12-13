@@ -6976,6 +6976,3192 @@ def read_mime_types(file: str) -> Any:
 '''
 
 
+_SOCKET = r'''
+# socket subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# Real POSIX sockets via the native _pyaot_io fd layer: TCP/UDP
+# over IPv4/IPv6 and AF_UNIX stream/datagram sockets, DNS
+# resolution in connect/bind (getaddrinfo), timeouts via
+# SO_RCVTIMEO/SO_SNDTIMEO, non-blocking mode via os.set_blocking.
+# Limits: no TLS (ssl module is not shimmed), no ancillary data
+# (sendmsg/recvmsg), getsockopt only for int options set through
+# setsockopt in this process, getaddrinfo returns a single
+# resolved address.  POSIX only (Windows raises OSError ENOSYS
+# from the native layer).
+import os
+import sys
+from typing import Any
+
+import _pyaot_io
+
+AF_UNSPEC = 0
+AF_UNIX = 1
+AF_INET = 2
+if sys.platform == "darwin":
+    AF_INET6 = 30
+    SOL_SOCKET = 65535
+    SO_REUSEADDR = 4
+    SO_KEEPALIVE = 8
+    SO_BROADCAST = 32
+    SO_LINGER = 128
+    SO_RCVBUF = 4098
+    SO_SNDBUF = 4097
+    SO_ERROR = 4103
+    SO_TYPE = 4104
+else:
+    AF_INET6 = 10
+    SOL_SOCKET = 1
+    SO_REUSEADDR = 2
+    SO_KEEPALIVE = 9
+    SO_BROADCAST = 6
+    SO_LINGER = 13
+    SO_RCVBUF = 8
+    SO_SNDBUF = 7
+    SO_ERROR = 4
+    SO_TYPE = 3
+SOCK_STREAM = 1
+SOCK_DGRAM = 2
+SOCK_RAW = 3
+IPPROTO_IP = 0
+IPPROTO_ICMP = 1
+IPPROTO_TCP = 6
+IPPROTO_UDP = 17
+TCP_NODELAY = 1
+SHUT_RD = 0
+SHUT_WR = 1
+SHUT_RDWR = 2
+MSG_PEEK = 2
+MSG_WAITALL = 256
+AI_PASSIVE = 1
+AI_CANONNAME = 2
+AI_NUMERICHOST = 4
+SOMAXCONN = 128
+
+error = OSError
+timeout = TimeoutError
+herror = OSError
+gaierror = OSError
+
+
+def gethostname() -> str:
+    return _pyaot_io.sock_gethostname()
+
+
+def gethostbyname(hostname: str) -> str:
+    return _pyaot_io.sock_resolve(hostname)
+
+
+def getaddrinfo(host: Any, port: Any, family: int = 0,
+                type: int = 0, proto: int = 0,
+                flags: int = 0) -> Any:
+    if host is None or host == "":
+        address = "0.0.0.0" if family != AF_INET6 else "::"
+        fam = family if family else AF_INET
+    else:
+        address = _pyaot_io.sock_resolve(host)
+        fam = AF_INET6 if ":" in address else AF_INET
+        if family and family != AF_UNSPEC:
+            fam = family
+    socktype = type if type else SOCK_STREAM
+    return [(fam, socktype, proto, "", (address, int(port or 0)))]
+
+
+def inet_aton(ip_string: str) -> bytes:
+    parts = ip_string.split(".")
+    if len(parts) != 4:
+        raise OSError("illegal IP address string passed to inet_aton")
+    out: Any = []
+    for part in parts:
+        value = int(part)
+        if value < 0 or value > 255:
+            raise OSError(
+                "illegal IP address string passed to inet_aton")
+        out.append(value)
+    return bytes(out)
+
+
+def inet_ntoa(packed_ip: Any) -> str:
+    if len(packed_ip) != 4:
+        raise OSError("packed IP wrong length for inet_ntoa")
+    return (str(packed_ip[0]) + "." + str(packed_ip[1]) + "." +
+            str(packed_ip[2]) + "." + str(packed_ip[3]))
+
+
+def inet_pton(address_family: int, ip_string: str) -> bytes:
+    if address_family == AF_INET:
+        return inet_aton(ip_string)
+    if address_family == AF_INET6:
+        # Expand :: and parse hextets (no embedded IPv4 tail).
+        text = ip_string
+        if "::" in text:
+            left, _, right = text.partition("::")
+            left_parts = left.split(":") if left else []
+            right_parts = right.split(":") if right else []
+            missing = 8 - len(left_parts) - len(right_parts)
+            if missing < 0:
+                raise OSError(
+                    "illegal IP address string passed to inet_pton")
+            parts = left_parts + ["0"] * missing + right_parts
+        else:
+            parts = text.split(":")
+        if len(parts) != 8:
+            raise OSError(
+                "illegal IP address string passed to inet_pton")
+        out: Any = []
+        for part in parts:
+            value = int(part, 16)
+            if value < 0 or value > 65535:
+                raise OSError(
+                    "illegal IP address string passed to inet_pton")
+            out.append(value >> 8)
+            out.append(value & 255)
+        return bytes(out)
+    raise OSError("unknown address family")
+
+
+def inet_ntop(address_family: int, packed_ip: Any) -> str:
+    if address_family == AF_INET:
+        return inet_ntoa(packed_ip)
+    if address_family == AF_INET6:
+        if len(packed_ip) != 16:
+            raise OSError("packed IP wrong length for inet_ntop")
+        groups: Any = []
+        for i in range(0, 16, 2):
+            groups.append(format(
+                (packed_ip[i] << 8) | packed_ip[i + 1], "x"))
+        return ":".join(groups)
+    raise OSError("unknown address family")
+
+
+def _split_address(address: Any, family: int) -> Any:
+    if family == AF_UNIX:
+        if isinstance(address, bytes):
+            return (address.decode(), 0)
+        return (str(address), 0)
+    host = address[0]
+    port = int(address[1])
+    return (str(host), port)
+
+
+class _SocketFile:
+    """Buffered binary reader/writer over a socket (makefile)."""
+
+    def __init__(self, sock: Any, mode: str):
+        self._sock: Any = sock
+        self._mode = mode
+        self._buf: Any = b""
+        self._closed = False
+
+    def readable(self) -> bool:
+        return "r" in self._mode
+
+    def writable(self) -> bool:
+        return "w" in self._mode
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks: Any = [self._buf]
+            self._buf = b""
+            while True:
+                chunk = self._sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+        while len(self._buf) < size:
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                break
+            self._buf = self._buf + chunk
+        result = self._buf[:size]
+        self._buf = self._buf[size:]
+        return result
+
+    def readline(self, size: int = -1) -> bytes:
+        while b"\n" not in self._buf:
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                break
+            self._buf = self._buf + chunk
+            if size >= 0 and len(self._buf) >= size:
+                break
+        index = self._buf.find(b"\n")
+        if index < 0:
+            end = len(self._buf)
+        else:
+            end = index + 1
+        if size >= 0 and end > size:
+            end = size
+        result = self._buf[:end]
+        self._buf = self._buf[end:]
+        return result
+
+    def readlines(self, hint: int = -1) -> Any:
+        lines: Any = []
+        total = 0
+        while True:
+            line = self.readline()
+            if not line:
+                break
+            lines.append(line)
+            total += len(line)
+            if hint > 0 and total >= hint:
+                break
+        return lines
+
+    def write(self, data: Any) -> int:
+        if isinstance(data, str):
+            data = data.encode()
+        self._sock.sendall(data)
+        return len(data)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self._closed = True
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+    def __iter__(self) -> Any:
+        return self
+
+    def __next__(self) -> bytes:
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+
+class socket:
+    def __init__(self, family: int = AF_INET,
+                 type: int = SOCK_STREAM, proto: int = 0,
+                 fileno: Any = None):
+        self.family = family
+        self.type = type
+        self.proto = proto
+        self._timeout: Any = None
+        self._opts: dict[Any, Any] = {}
+        if fileno is None:
+            self._fd = _pyaot_io.sock_create(family, type, proto)
+        else:
+            self._fd = int(fileno)
+        self._closed = False
+
+    def fileno(self) -> int:
+        return -1 if self._closed else self._fd
+
+    def detach(self) -> int:
+        fd = self._fd
+        self._closed = True
+        return fd
+
+    def dup(self) -> Any:
+        new_fd = os.dup(self._fd)
+        result: Any = socket(self.family, self.type, self.proto,
+                             fileno=new_fd)
+        return result
+
+    def bind(self, address: Any) -> None:
+        host, port = _split_address(address, self.family)
+        _pyaot_io.sock_bind(self._fd, self.family,
+                            str(host), int(port))
+
+    def listen(self, backlog: int = SOMAXCONN) -> None:
+        _pyaot_io.sock_listen(self._fd, backlog)
+
+    def accept(self) -> Any:
+        fd, host, port = _pyaot_io.sock_accept(self._fd)
+        conn: Any = socket(self.family, self.type, self.proto,
+                           fileno=fd)
+        if self.family == AF_UNIX:
+            return (conn, host)
+        return (conn, (host, port))
+
+    def connect(self, address: Any) -> None:
+        host, port = _split_address(address, self.family)
+        _pyaot_io.sock_connect(self._fd, self.family,
+                               str(host), int(port))
+
+    def connect_ex(self, address: Any) -> int:
+        try:
+            self.connect(address)
+            return 0
+        except OSError as e:
+            message = str(e)
+            # "[Errno N] ..." prefix from the native layer.
+            if message.startswith("[Errno "):
+                rest = message[7:]
+                number = rest.split("]")[0]
+                return int(number)
+            return 1
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        if isinstance(data, str):
+            data = data.encode()
+        return _pyaot_io.sock_send(self._fd, bytes(data))
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        if isinstance(data, str):
+            data = data.encode()
+        view: bytes = bytes(data)
+        sent = 0
+        while sent < len(view):
+            count = _pyaot_io.sock_send(self._fd, view[sent:])
+            if count == 0:
+                raise ConnectionError("socket connection broken")
+            sent += count
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        return _pyaot_io.sock_recv(self._fd, bufsize)
+
+    def recv_into(self, buffer: Any, nbytes: int = 0,
+                  flags: int = 0) -> int:
+        size = nbytes if nbytes > 0 else len(buffer)
+        data = self.recv(size, flags)
+        for i in range(len(data)):
+            buffer[i] = data[i]
+        return len(data)
+
+    def sendto(self, data: Any, address: Any = None) -> int:
+        # Connected UDP / stream fallback: address is honoured by
+        # connecting first when given (documented simplification;
+        # unconnected datagram sendto to varying peers is not
+        # supported).
+        if address is not None:
+            self.connect(address)
+        return self.send(data)
+
+    def recvfrom(self, bufsize: int, flags: int = 0) -> Any:
+        data = self.recv(bufsize, flags)
+        try:
+            peer = self.getpeername()
+        except OSError:
+            peer = ("", 0)
+        return (data, peer)
+
+    def setsockopt(self, level: int, optname: int,
+                   value: Any) -> None:
+        if isinstance(value, bytes):
+            raise OSError(
+                "pyaot socket.setsockopt: bytes values not supported")
+        _pyaot_io.sock_setsockopt_int(
+            self._fd, level, optname, int(value))
+        self._opts[(level, optname)] = int(value)
+
+    def getsockopt(self, level: int, optname: int,
+                   buflen: int = 0) -> Any:
+        return self._opts.get((level, optname), 0)
+
+    def getsockname(self) -> Any:
+        host, port = _pyaot_io.sock_getsockname(self._fd)
+        if self.family == AF_UNIX:
+            return host
+        return (host, port)
+
+    def getpeername(self) -> Any:
+        host, port = _pyaot_io.sock_getpeername(self._fd)
+        if self.family == AF_UNIX:
+            return host
+        return (host, port)
+
+    def settimeout(self, value: Any) -> None:
+        self._timeout = value
+        if value is None:
+            os.set_blocking(self._fd, True)
+            _pyaot_io.sock_settimeout(self._fd, -1.0)
+        elif value == 0:
+            os.set_blocking(self._fd, False)
+        else:
+            os.set_blocking(self._fd, True)
+            _pyaot_io.sock_settimeout(self._fd, float(value))
+
+    def gettimeout(self) -> Any:
+        return self._timeout
+
+    def setblocking(self, flag: bool) -> None:
+        self.settimeout(None if flag else 0)
+
+    def getblocking(self) -> bool:
+        return os.get_blocking(self._fd)
+
+    def shutdown(self, how: int) -> None:
+        _pyaot_io.sock_shutdown(self._fd, how)
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def makefile(self, mode: str = "r", buffering: Any = None,
+                 encoding: Any = None, errors: Any = None,
+                 newline: Any = None) -> Any:
+        if "b" not in mode:
+            mode = mode + "b"
+        return _SocketFile(self, mode)
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+    def __repr__(self) -> str:
+        return ("<socket.socket fd=" + str(self.fileno()) +
+                ", family=" + str(self.family) +
+                ", type=" + str(self.type) +
+                ", proto=" + str(self.proto) + ">")
+
+
+def socketpair(family: int = AF_UNIX, type: int = SOCK_STREAM,
+               proto: int = 0) -> Any:
+    # Real pair via a bound unix socket in /tmp is fragile; use a
+    # TCP loopback pair instead (documented: family is ignored,
+    # the pair is AF_INET loopback).
+    listener: Any = socket(AF_INET, SOCK_STREAM)
+    listener.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    client: Any = socket(AF_INET, SOCK_STREAM)
+    client.connect(("127.0.0.1", port))
+    server, _addr = listener.accept()
+    listener.close()
+    return (client, server)
+
+
+def create_connection(address: Any, timeout: Any = None,
+                      source_address: Any = None) -> Any:
+    host = address[0]
+    family = AF_INET6 if ":" in str(host) else AF_INET
+    sock: Any = socket(family, SOCK_STREAM)
+    if timeout is not None:
+        sock.settimeout(timeout)
+    if source_address is not None:
+        sock.bind(source_address)
+    sock.connect(address)
+    return sock
+
+
+def fromfd(fd: int, family: int, type: int,
+           proto: int = 0) -> Any:
+    new_fd = os.dup(fd)
+    result: Any = socket(family, type, proto, fileno=new_fd)
+    return result
+'''
+
+_SUBPROCESS = r'''
+# subprocess subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# Real POSIX processes: fork + execve with pipes, an exec-error
+# pipe (so a missing program raises FileNotFoundError in the
+# parent like CPython), communicate() multiplexed with poll(2),
+# timeouts, text mode, env/cwd, shell=True via /bin/sh, stdin/
+# stdout/stderr as None/PIPE/DEVNULL/STDOUT/fd/file object,
+# start_new_session, preexec_fn, pass_fds, close_fds.
+# Limits: POSIX only; bufsize is accepted and ignored (pipes are
+# unbuffered at fd level, communicate reads in chunks);
+# universal_newlines translates \r\n and \r to \n in text mode;
+# encoding defaults to utf-8 (errors="strict" unless given);
+# restore_signals resets SIGPIPE/SIGXFZ/SIGXFSZ to SIG_DFL via
+# the native layer default (the compiled program does not change
+# them, so this is a no-op in practice).  Windows-only kwargs
+# (creationflags, startupinfo) raise ValueError if non-default.
+import os
+import time
+from typing import Any
+
+import _pyaot_io
+
+PIPE = -1
+STDOUT = -2
+DEVNULL = -3
+
+
+class SubprocessError(Exception):
+    pass
+
+
+class CalledProcessError(SubprocessError):
+    def __init__(self, returncode: int, cmd: Any,
+                 output: Any = None, stderr: Any = None):
+        self.returncode = returncode
+        self.cmd = cmd
+        self.output = output
+        self.stdout = output
+        self.stderr = stderr
+        super().__init__(str(returncode))
+
+    def __str__(self) -> str:
+        if self.returncode is not None and self.returncode < 0:
+            names = {1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT",
+                     6: "SIGABRT", 9: "SIGKILL", 11: "SIGSEGV",
+                     13: "SIGPIPE", 14: "SIGALRM", 15: "SIGTERM"}
+            name = names.get(-self.returncode,
+                             str(-self.returncode))
+            return ("Command '" + str(self.cmd) +
+                    "' died with " + str(name) + ".")
+        return ("Command '" + str(self.cmd) +
+                "' returned non-zero exit status " +
+                str(self.returncode) + ".")
+
+
+class TimeoutExpired(SubprocessError):
+    def __init__(self, cmd: Any, timeout: Any,
+                 output: Any = None, stderr: Any = None):
+        self.cmd = cmd
+        self.timeout = timeout
+        self.output = output
+        self.stdout = output
+        self.stderr = stderr
+        super().__init__(str(timeout))
+
+    def __str__(self) -> str:
+        return ("Command '" + str(self.cmd) + "' timed out after " +
+                str(self.timeout) + " seconds")
+
+
+class CompletedProcess:
+    def __init__(self, args: Any, returncode: int,
+                 stdout: Any = None, stderr: Any = None):
+        self.args: Any = args
+        self.returncode = returncode
+        self.stdout: Any = stdout
+        self.stderr: Any = stderr
+
+    def check_returncode(self) -> None:
+        if self.returncode:
+            raise CalledProcessError(
+                self.returncode, self.args, self.stdout, self.stderr)
+
+    def __repr__(self) -> str:
+        parts = ["args=" + repr(self.args),
+                 "returncode=" + repr(self.returncode)]
+        if self.stdout is not None:
+            parts.append("stdout=" + repr(self.stdout))
+        if self.stderr is not None:
+            parts.append("stderr=" + repr(self.stderr))
+        return "CompletedProcess(" + ", ".join(parts) + ")"
+
+
+def list2cmdline(seq: Any) -> str:
+    # POSIX approximation of CPython's Windows list2cmdline:
+    # quote arguments containing whitespace or quotes.
+    parts: Any = []
+    for arg in seq:
+        text = str(arg)
+        if text == "" or " " in text or "\t" in text or '"' in text:
+            text = '"' + text.replace('"', '\\"') + '"'
+        parts.append(text)
+    return " ".join(parts)
+
+
+def _decode(data: Any, text_mode: bool, encoding: str,
+            errors: str) -> Any:
+    if data is None or not text_mode:
+        return data
+    result = data.decode(encoding, errors)
+    return result.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _encode_input(data: Any, text_mode: bool, encoding: str,
+                  errors: str) -> Any:
+    if data is None:
+        return None
+    if isinstance(data, str):
+        return data.encode(encoding, errors)
+    return bytes(data)
+
+
+class _PipeReader:
+    """Binary/text reader over a pipe fd (Popen.stdout/stderr)."""
+
+    def __init__(self, fd: int, text_mode: bool, encoding: str,
+                 errors: str):
+        self._fd = fd
+        self._text = text_mode
+        self._encoding = encoding
+        self._errors = errors
+        self._buf: Any = b""
+        self._eof = False
+        self._closed = False
+        self.name = fd
+        self.mode = "r" if text_mode else "rb"
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def _fill(self) -> bool:
+        if self._eof:
+            return False
+        chunk = os.read(self._fd, 65536)
+        if not chunk:
+            self._eof = True
+            return False
+        self._buf = self._buf + chunk
+        return True
+
+    def _take(self, count: int) -> Any:
+        result = self._buf[:count]
+        self._buf = self._buf[count:]
+        return _decode(result, self._text, self._encoding,
+                       self._errors)
+
+    def read(self, size: int = -1) -> Any:
+        if size is None or size < 0:
+            while self._fill():
+                pass
+            return self._take(len(self._buf))
+        while len(self._buf) < size and self._fill():
+            pass
+        return self._take(min(size, len(self._buf)))
+
+    def readline(self, size: int = -1) -> Any:
+        while b"\n" not in self._buf and self._fill():
+            if size >= 0 and len(self._buf) >= size:
+                break
+        index = self._buf.find(b"\n")
+        end = len(self._buf) if index < 0 else index + 1
+        if size >= 0 and end > size:
+            end = size
+        return self._take(end)
+
+    def readlines(self, hint: int = -1) -> Any:
+        lines: Any = []
+        total = 0
+        while True:
+            line = self.readline()
+            if not line:
+                break
+            lines.append(line)
+            total += len(line)
+            if hint > 0 and total >= hint:
+                break
+        return lines
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+    def __iter__(self) -> Any:
+        return self
+
+    def __next__(self) -> Any:
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+
+class _PipeWriter:
+    """Binary/text writer over a pipe fd (Popen.stdin)."""
+
+    def __init__(self, fd: int, text_mode: bool, encoding: str,
+                 errors: str):
+        self._fd = fd
+        self._text = text_mode
+        self._encoding = encoding
+        self._errors = errors
+        self._closed = False
+        self.name = fd
+        self.mode = "w" if text_mode else "wb"
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def readable(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        raw = _encode_input(data, self._text, self._encoding,
+                            self._errors)
+        view: Any = raw
+        written = 0
+        while written < len(view):
+            written += os.write(self._fd, view[written:])
+        return len(data)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+
+def _resolve_program(program: str, env: Any, cwd: Any) -> Any:
+    """Return the path to exec, or raise like CPython would."""
+    if "/" in program:
+        return program
+    path_value: Any = None
+    if env is not None:
+        path_value = env.get("PATH")
+    if path_value is None:
+        path_value = os.environ.get("PATH", "/usr/bin:/bin")
+    path_text: str = str(path_value)
+    for entry in path_text.split(":"):
+        directory: str = entry if entry else "."
+        candidate: str = directory + "/" + program
+        if os.access(candidate, os.X_OK) and not os.path.isdir(
+                candidate):
+            return candidate
+    raise FileNotFoundError(
+        "[Errno 2] No such file or directory: '" + program + "'")
+
+
+def _stream_fd(value: Any, what: str) -> Any:
+    """(kind, fd) for a stdin/stdout/stderr argument.
+    kind: 'inherit' | 'pipe' | 'devnull' | 'stdout' | 'fd'."""
+    if value is None:
+        return ("inherit", -1)
+    if isinstance(value, int):
+        if value == PIPE:
+            return ("pipe", -1)
+        if value == DEVNULL:
+            return ("devnull", -1)
+        if value == STDOUT:
+            if what != "stderr":
+                raise ValueError(
+                    "STDOUT can only be used for stderr")
+            return ("stdout", -1)
+        return ("fd", value)
+    fileno = getattr(value, "fileno", None)
+    if fileno is not None:
+        return ("fd", int(fileno()))
+    raise ValueError("Invalid " + what + " argument: " +
+                     repr(value))
+
+
+class Popen:
+    def __init__(self, args: Any, bufsize: int = -1,
+                 executable: Any = None, stdin: Any = None,
+                 stdout: Any = None, stderr: Any = None,
+                 preexec_fn: Any = None, close_fds: bool = True,
+                 shell: bool = False, cwd: Any = None,
+                 env: Any = None, universal_newlines: Any = None,
+                 startupinfo: Any = None, creationflags: int = 0,
+                 restore_signals: bool = True,
+                 start_new_session: bool = False,
+                 pass_fds: Any = (), text: Any = None,
+                 encoding: Any = None, errors: Any = None,
+                 umask: int = -1, pipesize: int = -1):
+        if creationflags:
+            raise ValueError(
+                "creationflags is not supported on POSIX")
+        if startupinfo is not None:
+            raise ValueError(
+                "startupinfo is not supported on POSIX")
+        self.args: Any = args
+        text_mode = bool(text) or bool(universal_newlines) or \
+            encoding is not None
+        self._text = text_mode
+        self._encoding = encoding if encoding else "utf-8"
+        self._errors = errors if errors else "strict"
+        self.returncode: Any = None
+        self.stdin: Any = None
+        self.stdout: Any = None
+        self.stderr: Any = None
+        self._child_created = False
+
+        if shell:
+            if isinstance(args, str):
+                argv = ["/bin/sh", "-c", args]
+            else:
+                argv = ["/bin/sh", "-c", str(args[0])]
+                for extra in args[1:]:
+                    argv.append(str(extra))
+            program = executable if executable else "/bin/sh"
+        elif isinstance(args, str):
+            argv = [args]
+            program = executable if executable else args
+        else:
+            argv = []
+            for arg in args:
+                argv.append(str(arg))
+            if not argv:
+                raise ValueError("args must not be empty")
+            program = executable if executable else argv[0]
+        self._argv: list[str] = argv
+        exec_path: str = str(_resolve_program(
+            str(program), env, cwd))
+        if cwd is not None and not os.path.isdir(str(cwd)):
+            raise NotADirectoryError(
+                "[Errno 20] Not a directory: '" + str(cwd) + "'")
+        if env is None:
+            child_env: Any = os.environ.copy()
+        else:
+            child_env = {}
+            for key in env:
+                child_env[str(key)] = str(env[key])
+
+        stdin_kind, stdin_fd = _stream_fd(stdin, "stdin")
+        stdout_kind, stdout_fd = _stream_fd(stdout, "stdout")
+        stderr_kind, stderr_fd = _stream_fd(stderr, "stderr")
+
+        parent_fds: Any = {}
+        child_fds: Any = {}
+        devnull_fd = -1
+        try:
+            for what, kind in (("stdin", stdin_kind),
+                               ("stdout", stdout_kind),
+                               ("stderr", stderr_kind)):
+                if kind == "pipe":
+                    read_fd, write_fd = os.pipe()
+                    if what == "stdin":
+                        parent_fds[what] = write_fd
+                        child_fds[what] = read_fd
+                    else:
+                        parent_fds[what] = read_fd
+                        child_fds[what] = write_fd
+                elif kind == "devnull":
+                    if devnull_fd < 0:
+                        devnull_fd = os.open(
+                            "/dev/null", os.O_RDWR)
+                    child_fds[what] = devnull_fd
+                elif kind == "fd":
+                    child_fds[what] = (stdin_fd if what == "stdin"
+                                       else stdout_fd
+                                       if what == "stdout"
+                                       else stderr_fd)
+            err_read, err_write = os.pipe()
+            # err_write must close on successful exec (CLOEXEC is
+            # the os.pipe default) so the parent read returns EOF.
+            pid = os.fork()
+            if pid == 0:
+                # ---- child ----
+                try:
+                    os.close(err_read)
+                    if start_new_session:
+                        os.setsid()
+                    if umask >= 0:
+                        os.umask(umask)
+                    if preexec_fn is not None:
+                        preexec_fn()
+                    targets = (("stdin", 0), ("stdout", 1),
+                               ("stderr", 2))
+                    for what, target in targets:
+                        if what in child_fds:
+                            if int(child_fds[what]) != target:
+                                os.dup2(int(child_fds[what]), target)
+                        elif what == "stderr" and \
+                                stderr_kind == "stdout":
+                            os.dup2(1, 2)
+                    if close_fds:
+                        keep: list[int] = [0, 1, 2, err_write]
+                        for fd in pass_fds:
+                            keep.append(int(fd))
+                        entries: list[str] = []
+                        try:
+                            entries = os.listdir("/proc/self/fd")
+                        except OSError:
+                            entries = []
+                        for entry in entries:
+                            try:
+                                fd: int = int(entry)
+                            except ValueError:
+                                continue
+                            if fd not in keep:
+                                try:
+                                    os.close(fd)
+                                except OSError:
+                                    pass
+                    else:
+                        for what in parent_fds:
+                            try:
+                                os.close(int(parent_fds[what]))
+                            except OSError:
+                                pass
+                    if cwd is not None:
+                        os.chdir(str(cwd))
+                    argv_typed: list[str] = argv
+                    env_typed: dict[str, str] = child_env
+                    os.execve(exec_path, argv_typed, env_typed)
+                except BaseException as exc:
+                    try:
+                        message = (type(exc).__name__ + ":" +
+                                   str(exc))
+                        os.write(err_write, message.encode())
+                    except BaseException:
+                        pass
+                    os._exit(127)
+                os._exit(127)
+            # ---- parent ----
+            self.pid = pid
+            self._child_created = True
+            os.close(err_write)
+            for what in child_fds:
+                if int(child_fds[what]) > 2 and \
+                        int(child_fds[what]) != devnull_fd:
+                    try:
+                        os.close(int(child_fds[what]))
+                    except OSError:
+                        pass
+            if devnull_fd >= 0:
+                try:
+                    os.close(devnull_fd)
+                except OSError:
+                    pass
+            error_data = b""
+            while True:
+                chunk = os.read(err_read, 4096)
+                if not chunk:
+                    break
+                error_data = error_data + chunk
+            os.close(err_read)
+            if error_data:
+                # Child failed before/at exec: reap and raise.
+                self.wait()
+                text_error = error_data.decode(
+                    "utf-8", "replace")
+                name, _, message = text_error.partition(":")
+                if name == "FileNotFoundError":
+                    raise FileNotFoundError(message)
+                if name == "PermissionError":
+                    raise PermissionError(message)
+                if name == "NotADirectoryError":
+                    raise NotADirectoryError(message)
+                raise OSError(message)
+        except BaseException:
+            for what in parent_fds:
+                try:
+                    os.close(int(parent_fds[what]))
+                except OSError:
+                    pass
+            raise
+        if "stdin" in parent_fds:
+            self.stdin = _PipeWriter(
+                int(parent_fds["stdin"]), text_mode,
+                self._encoding, self._errors)
+        if "stdout" in parent_fds:
+            self.stdout = _PipeReader(
+                int(parent_fds["stdout"]), text_mode,
+                self._encoding, self._errors)
+        if "stderr" in parent_fds:
+            self.stderr = _PipeReader(
+                int(parent_fds["stderr"]), text_mode,
+                self._encoding, self._errors)
+
+    def _decode_status(self, status: int) -> int:
+        if status & 0x7f == 0:
+            return (status >> 8) & 0xff
+        if status & 0x7f != 0x7f:
+            return -(status & 0x7f)
+        return status
+
+    def poll(self) -> Any:
+        if self.returncode is not None:
+            return self.returncode
+        if not self._child_created:
+            return None
+        try:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+        except ChildProcessError:
+            self.returncode = 0
+            return self.returncode
+        if pid == 0:
+            return None
+        self.returncode = self._decode_status(status)
+        return self.returncode
+
+    def wait(self, timeout: Any = None) -> int:
+        if self.returncode is not None:
+            return self.returncode
+        if timeout is None:
+            try:
+                _pid, status = os.waitpid(self.pid, 0)
+            except ChildProcessError:
+                self.returncode = 0
+                return self.returncode
+            self.returncode = self._decode_status(status)
+            return self.returncode
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            result = self.poll()
+            if result is not None:
+                return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutExpired(self.args, timeout)
+            time.sleep(min(remaining, 0.005))
+
+    def send_signal(self, sig: int) -> None:
+        if self.poll() is None:
+            try:
+                os.kill(self.pid, sig)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                if self.poll() is None:
+                    raise
+
+    def terminate(self) -> None:
+        self.send_signal(15)
+
+    def kill(self) -> None:
+        self.send_signal(9)
+
+    def communicate(self, input: Any = None,
+                    timeout: Any = None) -> Any:
+        if self.stdin is not None and input is None and \
+                not self.stdin.closed:
+            # CPython: communicate() with no input closes stdin
+            # only when it would write; with input=None and a
+            # stdin pipe it leaves closing to the caller?  In
+            # fact communicate() closes stdin if input is None
+            # via _communicate's stdin handling when stdin is a
+            # pipe and no data: it closes it.  Match that.
+            pass
+        stdin_data = _encode_input(
+            input, self._text, self._encoding, self._errors)
+        if input is not None and self.stdin is None:
+            raise ValueError(
+                "Cannot send input to process without stdin pipe")
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+        out_fd: int = int(self.stdout.fileno()) \
+            if self.stdout is not None else -1
+        err_fd: int = int(self.stderr.fileno()) \
+            if self.stderr is not None else -1
+        in_fd: int = int(self.stdin.fileno()) \
+            if self.stdin is not None else -1
+        # Drain any buffered reader content first.
+        if self.stdout is not None and self.stdout._buf:
+            out_chunks.append(self.stdout._buf)
+            self.stdout._buf = b""
+        if self.stderr is not None and self.stderr._buf:
+            err_chunks.append(self.stderr._buf)
+            self.stderr._buf = b""
+        read_fds: list[int] = []
+        if out_fd >= 0:
+            read_fds.append(out_fd)
+        if err_fd >= 0:
+            read_fds.append(err_fd)
+        write_pending: bytes = bytes(stdin_data) \
+            if stdin_data else b""
+        write_fds: list[int] = []
+        if in_fd >= 0:
+            if write_pending:
+                write_fds.append(in_fd)
+                os.set_blocking(in_fd, False)
+            else:
+                self.stdin.close()
+                in_fd = -1
+        for fd in read_fds:
+            os.set_blocking(fd, False)
+        deadline: Any = None
+        if timeout is not None:
+            deadline = time.monotonic() + float(timeout)
+        try:
+            while read_fds or write_fds:
+                wait_ms = -1
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutExpired(
+                            self.args, timeout,
+                            _decode(b"".join(out_chunks)
+                                    if out_fd >= 0 else None,
+                                    self._text, self._encoding,
+                                    self._errors),
+                            _decode(b"".join(err_chunks)
+                                    if err_fd >= 0 else None,
+                                    self._text, self._encoding,
+                                    self._errors))
+                    wait_ms = int(remaining * 1000)
+                ready_read, ready_write = _pyaot_io.poll(
+                    read_fds, write_fds, wait_ms)
+                if not ready_read and not ready_write:
+                    if deadline is not None and \
+                            time.monotonic() >= deadline:
+                        continue
+                    if not read_fds and not write_fds:
+                        break
+                    continue
+                for ready_fd in ready_write:
+                    fd: int = int(ready_fd)
+                    try:
+                        count = os.write(fd, write_pending[:65536])
+                        write_pending = write_pending[count:]
+                    except BlockingIOError:
+                        count = 0
+                    except BrokenPipeError:
+                        write_pending = b""
+                    if not write_pending:
+                        write_fds = []
+                        if self.stdin is not None:
+                            self.stdin.close()
+                        in_fd = -1
+                for ready_fd in ready_read:
+                    fd = int(ready_fd)
+                    try:
+                        chunk: bytes = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if chunk:
+                        if fd == out_fd:
+                            out_chunks.append(chunk)
+                        else:
+                            err_chunks.append(chunk)
+                    else:
+                        read_fds = [f for f in read_fds
+                                    if f != fd]
+        finally:
+            for fd in (out_fd, err_fd):
+                if fd >= 0:
+                    try:
+                        os.set_blocking(fd, True)
+                    except OSError:
+                        pass
+        # Wait for exit (with remaining timeout).
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and self.poll() is None:
+                raise TimeoutExpired(
+                    self.args, timeout,
+                    _decode(b"".join(out_chunks)
+                            if out_fd >= 0 else None,
+                            self._text, self._encoding,
+                            self._errors),
+                    _decode(b"".join(err_chunks)
+                            if err_fd >= 0 else None,
+                            self._text, self._encoding,
+                            self._errors))
+            self.wait(timeout=max(remaining, 0.0))
+        else:
+            self.wait()
+        if self.stdout is not None:
+            self.stdout.close()
+        if self.stderr is not None:
+            self.stderr.close()
+        stdout_data = _decode(
+            b"".join(out_chunks) if out_fd >= 0 else None,
+            self._text, self._encoding, self._errors)
+        stderr_data = _decode(
+            b"".join(err_chunks) if err_fd >= 0 else None,
+            self._text, self._encoding, self._errors)
+        return (stdout_data, stderr_data)
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if self.stdout is not None:
+            self.stdout.close()
+        if self.stderr is not None:
+            self.stderr.close()
+        if self.stdin is not None:
+            self.stdin.close()
+        self.wait()
+        return False
+
+    def __repr__(self) -> str:
+        return ("<Popen: returncode: " + str(self.returncode) +
+                " args: " + repr(self.args) + ">")
+
+
+def run(args: Any, capture_output: bool = False,
+        timeout: Any = None, check: bool = False,
+        input: Any = None, stdin: Any = None,
+        stdout: Any = None, stderr: Any = None,
+        shell: bool = False, cwd: Any = None, env: Any = None,
+        text: Any = None, encoding: Any = None,
+        errors: Any = None, universal_newlines: Any = None,
+        executable: Any = None, bufsize: int = -1,
+        preexec_fn: Any = None, close_fds: bool = True,
+        restore_signals: bool = True,
+        start_new_session: bool = False, pass_fds: Any = (),
+        umask: int = -1) -> Any:
+    if capture_output:
+        if stdout is not None or stderr is not None:
+            raise ValueError(
+                "stdout and stderr arguments may not be used "
+                "with capture_output")
+        stdout = PIPE
+        stderr = PIPE
+    if input is not None and stdin is not None:
+        raise ValueError(
+            "stdin and input arguments may not both be used")
+    if input is not None:
+        stdin = PIPE
+    process: Any = Popen(
+        args, bufsize=bufsize, executable=executable, stdin=stdin,
+        stdout=stdout, stderr=stderr, preexec_fn=preexec_fn,
+        close_fds=close_fds, shell=shell, cwd=cwd, env=env,
+        universal_newlines=universal_newlines,
+        restore_signals=restore_signals,
+        start_new_session=start_new_session, pass_fds=pass_fds,
+        text=text, encoding=encoding, errors=errors, umask=umask)
+    try:
+        out, err = process.communicate(input, timeout=timeout)
+    except TimeoutExpired as exc:
+        process.kill()
+        out, err = process.communicate()
+        raise TimeoutExpired(
+            process.args, timeout, output=out, stderr=err)
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+    result: Any = CompletedProcess(
+        process.args, process.returncode, out, err)
+    if check:
+        result.check_returncode()
+    return result
+
+
+def call(args: Any, timeout: Any = None, shell: bool = False,
+         cwd: Any = None, env: Any = None, stdin: Any = None,
+         stdout: Any = None, stderr: Any = None,
+         executable: Any = None, bufsize: int = -1,
+         preexec_fn: Any = None, close_fds: bool = True,
+         restore_signals: bool = True,
+         start_new_session: bool = False,
+         pass_fds: Any = ()) -> int:
+    process: Any = Popen(
+        args, bufsize=bufsize, executable=executable, stdin=stdin,
+        stdout=stdout, stderr=stderr, preexec_fn=preexec_fn,
+        close_fds=close_fds, shell=shell, cwd=cwd, env=env,
+        restore_signals=restore_signals,
+        start_new_session=start_new_session, pass_fds=pass_fds)
+    try:
+        return process.wait(timeout=timeout)
+    except TimeoutExpired:
+        process.kill()
+        process.wait()
+        raise
+
+
+def check_call(args: Any, timeout: Any = None,
+               shell: bool = False, cwd: Any = None,
+               env: Any = None, stdin: Any = None,
+               stdout: Any = None, stderr: Any = None,
+               executable: Any = None, bufsize: int = -1,
+               preexec_fn: Any = None, close_fds: bool = True,
+               restore_signals: bool = True,
+               start_new_session: bool = False,
+               pass_fds: Any = ()) -> int:
+    result = call(
+        args, timeout=timeout, shell=shell, cwd=cwd, env=env,
+        stdin=stdin, stdout=stdout, stderr=stderr,
+        executable=executable, bufsize=bufsize,
+        preexec_fn=preexec_fn, close_fds=close_fds,
+        restore_signals=restore_signals,
+        start_new_session=start_new_session, pass_fds=pass_fds)
+    if result:
+        raise CalledProcessError(result, args)
+    return result
+
+
+def check_output(args: Any, timeout: Any = None,
+                 shell: bool = False, cwd: Any = None,
+                 env: Any = None, stdin: Any = None,
+                 stderr: Any = None, executable: Any = None,
+                 bufsize: int = -1, preexec_fn: Any = None,
+                 close_fds: bool = True,
+                 restore_signals: bool = True,
+                 start_new_session: bool = False,
+                 pass_fds: Any = (), text: Any = None,
+                 encoding: Any = None, errors: Any = None,
+                 universal_newlines: Any = None,
+                 input: Any = None) -> Any:
+    if input is not None and stdin is not None:
+        raise ValueError(
+            "stdin and input arguments may not both be used")
+    if input is not None:
+        stdin = PIPE
+    process: Any = Popen(
+        args, bufsize=bufsize, executable=executable, stdin=stdin,
+        stdout=PIPE, stderr=stderr, preexec_fn=preexec_fn,
+        close_fds=close_fds, shell=shell, cwd=cwd, env=env,
+        universal_newlines=universal_newlines,
+        restore_signals=restore_signals,
+        start_new_session=start_new_session, pass_fds=pass_fds,
+        text=text, encoding=encoding, errors=errors)
+    try:
+        out, err = process.communicate(input, timeout=timeout)
+    except TimeoutExpired:
+        process.kill()
+        out, err = process.communicate()
+        raise TimeoutExpired(
+            process.args, timeout, output=out, stderr=err)
+    if process.returncode:
+        raise CalledProcessError(
+            process.returncode, process.args, output=out,
+            stderr=err)
+    return out
+
+
+def getoutput(cmd: str) -> str:
+    result: Any = run(cmd, shell=True, stdout=PIPE,
+                      stderr=STDOUT, text=True)
+    output = result.stdout
+    if output.endswith("\n"):
+        output = output[:-1]
+    return output
+
+
+def getstatusoutput(cmd: str) -> Any:
+    result: Any = run(cmd, shell=True, stdout=PIPE,
+                      stderr=STDOUT, text=True)
+    output = result.stdout
+    if output.endswith("\n"):
+        output = output[:-1]
+    return (result.returncode, output)
+'''
+
+_HTTP = r'''
+# http package (embedded pyaot shim): see http.cookies /
+# http.server / http.client / http.cookiejar.
+from typing import Any
+
+
+class HTTPStatus:
+    CONTINUE = 100
+    SWITCHING_PROTOCOLS = 101
+    PROCESSING = 102
+    EARLY_HINTS = 103
+    OK = 200
+    CREATED = 201
+    ACCEPTED = 202
+    NON_AUTHORITATIVE_INFORMATION = 203
+    NO_CONTENT = 204
+    RESET_CONTENT = 205
+    PARTIAL_CONTENT = 206
+    MULTI_STATUS = 207
+    ALREADY_REPORTED = 208
+    IM_USED = 226
+    MULTIPLE_CHOICES = 300
+    MOVED_PERMANENTLY = 301
+    FOUND = 302
+    SEE_OTHER = 303
+    NOT_MODIFIED = 304
+    USE_PROXY = 305
+    TEMPORARY_REDIRECT = 307
+    PERMANENT_REDIRECT = 308
+    BAD_REQUEST = 400
+    UNAUTHORIZED = 401
+    PAYMENT_REQUIRED = 402
+    FORBIDDEN = 403
+    NOT_FOUND = 404
+    METHOD_NOT_ALLOWED = 405
+    NOT_ACCEPTABLE = 406
+    PROXY_AUTHENTICATION_REQUIRED = 407
+    REQUEST_TIMEOUT = 408
+    CONFLICT = 409
+    GONE = 410
+    LENGTH_REQUIRED = 411
+    PRECONDITION_FAILED = 412
+    REQUEST_ENTITY_TOO_LARGE = 413
+    REQUEST_URI_TOO_LONG = 414
+    UNSUPPORTED_MEDIA_TYPE = 415
+    REQUESTED_RANGE_NOT_SATISFIABLE = 416
+    EXPECTATION_FAILED = 417
+    IM_A_TEAPOT = 418
+    MISDIRECTED_REQUEST = 421
+    UNPROCESSABLE_ENTITY = 422
+    LOCKED = 423
+    FAILED_DEPENDENCY = 424
+    TOO_EARLY = 425
+    UPGRADE_REQUIRED = 426
+    PRECONDITION_REQUIRED = 428
+    TOO_MANY_REQUESTS = 429
+    REQUEST_HEADER_FIELDS_TOO_LARGE = 431
+    UNAVAILABLE_FOR_LEGAL_REASONS = 451
+    INTERNAL_SERVER_ERROR = 500
+    NOT_IMPLEMENTED = 501
+    BAD_GATEWAY = 502
+    SERVICE_UNAVAILABLE = 503
+    GATEWAY_TIMEOUT = 504
+    HTTP_VERSION_NOT_SUPPORTED = 505
+    VARIANT_ALSO_NEGOTIATES = 506
+    INSUFFICIENT_STORAGE = 507
+    LOOP_DETECTED = 508
+    NOT_EXTENDED = 511
+    NETWORK_AUTHENTICATION_REQUIRED = 511
+
+    _phrases = {
+        200: "OK", 201: "Created", 204: "No Content",
+        301: "Moved Permanently", 302: "Found",
+        304: "Not Modified", 400: "Bad Request",
+        401: "Unauthorized", 403: "Forbidden",
+        404: "Not Found", 405: "Method Not Allowed",
+        500: "Internal Server Error", 501: "Not Implemented",
+        502: "Bad Gateway", 503: "Service Unavailable",
+    }
+
+    def __init__(self, value: int):
+        self._value = int(value)
+
+    @property
+    def value(self) -> int:
+        return self._value
+
+    @property
+    def phrase(self) -> str:
+        return self._phrases.get(self._value, "")
+
+    @property
+    def name(self) -> str:
+        names = {200: "OK", 201: "Created", 204: "No Content",
+                 301: "Moved Permanently", 302: "Found",
+                 404: "Not Found",
+                 500: "Internal Server Error"}
+        return names.get(self._value, str(self._value))
+
+    def __int__(self) -> int:
+        return self._value
+
+    def __eq__(self, other: Any) -> bool:
+        return int(other) == self._value
+
+    def __repr__(self) -> str:
+        return "<HTTPStatus." + self.name + ": " + \
+            str(self._value) + ">"
+
+
+class HTTPMethod:
+    CONNECT = "CONNECT"
+    DELETE = "DELETE"
+    GET = "GET"
+    HEAD = "HEAD"
+    OPTIONS = "OPTIONS"
+    PATCH = "PATCH"
+    POST = "POST"
+    PUT = "PUT"
+    TRACE = "TRACE"
+'''
+
+_HTTP_COOKIES = r'''
+# http.cookies subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).
+#
+# SimpleCookie/Morsel with CPython-compatible parsing and
+# output for the common cases: quoted values, reserved
+# attributes (expires/path/domain/max-age/secure/httponly/
+# samesite/comment/version), octal-escaped values on output.
+# Limits: value quoting uses CPython's _quote rules for the
+# characters it escapes; exotic malformed headers may parse
+# slightly differently.
+import time
+from typing import Any
+
+
+class CookieError(Exception):
+    pass
+
+
+_RESERVED = {
+    "expires": "expires",
+    "path": "Path",
+    "comment": "Comment",
+    "domain": "Domain",
+    "max-age": "Max-Age",
+    "secure": "Secure",
+    "httponly": "HttpOnly",
+    "version": "Version",
+    "samesite": "SameSite",
+    "partitioned": "Partitioned",
+}
+
+_LEGAL_KEY_CHARS = (
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "0123456789!#$%&'*+-.^_`|~")
+
+
+def _is_legal_key(key: str) -> bool:
+    if not key:
+        return False
+    for ch in key:
+        if ch not in _LEGAL_KEY_CHARS:
+            return False
+    return True
+
+
+def _quote(value: str) -> str:
+    # CPython http.cookies._quote: quote when the value contains
+    # characters outside the legal set, octal-escaping them.
+    needs_quote = False
+    for ch in value:
+        if ch not in _LEGAL_KEY_CHARS and ch not in ":/":
+            needs_quote = True
+            break
+    if not needs_quote:
+        return value
+    parts: Any = ['"']
+    for ch in value:
+        if ch in '"\\':
+            parts.append("\\" + ch)
+        elif ord(ch) < 32 or ord(ch) > 126:
+            parts.append("\\" + format(ord(ch), "03o"))
+        else:
+            parts.append(ch)
+    parts.append('"')
+    return "".join(parts)
+
+
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        inner = value[1:-1]
+        parts: Any = []
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt in "01234567" and i + 3 < len(inner) + 1:
+                    digits = inner[i + 1:i + 4]
+                    if len(digits) == 3 and digits.isdigit():
+                        parts.append(chr(int(digits, 8)))
+                        i += 4
+                        continue
+                parts.append(nxt)
+                i += 2
+            else:
+                parts.append(ch)
+                i += 1
+        return "".join(parts)
+    return value
+
+
+class Morsel:
+    def __init__(self):
+        self._key = ""
+        self._value = ""
+        self._coded_value = ""
+        self._attrs: dict[str, Any] = {}
+
+    @property
+    def key(self) -> str:
+        return self._key
+
+    @property
+    def value(self) -> str:
+        return self._value
+
+    @property
+    def coded_value(self) -> str:
+        return self._coded_value
+
+    def set(self, key: str, value: str, coded_value: str) -> None:
+        if not _is_legal_key(key):
+            raise CookieError("Illegal key value: " + repr(key))
+        self._key = key
+        self._value = value
+        self._coded_value = coded_value
+
+    def isReservedKey(self, key: str) -> bool:
+        return key.lower() in _RESERVED
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        lower = key.lower()
+        if lower not in _RESERVED:
+            raise CookieError("Invalid attribute: " + repr(key))
+        self._attrs[lower] = value
+
+    def __getitem__(self, key: str) -> Any:
+        return self._attrs.get(key.lower(), "")
+
+    def __delitem__(self, key: str) -> None:
+        del self._attrs[key.lower()]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._attrs.get(key.lower(), default)
+
+    def keys(self) -> Any:
+        return list(self._attrs.keys())
+
+    def items(self) -> Any:
+        return list(self._attrs.items())
+
+    def __contains__(self, key: str) -> bool:
+        return key.lower() in self._attrs
+
+    def _format_expires(self, value: Any) -> str:
+        if isinstance(value, (int, float)):
+            when = time.gmtime(time.time() + float(value))
+            return time.strftime(
+                "%a, %d %b %Y %H:%M:%S GMT", when)
+        return str(value)
+
+    def output(self, attrs: Any = None, header: str = "Set-Cookie:",
+               sep: str = "\r\n") -> str:
+        parts: Any = [header + " " + self._key + "=" +
+                      self._coded_value]
+        keys = sorted(self._attrs.keys(),
+                      key=lambda k: _RESERVED[k])
+        for key in keys:
+            if attrs is not None and key not in attrs:
+                continue
+            value = self._attrs[key]
+            name = _RESERVED[key]
+            if value is True or value == "":
+                if key in ("secure", "httponly", "partitioned"):
+                    parts.append(name)
+                else:
+                    parts.append(name + "=")
+            elif key == "expires":
+                parts.append(name + "=" +
+                             self._format_expires(value))
+            elif key == "max-age":
+                parts.append(name + "=" + str(int(value)))
+            else:
+                parts.append(name + "=" + str(value))
+        return "; ".join(parts)
+
+    def js_output(self, attrs: Any = None) -> str:
+        raw = self.output(attrs, header="")
+        encoded_parts: Any = []
+        for ch in raw.strip():
+            if ch.isalnum() or ch in "-_.!~*'()":
+                encoded_parts.append(ch)
+            else:
+                encoded_parts.append(
+                    "%" + format(ord(ch), "02X"))
+        encoded = "".join(encoded_parts)
+        return ("\n        <script type=\"text/javascript\">\n"
+                "        <!-- begin hiding\n"
+                "        document.cookie = decodeURIComponent(\""
+                + encoded + "\");\n"
+                "        // end hiding -->\n"
+                "        </script>\n        ")
+
+    def __repr__(self) -> str:
+        return "<Morsel: " + self.output(header="").strip() + ">"
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, Morsel):
+            return (self._key == other._key and
+                    self._value == other._value and
+                    self._attrs == other._attrs)
+        return NotImplemented
+
+
+class SimpleCookie:
+    def __init__(self, input: Any = None):
+        self._dict: dict[str, Any] = {}
+        if input is not None:
+            self.load(input)
+
+    def __getitem__(self, key: str) -> Any:
+        return self._dict[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        morsel: Any = Morsel()
+        text = str(value)
+        morsel.set(key, text, _quote(text))
+        self._dict[key] = morsel
+
+    def __delitem__(self, key: str) -> None:
+        del self._dict[key]
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._dict
+
+    def __len__(self) -> int:
+        return len(self._dict)
+
+    def __iter__(self) -> Any:
+        for key in list(self._dict.keys()):
+            yield key
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._dict.get(key, default)
+
+    def keys(self) -> Any:
+        return list(self._dict.keys())
+
+    def values(self) -> Any:
+        return list(self._dict.values())
+
+    def items(self) -> Any:
+        return list(self._dict.items())
+
+    def load(self, rawdata: Any) -> None:
+        if isinstance(rawdata, dict):
+            for key in rawdata:
+                self[key] = rawdata[key]
+            return
+        if isinstance(rawdata, bytes):
+            rawdata = rawdata.decode("utf-8", "replace")
+        text = str(rawdata)
+        # Split on ';' but not inside double quotes.
+        segments: Any = []
+        current: Any = []
+        in_quotes = False
+        escaped = False
+        for ch in text:
+            if escaped:
+                current.append(ch)
+                escaped = False
+            elif ch == "\\" and in_quotes:
+                current.append(ch)
+                escaped = True
+            elif ch == '"':
+                in_quotes = not in_quotes
+                current.append(ch)
+            elif ch == ";" and not in_quotes:
+                segments.append("".join(current))
+                current = []
+            else:
+                current.append(ch)
+        segments.append("".join(current))
+        current_morsel: Any = None
+        for segment in segments:
+            segment = segment.strip()
+            if not segment:
+                continue
+            if "=" in segment:
+                key, _, value = segment.partition("=")
+                key = key.strip()
+                value = value.strip()
+            else:
+                key = segment
+                value = ""
+            lower = key.lower()
+            if lower in _RESERVED and current_morsel is not None:
+                if lower in ("secure", "httponly", "partitioned"):
+                    current_morsel[lower] = True
+                else:
+                    current_morsel[lower] = _unquote(value)
+                continue
+            if not _is_legal_key(key):
+                current_morsel = None
+                continue
+            morsel: Any = Morsel()
+            morsel.set(key, _unquote(value), value)
+            self._dict[key] = morsel
+            current_morsel = morsel
+
+    def output(self, attrs: Any = None, header: str = "Set-Cookie:",
+               sep: str = "\r\n") -> str:
+        lines: Any = []
+        for key in self._dict:
+            lines.append(self._dict[key].output(attrs, header))
+        return sep.join(lines)
+
+    def js_output(self, attrs: Any = None) -> str:
+        lines: Any = []
+        for key in self._dict:
+            lines.append(self._dict[key].js_output(attrs))
+        return "\n".join(lines)
+
+    def __repr__(self) -> str:
+        return "<SimpleCookie: " + self.output(
+            header="").replace("\r\n", "; ") + ">"
+'''
+
+_HTTP_COOKIEJAR = r'''
+# http.cookiejar subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).
+#
+# Cookie + CookieJar with domain/path/secure/expiry matching
+# for add_cookie_header()/extract_cookies() against objects
+# with the urllib.request.Request interface used by g4f
+# (full_url, get_header, add_unredirected_header, host).
+# Limits: no Netscape/Mozilla file formats (save/load raise
+# NotImplementedError), DefaultCookiePolicy checks are the
+# common domain/path rules only.
+import time
+from typing import Any
+from urllib.parse import urlparse
+
+
+class LoadError(OSError):
+    pass
+
+
+class Cookie:
+    def __init__(self, version: Any, name: str, value: Any,
+                 port: Any, port_specified: bool, domain: str,
+                 domain_specified: bool,
+                 domain_initial_dot: bool, path: str,
+                 path_specified: bool, secure: bool,
+                 expires: Any, discard: bool, comment: Any,
+                 comment_url: Any, rest: Any, rfc2109: bool = False):
+        self.version = version
+        self.name = name
+        self.value = value
+        self.port = port
+        self.port_specified = port_specified
+        self.domain = domain
+        self.domain_specified = domain_specified
+        self.domain_initial_dot = domain_initial_dot
+        self.path = path
+        self.path_specified = path_specified
+        self.secure = secure
+        self.expires = expires
+        self.discard = discard
+        self.comment = comment
+        self.comment_url = comment_url
+        self._rest: dict[str, Any] = dict(rest) if rest else {}
+        self.rfc2109 = rfc2109
+
+    def is_expired(self, now: Any = None) -> bool:
+        if self.expires is None:
+            return False
+        if now is None:
+            now = time.time()
+        return self.expires <= now
+
+    def has_nonstandard_attr(self, name: str) -> bool:
+        return name in self._rest
+
+    def get_nonstandard_attr(self, name: str,
+                             default: Any = None) -> Any:
+        return self._rest.get(name, default)
+
+    def set_nonstandard_attr(self, name: str, value: Any) -> None:
+        self._rest[name] = value
+
+    def __repr__(self) -> str:
+        return ("<Cookie " + self.name + "=" + str(self.value) +
+                " for " + self.domain + self.path + ">")
+
+
+class CookiePolicy:
+    def __init__(self, blocked_domains: Any = None,
+                 allowed_domains: Any = None):
+        self.blocked_domains: Any = blocked_domains
+        self.allowed_domains: Any = allowed_domains
+
+    def domain_return_ok(self, domain: str,
+                         request: Any) -> bool:
+        if self.blocked_domains:
+            for blocked in self.blocked_domains:
+                if domain.endswith(blocked):
+                    return False
+        if self.allowed_domains is not None:
+            for allowed in self.allowed_domains:
+                if domain.endswith(allowed):
+                    return True
+            return False
+        return True
+
+    def path_return_ok(self, path: str, request: Any) -> bool:
+        return True
+
+    def set_ok(self, cookie: Any, request: Any) -> bool:
+        return not cookie.is_expired()
+
+    def return_ok(self, cookie: Any, request: Any) -> bool:
+        return not cookie.is_expired()
+
+    def netscape(self) -> bool:
+        return True
+
+    def rfc2965(self) -> bool:
+        return False
+
+    def hide_cookie2(self, request: Any) -> bool:
+        return True
+
+
+class DefaultCookiePolicy(CookiePolicy):
+    pass
+
+
+def _domain_match(host: str, domain: str) -> bool:
+    host = host.lower()
+    domain = domain.lower()
+    if host == domain:
+        return True
+    if domain.startswith("."):
+        return host.endswith(domain)
+    return host.endswith("." + domain)
+
+
+def _path_match(request_path: str, cookie_path: str) -> bool:
+    if not request_path:
+        request_path = "/"
+    if request_path == cookie_path:
+        return True
+    if request_path.startswith(cookie_path):
+        if cookie_path.endswith("/"):
+            return True
+        rest = request_path[len(cookie_path):]
+        return rest.startswith("/")
+    return False
+
+
+class CookieJar:
+    def __init__(self, policy: Any = None):
+        self._cookies: list[Any] = []
+        self._policy: Any = policy if policy is not None \
+            else DefaultCookiePolicy()
+
+    def set_policy(self, policy: Any) -> None:
+        self._policy = policy
+
+    def set_cookie(self, cookie: Any) -> None:
+        self._cookies = [
+            c for c in self._cookies
+            if not (c.name == cookie.name and
+                    c.domain == cookie.domain and
+                    c.path == cookie.path)]
+        if not cookie.is_expired():
+            self._cookies.append(cookie)
+
+    def set_cookie_if_ok(self, cookie: Any, request: Any) -> None:
+        if self._policy.set_ok(cookie, request):
+            self.set_cookie(cookie)
+
+    def __iter__(self) -> Any:
+        for cookie in list(self._cookies):
+            yield cookie
+
+    def __len__(self) -> int:
+        return len(self._cookies)
+
+    def clear(self, domain: Any = None, path: Any = None,
+              name: Any = None) -> None:
+        kept: Any = []
+        for cookie in self._cookies:
+            if domain is not None and cookie.domain != domain:
+                kept.append(cookie)
+            elif path is not None and cookie.path != path:
+                kept.append(cookie)
+            elif name is not None and cookie.name != name:
+                kept.append(cookie)
+        self._cookies = kept
+
+    def clear_expired_cookies(self) -> None:
+        self._cookies = [c for c in self._cookies
+                         if not c.is_expired()]
+
+    def _cookies_for_request(self, request: Any) -> Any:
+        url = getattr(request, "full_url", "")
+        parsed: Any = urlparse(url)
+        host = parsed.hostname or ""
+        path = parsed.path or "/"
+        scheme = parsed.scheme or "http"
+        result: Any = []
+        for cookie in self._cookies:
+            if cookie.is_expired():
+                continue
+            if cookie.secure and scheme != "https":
+                continue
+            if not _domain_match(host, cookie.domain):
+                continue
+            if not _path_match(path, cookie.path):
+                continue
+            if not self._policy.return_ok(cookie, request):
+                continue
+            result.append(cookie)
+        return sorted(result, key=lambda c: -len(c.path))
+
+    def add_cookie_header(self, request: Any) -> None:
+        cookies = self._cookies_for_request(request)
+        if not cookies:
+            return
+        header = "; ".join(
+            c.name + "=" + str(c.value) for c in cookies)
+        add = getattr(request, "add_unredirected_header", None)
+        if add is not None:
+            add("Cookie", header)
+
+    def extract_cookies(self, response: Any,
+                        request: Any) -> None:
+        headers = getattr(response, "headers", None)
+        if headers is None:
+            info = getattr(response, "info", None)
+            headers = info() if info is not None else None
+        if headers is None:
+            return
+        get_all = getattr(headers, "get_all", None)
+        if get_all is not None:
+            set_cookies = get_all("Set-Cookie") or []
+        else:
+            single = headers.get("Set-Cookie")
+            set_cookies = [single] if single else []
+        url = getattr(request, "full_url", "")
+        parsed: Any = urlparse(url)
+        host = parsed.hostname or ""
+        for header in set_cookies:
+            cookie = _parse_set_cookie(header, host, parsed.path)
+            if cookie is not None:
+                self.set_cookie_if_ok(cookie, request)
+
+    def make_cookies(self, response: Any, request: Any) -> Any:
+        before = list(self._cookies)
+        self.extract_cookies(response, request)
+        return [c for c in self._cookies if c not in before]
+
+    def save(self, filename: Any = None,
+             ignore_discard: bool = False,
+             ignore_expires: bool = False) -> None:
+        raise NotImplementedError(
+            "pyaot http.cookiejar: file formats not supported")
+
+    def load(self, filename: Any = None,
+             ignore_discard: bool = False,
+             ignore_expires: bool = False) -> None:
+        raise NotImplementedError(
+            "pyaot http.cookiejar: file formats not supported")
+
+    def revert(self, filename: Any = None,
+               ignore_discard: bool = False,
+               ignore_expires: bool = False) -> None:
+        raise NotImplementedError(
+            "pyaot http.cookiejar: file formats not supported")
+
+
+class FileCookieJar(CookieJar):
+    pass
+
+
+class MozillaCookieJar(FileCookieJar):
+    pass
+
+
+class LWPCookieJar(FileCookieJar):
+    pass
+
+
+def _parse_set_cookie(header: str, host: str,
+                      request_path: str) -> Any:
+    segments = header.split(";")
+    first = segments[0].strip()
+    if "=" not in first:
+        return None
+    name, _, value = first.partition("=")
+    name = name.strip()
+    value = value.strip().strip('"')
+    domain = host
+    domain_specified = False
+    path = "/"
+    if request_path and "/" in request_path:
+        path = request_path[:request_path.rfind("/") + 1] or "/"
+    secure = False
+    expires: Any = None
+    rest: Any = {}
+    for segment in segments[1:]:
+        segment = segment.strip()
+        if not segment:
+            continue
+        if "=" in segment:
+            key, _, attr_value = segment.partition("=")
+            key = key.strip().lower()
+            attr_value = attr_value.strip()
+        else:
+            key = segment.lower()
+            attr_value = None
+        if key == "domain" and attr_value:
+            domain = attr_value
+            domain_specified = True
+        elif key == "path" and attr_value:
+            path = attr_value
+        elif key == "secure":
+            secure = True
+        elif key == "httponly":
+            rest["HttpOnly"] = None
+        elif key == "max-age" and attr_value:
+            try:
+                expires = time.time() + int(attr_value)
+            except ValueError:
+                pass
+        elif key == "expires" and attr_value:
+            expires = _parse_cookie_date(attr_value)
+        else:
+            rest[key] = attr_value
+    return Cookie(
+        version=0, name=name, value=value, port=None,
+        port_specified=False, domain=domain,
+        domain_specified=domain_specified,
+        domain_initial_dot=domain.startswith("."),
+        path=path, path_specified=True, secure=secure,
+        expires=expires, discard=expires is None, comment=None,
+        comment_url=None, rest=rest, rfc2109=False)
+
+
+_MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5,
+           "jun": 6, "jul": 7, "aug": 8, "sep": 9, "oct": 10,
+           "nov": 11, "dec": 12}
+
+
+def _parse_cookie_date(text: str) -> Any:
+    # "Wed, 21 Oct 2015 07:28:00 GMT" and common variants.
+    cleaned = text.replace(",", " ").replace("-", " ")
+    parts = cleaned.split()
+    day: Any = None
+    month: Any = None
+    year: Any = None
+    hour = 0
+    minute = 0
+    second = 0
+    for part in parts:
+        lower = part.lower()[:3]
+        if lower in _MONTHS:
+            month = _MONTHS[lower]
+        elif ":" in part:
+            fields = part.split(":")
+            if len(fields) == 3:
+                hour = int(fields[0])
+                minute = int(fields[1])
+                second = int(fields[2])
+        elif part.isdigit():
+            value = int(part)
+            if value > 31:
+                year = value
+            elif day is None:
+                day = value
+            else:
+                year = value
+    if day is None or month is None or year is None:
+        return None
+    if year < 100:
+        year += 2000 if year < 70 else 1900
+    # Days-from-civil (Howard Hinnant's algorithm), UTC epoch.
+    y = year - (1 if month <= 2 else 0)
+    era = (y if y >= 0 else y - 399) // 400
+    yoe = y - era * 400
+    mp = (month + 9) % 12
+    doy = (153 * mp + 2) // 5 + day - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    days = era * 146097 + doe - 719468
+    return float(days * 86400 + hour * 3600 + minute * 60 +
+                 second)
+'''
+
+_HTTP_CLIENT = r'''
+# http.client subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).
+#
+# Real HTTP/1.1 client over the socket shim: request/response,
+# Content-Length and chunked bodies, headers, keep-alive
+# basics.  HTTPSConnection raises NotImplementedError (no TLS
+# in the standalone runtime; use --ffi for real ssl).
+import socket
+from typing import Any
+
+HTTP_PORT = 80
+HTTPS_PORT = 443
+
+responses = {
+    100: "Continue", 101: "Switching Protocols",
+    200: "OK", 201: "Created", 202: "Accepted",
+    203: "Non-Authoritative Information", 204: "No Content",
+    205: "Reset Content", 206: "Partial Content",
+    300: "Multiple Choices", 301: "Moved Permanently",
+    302: "Found", 303: "See Other", 304: "Not Modified",
+    307: "Temporary Redirect", 308: "Permanent Redirect",
+    400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+    404: "Not Found", 405: "Method Not Allowed",
+    406: "Not Acceptable", 408: "Request Timeout",
+    409: "Conflict", 410: "Gone", 411: "Length Required",
+    413: "Request Entity Too Large",
+    414: "Request-URI Too Long",
+    415: "Unsupported Media Type",
+    416: "Requested Range Not Satisfiable",
+    417: "Expectation Failed", 418: "I'm a Teapot",
+    422: "Unprocessable Entity", 429: "Too Many Requests",
+    500: "Internal Server Error", 501: "Not Implemented",
+    502: "Bad Gateway", 503: "Service Unavailable",
+    504: "Gateway Timeout", 505: "HTTP Version Not Supported",
+}
+
+
+class HTTPException(Exception):
+    pass
+
+
+class NotConnected(HTTPException):
+    pass
+
+
+class InvalidURL(HTTPException):
+    pass
+
+
+class UnknownProtocol(HTTPException):
+    pass
+
+
+class UnknownTransferEncoding(HTTPException):
+    pass
+
+
+class UnimplementedFileMode(HTTPException):
+    pass
+
+
+class IncompleteRead(HTTPException):
+    def __init__(self, partial: Any, expected: Any = None):
+        self.partial = partial
+        self.expected = expected
+        super().__init__(str(expected))
+
+    def __str__(self) -> str:
+        return ("IncompleteRead(" + repr(len(self.partial)) +
+                " bytes read, " + repr(self.expected) +
+                " more expected)")
+
+
+class ImproperConnectionState(HTTPException):
+    pass
+
+
+class CannotSendRequest(ImproperConnectionState):
+    pass
+
+
+class CannotSendHeader(ImproperConnectionState):
+    pass
+
+
+class ResponseNotReady(ImproperConnectionState):
+    pass
+
+
+class BadStatusLine(HTTPException):
+    def __init__(self, line: Any):
+        self.line = line
+        super().__init__(str(line))
+
+    def __str__(self) -> str:
+        return repr(self.line)
+
+
+class RemoteDisconnected(ConnectionResetError, BadStatusLine):
+    pass
+
+
+class _Headers:
+    """Case-insensitive multi-value header container."""
+
+    def __init__(self, pairs: Any = None):
+        self._pairs: list[Any] = list(pairs) if pairs else []
+
+    def add(self, name: str, value: str) -> None:
+        self._pairs.append((name, value))
+
+    def get(self, name: str, default: Any = None) -> Any:
+        values = self.get_all(name)
+        if not values:
+            return default
+        return ", ".join(values)
+
+    def get_all(self, name: str, default: Any = None) -> Any:
+        lower = name.lower()
+        values: list[Any] = []
+        for pair in self._pairs:
+            if str(pair[0]).lower() == lower:
+                values.append(pair[1])
+        return values if values else default
+
+    def __getitem__(self, name: str) -> Any:
+        value = self.get(name)
+        if value is None:
+            raise KeyError(name)
+        return value
+
+    def __contains__(self, name: str) -> bool:
+        return self.get(name) is not None
+
+    def keys(self) -> Any:
+        return [pair[0] for pair in self._pairs]
+
+    def values(self) -> Any:
+        return [pair[1] for pair in self._pairs]
+
+    def items(self) -> Any:
+        return list(self._pairs)
+
+    def __iter__(self) -> Any:
+        for key in self.keys():
+            yield key
+
+    def __len__(self) -> int:
+        return len(self._pairs)
+
+    def __repr__(self) -> str:
+        return repr(self._pairs)
+
+
+def parse_headers(fp: Any, _class: Any = None) -> Any:
+    pairs: Any = []
+    while True:
+        line = fp.readline()
+        if isinstance(line, str):
+            line = line.encode()
+        if line in (b"\r\n", b"\n", b""):
+            break
+        text = line.decode("iso-8859-1").rstrip("\r\n")
+        if text[:1] in (" ", "\t") and pairs:
+            name, value = pairs[-1]
+            pairs[-1] = (name, value + " " + text.strip())
+            continue
+        if ":" not in text:
+            continue
+        name, _, value = text.partition(":")
+        pairs.append((name.strip(), value.strip()))
+    return _Headers(pairs)
+
+
+class HTTPMessage(_Headers):
+    pass
+
+
+class HTTPResponse:
+    def __init__(self, sock: Any, debuglevel: int = 0,
+                 method: Any = None, url: Any = None):
+        self._sock: Any = sock
+        self.debuglevel = debuglevel
+        self._method = method
+        self.url = url
+        self.version = 11
+        self.status = 0
+        self.reason = ""
+        self.headers: Any = _Headers()
+        self.msg: Any = self.headers
+        self._fp: Any = None
+        self._length: Any = None
+        self._chunked = False
+        self._chunk_left = 0
+        self._body: Any = b""
+        self._body_read = False
+        self.will_close = True
+        self.closed = False
+
+    def _readline(self) -> bytes:
+        return self._fp.readline()
+
+    def begin(self) -> None:
+        if self._fp is None:
+            if hasattr(self._sock, "makefile"):
+                self._fp = self._sock.makefile("rb")
+            else:
+                self._fp = self._sock
+        line = self._readline()
+        if not line:
+            raise RemoteDisconnected(
+                "Remote end closed connection without response")
+        text = line.decode("iso-8859-1").strip()
+        parts = text.split(None, 2)
+        if len(parts) < 2 or not parts[0].startswith("HTTP/"):
+            raise BadStatusLine(text)
+        version = parts[0][5:]
+        if version == "1.1":
+            self.version = 11
+        elif version == "1.0":
+            self.version = 10
+        else:
+            self.version = 11
+        self.status = int(parts[1])
+        self.reason = parts[2] if len(parts) > 2 else ""
+        self.headers = parse_headers(self._fp)
+        self.msg = self.headers
+        transfer_value = self.headers.get("transfer-encoding")
+        transfer = ""
+        if transfer_value is not None:
+            transfer = str(transfer_value)
+        self._chunked = "chunked" in transfer.lower()
+        length = self.headers.get("content-length")
+        self._length = int(length) if length is not None else None
+        connection_value = self.headers.get("connection")
+        connection = ""
+        if connection_value is not None:
+            connection = str(connection_value).lower()
+        if self.version == 11:
+            self.will_close = "close" in connection
+        else:
+            self.will_close = "keep-alive" not in connection
+        if self._method == "HEAD" or self.status in (204, 304) or \
+                100 <= self.status < 200:
+            self._length = 0
+            self._chunked = False
+
+    def getheader(self, name: str, default: Any = None) -> Any:
+        return self.headers.get(name, default)
+
+    def getheaders(self) -> Any:
+        return self.headers.items()
+
+    def info(self) -> Any:
+        return self.headers
+
+    def _read_chunked(self, amount: int) -> bytes:
+        chunks: Any = []
+        remaining = amount
+        while remaining > 0:
+            if self._chunk_left == 0:
+                line = self._readline().strip()
+                if not line:
+                    break
+                size_text = line.split(b";")[0]
+                size = int(size_text, 16)
+                if size == 0:
+                    # Trailers until blank line.
+                    while True:
+                        trailer = self._readline()
+                        if trailer in (b"\r\n", b"\n", b""):
+                            break
+                    self._chunked = False
+                    self._length = 0
+                    break
+                self._chunk_left = size
+            take = min(remaining, self._chunk_left)
+            data = self._fp.read(take)
+            if not data:
+                break
+            chunks.append(data)
+            self._chunk_left -= len(data)
+            remaining -= len(data)
+            if self._chunk_left == 0:
+                self._readline()
+        return b"".join(chunks)
+
+    def read(self, amt: Any = None) -> bytes:
+        if self._body_read and amt is None:
+            return self._body
+        if amt is not None and amt < 0:
+            amt = None
+        if self._chunked:
+            data = self._read_chunked(
+                amt if amt is not None else 1 << 62)
+        elif self._length is not None:
+            want = self._length if amt is None else min(
+                amt, self._length)
+            data = self._fp.read(want) if want > 0 else b""
+            self._length -= len(data)
+        else:
+            data = self._fp.read(
+                amt if amt is not None else -1)
+        if amt is None:
+            self._body = data
+            self._body_read = True
+            if self.will_close:
+                self.close()
+        return data
+
+    def readline(self, limit: int = -1) -> bytes:
+        if self._chunked or self._length is not None:
+            data = self.read()
+            if limit >= 0:
+                return data[:limit]
+            return data
+        return self._fp.readline(limit)
+
+    def readlines(self, hint: int = -1) -> Any:
+        data = self.read()
+        return data.splitlines(True)
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            try:
+                if self._fp is not None:
+                    self._fp.close()
+            except Exception:
+                pass
+            try:
+                if hasattr(self._sock, "close"):
+                    self._sock.close()
+            except Exception:
+                pass
+
+    def isclosed(self) -> bool:
+        return self.closed
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+    def __iter__(self) -> Any:
+        return self
+
+    def __next__(self) -> bytes:
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def __repr__(self) -> str:
+        return ("<http.client.HTTPResponse object at " +
+                str(id(self)) + ">")
+
+
+class HTTPConnection:
+    default_port = HTTP_PORT
+    response_class = HTTPResponse
+
+    def __init__(self, host: str, port: Any = None,
+                 strict: Any = None, timeout: Any = None,
+                 source_address: Any = None,
+                 blocksize: int = 8192):
+        self.host = host
+        self.port = int(port) if port is not None \
+            else self.default_port
+        self.timeout = timeout
+        self.source_address = source_address
+        self.blocksize = blocksize
+        self.sock: Any = None
+        self.debuglevel = 0
+        self._buffer: list[bytes] = []
+        self._response: Any = None
+        self._method: Any = None
+        self._url: Any = None
+
+    def set_debuglevel(self, level: int) -> None:
+        self.debuglevel = level
+
+    def connect(self) -> None:
+        if self.sock is not None:
+            return
+        family = socket.AF_INET6 if ":" in self.host \
+            else socket.AF_INET
+        sock: Any = socket.socket(family, socket.SOCK_STREAM)
+        if self.timeout is not None:
+            sock.settimeout(self.timeout)
+        if self.source_address is not None:
+            sock.bind(self.source_address)
+        sock.connect((self.host, self.port))
+        self.sock = sock
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+
+    def _send(self, data: Any) -> None:
+        if self.sock is None:
+            self.connect()
+        if isinstance(data, str):
+            data = data.encode("iso-8859-1")
+        data = bytes(data)
+        if hasattr(self.sock, "sendall"):
+            self.sock.sendall(data)
+        else:
+            self.sock.send(data)
+
+    def putrequest(self, method: str, url: str,
+                   skip_host: bool = False,
+                   skip_accept_encoding: bool = False) -> None:
+        self._method = method
+        self._url = url
+        self._buffer = [(method + " " + url +
+                         " HTTP/1.1\r\n").encode("iso-8859-1")]
+        if not skip_host:
+            host_header = self.host
+            if self.port != self.default_port:
+                host_header += ":" + str(self.port)
+            self.putheader("Host", host_header)
+        if not skip_accept_encoding:
+            self.putheader("Accept-Encoding", "identity")
+
+    def putheader(self, header: str, *values: Any) -> None:
+        for value in values:
+            line = header + ": " + str(value) + "\r\n"
+            self._buffer.append(line.encode("iso-8859-1"))
+
+    def endheaders(self, message_body: Any = None) -> None:
+        self._buffer.append(b"\r\n")
+        data = b"".join(self._buffer)
+        self._buffer = []
+        self._send(data)
+        if message_body is not None:
+            self.send(message_body)
+
+    def send(self, data: Any) -> None:
+        if isinstance(data, str):
+            data = data.encode("iso-8859-1")
+        self._send(bytes(data))
+
+    def request(self, method: str, url: str, body: Any = None,
+                headers: Any = None, *,
+                encode_chunked: bool = False) -> None:
+        header_map: Any = {}
+        if headers:
+            for key in headers:
+                header_map[key.lower()] = headers[key]
+        self.putrequest(
+            method, url,
+            skip_host="host" in header_map,
+            skip_accept_encoding="accept-encoding" in header_map)
+        if body is not None and \
+                "content-length" not in header_map and \
+                not encode_chunked:
+            length = len(body)
+            self.putheader("Content-Length", str(length))
+        if headers:
+            for key in headers:
+                self.putheader(key, headers[key])
+        if encode_chunked:
+            self.putheader("Transfer-Encoding", "chunked")
+            self.endheaders()
+            if body is not None:
+                raw = body.encode() if isinstance(body, str) \
+                    else bytes(body)
+                if raw:
+                    self._send(format(len(raw), "x").encode() +
+                               b"\r\n" + raw + b"\r\n")
+                self._send(b"0\r\n\r\n")
+        else:
+            self.endheaders(body)
+
+    def getresponse(self) -> Any:
+        if self.sock is None:
+            raise ResponseNotReady()
+        response: Any = HTTPResponse(
+            self.sock, debuglevel=self.debuglevel,
+            method=self._method, url=self._url)
+        response.begin()
+        self._response = response
+        if response.will_close:
+            self.sock = None
+        return response
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+
+class HTTPSConnection(HTTPConnection):
+    default_port = HTTPS_PORT
+
+    def __init__(self, host: str, port: Any = None,
+                 key_file: Any = None, cert_file: Any = None,
+                 timeout: Any = None, source_address: Any = None,
+                 context: Any = None, check_hostname: Any = None,
+                 blocksize: int = 8192):
+        HTTPConnection.__init__(
+            self, host, port, timeout=timeout,
+            source_address=source_address, blocksize=blocksize)
+
+    def connect(self) -> None:
+        raise NotImplementedError(
+            "pyaot http.client: HTTPS/TLS is not supported in "
+            "the standalone runtime (use --ffi for real ssl)")
+'''
+
+_HTTP_SERVER = r'''
+# http.server subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).
+#
+# Real HTTP server over the socket shim: HTTPServer with
+# serve_forever/handle_request/shutdown, BaseHTTPRequestHandler
+# subclassing with do_GET/do_POST/..., send_response/
+# send_header/end_headers/send_error, rfile/wfile, HTTP/1.0
+# and HTTP/1.1 close semantics.  ThreadingHTTPServer is
+# sequential (the standalone runtime is single-threaded;
+# documented -- requests are handled one at a time, which is
+# correct but not concurrent).  SimpleHTTPRequestHandler
+# serves files from a directory.
+import os
+import socket
+import time
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+import _pyaot_io
+from http.client import _Headers
+
+
+def _date_time_string(timestamp: Any = None) -> str:
+    if timestamp is None:
+        timestamp = time.time()
+    return time.strftime(
+        "%a, %d %b %Y %H:%M:%S GMT", time.gmtime(timestamp))
+
+
+class HTTPServer:
+    allow_reuse_address = 1
+    daemon_threads = False
+    request_queue_size = 5
+    address_family = socket.AF_INET
+
+    def __init__(self, server_address: Any,
+                 RequestHandlerClass: Any,
+                 bind_and_activate: bool = True):
+        self.server_address: Any = server_address
+        self.RequestHandlerClass: Any = RequestHandlerClass
+        self.timeout: Any = None
+        self._shutdown = False
+        self._is_shut_down = False
+        host = server_address[0]
+        family = socket.AF_INET6 if ":" in str(host) \
+            else socket.AF_INET
+        self.address_family = family
+        self.socket: Any = socket.socket(
+            family, socket.SOCK_STREAM)
+        if self.allow_reuse_address:
+            self.socket.setsockopt(
+                socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if bind_and_activate:
+            self.server_bind()
+            self.server_activate()
+
+    def server_bind(self) -> None:
+        self.socket.bind(self.server_address)
+        self.server_address = self.socket.getsockname()
+        self.server_name = self.server_address[0]
+        self.server_port = self.server_address[1]
+
+    def server_activate(self) -> None:
+        self.socket.listen(self.request_queue_size)
+
+    def get_request(self) -> Any:
+        return self.socket.accept()
+
+    def handle_error(self, request: Any,
+                     client_address: Any) -> None:
+        raise
+
+    def process_request(self, request: Any,
+                        client_address: Any) -> None:
+        self.finish_request(request, client_address)
+        self.shutdown_request(request)
+
+    def finish_request(self, request: Any,
+                       client_address: Any) -> None:
+        self.RequestHandlerClass(request, client_address, self)
+
+    def shutdown_request(self, request: Any) -> None:
+        try:
+            request.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        self.close_request(request)
+
+    def close_request(self, request: Any) -> None:
+        try:
+            request.close()
+        except OSError:
+            pass
+
+    def handle_request(self) -> None:
+        timeout = self.timeout
+        if timeout is not None:
+            ready, _w = _pyaot_io.poll(
+                [self.socket.fileno()], [],
+                int(float(timeout) * 1000))
+            if not ready:
+                self.handle_timeout()
+                return
+        try:
+            request, client_address = self.get_request()
+        except OSError:
+            return
+        try:
+            self.process_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+            self.shutdown_request(request)
+
+    def handle_timeout(self) -> None:
+        pass
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        self._shutdown = False
+        self._is_shut_down = False
+        try:
+            while not self._shutdown:
+                ready, _w = _pyaot_io.poll(
+                    [self.socket.fileno()], [],
+                    int(poll_interval * 1000))
+                if ready:
+                    self.handle_request()
+        finally:
+            self._is_shut_down = True
+
+    def shutdown(self) -> None:
+        self._shutdown = True
+
+    def server_close(self) -> None:
+        self.socket.close()
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.server_close()
+        return False
+
+
+class ThreadingHTTPServer(HTTPServer):
+    # Sequential in the standalone runtime (single-threaded);
+    # see module header.
+    daemon_threads = True
+
+
+class BaseHTTPRequestHandler:
+    server_version = "BaseHTTP/0.6"
+    sys_version = "pyaot"
+    protocol_version = "HTTP/1.0"
+    default_request_version = "HTTP/0.9"
+    responses = {
+        100: ("Continue", "Request received, please continue"),
+        101: ("Switching Protocols", "Switching to new protocol"),
+        200: ("OK", "Request fulfilled, document follows"),
+        201: ("Created", "Document created, URL follows"),
+        202: ("Accepted", "Request accepted, processing continues"),
+        204: ("No Content", "Request fulfilled, nothing follows"),
+        206: ("Partial Content", "Partial content follows"),
+        301: ("Moved Permanently", "Object moved permanently"),
+        302: ("Found", "Object moved temporarily"),
+        303: ("See Other", "Object moved -- see Method and URL list"),
+        304: ("Not Modified", "Document has not changed"),
+        307: ("Temporary Redirect", "Object moved temporarily"),
+        308: ("Permanent Redirect", "Object moved permanently"),
+        400: ("Bad Request", "Bad request syntax or unsupported method"),
+        401: ("Unauthorized", "No permission -- see authorization schemes"),
+        403: ("Forbidden", "Request forbidden -- authorization will not help"),
+        404: ("Not Found", "Nothing matches the given URI"),
+        405: ("Method Not Allowed", "Specified method is invalid for this resource"),
+        408: ("Request Timeout", "Request timed out; try again later"),
+        411: ("Length Required", "Client must specify Content-Length"),
+        413: ("Request Entity Too Large", "Entity is too large"),
+        414: ("Request-URI Too Long", "URI is too long"),
+        415: ("Unsupported Media Type", "Entity body in unsupported format"),
+        417: ("Expectation Failed", "Expectation could not be satisfied"),
+        500: ("Internal Server Error", "Server got itself in trouble"),
+        501: ("Not Implemented", "Server does not support this operation"),
+        502: ("Bad Gateway", "Invalid responses from another server"),
+        503: ("Service Unavailable", "The server cannot process the request"),
+        504: ("Gateway Timeout", "The gateway server did not receive a timely response"),
+        505: ("HTTP Version Not Supported", "Cannot fulfill request"),
+    }
+
+    def __init__(self, request: Any, client_address: Any,
+                 server: Any):
+        self.request: Any = request
+        self.client_address: Any = client_address
+        self.server: Any = server
+        self.rfile: Any = request.makefile("rb")
+        self.wfile: Any = request.makefile("wb")
+        self.command = ""
+        self.path = ""
+        self.request_version = self.default_request_version
+        self.headers: Any = None
+        self.close_connection = True
+        self._headers_buffer: list[bytes] = []
+        self.handle()
+
+    def handle(self) -> None:
+        self.close_connection = True
+        self.handle_one_request()
+        while not self.close_connection:
+            self.handle_one_request()
+
+    def handle_one_request(self) -> None:
+        self.raw_requestline = self.rfile.readline(65537)
+        if len(self.raw_requestline) > 65536:
+            self.requestline = ""
+            self.request_version = ""
+            self.command = ""
+            self.send_error(414)
+            return
+        if not self.raw_requestline:
+            self.close_connection = True
+            return
+        if not self.parse_request():
+            return
+        method_name = "do_" + self.command
+        method = getattr(self, method_name, None)
+        if method is None:
+            self.send_error(
+                501, "Unsupported method (" + repr(self.command) +
+                ")")
+            return
+        method()
+        try:
+            self.wfile.flush()
+        except OSError:
+            self.close_connection = True
+
+    def parse_request(self) -> bool:
+        self.command = ""
+        self.request_version = self.default_request_version
+        self.close_connection = True
+        requestline = self.raw_requestline.decode(
+            "iso-8859-1").rstrip("\r\n")
+        self.requestline = requestline
+        words = requestline.split()
+        if len(words) == 0:
+            return False
+        if len(words) >= 3:
+            version = words[-1]
+            if not version.startswith("HTTP/"):
+                self.send_error(400, "Bad request version (" +
+                                repr(version) + ")")
+                return False
+            self.request_version = version
+            self.command = words[0]
+            self.path = " ".join(words[1:-1])
+        elif len(words) == 2:
+            self.command = words[0]
+            self.path = words[1]
+            self.close_connection = True
+            if self.command != "GET":
+                self.send_error(400, "Bad HTTP/0.9 request type (" +
+                                repr(self.command) + ")")
+                return False
+        else:
+            self.send_error(400, "Bad request syntax (" +
+                            repr(requestline) + ")")
+            return False
+        # Headers.
+        pairs: Any = []
+        while True:
+            line = self.rfile.readline()
+            if line in (b"\r\n", b"\n", b""):
+                break
+            text = line.decode("iso-8859-1").rstrip("\r\n")
+            if text[:1] in (" ", "\t") and pairs:
+                name, value = pairs[-1]
+                pairs[-1] = (name, value + " " + text.strip())
+                continue
+            if ":" in text:
+                name, _, value = text.partition(":")
+                pairs.append((name.strip(), value.strip()))
+        self.headers = _Headers(pairs)
+        connection_value = self.headers.get("connection")
+        connection = ""
+        if connection_value is not None:
+            connection = str(connection_value).lower()
+        if self.request_version >= "HTTP/1.1" and \
+                self.protocol_version >= "HTTP/1.1":
+            self.close_connection = "close" in connection
+        elif "keep-alive" in connection and \
+                self.protocol_version >= "HTTP/1.1":
+            self.close_connection = False
+        else:
+            self.close_connection = True
+        return True
+
+    def version_string(self) -> str:
+        return self.server_version + " " + self.sys_version
+
+    def date_time_string(self, timestamp: Any = None) -> str:
+        return _date_time_string(timestamp)
+
+    def address_string(self) -> str:
+        return str(self.client_address[0])
+
+    def log_request(self, code: Any = "-", size: Any = "-") -> None:
+        self.log_message('"%s" %s %s', self.requestline,
+                         str(code), str(size))
+
+    def log_error(self, format: str, *args: Any) -> None:
+        self.log_message(format, *args)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        message = format % args if args else format
+        import sys as _sys
+        _sys.stderr.write(
+            self.address_string() + " - - [" +
+            self.log_date_time_string() + "] " + message + "\n")
+
+    def log_date_time_string(self) -> str:
+        return time.strftime("%d/%b/%Y:%H:%M:%S %z",
+                             time.localtime())
+
+    def send_response_only(self, code: int,
+                           message: Any = None) -> None:
+        if message is None:
+            if code in self.responses:
+                message = self.responses[code][0]
+            else:
+                message = "???"
+        line = (self.protocol_version + " " + str(code) + " " +
+                message + "\r\n")
+        self._headers_buffer.append(line.encode("iso-8859-1"))
+        self.log_request(code)
+
+    def send_response(self, code: int,
+                      message: Any = None) -> None:
+        self.log_request(code)
+        self.send_response_only(code, message)
+        self.send_header("Server", self.version_string())
+        self.send_header("Date", self.date_time_string())
+
+    def send_header(self, keyword: str, value: Any) -> None:
+        line = keyword + ": " + str(value) + "\r\n"
+        self._headers_buffer.append(line.encode("iso-8859-1"))
+
+    def end_headers(self) -> None:
+        self._headers_buffer.append(b"\r\n")
+        data = b"".join(self._headers_buffer)
+        self._headers_buffer = []
+        self.wfile.write(data)
+
+    def send_error(self, code: int, message: Any = None,
+                   explain: Any = None) -> None:
+        if message is None:
+            if code in self.responses:
+                message = self.responses[code][0]
+            else:
+                message = "???"
+        if explain is None:
+            if code in self.responses:
+                explain = self.responses[code][1]
+            else:
+                explain = "Sorry, nothing matches the given URI."
+        body = ("<!DOCTYPE HTML>\n<html lang=\"en\">\n"
+                "<head><meta charset=\"utf-8\">\n<title>Error "
+                "response</title>\n</head>\n<body>\n<h1>Error "
+                "response</h1>\n<p>Error code: " + str(code) +
+                "</p>\n<p>Message: " + message +
+                ".</p>\n<p>Error code explanation: " + str(code) +
+                " - " + explain + ".</p>\n</body>\n</html>\n")
+        raw = body.encode("utf-8")
+        self.send_response(code, message)
+        self.send_header("Connection", "close")
+        self.send_header("Content-Type", "text/html;charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(raw)
+        self.close_connection = True
+
+
+class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
+    server_version = "SimpleHTTP/0.6"
+
+    def __init__(self, request: Any, client_address: Any,
+                 server: Any, directory: Any = None):
+        self.directory = directory if directory is not None \
+            else os.getcwd()
+        BaseHTTPRequestHandler.__init__(
+            self, request, client_address, server)
+
+    def do_GET(self) -> None:
+        self._serve(head=False)
+
+    def do_HEAD(self) -> None:
+        self._serve(head=True)
+
+    def _serve(self, head: bool) -> None:
+        parsed: Any = urlparse(self.path)
+        relative = unquote(parsed.path).lstrip("/")
+        full = os.path.normpath(
+            os.path.join(self.directory, relative))
+        root = os.path.normpath(self.directory)
+        if not (full == root or full.startswith(root + "/")):
+            self.send_error(403, "Forbidden")
+            return
+        if os.path.isdir(full):
+            for index in ("index.html", "index.htm"):
+                candidate = os.path.join(full, index)
+                if os.path.isfile(candidate):
+                    full = candidate
+                    break
+            else:
+                self.send_error(403, "Directory listing forbidden")
+                return
+        if not os.path.isfile(full):
+            self.send_error(404, "File not found")
+            return
+        size = os.path.getsize(full)
+        self.send_response(200)
+        self.send_header("Content-Type",
+                         self.guess_type(full))
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        if not head:
+            with open(full, "rb") as source:
+                while True:
+                    chunk = source.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+
+    def guess_type(self, path: str) -> str:
+        import mimetypes
+        guessed, _encoding = mimetypes.guess_type(path)
+        return guessed if guessed else "application/octet-stream"
+
+
+def test(HandlerClass: Any = BaseHTTPRequestHandler,
+         ServerClass: Any = HTTPServer,
+         protocol: str = "HTTP/1.0", port: int = 8000,
+         bind: Any = None) -> None:
+    server_address = (bind if bind else "", port)
+    HandlerClass.protocol_version = protocol
+    httpd: Any = ServerClass(server_address, HandlerClass)
+    host, actual_port = httpd.socket.getsockname()[:2]
+    print("Serving HTTP on", host, "port", actual_port, "...")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    httpd.server_close()
+'''
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -7002,5 +10188,12 @@ SHIM_SOURCES = {
     "copy": _COPY,
     "types": _TYPES,
     "mimetypes": _MIMETYPES,
+    "socket": _SOCKET,
+    "subprocess": _SUBPROCESS,
+    "http": _HTTP,
+    "http.cookies": _HTTP_COOKIES,
+    "http.cookiejar": _HTTP_COOKIEJAR,
+    "http.client": _HTTP_CLIENT,
+    "http.server": _HTTP_SERVER,
     "_pyaot_builtin_bases": _BUILTIN_BASES,
 }

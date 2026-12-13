@@ -599,6 +599,47 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     map. Under `--ffi` the real stdlib is used (likewise for
     `functools`, `contextlib`, `platform`, `binascii`, `secrets`,
     `copy`, and `types`).
+  - `subprocess`: real POSIX processes (fork + execve, exec-error
+    pipe so a missing program raises `FileNotFoundError` in the
+    parent): `Popen`/`run`/`call`/`check_call`/`check_output`/
+    `getoutput`/`getstatusoutput`, `PIPE`/`DEVNULL`/`STDOUT`,
+    `communicate()` multiplexed with `poll(2)`, timeouts (with
+    kill in `run`), text mode, `env`/`cwd`/`shell=True`,
+    `start_new_session`, `preexec_fn`, `pass_fds`, `close_fds`,
+    `CompletedProcess`/`CalledProcessError`/`TimeoutExpired`.
+    Limits: POSIX only; `bufsize` accepted and ignored; encoding
+    defaults to utf-8.
+  - `socket`: real POSIX sockets (TCP/UDP over IPv4/IPv6,
+    `AF_UNIX`, DNS via `getaddrinfo` in connect/bind, timeouts,
+    non-blocking mode, `makefile`, `create_connection`,
+    `socketpair` as a loopback pair). Limits: no TLS, no
+    ancillary data (`sendmsg`/`recvmsg`), `getsockopt` only for
+    int options set in-process, `getaddrinfo` returns one
+    resolved address, unconnected datagram `sendto` to varying
+    peers is not supported.
+  - `http.cookies`/`http.cookiejar`: `SimpleCookie`/`Morsel`
+    parsing and output, `Cookie`/`CookieJar` with domain/path/
+    secure/expiry matching. Limits: no Netscape/Mozilla file
+    formats (`save`/`load` raise `NotImplementedError`).
+  - `http.client`: real HTTP/1.1 client (Content-Length and
+    chunked bodies, headers, keep-alive basics).
+    `HTTPSConnection` raises `NotImplementedError` (no TLS in
+    the standalone runtime; use `--ffi` for real `ssl`).
+  - `http.server`: `HTTPServer` (`serve_forever`/
+    `handle_request`/`shutdown`), `BaseHTTPRequestHandler`
+    subclassing (`do_GET`/`do_POST`/…, `send_response`/
+    `send_header`/`end_headers`/`send_error`, `rfile`/`wfile`),
+    `SimpleHTTPRequestHandler` file serving.
+    `ThreadingHTTPServer` is sequential (single-threaded
+    runtime; correct but not concurrent). Under `--ffi` the
+    real stdlib is used for `subprocess`/`socket`/`http.*`.
+  - `os` process/fd primitives: `pipe`, `fork`, `execv`/`execve`,
+    `_exit`, `waitpid`, `kill`, `dup`/`dup2`, `close`, `read`,
+    `write`, `open`, `setsid`, `getppid`, `isatty`,
+    `set_blocking`/`get_blocking`,
+    `set_inheritable`/`get_inheritable`, `umask`, `strerror`,
+    `O_*`/`SEEK_*`/`WNOHANG` constants; `sys.executable` is the
+    compiled program itself.
 - **Control flow:** `if`/`elif`/`else`, `while`, `for` over
   `range`/list/str/dict/set/tuple/`enumerate`/`zip`/dict views,
   `break`, `continue`, loop `else`, `pass`.
@@ -1192,11 +1233,15 @@ timeout; `tools/recount.py` caches results by file+compiler hash
 so re-recounts are incremental). Latest, 2026-12-13 against g4f
 upstream `1063c71` (264 files) after adding the `functools`,
 `contextlib`, `platform`, `binascii`, `secrets`, `copy`, `types`,
-and `mimetypes` shims: standalone **34/264** compile (was 0/264
-before those shims, when `functools` alone blocked 68 files and
-`contextlib` 30); 205 files are blocked by 37 missing imports
-(33 top-level packages), largest `aiohttp` (61), `subprocess`
-(36), `http` (28), `requests` (14), `socket` (8). `--ffi`
+and `mimetypes` shims, then `subprocess`, `socket`, and `http`:
+standalone **34/264** compile (was 0/264 before the first eight
+shims, when `functools` alone blocked 68 files and `contextlib`
+30). `subprocess` (36 files), `http` (28), and `socket` (8) no
+longer block anything, but the files they unblocked now fail on
+their next missing import, so the count is unchanged; 205 files
+are blocked by 35 missing imports (32 top-level packages),
+largest `aiohttp` (61), `importlib` (47), `requests` (14),
+`operator` (14), `ipaddress` (7). `--ffi`
 sampled every 6th file **44/44** compile (2026-12-12; a full
 `--ffi` recount is impractical because each entry point re-infers
 its whole dependency graph, ~14 s for large-graph files even
@@ -1400,7 +1445,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
 | dynamic class creation `type(name, bases, dict)` | partial | under `--ffi` creates a real foreign class usable as a foreign value; native lambda/function members in the namespace cannot cross (runtime `TypeError`); standalone clear compile error |

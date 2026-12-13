@@ -153,13 +153,25 @@ CMATH_CONSTS = {
 # helpers (see C_RUNTIME). Anything not listed here is a compile error.
 SHIM_MODULES = {"math", "cmath", "typing", "__future__", "asyncio", "dataclasses",
                 "json", "os", "os.path", "time", "random", "uuid", "sys",
-                "base64", "re", "hashlib", "warnings"}
+                "base64", "re", "hashlib", "warnings", "_pyaot_io"}
 SHIM_FUNCS = {
     "json": {"dumps", "loads", "dump", "load"},
     "os": {"getenv", "getcwd", "listdir", "makedirs", "mkdir", "remove",
            "unlink", "rmdir", "rename", "replace", "chdir",
            "cpu_count", "readlink", "symlink", "access", "chmod",
-           "utime", "getpid", "stat", "lstat", "urandom", "uname"},
+           "utime", "getpid", "stat", "lstat", "urandom", "uname",
+           "pipe", "fork", "execv", "execve", "_exit", "waitpid",
+           "kill", "dup", "dup2", "close", "read", "write", "open", "setsid",
+           "getppid", "isatty", "set_blocking", "get_blocking",
+           "set_inheritable", "get_inheritable", "umask", "strerror"},
+    # Private native fd/socket primitives for the embedded
+    # subprocess/socket/http shims (not a public stdlib module).
+    "_pyaot_io": {"sock_create", "sock_bind", "sock_listen",
+                  "sock_accept", "sock_connect", "sock_send",
+                  "sock_recv", "sock_setsockopt_int",
+                  "sock_getsockname", "sock_getpeername",
+                  "sock_shutdown", "sock_settimeout", "sock_resolve",
+                  "sock_gethostname", "poll"},
     "os.path": {"join", "basename", "dirname", "splitext", "split",
                 "exists", "isfile", "isdir", "abspath", "expanduser",
                 "normpath", "getsize", "getmtime", "getatime",
@@ -193,7 +205,15 @@ SHIM_CONSTS = {
            "linesep": ("str", r'"\n"'), "pathsep": ("str", '":"'),
            "curdir": ("str", '"."'), "pardir": ("str", '".."'),
            "F_OK": ("int", "0LL"), "R_OK": ("int", "4LL"),
-           "W_OK": ("int", "2LL"), "X_OK": ("int", "1LL")},
+           "W_OK": ("int", "2LL"), "X_OK": ("int", "1LL"),
+           "O_RDONLY": ("int", "((long long)O_RDONLY)"), "O_WRONLY": ("int", "((long long)O_WRONLY)"),
+           "O_RDWR": ("int", "((long long)O_RDWR)"), "O_CREAT": ("int", "((long long)O_CREAT)"),
+           "O_EXCL": ("int", "((long long)O_EXCL)"), "O_TRUNC": ("int", "((long long)O_TRUNC)"),
+           "O_APPEND": ("int", "((long long)O_APPEND)"), "O_NONBLOCK": ("int", "((long long)O_NONBLOCK)"),
+           "O_CLOEXEC": ("int", "((long long)O_CLOEXEC)"),
+           "SEEK_SET": ("int", "0LL"), "SEEK_CUR": ("int", "1LL"),
+           "SEEK_END": ("int", "2LL"), "WNOHANG": ("int", "1LL"),
+           "WUNTRACED": ("int", "2LL"), "devnull": ("str", '"/dev/null"')},
     "os.path": {"sep": ("str", "PYAOT_SEP"),
                 "curdir": ("str", '"."'), "pardir": ("str", '".."')},
     "re": {name: ("int", f"{value}LL") for name, value in RE_FLAGS.items()},
@@ -203,6 +223,7 @@ SHIM_CONSTS = {
             "version_info": ("any", "py_sys_version_info(%d, %d, %d)"
                              % sys.version_info[:3]),
             "argv": ("list:str", "py_sys_argv()"),
+            "executable": ("str", "py_sys_executable()"),
             "stdout": ("file", "stdout"),
             "stderr": ("file", "stderr"),
             "stdin": ("file", "stdin")},
@@ -1373,6 +1394,22 @@ C_RUNTIME = r"""
 #endif
 #include <sys/types.h>
 #include <fcntl.h>
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <poll.h>
+#endif
 #if defined(_WIN32)
 /* ---- Windows (mingw / zig cc) POSIX compatibility ----
    Only what the runtime prelude uses.  Symlinks and readlink are
@@ -10536,6 +10573,18 @@ static PYAOT_UNUSED List *py_sys_argv(void) {
     }
     return cached;
 }
+static PYAOT_UNUSED char *py_sys_executable(void) {
+    /* Standalone: the compiled program itself (no interpreter). */
+#ifndef _WIN32
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return py_strdup(buf);
+    }
+#endif
+    return py_strdup(py_argc > 0 ? py_argv[0] : "");
+}
 static PYAOT_UNUSED const char *py_sys_byteorder(void) {
     unsigned short one = 1;
     return *(unsigned char *)&one ? "little" : "big";
@@ -10576,12 +10625,14 @@ static PYAOT_UNUSED void py_buf_puts(PyBuf *b, const char *s) {
     py_buf_putn(b, s, strlen(s));
 }
 static PYAOT_UNUSED void py_buf_putc(PyBuf *b, char c) { py_buf_putn(b, &c, 1); }
+static const char *py_errno_exc_name(int e);
 static PYAOT_UNUSED void py_os_error(const char *path) {
     int e = errno;
-    size_t n = strlen(path) + 128;
+    size_t n = strlen(path) + 160;
     char *msg = (char *)malloc(n);
     if (!msg) py_die("MemoryError");
-    snprintf(msg, n, "OSError: [Errno %d] %s: '%s'", e, strerror(e), path);
+    snprintf(msg, n, "%s: [Errno %d] %s: '%s'",
+             py_errno_exc_name(e), e, strerror(e), path);
     py_die(msg);
 }
 extern char **environ;
@@ -10743,6 +10794,581 @@ static PYAOT_UNUSED List *py_os_stat(const char *path, int follow) {
     py_list_append_i(out, (long long)st.st_ctime);
     return out;
 }
+/* ---- process / fd / socket primitives (os + _pyaot_io) ----
+   Real POSIX operations backing the subprocess/socket/http shims.
+   On Windows these raise OSError(ENOSYS): fork/exec semantics have
+   no direct equivalent there (documented limit). */
+static PYAOT_UNUSED const char *py_errno_exc_name(int e) {
+    switch (e) {
+    case ENOENT: return "FileNotFoundError";
+    case EACCES: case EPERM: return "PermissionError";
+    case EEXIST: return "FileExistsError";
+    case EISDIR: return "IsADirectoryError";
+    case ENOTDIR: return "NotADirectoryError";
+    case EPIPE: return "BrokenPipeError";
+    case EINTR: return "InterruptedError";
+    case ECHILD: return "ChildProcessError";
+#ifdef EAGAIN
+    case EAGAIN: return "BlockingIOError";
+#endif
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+    case EWOULDBLOCK: return "BlockingIOError";
+#endif
+#ifdef ECONNRESET
+    case ECONNRESET: return "ConnectionResetError";
+#endif
+#ifdef ECONNABORTED
+    case ECONNABORTED: return "ConnectionAbortedError";
+#endif
+#ifdef ECONNREFUSED
+    case ECONNREFUSED: return "ConnectionRefusedError";
+#endif
+#ifdef ETIMEDOUT
+    case ETIMEDOUT: return "TimeoutError";
+#endif
+    default: return "OSError";
+    }
+}
+static PYAOT_UNUSED void py_os_error2(const char *what) {
+    int e = errno;
+    size_t n = strlen(what) + 160;
+    char *msg = (char *)malloc(n);
+    if (!msg) py_die("MemoryError");
+    if (*what)
+        snprintf(msg, n, "%s: [Errno %d] %s: '%s'",
+                 py_errno_exc_name(e), e, strerror(e), what);
+    else
+        snprintf(msg, n, "%s: [Errno %d] %s",
+                 py_errno_exc_name(e), e, strerror(e));
+    py_die(msg);
+}
+#ifndef _WIN32
+static PYAOT_UNUSED List *py_os_pipe(void) {
+    int fds[2];
+    if (pipe(fds) != 0) py_os_error2("");
+    /* CPython pipes are non-inheritable by default (PEP 446). */
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    List *out = py_list_new();
+    py_list_append_i(out, fds[0]);
+    py_list_append_i(out, fds[1]);
+    return out;
+}
+static PYAOT_UNUSED long long py_os_fork(void) {
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) py_os_error2("");
+    return (long long)pid;
+}
+static PYAOT_UNUSED long long py_os_setsid(void) {
+    pid_t pid = setsid();
+    if (pid < 0) py_os_error2("");
+    return (long long)pid;
+}
+static PYAOT_UNUSED long long py_os_getppid(void) {
+    return (long long)getppid();
+}
+static PYAOT_UNUSED void py_os_exit(long long code) {
+    _exit((int)code);
+}
+static PYAOT_UNUSED List *py_os_waitpid(long long pid, long long options) {
+    int status = 0;
+    pid_t r;
+    do {
+        r = waitpid((pid_t)pid, &status, (int)options);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) py_os_error2("");
+    List *out = py_list_new();
+    py_list_append_i(out, (long long)r);
+    py_list_append_i(out, r == 0 ? 0 : (long long)status);
+    return out;
+}
+static PYAOT_UNUSED void py_os_kill(long long pid, long long sig) {
+    if (kill((pid_t)pid, (int)sig) != 0) py_os_error2("");
+}
+static PYAOT_UNUSED void py_os_close(long long fd) {
+    if (close((int)fd) != 0) py_os_error2("");
+}
+static PYAOT_UNUSED long long py_os_umask(long long mask) {
+    return (long long)umask((mode_t)mask);
+}
+static PYAOT_UNUSED long long py_os_dup(long long fd) {
+    int r = dup((int)fd);
+    if (r < 0) py_os_error2("");
+    fcntl(r, F_SETFD, FD_CLOEXEC);
+    return (long long)r;
+}
+static PYAOT_UNUSED long long py_os_dup2(long long oldfd, long long newfd,
+                                         int inheritable) {
+    int r;
+    do {
+        r = dup2((int)oldfd, (int)newfd);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) py_os_error2("");
+    int flags = fcntl(r, F_GETFD);
+    if (flags >= 0)
+        fcntl(r, F_SETFD,
+              inheritable ? (flags & ~FD_CLOEXEC)
+                          : (flags | FD_CLOEXEC));
+    return (long long)r;
+}
+static PYAOT_UNUSED PyBytes *py_os_read(long long fd, long long n) {
+    if (n < 0) py_die("ValueError: negative count");
+    unsigned char *buf = (unsigned char *)malloc(n > 0 ? (size_t)n : 1);
+    if (!buf) py_die("MemoryError");
+    ssize_t r;
+    do {
+        r = read((int)fd, buf, (size_t)n);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) { free(buf); py_os_error2(""); }
+    PyBytes *out = py_bytes_new(buf, (long long)r, 0);
+    free(buf);
+    return out;
+}
+static PYAOT_UNUSED long long py_os_write(long long fd, PyBytes *data) {
+    ssize_t r;
+    do {
+        r = write((int)fd, data->data, (size_t)data->len);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) py_os_error2("");
+    return (long long)r;
+}
+static PYAOT_UNUSED long long py_os_open(const char *path, long long flags,
+                                         long long mode) {
+    int fd = open(path, (int)flags, (mode_t)mode);
+    if (fd < 0) py_os_error2(path);
+    return (long long)fd;
+}
+static PYAOT_UNUSED int py_os_isatty(long long fd) {
+    return isatty((int)fd) ? 1 : 0;
+}
+static PYAOT_UNUSED int py_os_get_blocking(long long fd) {
+    int flags = fcntl((int)fd, F_GETFL);
+    if (flags < 0) py_os_error2("");
+    return (flags & O_NONBLOCK) ? 0 : 1;
+}
+static PYAOT_UNUSED void py_os_set_blocking(long long fd, int blocking) {
+    int flags = fcntl((int)fd, F_GETFL);
+    if (flags < 0) py_os_error2("");
+    flags = blocking ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK);
+    if (fcntl((int)fd, F_SETFL, flags) != 0) py_os_error2("");
+}
+static PYAOT_UNUSED int py_os_get_inheritable(long long fd) {
+    int flags = fcntl((int)fd, F_GETFD);
+    if (flags < 0) py_os_error2("");
+    return (flags & FD_CLOEXEC) ? 0 : 1;
+}
+static PYAOT_UNUSED void py_os_set_inheritable(long long fd,
+                                               int inheritable) {
+    int flags = fcntl((int)fd, F_GETFD);
+    if (flags < 0) py_os_error2("");
+    flags = inheritable ? (flags & ~FD_CLOEXEC)
+                        : (flags | FD_CLOEXEC);
+    if (fcntl((int)fd, F_SETFD, flags) != 0) py_os_error2("");
+}
+static PYAOT_UNUSED char *py_os_strerror(long long code) {
+    return py_strdup(strerror((int)code));
+}
+static PYAOT_UNUSED char **py_argv_from_list(List *args) {
+    char **argv = (char **)malloc(sizeof(char *) *
+                                  (size_t)(args->len + 1));
+    if (!argv) py_die("MemoryError");
+    for (long long i = 0; i < args->len; i++)
+        argv[i] = args->data[i].s;
+    argv[args->len] = NULL;
+    return argv;
+}
+static PYAOT_UNUSED void py_os_execv(const char *path, List *args) {
+    fflush(stdout);
+    fflush(stderr);
+    execv(path, py_argv_from_list(args));
+    py_os_error2(path);
+}
+static PYAOT_UNUSED void py_os_execve(const char *path, List *args,
+                                      Dict *env) {
+    fflush(stdout);
+    fflush(stderr);
+    char **envp = (char **)malloc(sizeof(char *) *
+                                  (size_t)(env->len + 1));
+    if (!envp) py_die("MemoryError");
+    for (long long i = 0; i < env->len; i++) {
+        size_t n = strlen(env->data[i].key) +
+                   strlen(env->data[i].s) + 2;
+        envp[i] = (char *)malloc(n);
+        if (!envp[i]) py_die("MemoryError");
+        snprintf(envp[i], n, "%s=%s", env->data[i].key,
+                 env->data[i].s);
+    }
+    envp[env->len] = NULL;
+    execve(path, py_argv_from_list(args), envp);
+    py_os_error2(path);
+}
+/* _pyaot_io: sockets + poll */
+static PYAOT_UNUSED long long py_sock_create(long long family,
+                                             long long type,
+                                             long long proto) {
+    int fd = socket((int)family, (int)type, (int)proto);
+    if (fd < 0) py_os_error2("");
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return (long long)fd;
+}
+static PYAOT_UNUSED socklen_t py_sock_addr(long long family,
+                                           const char *host,
+                                           long long port,
+                                           struct sockaddr_storage *ss) {
+    memset(ss, 0, sizeof *ss);
+    if (family == AF_UNIX) {
+        struct sockaddr_un *un = (struct sockaddr_un *)ss;
+        un->sun_family = AF_UNIX;
+        size_t n = strlen(host);
+        if (n >= sizeof un->sun_path)
+            py_die("OSError: AF_UNIX path too long");
+        memcpy(un->sun_path, host, n + 1);
+        return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n);
+    }
+    if (family == AF_INET6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)ss;
+        a->sin6_family = AF_INET6;
+        a->sin6_port = htons((unsigned short)port);
+        if (!*host) {
+            a->sin6_addr = in6addr_any;
+        } else if (inet_pton(AF_INET6, host, &a->sin6_addr) != 1) {
+            struct addrinfo hints, *res = NULL;
+            memset(&hints, 0, sizeof hints);
+            hints.ai_family = AF_INET6;
+            hints.ai_socktype = SOCK_STREAM;
+            if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res)
+                py_die("OSError: [Errno -2] Name or service not known");
+            memcpy(ss, res->ai_addr, res->ai_addrlen);
+            ((struct sockaddr_in6 *)ss)->sin6_port =
+                htons((unsigned short)port);
+            socklen_t len = res->ai_addrlen;
+            freeaddrinfo(res);
+            return len;
+        }
+        return (socklen_t)sizeof *a;
+    }
+    struct sockaddr_in *a = (struct sockaddr_in *)ss;
+    a->sin_family = AF_INET;
+    a->sin_port = htons((unsigned short)port);
+    if (!*host) {
+        a->sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (inet_pton(AF_INET, host, &a->sin_addr) != 1) {
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res)
+            py_die("OSError: [Errno -2] Name or service not known");
+        memcpy(ss, res->ai_addr, res->ai_addrlen);
+        ((struct sockaddr_in *)ss)->sin_port =
+            htons((unsigned short)port);
+        socklen_t len = res->ai_addrlen;
+        freeaddrinfo(res);
+        return len;
+    }
+    return (socklen_t)sizeof *a;
+}
+static PYAOT_UNUSED void py_sock_bind(long long fd, long long family,
+                                      const char *host, long long port) {
+    struct sockaddr_storage ss;
+    socklen_t len = py_sock_addr(family, host, port, &ss);
+    if (bind((int)fd, (struct sockaddr *)&ss, len) != 0)
+        py_os_error2(host);
+}
+static PYAOT_UNUSED void py_sock_listen(long long fd, long long backlog) {
+    if (listen((int)fd, (int)backlog) != 0) py_os_error2("");
+}
+static PYAOT_UNUSED void py_sock_addr_text(struct sockaddr_storage *ss,
+                                           char *host, size_t host_cap,
+                                           long long *port) {
+    host[0] = '\0';
+    *port = 0;
+    if (ss->ss_family == AF_INET) {
+        struct sockaddr_in *a = (struct sockaddr_in *)ss;
+        inet_ntop(AF_INET, &a->sin_addr, host, (socklen_t)host_cap);
+        *port = ntohs(a->sin_port);
+    } else if (ss->ss_family == AF_INET6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)ss;
+        inet_ntop(AF_INET6, &a->sin6_addr, host, (socklen_t)host_cap);
+        *port = ntohs(a->sin6_port);
+    } else if (ss->ss_family == AF_UNIX) {
+        struct sockaddr_un *un = (struct sockaddr_un *)ss;
+        snprintf(host, host_cap, "%s", un->sun_path);
+    }
+}
+static PYAOT_UNUSED List *py_sock_accept(long long fd) {
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof ss;
+    int c;
+    do {
+        c = accept((int)fd, (struct sockaddr *)&ss, &len);
+    } while (c < 0 && errno == EINTR);
+    if (c < 0) py_os_error2("");
+    fcntl(c, F_SETFD, FD_CLOEXEC);
+    char host[256];
+    long long port;
+    py_sock_addr_text(&ss, host, sizeof host, &port);
+    List *out = py_list_new();
+    py_list_append_i(out, c);
+    py_list_append_s(out, py_strdup(host));
+    py_list_append_i(out, port);
+    return out;
+}
+static PYAOT_UNUSED void py_sock_connect(long long fd, long long family,
+                                         const char *host,
+                                         long long port) {
+    struct sockaddr_storage ss;
+    socklen_t len = py_sock_addr(family, host, port, &ss);
+    int r;
+    do {
+        r = connect((int)fd, (struct sockaddr *)&ss, len);
+    } while (r != 0 && errno == EINTR);
+    if (r != 0) py_os_error2(host);
+}
+static PYAOT_UNUSED long long py_sock_send(long long fd, PyBytes *data) {
+    ssize_t r;
+    do {
+#ifdef MSG_NOSIGNAL
+        r = send((int)fd, data->data, (size_t)data->len, MSG_NOSIGNAL);
+#else
+        r = send((int)fd, data->data, (size_t)data->len, 0);
+#endif
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) py_os_error2("");
+    return (long long)r;
+}
+static PYAOT_UNUSED PyBytes *py_sock_recv(long long fd, long long n) {
+    if (n < 0) py_die("ValueError: negative count");
+    unsigned char *buf = (unsigned char *)malloc(n > 0 ? (size_t)n : 1);
+    if (!buf) py_die("MemoryError");
+    ssize_t r;
+    do {
+        r = recv((int)fd, buf, (size_t)n, 0);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) { free(buf); py_os_error2(""); }
+    PyBytes *out = py_bytes_new(buf, (long long)r, 0);
+    free(buf);
+    return out;
+}
+static PYAOT_UNUSED void py_sock_setsockopt_int(long long fd,
+                                                long long level,
+                                                long long opt,
+                                                long long value) {
+    int v = (int)value;
+    if (setsockopt((int)fd, (int)level, (int)opt, &v, sizeof v) != 0)
+        py_os_error2("");
+}
+static PYAOT_UNUSED List *py_sock_name(long long fd, int peer) {
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof ss;
+    int r = peer ? getpeername((int)fd, (struct sockaddr *)&ss, &len)
+                 : getsockname((int)fd, (struct sockaddr *)&ss, &len);
+    if (r != 0) py_os_error2("");
+    char host[256];
+    long long port;
+    py_sock_addr_text(&ss, host, sizeof host, &port);
+    List *out = py_list_new();
+    py_list_append_s(out, py_strdup(host));
+    py_list_append_i(out, port);
+    return out;
+}
+static PYAOT_UNUSED List *py_sock_getsockname(long long fd) {
+    return py_sock_name(fd, 0);
+}
+static PYAOT_UNUSED List *py_sock_getpeername(long long fd) {
+    return py_sock_name(fd, 1);
+}
+static PYAOT_UNUSED void py_sock_shutdown(long long fd, long long how) {
+    if (shutdown((int)fd, (int)how) != 0) py_os_error2("");
+}
+static PYAOT_UNUSED void py_sock_settimeout(long long fd, double seconds) {
+    struct timeval tv;
+    if (seconds < 0) {
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+    } else {
+        tv.tv_sec = (time_t)seconds;
+        tv.tv_usec = (suseconds_t)((seconds - (double)tv.tv_sec) * 1e6);
+        if (tv.tv_sec == 0 && tv.tv_usec == 0) tv.tv_usec = 1;
+    }
+    setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+}
+static PYAOT_UNUSED char *py_sock_resolve(const char *host) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res)
+        py_die("OSError: [Errno -2] Name or service not known");
+    char text[256];
+    long long port;
+    py_sock_addr_text((struct sockaddr_storage *)res->ai_addr,
+                      text, sizeof text, &port);
+    freeaddrinfo(res);
+    return py_strdup(text);
+}
+static PYAOT_UNUSED char *py_sock_gethostname(void) {
+    char buf[256];
+    if (gethostname(buf, sizeof buf) != 0) py_os_error2("");
+    buf[sizeof buf - 1] = '\0';
+    return py_strdup(buf);
+}
+static PYAOT_UNUSED List *py_io_poll(List *read_fds, List *write_fds,
+                                     long long timeout_ms) {
+    long long total = read_fds->len + write_fds->len;
+    struct pollfd *pfds = (struct pollfd *)calloc(
+        (size_t)(total > 0 ? total : 1), sizeof(struct pollfd));
+    if (!pfds) py_die("MemoryError");
+    for (long long i = 0; i < read_fds->len; i++) {
+        pfds[i].fd = (int)read_fds->data[i].i;
+        pfds[i].events = POLLIN;
+    }
+    for (long long i = 0; i < write_fds->len; i++) {
+        pfds[read_fds->len + i].fd = (int)write_fds->data[i].i;
+        pfds[read_fds->len + i].events = POLLOUT;
+    }
+    int r;
+    do {
+        r = poll(pfds, (nfds_t)total, (int)timeout_ms);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) { free(pfds); py_os_error2(""); }
+    List *rout = py_list_new();
+    List *wout = py_list_new();
+    for (long long i = 0; i < read_fds->len; i++)
+        if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))
+            py_list_append_i(rout, pfds[i].fd);
+    for (long long i = 0; i < write_fds->len; i++) {
+        struct pollfd *p = &pfds[read_fds->len + i];
+        if (p->revents & (POLLOUT | POLLHUP | POLLERR))
+            py_list_append_i(wout, p->fd);
+    }
+    free(pfds);
+    List *out = py_list_new();
+    py_list_append_p(out, rout);
+    py_list_append_p(out, wout);
+    return out;
+}
+#else
+static PYAOT_UNUSED void py_posix_unsupported(void) {
+    py_die("OSError: [Errno 38] Function not implemented "
+           "(pyaot subprocess/socket shims are POSIX-only)");
+}
+static PYAOT_UNUSED List *py_os_pipe(void) {
+    py_posix_unsupported(); return NULL;
+}
+static PYAOT_UNUSED long long py_os_fork(void) {
+    py_posix_unsupported(); return -1;
+}
+static PYAOT_UNUSED long long py_os_setsid(void) {
+    py_posix_unsupported(); return -1;
+}
+static PYAOT_UNUSED long long py_os_getppid(void) { return 0; }
+static PYAOT_UNUSED void py_os_exit(long long code) { _exit((int)code); }
+static PYAOT_UNUSED List *py_os_waitpid(long long pid, long long o) {
+    (void)pid; (void)o; py_posix_unsupported(); return NULL;
+}
+static PYAOT_UNUSED void py_os_kill(long long pid, long long sig) {
+    (void)pid; (void)sig; py_posix_unsupported();
+}
+static PYAOT_UNUSED void py_os_close(long long fd) { close((int)fd); }
+static PYAOT_UNUSED long long py_os_umask(long long mask) {
+    (void)mask; return 0;
+}
+static PYAOT_UNUSED long long py_os_dup(long long a) {
+    (void)a; py_posix_unsupported(); return -1;
+}
+static PYAOT_UNUSED long long py_os_dup2(long long a, long long b,
+                                         int i) {
+    (void)a; (void)b; (void)i; py_posix_unsupported(); return -1;
+}
+static PYAOT_UNUSED PyBytes *py_os_read(long long fd, long long n) {
+    (void)fd; (void)n; py_posix_unsupported(); return NULL;
+}
+static PYAOT_UNUSED long long py_os_write(long long fd, PyBytes *d) {
+    (void)fd; (void)d; py_posix_unsupported(); return -1;
+}
+static PYAOT_UNUSED long long py_os_open(const char *path, long long f,
+                                         long long m) {
+    (void)path; (void)f; (void)m; py_posix_unsupported(); return -1;
+}
+static PYAOT_UNUSED int py_os_isatty(long long fd) {
+    return _isatty((int)fd) ? 1 : 0;
+}
+static PYAOT_UNUSED int py_os_get_blocking(long long fd) {
+    (void)fd; return 1;
+}
+static PYAOT_UNUSED void py_os_set_blocking(long long fd, int b) {
+    (void)fd; (void)b;
+}
+static PYAOT_UNUSED int py_os_get_inheritable(long long fd) {
+    (void)fd; return 0;
+}
+static PYAOT_UNUSED void py_os_set_inheritable(long long fd, int i) {
+    (void)fd; (void)i;
+}
+static PYAOT_UNUSED char *py_os_strerror(long long code) {
+    return py_strdup(strerror((int)code));
+}
+static PYAOT_UNUSED void py_os_execv(const char *path, List *args) {
+    (void)path; (void)args; py_posix_unsupported();
+}
+static PYAOT_UNUSED void py_os_execve(const char *path, List *args,
+                                      Dict *env) {
+    (void)path; (void)args; (void)env; py_posix_unsupported();
+}
+static PYAOT_UNUSED long long py_sock_create(long long a, long long b,
+                                             long long c) {
+    (void)a; (void)b; (void)c; py_posix_unsupported(); return -1;
+}
+static PYAOT_UNUSED void py_sock_bind(long long a, long long b,
+                                      const char *h, long long p) {
+    (void)a; (void)b; (void)h; (void)p; py_posix_unsupported();
+}
+static PYAOT_UNUSED void py_sock_listen(long long a, long long b) {
+    (void)a; (void)b; py_posix_unsupported();
+}
+static PYAOT_UNUSED List *py_sock_accept(long long a) {
+    (void)a; py_posix_unsupported(); return NULL;
+}
+static PYAOT_UNUSED void py_sock_connect(long long a, long long b,
+                                         const char *h, long long p) {
+    (void)a; (void)b; (void)h; (void)p; py_posix_unsupported();
+}
+static PYAOT_UNUSED long long py_sock_send(long long a, PyBytes *d) {
+    (void)a; (void)d; py_posix_unsupported(); return -1;
+}
+static PYAOT_UNUSED PyBytes *py_sock_recv(long long a, long long n) {
+    (void)a; (void)n; py_posix_unsupported(); return NULL;
+}
+static PYAOT_UNUSED void py_sock_setsockopt_int(long long a, long long b,
+                                                long long c, long long d) {
+    (void)a; (void)b; (void)c; (void)d; py_posix_unsupported();
+}
+static PYAOT_UNUSED List *py_sock_getsockname(long long a) {
+    (void)a; py_posix_unsupported(); return NULL;
+}
+static PYAOT_UNUSED List *py_sock_getpeername(long long a) {
+    (void)a; py_posix_unsupported(); return NULL;
+}
+static PYAOT_UNUSED void py_sock_shutdown(long long a, long long b) {
+    (void)a; (void)b; py_posix_unsupported();
+}
+static PYAOT_UNUSED void py_sock_settimeout(long long a, double s) {
+    (void)a; (void)s; py_posix_unsupported();
+}
+static PYAOT_UNUSED char *py_sock_resolve(const char *h) {
+    (void)h; py_posix_unsupported(); return NULL;
+}
+static PYAOT_UNUSED char *py_sock_gethostname(void) {
+    py_posix_unsupported(); return NULL;
+}
+static PYAOT_UNUSED List *py_io_poll(List *a, List *b, long long t) {
+    (void)a; (void)b; (void)t; py_posix_unsupported(); return NULL;
+}
+#endif
 /* os.path, POSIX semantics (posixpath) */
 static PYAOT_UNUSED char *py_path_join2(const char *a, const char *b) {
     if (b[0] == '/') return py_strdup(b);
@@ -22216,7 +22842,9 @@ class Compiler:
         as-is, mirroring CPython's partially-initialized modules."""
         if self.ffi and mod_name in (
                 "inspect", "functools", "contextlib", "platform",
-                "binascii", "secrets", "copy", "types", "mimetypes"):
+                "binascii", "secrets", "copy", "types", "mimetypes",
+                "subprocess", "socket", "http", "http.cookies",
+                "http.server", "http.client", "http.cookiejar"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -26710,6 +27338,53 @@ class Compiler:
             if name == "uname":
                 self._shim_arg_types(mod, name, node, scope, 0, 0, None)
                 return make_tuple(["str"] * 5)
+            if name == "pipe":
+                self._shim_arg_types(mod, name, node, scope, 0, 0, None)
+                return make_tuple(["int", "int"])
+            if name in ("fork", "setsid", "getppid"):
+                self._shim_arg_types(mod, name, node, scope, 0, 0, None)
+                return "int"
+            if name == "_exit":
+                self._shim_arg_types(mod, name, node, scope, 1, 1, None)
+                return "void"
+            if name == "waitpid":
+                self._shim_arg_types(mod, name, node, scope, 2, 2, None)
+                return make_tuple(["int", "int"])
+            if name in ("kill", "close", "umask"):
+                self._shim_arg_types(mod, name, node, scope,
+                                     1 if name != "kill" else 2,
+                                     1 if name != "kill" else 2, None)
+                return "int" if name == "umask" else "void"
+            if name == "dup":
+                self._shim_arg_types(mod, name, node, scope, 1, 1, None)
+                return "int"
+            if name == "dup2":
+                self._shim_arg_types(mod, name, node, scope, 2, 3, None,
+                                     kwargs_allowed=("inheritable",))
+                return "int"
+            if name == "read":
+                self._shim_arg_types(mod, name, node, scope, 2, 2, None)
+                return "bytes"
+            if name == "write":
+                self._shim_arg_types(mod, name, node, scope, 2, 2, None)
+                return "int"
+            if name == "open":
+                self._shim_arg_types(mod, name, node, scope, 2, 3, None)
+                return "int"
+            if name in ("isatty", "get_blocking", "get_inheritable"):
+                self._shim_arg_types(mod, name, node, scope, 1, 1, None)
+                return "bool"
+            if name in ("set_blocking", "set_inheritable"):
+                self._shim_arg_types(mod, name, node, scope, 2, 2, None)
+                return "void"
+            if name == "strerror":
+                self._shim_arg_types(mod, name, node, scope, 1, 1, None)
+                return "str"
+            if name in ("execv", "execve"):
+                self._shim_arg_types(mod, name, node, scope,
+                                     2 if name == "execv" else 3,
+                                     2 if name == "execv" else 3, None)
+                return "void"
             if name == "readlink":
                 self._shim_arg_types(mod, name, node, scope, 1, 1, {"str", "bytes", "bytearray", "any", "foreign"})
                 return "str"
@@ -26936,6 +27611,34 @@ class Compiler:
             for a in node.args:
                 if not isinstance(a, (ast.Name, ast.Attribute)):
                     self.expr_type(a, scope)
+            return "void"
+        if mod == "_pyaot_io":
+            arity = {"sock_create": (3, 3), "sock_bind": (4, 4),
+                     "sock_listen": (2, 2), "sock_accept": (1, 1),
+                     "sock_connect": (4, 4), "sock_send": (2, 2),
+                     "sock_recv": (2, 2),
+                     "sock_setsockopt_int": (4, 4),
+                     "sock_getsockname": (1, 1),
+                     "sock_getpeername": (1, 1),
+                     "sock_shutdown": (2, 2),
+                     "sock_settimeout": (2, 2),
+                     "sock_resolve": (1, 1),
+                     "sock_gethostname": (0, 0), "poll": (3, 3)}[name]
+            self._shim_arg_types(mod, name, node, scope,
+                                 arity[0], arity[1], None)
+            if name in ("sock_create", "sock_send"):
+                return "int"
+            if name == "sock_accept":
+                return make_tuple(["int", "str", "int"])
+            if name in ("sock_getsockname", "sock_getpeername"):
+                return make_tuple(["str", "int"])
+            if name == "sock_recv":
+                return "bytes"
+            if name in ("sock_resolve", "sock_gethostname"):
+                return "str"
+            if name == "poll":
+                return make_tuple([make_list("int"),
+                                   make_list("int")])
             return "void"
         raise CompileError(f"{mod}.{name}() is not supported", node)
 
@@ -39185,6 +39888,67 @@ class CodeGenerator:
                 parts.append(tmp)
                 return ("({ " + "; ".join(parts) + "; })",
                         make_tuple(["str"] * 5))
+            if name == "pipe":
+                return "py_os_pipe()", make_tuple(["int", "int"])
+            if name == "fork":
+                return "py_os_fork()", "int"
+            if name == "setsid":
+                return "py_os_setsid()", "int"
+            if name == "getppid":
+                return "py_os_getppid()", "int"
+            if name == "_exit":
+                return f"py_os_exit({codes[0]})", "void"
+            if name == "waitpid":
+                return (f"py_os_waitpid({codes[0]}, {codes[1]})",
+                        make_tuple(["int", "int"]))
+            if name == "kill":
+                return f"py_os_kill({codes[0]}, {codes[1]})", "void"
+            if name == "close":
+                return f"py_os_close({codes[0]})", "void"
+            if name == "umask":
+                return f"py_os_umask({codes[0]})", "int"
+            if name == "dup":
+                return f"py_os_dup({codes[0]})", "int"
+            if name == "dup2":
+                inheritable = "1"
+                if len(codes) > 2:
+                    inheritable = self.truthy(codes[2], types[2])
+                for kw in node.keywords:
+                    if kw.arg == "inheritable":
+                        kc, kt = self.gen_expr(kw.value, scope)
+                        inheritable = self.truthy(kc, kt)
+                return (f"py_os_dup2({codes[0]}, {codes[1]}, "
+                        f"{inheritable})"), "int"
+            if name == "read":
+                return f"py_os_read({codes[0]}, {codes[1]})", "bytes"
+            if name == "write":
+                data = codes[1]
+                if types[1] == "str":
+                    data = f"py_bytes_from_cstr({codes[1]}, 0)"
+                return f"py_os_write({codes[0]}, {data})", "int"
+            if name == "open":
+                mode = codes[2] if len(codes) > 2 else "511LL"
+                return (f"py_os_open({codes[0]}, {codes[1]}, {mode})",
+                        "int")
+            if name == "isatty":
+                return f"py_os_isatty({codes[0]})", "bool"
+            if name == "get_blocking":
+                return f"py_os_get_blocking({codes[0]})", "bool"
+            if name == "get_inheritable":
+                return f"py_os_get_inheritable({codes[0]})", "bool"
+            if name == "set_blocking":
+                return (f"py_os_set_blocking({codes[0]}, "
+                        f"{self.truthy(codes[1], types[1])})"), "void"
+            if name == "set_inheritable":
+                return (f"py_os_set_inheritable({codes[0]}, "
+                        f"{self.truthy(codes[1], types[1])})"), "void"
+            if name == "strerror":
+                return f"py_os_strerror({codes[0]})", "str"
+            if name == "execv":
+                return f"py_os_execv({codes[0]}, {codes[1]})", "void"
+            if name == "execve":
+                return (f"py_os_execve({codes[0]}, {codes[1]}, "
+                        f"{codes[2]})"), "void"
             if name == "readlink":
                 return f"py_readlink_str({codes[0]})", "str"
             if name == "symlink":
@@ -39233,6 +39997,38 @@ class CodeGenerator:
                 follow = "1" if name == "stat" else "0"
                 return (f"py_os_stat({codes[0]}, {follow})",
                         make_tuple(["int"] * 10))
+        if mod == "_pyaot_io":
+            fn = {"sock_create": "py_sock_create",
+                  "sock_bind": "py_sock_bind",
+                  "sock_listen": "py_sock_listen",
+                  "sock_accept": "py_sock_accept",
+                  "sock_connect": "py_sock_connect",
+                  "sock_send": "py_sock_send",
+                  "sock_recv": "py_sock_recv",
+                  "sock_setsockopt_int": "py_sock_setsockopt_int",
+                  "sock_getsockname": "py_sock_getsockname",
+                  "sock_getpeername": "py_sock_getpeername",
+                  "sock_shutdown": "py_sock_shutdown",
+                  "sock_settimeout": "py_sock_settimeout",
+                  "sock_resolve": "py_sock_resolve",
+                  "sock_gethostname": "py_sock_gethostname",
+                  "poll": "py_io_poll"}[name]
+            rtype = {"sock_create": "int", "sock_send": "int",
+                     "sock_accept": make_tuple(["int", "str", "int"]),
+                     "sock_getsockname": make_tuple(["str", "int"]),
+                     "sock_getpeername": make_tuple(["str", "int"]),
+                     "sock_recv": "bytes",
+                     "sock_resolve": "str",
+                     "sock_gethostname": "str",
+                     "poll": make_tuple([make_list("int"),
+                                         make_list("int")])}.get(
+                                             name, "void")
+            call_codes = list(codes)
+            if name == "sock_send" and types[1] == "str":
+                call_codes[1] = f"py_bytes_from_cstr({codes[1]}, 0)"
+            if name == "sock_settimeout":
+                call_codes[1] = self.cast(codes[1], types[1], "float")
+            return f"{fn}({', '.join(call_codes)})", rtype
         if mod == "os.path":
             if name == "join":
                 code = codes[0]
