@@ -753,6 +753,48 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `fnmatch`: `fnmatch`/`fnmatchcase`/`filter`/`translate`.
     `posixpath`: POSIX path string operations.
     Under `--ffi` the real stdlib is used for all of these.
+  - `zlib`: real DEFLATE (RFC 1951) implemented in the C
+    prelude — own inflate (stored/fixed/dynamic Huffman,
+    preset dictionaries, zlib/raw/gzip/auto `wbits`) and deflate
+    (LZ77 hash chains with lazy matching, length-limited
+    Huffman, stored/fixed/dynamic block choice, levels 0-9,
+    strategies incl. `Z_FILTERED` approximated) — no libz
+    dependency, standalone binaries still need only libc/libm.
+    `compress`/`decompress`, `compressobj`/`decompressobj`
+    (copy, flush modes, `zdict`, `eof`/`unused_data`/
+    `unconsumed_tail` drain loop), `crc32`/`adler32`, CPython
+    error messages. Limits: `compressobj` buffers input and
+    emits on `flush()` (`compress()` returns `b""`);
+    `Z_PARTIAL_FLUSH`/`Z_BLOCK`/`Z_TREES` are approximated by
+    `Z_SYNC_FLUSH`; `decompressobj` re-inflates its buffered
+    input on each call (chunked feeding of very large streams
+    is quadratic) and `unconsumed_tail` is an identity marker
+    for the standard drain loop, not the exact remaining
+    bytes; `memoryview` input is not accepted (bytes/bytearray
+    only); compressed bytes are valid DEFLATE with comparable
+    ratio but not byte-identical to zlib's;
+    `ZLIB_VERSION` is `"1.0-pyaot"`.
+  - `gzip`: `compress`/`decompress` (multi-member,
+    `BadGzipFile`/`EOFError` with CPython messages), `GzipFile`
+    (rb/wb/ab/xb, FEXTRA/FNAME/FCOMMENT/FHCRC headers,
+    CRC/ISIZE verification, seek/tell), `open` binary and text.
+    Limits: reading decompresses the whole stream into memory
+    on first read (seek/tell are then exact); writing buffers
+    until flush/close or 64 KiB.
+  - `zipfile`: `ZipFile` read/write/append/exclusive,
+    `ZipInfo`, `ZIP_STORED`/`ZIP_DEFLATED`, `writestr`/`write`/
+    `open` (read and write), `read`/`namelist`/`infolist`/
+    `getinfo`/`testzip`/`printdir`, `extract`/`extractall`
+    with CPython path sanitisation, archive/member comments,
+    ZIP64 read/write, data-descriptor entries, cp437/UTF-8
+    filenames, CRC/size verification, `is_zipfile`. Limits:
+    the archive is buffered in memory and written on `close()`
+    (a file object is rewritten from offset 0);
+    `ZIP_BZIP2`/`ZIP_LZMA` raise `RuntimeError` (missing
+    bz2/lzma module, as in a CPython built without them);
+    encrypted entries raise `RuntimeError`; multi-disk
+    archives raise `BadZipFile`. Under `--ffi` the real
+    stdlib is used for `zlib`, `gzip`, and `zipfile`.
   - `os` process/fd primitives: `pipe`, `fork`, `execv`/`execve`,
     `_exit`, `waitpid`, `kill`, `dup`/`dup2`, `close`, `read`,
     `write`, `open`, `setsid`, `getppid`, `isatty`,
@@ -1357,22 +1399,25 @@ and `mimetypes` shims, then `subprocess`, `socket`, and `http`,
 then `importlib`, `operator`, `ipaddress`, and `atexit`, then
 `weakref`, `webbrowser`, `xml.etree.ElementTree`, `collections`,
 `tempfile`, `email`, `concurrent.futures`, `hmac`, `shlex`,
-`traceback`, `fnmatch`, and `posixpath`: standalone **35/264**
-compile (was 0/264 before the first eight shims, when
-`functools` alone blocked 68 files and `contextlib` 30). None of
-`subprocess` (36 files), `http` (28), `socket` (8), `importlib`
-(47), `operator` (14), `ipaddress` (7), `atexit` (5), `weakref`
-(6), `webbrowser` (4), `xml` (4), `tempfile` (3), `email` (3),
-`hmac` (2), `collections` (2), `concurrent` (2), or `fnmatch`
-(6, newly exposed by the previous round) block anything any
-more, but nearly every file they unblocked now fails on its next
-missing import deeper in the graph; 202 files are blocked by 22
-missing imports (19 top-level packages), largest `aiohttp`
-(147, up from 61 as more of the graph is reached), `requests`
-(18), `uvicorn`/`fastapi`/`markitdown`/`zipfile` (5 each). The
-remaining pure-stdlib blocker is `zipfile`/`gzip` (needs a zlib
-shim); the rest are foreign packages (`aiohttp`, `requests`,
-`uvicorn`, `fastapi`, `flask`, …) that belong to `--ffi`/`--bundle`. `--ffi`
+`traceback`, `fnmatch`, and `posixpath`, then `zlib`, `gzip`,
+and `zipfile` (own DEFLATE in the C prelude, no libz):
+standalone **35/264** compile (was 0/264 before the first eight
+shims, when `functools` alone blocked 68 files and
+`contextlib` 30). None of `subprocess` (36 files), `http` (28),
+`socket` (8), `importlib` (47), `operator` (14), `ipaddress`
+(7), `atexit` (5), `weakref` (6), `webbrowser` (4), `xml` (4),
+`tempfile` (3), `email` (3), `hmac` (2), `collections` (2),
+`concurrent` (2), `fnmatch` (6), or `zipfile`/`gzip` (5) block
+anything any more, but nearly every file they unblocked now
+fails on its next missing import deeper in the graph; 202
+files are blocked by 21 missing imports (17 top-level
+packages), largest `aiohttp` (147, up from 61 as more of the
+graph is reached), `requests` (18), `markitdown` (10, up from
+5 as the `zipfile` graph opened), `uvicorn`/`fastapi` (5
+each), `flask` (4). The only remaining pure-stdlib blocker is
+`difflib` (1 file); the rest are foreign packages (`aiohttp`,
+`requests`, `uvicorn`, `fastapi`, `flask`, …) that belong to
+`--ffi`/`--bundle`. `--ffi`
 sampled every 6th file **44/44** compile (2026-12-12; a full
 `--ffi` recount is impractical because each entry point re-infers
 its whole dependency graph, ~14 s for large-graph files even
@@ -1576,7 +1621,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
 | dynamic class creation `type(name, bases, dict)` | partial | under `--ffi` creates a real foreign class usable as a foreign value; native lambda/function members in the namespace cannot cross (runtime `TypeError`); standalone clear compile error |

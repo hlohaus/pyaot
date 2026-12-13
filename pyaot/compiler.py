@@ -154,7 +154,7 @@ CMATH_CONSTS = {
 SHIM_MODULES = {"math", "cmath", "typing", "__future__", "asyncio", "dataclasses",
                 "json", "os", "os.path", "time", "random", "uuid", "sys",
                 "base64", "re", "hashlib", "warnings", "_pyaot_io",
-                "_pyaot_import"}
+                "_pyaot_import", "_pyaot_zlib"}
 SHIM_FUNCS = {
     "json": {"dumps", "loads", "dump", "load"},
     "os": {"getenv", "getcwd", "listdir", "makedirs", "mkdir", "remove",
@@ -175,6 +175,9 @@ SHIM_FUNCS = {
                   "sock_gethostname", "poll"},
     # Private native module registry for the importlib shim.
     "_pyaot_import": {"lookup", "info"},
+    # Private native DEFLATE primitives for the zlib/gzip/zipfile
+    # shims (own implementation in the C prelude, no libz).
+    "_pyaot_zlib": {"deflate", "inflate", "crc32", "adler32"},
     "os.path": {"join", "basename", "dirname", "splitext", "split",
                 "exists", "isfile", "isdir", "abspath", "expanduser",
                 "normpath", "getsize", "getmtime", "getatime",
@@ -12459,6 +12462,1178 @@ static PYAOT_UNUSED List *py_dict_keys_list(Dict *d) {
     }
     return out;
 }
+/* ---- zlib shim: own DEFLATE (RFC 1951) inflate/deflate ----
+   Backs the embedded zlib/gzip/zipfile shims via the private
+   _pyaot_zlib module.  No libz dependency: standalone binaries
+   keep needing only libc/libm.  Inflate handles stored/fixed/
+   dynamic blocks, preset dictionaries, and the zlib wrapper
+   (header + Adler-32); the gzip wrapper lives in the Python
+   shim.  Deflate is LZ77 hash-chain matching (lazy by level)
+   with stored/fixed/dynamic Huffman block choice. */
+static const unsigned short py_z_len_base[29] = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+static const unsigned char py_z_len_extra[29] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+static const unsigned short py_z_dist_base[30] = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577};
+static const unsigned char py_z_dist_extra[30] = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+static const unsigned char py_z_clen_order[19] = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+
+static PYAOT_UNUSED unsigned int py_z_crc_table[256];
+static PYAOT_UNUSED int py_z_crc_ready = 0;
+static PYAOT_UNUSED unsigned int py_z_crc32_raw(
+        const unsigned char *data, long long len, unsigned int crc) {
+    if (!py_z_crc_ready) {
+        for (unsigned int i = 0; i < 256; i++) {
+            unsigned int c = i;
+            for (int k = 0; k < 8; k++)
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            py_z_crc_table[i] = c;
+        }
+        py_z_crc_ready = 1;
+    }
+    crc ^= 0xFFFFFFFFu;
+    for (long long i = 0; i < len; i++)
+        crc = py_z_crc_table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
+}
+static PYAOT_UNUSED unsigned int py_z_adler32_raw(
+        const unsigned char *data, long long len, unsigned int adler) {
+    unsigned int a = adler & 0xFFFF, b = (adler >> 16) & 0xFFFF;
+    while (len > 0) {
+        long long chunk = len < 5552 ? len : 5552;
+        len -= chunk;
+        while (chunk-- > 0) {
+            a += *data++;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    return (b << 16) | a;
+}
+static PYAOT_UNUSED long long py_zlib_crc32(PyBytes *data,
+                                             long long value) {
+    return (long long)py_z_crc32_raw(data->data, data->len,
+                                      (unsigned int)value);
+}
+static PYAOT_UNUSED long long py_zlib_adler32(PyBytes *data,
+                                               long long value) {
+    return (long long)py_z_adler32_raw(data->data, data->len,
+                                        (unsigned int)value);
+}
+
+/* ---- inflate ---- */
+typedef struct {
+    const unsigned char *data;
+    long long len;
+    long long pos;
+    unsigned int bitbuf;
+    int bitcnt;
+} PyBitRd;
+static int py_br_bits(PyBitRd *b, int n, int *out) {
+    while (b->bitcnt < n) {
+        if (b->pos >= b->len) return 0;
+        b->bitbuf |= (unsigned int)b->data[b->pos++] << b->bitcnt;
+        b->bitcnt += 8;
+    }
+    *out = n ? (int)(b->bitbuf & ((1u << n) - 1u)) : 0;
+    b->bitbuf >>= n;
+    b->bitcnt -= n;
+    return 1;
+}
+typedef struct {
+    unsigned short counts[16];
+    unsigned short symbols[288];
+    int max_len;
+    int empty;
+} PyHuff;
+static int py_huff_build(PyHuff *h, const unsigned char *lengths,
+                         int n, int allow_incomplete_single) {
+    memset(h, 0, sizeof *h);
+    int total = 0;
+    for (int i = 0; i < n; i++) {
+        if (lengths[i] > 15) return -1;
+        h->counts[lengths[i]]++;
+        if (lengths[i]) {
+            total++;
+            if (lengths[i] > h->max_len) h->max_len = lengths[i];
+        }
+    }
+    if (total == 0) {
+        h->empty = 1;
+        return 0;
+    }
+    h->counts[0] = 0;
+    int left = 1;
+    for (int len = 1; len <= 15; len++) {
+        left <<= 1;
+        left -= h->counts[len];
+        if (left < 0) return -1;  /* oversubscribed */
+    }
+    if (left > 0 && !(allow_incomplete_single && h->max_len == 1))
+        return -1;  /* incomplete */
+    unsigned short offs[16];
+    offs[1] = 0;
+    for (int len = 1; len < 15; len++)
+        offs[len + 1] = offs[len] + h->counts[len];
+    for (int i = 0; i < n; i++)
+        if (lengths[i]) h->symbols[offs[lengths[i]]++] = (unsigned short)i;
+    return 0;
+}
+/* >=0 symbol, -1 invalid code, -2 need more input */
+static int py_huff_decode(PyBitRd *b, const PyHuff *h) {
+    if (h->empty) return -1;
+    int code = 0, first = 0, index = 0;
+    for (int len = 1; len <= h->max_len; len++) {
+        int bit;
+        if (!py_br_bits(b, 1, &bit)) return -2;
+        code |= bit;
+        int count = h->counts[len];
+        if (code - first < count)
+            return h->symbols[index + (code - first)];
+        index += count;
+        first = (first + count) << 1;
+        code <<= 1;
+    }
+    return -1;
+}
+typedef struct {
+    unsigned char *data;
+    long long len;
+    long long cap;
+} PyZBuf;
+static void py_zbuf_reserve(PyZBuf *z, long long need) {
+    if (need > z->cap) {
+        long long cap = z->cap ? z->cap : 8192;
+        while (cap < need) cap *= 2;
+        z->data = (unsigned char *)realloc(z->data, (size_t)cap);
+        if (!z->data) py_die("MemoryError");
+        z->cap = cap;
+    }
+}
+static void py_zbuf_put(PyZBuf *z, const unsigned char *data,
+                        long long len) {
+    py_zbuf_reserve(z, z->len + len);
+    if (len > 0) memcpy(z->data + z->len, data, (size_t)len);
+    z->len += len;
+}
+/* inflate(data, wbits, zdict) -> (out, consumed, status, errmsg)
+   wbits: -15..-8 raw, 8..15 zlib wrapper (gzip is handled by the
+   Python shim).  status: 0 stream end, 1 need more input (out is
+   a valid prefix), 2 corrupt (errmsg is the zlib.error text). */
+static PYAOT_UNUSED List *py_zlib_inflate(PyBytes *data,
+                                          long long wbits,
+                                          PyBytes *zdict) {
+    const unsigned char *in = data->data;
+    long long in_len = data->len;
+    long long window = 32768;
+    long long start = 0;
+    int wrapper = wbits > 0;
+    const char *err = NULL;
+    int status = 0;
+    PyZBuf out;
+    memset(&out, 0, sizeof out);
+    long long dict_len = 0;
+    if (zdict && zdict->len > 0) {
+        long long take = zdict->len < 32768 ? zdict->len : 32768;
+        py_zbuf_put(&out, zdict->data + zdict->len - take, take);
+        dict_len = take;
+    }
+    if (wrapper) {
+        if (in_len < 2) {
+            status = 1;
+            goto done;
+        }
+        unsigned int cmf = in[0], flg = in[1];
+        if ((cmf * 256 + flg) % 31 != 0) {
+            err = "Error -3 while decompressing data: "
+                  "incorrect header check";
+            status = 2;
+            goto done;
+        }
+        if ((cmf & 15) != 8) {
+            err = "Error -3 while decompressing data: "
+                  "unknown compression method";
+            status = 2;
+            goto done;
+        }
+        if ((cmf >> 4) > 7) {
+            err = "Error -3 while decompressing data: "
+                  "invalid window size";
+            status = 2;
+            goto done;
+        }
+        window = 1LL << ((cmf >> 4) + 8);
+        start = 2;
+        if (flg & 0x20) {  /* FDICT */
+            if (in_len < 6) {
+                status = 1;
+                goto done;
+            }
+            unsigned int dictid = ((unsigned int)in[2] << 24) |
+                ((unsigned int)in[3] << 16) |
+                ((unsigned int)in[4] << 8) | in[5];
+            if (!zdict || zdict->len == 0) {
+                err = "Error 2 while decompressing data";
+                status = 2;
+                goto done;
+            }
+            if (py_z_adler32_raw(zdict->data, zdict->len, 1) != dictid) {
+                err = "Error -3 while setting zdict: invalid input data";
+                status = 2;
+                goto done;
+            }
+            start = 6;
+        }
+    } else {
+        long long wb = -wbits;
+        if (wb < 8) wb = 8;
+        if (wb > 15) wb = 15;
+        window = 1LL << wb;
+        if (window < 512) window = 512;
+    }
+    {
+        PyBitRd br;
+        br.data = in;
+        br.len = in_len;
+        br.pos = start;
+        br.bitbuf = 0;
+        br.bitcnt = 0;
+        int final_block = 0;
+        while (!final_block) {
+            PyBitRd block_save = br;
+            long long block_out = out.len;
+            int bfinal, btype;
+            if (!py_br_bits(&br, 1, &bfinal) ||
+                !py_br_bits(&br, 2, &btype)) {
+                status = 1;
+                goto done;
+            }
+            final_block = bfinal;
+            if (btype == 0) {  /* stored */
+                br.bitcnt -= br.bitcnt % 8;
+                long long byte_pos = br.pos - br.bitcnt / 8;
+                if (in_len - byte_pos < 4) {
+                    /* emit nothing from this block yet */
+                    status = 1;
+                    goto done;
+                }
+                unsigned int slen = in[byte_pos] |
+                    ((unsigned int)in[byte_pos + 1] << 8);
+                unsigned int nlen = in[byte_pos + 2] |
+                    ((unsigned int)in[byte_pos + 3] << 8);
+                if (slen != (nlen ^ 0xFFFFu)) {
+                    err = "Error -3 while decompressing data: "
+                          "invalid stored block lengths";
+                    status = 2;
+                    goto done;
+                }
+                long long avail = in_len - (byte_pos + 4);
+                long long take = avail < (long long)slen
+                    ? avail : (long long)slen;
+                py_zbuf_put(&out, in + byte_pos + 4, take);
+                if (take < (long long)slen) {
+                    status = 1;
+                    goto done;
+                }
+                br.pos = byte_pos + 4 + slen;
+                br.bitbuf = 0;
+                br.bitcnt = 0;
+                continue;
+            }
+            if (btype == 3) {
+                err = "Error -3 while decompressing data: "
+                      "invalid block type";
+                status = 2;
+                goto done;
+            }
+            PyHuff lit_h, dist_h;
+            if (btype == 1) {  /* fixed */
+                unsigned char lengths[288];
+                for (int i = 0; i < 144; i++) lengths[i] = 8;
+                for (int i = 144; i < 256; i++) lengths[i] = 9;
+                for (int i = 256; i < 280; i++) lengths[i] = 7;
+                for (int i = 280; i < 288; i++) lengths[i] = 8;
+                py_huff_build(&lit_h, lengths, 288, 0);
+                unsigned char dlengths[32];
+                for (int i = 0; i < 32; i++) dlengths[i] = 5;
+                py_huff_build(&dist_h, dlengths, 32, 0);
+            } else {  /* dynamic */
+                int hlit, hdist, hclen;
+                if (!py_br_bits(&br, 5, &hlit) ||
+                    !py_br_bits(&br, 5, &hdist) ||
+                    !py_br_bits(&br, 4, &hclen)) {
+                    br = block_save;
+                    out.len = block_out;
+                    status = 1;
+                    goto done;
+                }
+                hlit += 257;
+                hdist += 1;
+                hclen += 4;
+                if (hlit > 286 || hdist > 30) {
+                    err = "Error -3 while decompressing data: "
+                          "too many length or distance symbols";
+                    status = 2;
+                    goto done;
+                }
+                unsigned char clengths[19];
+                memset(clengths, 0, sizeof clengths);
+                int need = 0;
+                for (int i = 0; i < hclen; i++) {
+                    int v;
+                    if (!py_br_bits(&br, 3, &v)) { need = 1; break; }
+                    clengths[py_z_clen_order[i]] = (unsigned char)v;
+                }
+                PyHuff clen_h;
+                if (!need && py_huff_build(&clen_h, clengths, 19, 0) != 0) {
+                    err = "Error -3 while decompressing data: "
+                          "invalid code lengths set";
+                    status = 2;
+                    goto done;
+                }
+                unsigned char lengths[286 + 30];
+                memset(lengths, 0, sizeof lengths);
+                int total = hlit + hdist;
+                int idx = 0;
+                while (!need && idx < total) {
+                    int sym = py_huff_decode(&br, &clen_h);
+                    if (sym == -2) { need = 1; break; }
+                    if (sym < 0) {
+                        err = "Error -3 while decompressing data: "
+                              "invalid code lengths set";
+                        status = 2;
+                        goto done;
+                    }
+                    if (sym < 16) {
+                        lengths[idx++] = (unsigned char)sym;
+                    } else if (sym == 16) {
+                        int rep;
+                        if (idx == 0) {
+                            err = "Error -3 while decompressing data: "
+                                  "invalid bit length repeat";
+                            status = 2;
+                            goto done;
+                        }
+                        if (!py_br_bits(&br, 2, &rep)) {
+                            need = 1;
+                            break;
+                        }
+                        rep += 3;
+                        if (idx + rep > total) {
+                            err = "Error -3 while decompressing data: "
+                                  "invalid bit length repeat";
+                            status = 2;
+                            goto done;
+                        }
+                        unsigned char prev = lengths[idx - 1];
+                        while (rep-- > 0) lengths[idx++] = prev;
+                    } else {
+                        int rep;
+                        int bits = sym == 17 ? 3 : 7;
+                        if (!py_br_bits(&br, bits, &rep)) {
+                            need = 1;
+                            break;
+                        }
+                        rep += sym == 17 ? 3 : 11;
+                        if (idx + rep > total) {
+                            err = "Error -3 while decompressing data: "
+                                  "invalid bit length repeat";
+                            status = 2;
+                            goto done;
+                        }
+                        idx += rep;  /* already zero */
+                    }
+                }
+                if (need) {
+                    br = block_save;
+                    out.len = block_out;
+                    status = 1;
+                    goto done;
+                }
+                if (lengths[256] == 0 ||
+                    py_huff_build(&lit_h, lengths, hlit, 1) != 0) {
+                    err = "Error -3 while decompressing data: "
+                          "invalid literal/lengths set";
+                    status = 2;
+                    goto done;
+                }
+                if (py_huff_build(&dist_h, lengths + hlit, hdist, 1) != 0) {
+                    err = "Error -3 while decompressing data: "
+                          "invalid distances set";
+                    status = 2;
+                    goto done;
+                }
+            }
+            for (;;) {
+                PyBitRd sym_save = br;
+                long long sym_out = out.len;
+                int sym = py_huff_decode(&br, &lit_h);
+                if (sym == -2) {
+                    br = sym_save;
+                    out.len = sym_out;
+                    status = 1;
+                    goto done;
+                }
+                if (sym < 0 || sym > 285) {
+                    err = "Error -3 while decompressing data: "
+                          "invalid literal/length code";
+                    status = 2;
+                    goto done;
+                }
+                if (sym < 256) {
+                    py_zbuf_reserve(&out, out.len + 1);
+                    out.data[out.len++] = (unsigned char)sym;
+                    continue;
+                }
+                if (sym == 256) break;
+                int li = sym - 257;
+                int length = py_z_len_base[li];
+                if (py_z_len_extra[li]) {
+                    int extra;
+                    if (!py_br_bits(&br, py_z_len_extra[li], &extra)) {
+                        br = sym_save;
+                        out.len = sym_out;
+                        status = 1;
+                        goto done;
+                    }
+                    length += extra;
+                }
+                int dsym = py_huff_decode(&br, &dist_h);
+                if (dsym == -2) {
+                    br = sym_save;
+                    out.len = sym_out;
+                    status = 1;
+                    goto done;
+                }
+                if (dsym < 0 || dsym > 29) {
+                    err = "Error -3 while decompressing data: "
+                          "invalid distance code";
+                    status = 2;
+                    goto done;
+                }
+                int dist = py_z_dist_base[dsym];
+                if (py_z_dist_extra[dsym]) {
+                    int extra;
+                    if (!py_br_bits(&br, py_z_dist_extra[dsym], &extra)) {
+                        br = sym_save;
+                        out.len = sym_out;
+                        status = 1;
+                        goto done;
+                    }
+                    dist += extra;
+                }
+                if (dist > window || dist > out.len) {
+                    err = "Error -3 while decompressing data: "
+                          "invalid distance too far back";
+                    status = 2;
+                    goto done;
+                }
+                py_zbuf_reserve(&out, out.len + length);
+                for (int i = 0; i < length; i++) {
+                    out.data[out.len] = out.data[out.len - dist];
+                    out.len++;
+                }
+            }
+        }
+        /* stream end: consumed bytes (byte-aligned) */
+        br.bitcnt -= br.bitcnt % 8;
+        long long consumed = br.pos - br.bitcnt / 8;
+        if (wrapper) {
+            if (in_len - consumed < 4) {
+                status = 1;
+                goto done;
+            }
+            unsigned int expect = ((unsigned int)in[consumed] << 24) |
+                ((unsigned int)in[consumed + 1] << 16) |
+                ((unsigned int)in[consumed + 2] << 8) |
+                in[consumed + 3];
+            unsigned int actual = py_z_adler32_raw(
+                out.data + dict_len, out.len - dict_len, 1);
+            if (expect != actual) {
+                err = "Error -3 while decompressing data: "
+                      "incorrect data check";
+                status = 2;
+                goto done;
+            }
+            consumed += 4;
+        }
+        status = 0;
+        {
+            List *result = py_list_new();
+            py_list_append_p(result, py_bytes_new(
+                out.data + dict_len, out.len - dict_len, 0));
+            py_list_append_i(result, consumed);
+            py_list_append_i(result, status);
+            py_list_append_s(result, py_strdup(""));
+            free(out.data);
+            return result;
+        }
+    }
+done:
+    {
+        List *result = py_list_new();
+        py_list_append_p(result, py_bytes_new(
+            out.data ? out.data + dict_len : NULL,
+            out.len - dict_len, 0));
+        py_list_append_i(result, 0);
+        py_list_append_i(result, status);
+        py_list_append_s(result, py_strdup(err ? err : ""));
+        free(out.data);
+        return result;
+    }
+}
+
+/* ---- deflate ---- */
+typedef struct {
+    unsigned char *data;
+    long long len;
+    long long cap;
+    unsigned int bitbuf;
+    int bitcnt;
+} PyBitWr;
+static void py_bw_put(PyBitWr *w, unsigned int value, int n) {
+    w->bitbuf |= value << w->bitcnt;
+    w->bitcnt += n;
+    while (w->bitcnt >= 8) {
+        if (w->len == w->cap) {
+            w->cap = w->cap ? w->cap * 2 : 8192;
+            w->data = (unsigned char *)realloc(w->data, (size_t)w->cap);
+            if (!w->data) py_die("MemoryError");
+        }
+        w->data[w->len++] = (unsigned char)(w->bitbuf & 0xFF);
+        w->bitbuf >>= 8;
+        w->bitcnt -= 8;
+    }
+}
+static void py_bw_align(PyBitWr *w) {
+    if (w->bitcnt > 0) py_bw_put(w, 0, 8 - w->bitcnt);
+}
+static void py_bw_bytes(PyBitWr *w, const unsigned char *data,
+                        long long len) {
+    /* caller aligned to byte boundary */
+    if (w->len + len > w->cap) {
+        long long cap = w->cap ? w->cap : 8192;
+        while (cap < w->len + len) cap *= 2;
+        w->data = (unsigned char *)realloc(w->data, (size_t)cap);
+        if (!w->data) py_die("MemoryError");
+        w->cap = cap;
+    }
+    if (len > 0) memcpy(w->data + w->len, data, (size_t)len);
+    w->len += len;
+}
+static unsigned int py_z_reverse_bits(unsigned int code, int len) {
+    unsigned int rev = 0;
+    for (int i = 0; i < len; i++) {
+        rev = (rev << 1) | (code & 1u);
+        code >>= 1;
+    }
+    return rev;
+}
+static void py_z_canonical(const unsigned char *lengths, int n,
+                           unsigned short *codes) {
+    unsigned short next[16];
+    unsigned short count[16];
+    memset(count, 0, sizeof count);
+    for (int i = 0; i < n; i++) count[lengths[i]]++;
+    count[0] = 0;
+    unsigned int code = 0;
+    for (int bits = 1; bits <= 15; bits++) {
+        code = (code + count[bits - 1]) << 1;
+        next[bits] = (unsigned short)code;
+    }
+    for (int i = 0; i < n; i++)
+        codes[i] = lengths[i] ? next[lengths[i]]++ : 0;
+}
+/* Length-limited Huffman code lengths from frequencies
+   (zlib gen_bitlen approach).  Zero-frequency symbols get 0,
+   except a lone symbol gets length 1. */
+static void py_z_huff_lengths(const unsigned int *freq, int n,
+                              int max_bits, unsigned char *lengths) {
+    memset(lengths, 0, (size_t)n);
+    int used = 0, last = -1;
+    for (int i = 0; i < n; i++)
+        if (freq[i]) { used++; last = i; }
+    if (used == 0) return;
+    if (used == 1) {
+        lengths[last] = 1;
+        return;
+    }
+    /* Huffman tree by repeated two-smallest selection (n <= 288) */
+    int max_nodes = 2 * n;
+    unsigned long long *nfreq = (unsigned long long *)malloc(
+        sizeof(unsigned long long) * (size_t)max_nodes);
+    int *parent = (int *)malloc(sizeof(int) * (size_t)max_nodes);
+    int *alive = (int *)malloc(sizeof(int) * (size_t)max_nodes);
+    if (!nfreq || !parent || !alive) py_die("MemoryError");
+    int nodes = 0;
+    for (int i = 0; i < n; i++) {
+        nfreq[nodes] = freq[i] ? freq[i] : 0;
+        parent[nodes] = -1;
+        alive[nodes] = freq[i] != 0;
+        nodes++;
+    }
+    int remaining = used;
+    while (remaining > 1) {
+        int m1 = -1, m2 = -1;
+        for (int i = 0; i < nodes; i++) {
+            if (!alive[i]) continue;
+            if (m1 < 0 || nfreq[i] < nfreq[m1]) {
+                m2 = m1;
+                m1 = i;
+            } else if (m2 < 0 || nfreq[i] < nfreq[m2]) {
+                m2 = i;
+            }
+        }
+        nfreq[nodes] = nfreq[m1] + nfreq[m2];
+        parent[nodes] = -1;
+        alive[nodes] = 1;
+        parent[m1] = nodes;
+        parent[m2] = nodes;
+        alive[m1] = alive[m2] = 0;
+        nodes++;
+        remaining--;
+    }
+    int bl_count[16];
+    memset(bl_count, 0, sizeof bl_count);
+    int overflow = 0;
+    for (int i = 0; i < n; i++) {
+        if (!freq[i]) continue;
+        int depth = 0;
+        for (int p = i; parent[p] >= 0; p = parent[p]) depth++;
+        if (depth > max_bits) {
+            depth = max_bits;
+            overflow++;
+        }
+        lengths[i] = (unsigned char)depth;
+        bl_count[depth]++;
+    }
+    free(nfreq);
+    free(parent);
+    free(alive);
+    if (overflow == 0) return;
+    /* redistribute like zlib: move codes to shorter lengths */
+    do {
+        int bits = max_bits - 1;
+        while (bits > 0 && bl_count[bits] == 0) bits--;
+        if (bits == 0) break;
+        bl_count[bits]--;
+        bl_count[bits + 1] += 2;
+        bl_count[max_bits]--;
+        overflow -= 2;
+    } while (overflow > 0);
+    /* reassign: most frequent symbols get shortest lengths */
+    int order[288];
+    int m = 0;
+    for (int i = 0; i < n; i++)
+        if (freq[i]) order[m++] = i;
+    for (int i = 1; i < m; i++) {  /* insertion sort by freq desc */
+        int v = order[i], j = i - 1;
+        while (j >= 0 && freq[order[j]] < freq[v]) {
+            order[j + 1] = order[j];
+            j--;
+        }
+        order[j + 1] = v;
+    }
+    int idx = 0;
+    for (int bits = 1; bits <= max_bits; bits++)
+        for (int k = 0; k < bl_count[bits] && idx < m; k++)
+            lengths[order[idx++]] = (unsigned char)bits;
+}
+typedef struct {
+    unsigned short lit;   /* literal byte, or 256+ for match */
+    unsigned short len;   /* match length (0 = literal) */
+    unsigned short dist;
+} PyZToken;
+typedef struct {
+    PyBitWr w;
+    const unsigned char *src;  /* dict prefix + data */
+    long long dict_len;
+    int level;
+    int strategy;
+} PyDefl;
+static void py_z_emit_stored(PyDefl *d, long long start, long long end,
+                             int final_block) {
+    long long pos = start;
+    if (end == start) {
+        py_bw_put(&d->w, final_block ? 1 : 0, 1);
+        py_bw_put(&d->w, 0, 2);
+        py_bw_align(&d->w);
+        unsigned char hdr[4] = {0, 0, 0xFF, 0xFF};
+        py_bw_bytes(&d->w, hdr, 4);
+        return;
+    }
+    while (pos < end) {
+        long long chunk = end - pos;
+        if (chunk > 65535) chunk = 65535;
+        int last = pos + chunk == end;
+        py_bw_put(&d->w, (final_block && last) ? 1 : 0, 1);
+        py_bw_put(&d->w, 0, 2);
+        py_bw_align(&d->w);
+        unsigned char hdr[4];
+        hdr[0] = (unsigned char)(chunk & 0xFF);
+        hdr[1] = (unsigned char)((chunk >> 8) & 0xFF);
+        hdr[2] = (unsigned char)(~chunk & 0xFF);
+        hdr[3] = (unsigned char)((~chunk >> 8) & 0xFF);
+        py_bw_bytes(&d->w, hdr, 4);
+        py_bw_bytes(&d->w, d->src + d->dict_len + pos, chunk);
+        pos += chunk;
+    }
+}
+static int py_z_len_symbol(int length, int *extra_val) {
+    for (int i = 28; i >= 0; i--) {
+        if (length >= py_z_len_base[i]) {
+            *extra_val = length - py_z_len_base[i];
+            return 257 + i;
+        }
+    }
+    *extra_val = 0;
+    return 257;
+}
+static int py_z_dist_symbol(int dist, int *extra_val) {
+    for (int i = 29; i >= 0; i--) {
+        if (dist >= py_z_dist_base[i]) {
+            *extra_val = dist - py_z_dist_base[i];
+            return i;
+        }
+    }
+    *extra_val = 0;
+    return 0;
+}
+/* RLE-encode code lengths; returns symbol count, fills syms/extra */
+static int py_z_rle_lengths(const unsigned char *lengths, int n,
+                            unsigned char *syms, unsigned char *extra) {
+    int out = 0;
+    int i = 0;
+    while (i < n) {
+        unsigned char v = lengths[i];
+        int run = 1;
+        while (i + run < n && lengths[i + run] == v) run++;
+        i += run;
+        if (v == 0) {
+            while (run >= 11) {
+                int take = run > 138 ? 138 : run;
+                if (run - take > 0 && run - take < 11) take = run - 11;
+                syms[out] = 18;
+                extra[out++] = (unsigned char)(take - 11);
+                run -= take;
+            }
+            while (run >= 3) {
+                int take = run > 10 ? 10 : run;
+                syms[out] = 17;
+                extra[out++] = (unsigned char)(take - 3);
+                run -= take;
+            }
+            while (run-- > 0) {
+                syms[out] = 0;
+                extra[out++] = 0;
+            }
+        } else {
+            syms[out] = v;
+            extra[out++] = 0;
+            run--;
+            while (run >= 3) {
+                int take = run > 6 ? 6 : run;
+                syms[out] = 16;
+                extra[out++] = (unsigned char)(take - 3);
+                run -= take;
+            }
+            while (run-- > 0) {
+                syms[out] = v;
+                extra[out++] = 0;
+            }
+        }
+    }
+    return out;
+}
+static void py_z_emit_block(PyDefl *d, const PyZToken *tokens,
+                            long long ntokens, long long start,
+                            long long end, int final_block) {
+    if (d->level == 0) {
+        py_z_emit_stored(d, start, end, final_block);
+        return;
+    }
+    unsigned int lit_freq[288];
+    unsigned int dist_freq[30];
+    memset(lit_freq, 0, sizeof lit_freq);
+    memset(dist_freq, 0, sizeof dist_freq);
+    long long extra_bits = 0;
+    for (long long i = 0; i < ntokens; i++) {
+        if (tokens[i].len == 0) {
+            lit_freq[tokens[i].lit]++;
+        } else {
+            int ev;
+            int sym = py_z_len_symbol(tokens[i].len, &ev);
+            lit_freq[sym]++;
+            extra_bits += py_z_len_extra[sym - 257];
+            int dsym = py_z_dist_symbol(tokens[i].dist, &ev);
+            dist_freq[dsym]++;
+            extra_bits += py_z_dist_extra[dsym];
+        }
+    }
+    lit_freq[256]++;
+    /* fixed lengths */
+    unsigned char fixed_lit[288], fixed_dist[30];
+    for (int i = 0; i < 144; i++) fixed_lit[i] = 8;
+    for (int i = 144; i < 256; i++) fixed_lit[i] = 9;
+    for (int i = 256; i < 280; i++) fixed_lit[i] = 7;
+    for (int i = 280; i < 288; i++) fixed_lit[i] = 8;
+    for (int i = 0; i < 30; i++) fixed_dist[i] = 5;
+    long long fixed_bits = 3 + extra_bits;
+    for (int i = 0; i < 288; i++)
+        fixed_bits += (long long)lit_freq[i] * fixed_lit[i];
+    for (int i = 0; i < 30; i++)
+        fixed_bits += (long long)dist_freq[i] * fixed_dist[i];
+    /* dynamic lengths */
+    unsigned char dyn_lit[288], dyn_dist[30];
+    py_z_huff_lengths(lit_freq, 288, 15, dyn_lit);
+    py_z_huff_lengths(dist_freq, 30, 15, dyn_dist);
+    int hlit = 288;
+    while (hlit > 257 && dyn_lit[hlit - 1] == 0) hlit--;
+    int hdist = 30;
+    while (hdist > 1 && dyn_dist[hdist - 1] == 0) hdist--;
+    if (dyn_dist[0] == 0 && hdist == 1) dyn_dist[0] = 1;
+    unsigned char all_lengths[288 + 30];
+    memcpy(all_lengths, dyn_lit, (size_t)hlit);
+    memcpy(all_lengths + hlit, dyn_dist, (size_t)hdist);
+    unsigned char rle_syms[288 + 30], rle_extra[288 + 30];
+    int nrle = py_z_rle_lengths(all_lengths, hlit + hdist,
+                                rle_syms, rle_extra);
+    unsigned int clen_freq[19];
+    memset(clen_freq, 0, sizeof clen_freq);
+    for (int i = 0; i < nrle; i++) clen_freq[rle_syms[i]]++;
+    unsigned char clen_lengths[19];
+    py_z_huff_lengths(clen_freq, 19, 7, clen_lengths);
+    int hclen = 19;
+    while (hclen > 4 && clen_lengths[py_z_clen_order[hclen - 1]] == 0)
+        hclen--;
+    long long dyn_bits = 3 + 14 + 3LL * hclen + extra_bits;
+    for (int i = 0; i < nrle; i++) {
+        dyn_bits += clen_lengths[rle_syms[i]];
+        if (rle_syms[i] == 16) dyn_bits += 2;
+        else if (rle_syms[i] == 17) dyn_bits += 3;
+        else if (rle_syms[i] == 18) dyn_bits += 7;
+    }
+    for (int i = 0; i < 288; i++)
+        dyn_bits += (long long)lit_freq[i] * dyn_lit[i];
+    for (int i = 0; i < 30; i++)
+        dyn_bits += (long long)dist_freq[i] * dyn_dist[i];
+    /* stored size in bits (byte-aligned payload + 5/block) */
+    long long stored_bits = 0;
+    {
+        long long n = end - start;
+        long long blocks = n == 0 ? 1 : (n + 65534) / 65535;
+        stored_bits = (n + 5 * blocks + 1) * 8;
+    }
+    int use_dynamic = d->strategy != 4 && dyn_bits < fixed_bits;
+    long long best_bits = use_dynamic ? dyn_bits : fixed_bits;
+    if (stored_bits <= best_bits) {
+        py_z_emit_stored(d, start, end, final_block);
+        return;
+    }
+    const unsigned char *lit_lengths = use_dynamic ? dyn_lit : fixed_lit;
+    const unsigned char *dist_lengths = use_dynamic ? dyn_dist
+                                                    : fixed_dist;
+    unsigned short lit_codes[288], dist_codes[30];
+    py_z_canonical(lit_lengths, 288, lit_codes);
+    py_z_canonical(dist_lengths, 30, dist_codes);
+    py_bw_put(&d->w, final_block ? 1 : 0, 1);
+    py_bw_put(&d->w, use_dynamic ? 2 : 1, 2);
+    if (use_dynamic) {
+        py_bw_put(&d->w, (unsigned int)(hlit - 257), 5);
+        py_bw_put(&d->w, (unsigned int)(hdist - 1), 5);
+        py_bw_put(&d->w, (unsigned int)(hclen - 4), 4);
+        for (int i = 0; i < hclen; i++)
+            py_bw_put(&d->w, clen_lengths[py_z_clen_order[i]], 3);
+        unsigned short clen_codes[19];
+        py_z_canonical(clen_lengths, 19, clen_codes);
+        for (int i = 0; i < nrle; i++) {
+            int sym = rle_syms[i];
+            py_bw_put(&d->w,
+                      py_z_reverse_bits(clen_codes[sym],
+                                        clen_lengths[sym]),
+                      clen_lengths[sym]);
+            if (sym == 16) py_bw_put(&d->w, rle_extra[i], 2);
+            else if (sym == 17) py_bw_put(&d->w, rle_extra[i], 3);
+            else if (sym == 18) py_bw_put(&d->w, rle_extra[i], 7);
+        }
+    }
+    for (long long i = 0; i < ntokens; i++) {
+        if (tokens[i].len == 0) {
+            int sym = tokens[i].lit;
+            py_bw_put(&d->w,
+                      py_z_reverse_bits(lit_codes[sym],
+                                        lit_lengths[sym]),
+                      lit_lengths[sym]);
+        } else {
+            int ev;
+            int sym = py_z_len_symbol(tokens[i].len, &ev);
+            py_bw_put(&d->w,
+                      py_z_reverse_bits(lit_codes[sym],
+                                        lit_lengths[sym]),
+                      lit_lengths[sym]);
+            if (py_z_len_extra[sym - 257])
+                py_bw_put(&d->w, (unsigned int)ev,
+                          py_z_len_extra[sym - 257]);
+            int dsym = py_z_dist_symbol(tokens[i].dist, &ev);
+            py_bw_put(&d->w,
+                      py_z_reverse_bits(dist_codes[dsym],
+                                        dist_lengths[dsym]),
+                      dist_lengths[dsym]);
+            if (py_z_dist_extra[dsym])
+                py_bw_put(&d->w, (unsigned int)ev,
+                          py_z_dist_extra[dsym]);
+        }
+    }
+    py_bw_put(&d->w,
+              py_z_reverse_bits(lit_codes[256], lit_lengths[256]),
+              lit_lengths[256]);
+}
+#define PY_Z_HASH_BITS 15
+#define PY_Z_HASH_SIZE (1 << PY_Z_HASH_BITS)
+static unsigned int py_z_hash3(const unsigned char *p) {
+    unsigned int v = ((unsigned int)p[0] << 16) |
+        ((unsigned int)p[1] << 8) | p[2];
+    return (v * 2654435761u >> (32 - PY_Z_HASH_BITS)) &
+        (PY_Z_HASH_SIZE - 1);
+}
+/* deflate(data, level, strategy, winbits, zdict, final) -> raw
+   DEFLATE bytes.  final=0 ends with a sync-flush marker so the
+   next segment can be concatenated (compressobj segments). */
+static PYAOT_UNUSED PyBytes *py_zlib_deflate(PyBytes *data,
+                                             long long level,
+                                             long long strategy,
+                                             long long winbits,
+                                             PyBytes *zdict,
+                                             long long final_block) {
+    if (level < 0) level = 6;
+    if (level > 9) level = 9;
+    long long window = 1LL << (winbits < 9 ? 9 : winbits > 15 ? 15
+                                                             : winbits);
+    long long dict_len = 0;
+    if (zdict && zdict->len > 0) {
+        dict_len = zdict->len < window ? zdict->len : window;
+    }
+    long long total = dict_len + data->len;
+    unsigned char *src = (unsigned char *)malloc(
+        (size_t)(total > 0 ? total : 1));
+    if (!src) py_die("MemoryError");
+    if (dict_len > 0)
+        memcpy(src, zdict->data + zdict->len - dict_len,
+               (size_t)dict_len);
+    if (data->len > 0)
+        memcpy(src + dict_len, data->data, (size_t)data->len);
+    PyDefl d;
+    memset(&d, 0, sizeof d);
+    d.src = src;
+    d.dict_len = dict_len;
+    d.level = (int)level;
+    d.strategy = (int)strategy;
+    static const int good_tab[10] = {0, 4, 4, 4, 4, 8, 8, 8, 32, 32};
+    static const int lazy_tab[10] = {0, 4, 16, 6, 4, 16, 16, 32, 128, 258};
+    static const int nice_tab[10] = {0, 8, 32, 32, 16, 32, 128, 128, 258, 258};
+    static const int chain_tab[10] = {0, 4, 32, 32, 256, 256, 256, 256, 1024, 4096};
+    int max_chain = chain_tab[level];
+    int max_lazy = lazy_tab[level];
+    int good_length = good_tab[level];
+    int nice_length = nice_tab[level];
+    int *head = (int *)malloc(sizeof(int) * PY_Z_HASH_SIZE);
+    int *prev = (int *)malloc(sizeof(int) *
+                               (size_t)(total > 0 ? total : 1));
+    if (!head || !prev) py_die("MemoryError");
+    for (int i = 0; i < PY_Z_HASH_SIZE; i++) head[i] = -1;
+    PyZToken *tokens = NULL;
+    long long ntokens = 0, token_cap = 0;
+    long long block_start = 0;
+    long long pos = dict_len;
+    long long end = total;
+    /* insert dictionary positions */
+    for (long long i = 0; i + 2 < dict_len; i++) {
+        unsigned int h = py_z_hash3(src + i);
+        prev[i] = head[h];
+        head[h] = (int)i;
+    }
+    int pending_len = 0;
+    long long pending_dist = 0;
+    while (pos < end) {
+        long long data_pos = pos - dict_len;
+        if (ntokens >= 32768 || data_pos - block_start >= 262144) {
+            py_z_emit_block(&d, tokens, ntokens, block_start,
+                            data_pos, 0);
+            ntokens = 0;
+            block_start = data_pos;
+        }
+        int match_len = 0;
+        long long match_dist = 0;
+        if (level > 0 && strategy != 2 && pos + 2 < end) {
+            if (strategy == 3) {  /* RLE: distance 1 only */
+                if (pos > 0 && src[pos] == src[pos - 1]) {
+                    long long maxlen = end - pos;
+                    if (maxlen > 258) maxlen = 258;
+                    long long l = 0;
+                    while (l < maxlen && src[pos + l] == src[pos - 1])
+                        l++;
+                    if (l >= 3) {
+                        match_len = (int)l;
+                        match_dist = 1;
+                    }
+                }
+            } else {
+                unsigned int h = py_z_hash3(src + pos);
+                long long cand = head[h];
+                long long maxlen = end - pos;
+                if (maxlen > 258) maxlen = 258;
+                int chain = max_chain;
+                if (pending_len >= good_length) chain >>= 2;
+                while (cand >= 0 && chain-- > 0) {
+                    long long dist = pos - cand;
+                    if (dist > window) break;
+                    /* quick check at current best length */
+                    if (match_len == 0 ||
+                        (match_len < maxlen &&
+                         src[cand + match_len] == src[pos + match_len] &&
+                         src[cand] == src[pos] &&
+                         src[cand + 1] == src[pos + 1])) {
+                        long long l = 0;
+                        while (l < maxlen &&
+                               src[cand + l] == src[pos + l])
+                            l++;
+                        if (l > match_len && l >= 3 &&
+                            !(l == 3 && dist > 4096)) {
+                            match_len = (int)l;
+                            match_dist = dist;
+                            if (l >= nice_length) break;
+                        }
+                    }
+                    cand = prev[cand];
+                }
+                prev[pos] = head[h];
+                head[h] = (int)pos;
+            }
+        }
+        if (strategy == 1 && match_len < 4) match_len = 0;
+        if (pending_len > 0) {
+            if (match_len > pending_len) {
+                /* previous position is a literal after all */
+                if (ntokens == token_cap) {
+                    token_cap = token_cap ? token_cap * 2 : 8192;
+                    tokens = (PyZToken *)realloc(
+                        tokens, sizeof(PyZToken) * (size_t)token_cap);
+                    if (!tokens) py_die("MemoryError");
+                }
+                tokens[ntokens].lit = src[pos - 1];
+                tokens[ntokens].len = 0;
+                tokens[ntokens].dist = 0;
+                ntokens++;
+                pending_len = match_len;
+                pending_dist = match_dist;
+                pos++;
+                continue;
+            }
+            /* emit pending match; insert covered positions */
+            if (ntokens == token_cap) {
+                token_cap = token_cap ? token_cap * 2 : 8192;
+                tokens = (PyZToken *)realloc(
+                    tokens, sizeof(PyZToken) * (size_t)token_cap);
+                if (!tokens) py_die("MemoryError");
+            }
+            tokens[ntokens].lit = 256;
+            tokens[ntokens].len = (unsigned short)pending_len;
+            tokens[ntokens].dist = (unsigned short)pending_dist;
+            ntokens++;
+            long long match_end = (pos - 1) + pending_len;
+            /* pos is already inserted; insert pos+1..match_end-3 */
+            if (level > 0 && strategy != 2 && strategy != 3) {
+                for (long long i = pos + 1; i + 2 < match_end &&
+                         i + 2 < end; i++) {
+                    unsigned int h = py_z_hash3(src + i);
+                    prev[i] = head[h];
+                    head[h] = (int)i;
+                }
+            }
+            pos = match_end;
+            pending_len = 0;
+            continue;
+        }
+        if (match_len >= 3 && match_len <= max_lazy &&
+            pos + 1 < end) {
+            pending_len = match_len;
+            pending_dist = match_dist;
+            pos++;
+            continue;
+        }
+        if (ntokens == token_cap) {
+            token_cap = token_cap ? token_cap * 2 : 8192;
+            tokens = (PyZToken *)realloc(
+                tokens, sizeof(PyZToken) * (size_t)token_cap);
+            if (!tokens) py_die("MemoryError");
+        }
+        if (match_len >= 3) {
+            tokens[ntokens].lit = 256;
+            tokens[ntokens].len = (unsigned short)match_len;
+            tokens[ntokens].dist = (unsigned short)match_dist;
+            ntokens++;
+            long long match_end = pos + match_len;
+            if (level > 0 && strategy != 2 && strategy != 3) {
+                for (long long i = pos + 1; i + 2 < match_end &&
+                         i + 2 < end; i++) {
+                    unsigned int h = py_z_hash3(src + i);
+                    prev[i] = head[h];
+                    head[h] = (int)i;
+                }
+            }
+            pos = match_end;
+        } else {
+            tokens[ntokens].lit = src[pos];
+            tokens[ntokens].len = 0;
+            tokens[ntokens].dist = 0;
+            ntokens++;
+            pos++;
+        }
+    }
+    if (pending_len > 0) {
+        if (ntokens == token_cap) {
+            token_cap = token_cap ? token_cap * 2 : 8192;
+            tokens = (PyZToken *)realloc(
+                tokens, sizeof(PyZToken) * (size_t)token_cap);
+            if (!tokens) py_die("MemoryError");
+        }
+        tokens[ntokens].lit = 256;
+        tokens[ntokens].len = (unsigned short)pending_len;
+        tokens[ntokens].dist = (unsigned short)pending_dist;
+        ntokens++;
+    }
+    if (final_block) {
+        py_z_emit_block(&d, tokens, ntokens, block_start,
+                        data->len, 1);
+    } else {
+        if (ntokens > 0 || block_start < data->len)
+            py_z_emit_block(&d, tokens, ntokens, block_start,
+                            data->len, 0);
+        /* sync-flush marker: empty stored block */
+        py_bw_put(&d.w, 0, 1);
+        py_bw_put(&d.w, 0, 2);
+        py_bw_align(&d.w);
+        unsigned char hdr[4] = {0, 0, 0xFF, 0xFF};
+        py_bw_bytes(&d.w, hdr, 4);
+    }
+    py_bw_align(&d.w);
+    PyBytes *result = py_bytes_new(d.w.data, d.w.len, 0);
+    free(d.w.data);
+    free(tokens);
+    free(head);
+    free(prev);
+    free(src);
+    return result;
+}
 /* ---- re shim: backtracking regex engine (byte-oriented; \w/\d/\s and
    IGNORECASE are ASCII, '.' matches one byte). Str and bytes patterns
    share the engine; bytes patterns/subjects are length-aware and may
@@ -22882,7 +24057,7 @@ class Compiler:
                 "email.message", "concurrent",
                 "concurrent.futures", "xml", "xml.etree",
                 "xml.etree.ElementTree", "fnmatch",
-                "posixpath"):
+                "posixpath", "zlib", "gzip", "zipfile"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -27692,6 +28867,16 @@ class Compiler:
                 if not isinstance(a, (ast.Name, ast.Attribute)):
                     self.expr_type(a, scope)
             return "void"
+        if mod == "_pyaot_zlib":
+            arity = {"deflate": (6, 6), "inflate": (3, 3),
+                     "crc32": (2, 2), "adler32": (2, 2)}[name]
+            self._shim_arg_types(mod, name, node, scope,
+                                 arity[0], arity[1], None)
+            if name == "deflate":
+                return "bytes"
+            if name == "inflate":
+                return make_tuple(["bytes", "int", "int", "str"])
+            return "int"
         if mod == "_pyaot_io":
             arity = {"sock_create": (3, 3), "sock_bind": (4, 4),
                      "sock_listen": (2, 2), "sock_accept": (1, 1),
@@ -29656,6 +30841,14 @@ class CodeGenerator:
 
     def extra_decl(self, decl):
         self._extra_decls.append(decl)
+
+    def sequence_left(self, code, t):
+        """Evaluate code into a temp first: C leaves operand /
+        argument evaluation order unspecified, but Python is
+        left-to-right (e.g. obj.compress(x) + obj.flush())."""
+        tmp = self.temp("seq")
+        self.extra_decl(f"{c_type(t)} {tmp};")
+        return tmp, f"({tmp} = {code}, "
 
     def ffi_descriptor(self, t):
         """Conversion descriptor for type t, or None if the type
@@ -37920,8 +39113,17 @@ class CodeGenerator:
                 if _rt != "foreign":
                     return self.percent_code(lc, node, scope), "str"
             rc, rt = self.gen_expr(node.right, scope)
+            result_t = c.binop_type(lt, node.op, rt, node)
+            if any(isinstance(n, ast.Call)
+                   for n in ast.walk(node.left)) and \
+                    any(isinstance(n, ast.Call)
+                        for n in ast.walk(node.right)):
+                tmp, prefix = self.sequence_left(lc, lt)
+                return (prefix
+                        + self.binop_code(tmp, lt, node.op, rc, rt,
+                                          node) + ")"), result_t
             return self.binop_code(lc, lt, node.op, rc, rt, node), \
-                c.binop_type(lt, node.op, rt, node)
+                result_t
         if isinstance(node, ast.BoolOp):
             codes = [self.gen_expr(v, scope) for v in node.values]
             result_t = c.expr_type(node, scope)
@@ -37977,6 +39179,16 @@ class CodeGenerator:
             parts = []
             for op, (lc, lt), (rc, rt) in zip(node.ops, operands, operands[1:]):
                 parts.append(self.compare_code(lc, lt, op, rc, rt, node))
+            if len(node.ops) == 1 and \
+                    any(isinstance(n, ast.Call)
+                        for n in ast.walk(node.left)) and \
+                    any(isinstance(n, ast.Call)
+                        for n in ast.walk(node.comparators[0])):
+                lc, lt = operands[0]
+                tmp, prefix = self.sequence_left(lc, lt)
+                rc, rt = operands[1]
+                return (prefix + self.compare_code(
+                    tmp, lt, node.ops[0], rc, rt, node) + ")"), "bool"
             return "(" + " && ".join(parts) + ")", "bool"
         if isinstance(node, ast.IfExp):
             tc, tt = self.gen_expr(node.test, scope)
@@ -40435,6 +41647,16 @@ class CodeGenerator:
                 follow = "1" if name == "stat" else "0"
                 return (f"py_os_stat({codes[0]}, {follow})",
                         make_tuple(["int"] * 10))
+        if mod == "_pyaot_zlib":
+            fn = {"deflate": "py_zlib_deflate",
+                  "inflate": "py_zlib_inflate",
+                  "crc32": "py_zlib_crc32",
+                  "adler32": "py_zlib_adler32"}[name]
+            rtype = {"deflate": "bytes",
+                     "inflate": make_tuple(
+                         ["bytes", "int", "int", "str"])}.get(
+                             name, "int")
+            return f"{fn}({', '.join(codes)})", rtype
         if mod == "_pyaot_io":
             fn = {"sock_create": "py_sock_create",
                   "sock_bind": "py_sock_bind",

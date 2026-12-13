@@ -3924,6 +3924,7 @@ def move(src: str, dst: str) -> str:
         copy2(src, dst)
         os.remove(src)
     return dst
+
 '''
 
 def _patch_argparse_source(source: str) -> str:
@@ -17459,6 +17460,1879 @@ def relpath(path: str, start: str = ".") -> str:
 '''
 
 
+_ZLIB = r'''
+# zlib subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# Real DEFLATE (RFC 1951) via the native _pyaot_zlib layer:
+# own inflate/deflate in the C prelude, no libz dependency.
+# compress/decompress, compressobj/decompressobj (copy, flush
+# modes, zdict, strategies), crc32/adler32, zlib/raw/gzip/auto
+# wbits.  Limits: compressobj buffers input and emits on flush
+# (compress() returns b""); Z_PARTIAL_FLUSH/Z_BLOCK/Z_TREES are
+# approximated by Z_SYNC_FLUSH; decompressobj re-inflates its
+# buffered input on each call (chunked feeding of very large
+# streams is quadratic) and unconsumed_tail is an identity
+# marker for the standard drain loop, not the exact remaining
+# input bytes.
+from typing import Any
+
+import _pyaot_zlib
+
+__all__ = ["compress", "decompress", "compressobj",
+           "decompressobj", "crc32", "adler32", "error",
+           "ZLIB_VERSION", "ZLIB_RUNTIME_VERSION"]
+
+ZLIB_VERSION = "1.0-pyaot"
+ZLIB_RUNTIME_VERSION = "1.0-pyaot"
+DEFLATED = 8
+DEF_BUF_SIZE = 16384
+DEF_MEM_LEVEL = 8
+MAX_WBITS = 15
+Z_NO_FLUSH = 0
+Z_PARTIAL_FLUSH = 1
+Z_SYNC_FLUSH = 2
+Z_FULL_FLUSH = 3
+Z_FINISH = 4
+Z_BLOCK = 5
+Z_TREES = 6
+Z_DEFAULT_COMPRESSION = -1
+Z_BEST_SPEED = 1
+Z_BEST_COMPRESSION = 9
+Z_DEFAULT_STRATEGY = 0
+Z_FILTERED = 1
+Z_HUFFMAN_ONLY = 2
+Z_RLE = 3
+Z_FIXED = 4
+
+
+class error(Exception):
+    pass
+
+
+def _as_bytes(data: Any) -> bytes:
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    raise TypeError(
+        "a bytes-like object is required, not '"
+        + type(data).__name__ + "'")
+
+
+def _wbits_kind(wbits: int, compressing: bool = False) -> Any:
+    # returns (kind, window_bits) or None when invalid;
+    # kind: 0 raw, 1 zlib, 2 gzip, 3 auto.  Compression rejects
+    # wbits=-8, gzip 24, and auto, matching CPython.
+    if compressing:
+        if -15 <= wbits <= -9:
+            return (0, -wbits)
+        if 8 <= wbits <= 15:
+            return (1, max(9, wbits))
+        if 25 <= wbits <= 31:
+            return (2, wbits - 16)
+        return None
+    if -15 <= wbits <= -8:
+        return (0, max(9, -wbits))
+    if 8 <= wbits <= 15:
+        return (1, max(9, wbits))
+    if 24 <= wbits <= 31:
+        return (2, max(9, wbits - 16))
+    if wbits == 32:
+        return (3, 15)
+    if 40 <= wbits <= 47:
+        return (3, max(9, wbits - 32))
+    return None
+
+
+def _zlib_header(level: int, winbits: int, zdict: bytes) -> bytes:
+    cmf = ((winbits - 8) << 4) | 8
+    if level == 9:
+        flevel = 3
+    elif level < 2:
+        flevel = 0
+    elif level < 6:
+        flevel = 1
+    else:
+        flevel = 2
+    flg = flevel << 6
+    if zdict:
+        flg |= 0x20
+    flg += 31 - ((cmf * 256 + flg) % 31)
+    header = bytes([cmf, flg])
+    if zdict:
+        dictid = _pyaot_zlib.adler32(zdict, 1)
+        header += dictid.to_bytes(4, "big")
+    return header
+
+
+def _gzip_header(level: int) -> bytes:
+    if level == 9:
+        xfl = 2
+    elif level == 1:
+        xfl = 4
+    else:
+        xfl = 0
+    return bytes([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, xfl, 3])
+
+
+def _gzip_trailer(crc: int, isize: int) -> bytes:
+    return (crc & 0xFFFFFFFF).to_bytes(4, "little") + \
+        (isize & 0xFFFFFFFF).to_bytes(4, "little")
+
+
+def _parse_gzip_header(data: bytes) -> int:
+    # header length, -1 = need more input, -2 = bad header
+    if len(data) < 10:
+        return -1
+    if data[0] != 0x1F or data[1] != 0x8B or data[2] != 8:
+        return -2
+    flg = data[3]
+    pos = 10
+    if flg & 0x04:  # FEXTRA
+        if len(data) < pos + 2:
+            return -1
+        xlen = data[pos] | (data[pos + 1] << 8)
+        pos += 2 + xlen
+        if len(data) < pos:
+            return -1
+    if flg & 0x08:  # FNAME
+        end = data.find(b"\x00", pos)
+        if end < 0:
+            return -1
+        pos = end + 1
+    if flg & 0x10:  # FCOMMENT
+        end = data.find(b"\x00", pos)
+        if end < 0:
+            return -1
+        pos = end + 1
+    if flg & 0x02:  # FHCRC
+        if len(data) < pos + 2:
+            return -1
+        pos += 2
+    return pos
+
+
+def compress(data: Any, level: int = -1,
+             wbits: int = MAX_WBITS) -> bytes:
+    raw_data = _as_bytes(data)
+    kind_info = _wbits_kind(wbits, True)
+    if level < -1 or level > 9 or kind_info is None \
+            or kind_info[0] == 3:
+        raise error("Bad compression level")
+    kind = kind_info[0]
+    winbits = kind_info[1]
+    eff_level = 6 if level < 0 else level
+    raw = _pyaot_zlib.deflate(raw_data, eff_level, 0, winbits,
+                              b"", 1)
+    if kind == 0:
+        return raw
+    if kind == 1:
+        return _zlib_header(eff_level, winbits, b"") + raw + \
+            _pyaot_zlib.adler32(raw_data, 1).to_bytes(4, "big")
+    return _gzip_header(eff_level) + raw + _gzip_trailer(
+        _pyaot_zlib.crc32(raw_data, 0), len(raw_data))
+
+
+def _inflate_checked(data: bytes, wbits: int,
+                     zdict: bytes) -> tuple[bytes, int]:
+    out, consumed, status, errmsg = _pyaot_zlib.inflate(
+        data, wbits, zdict)
+    if status == 2:
+        raise error(errmsg)
+    if status == 1:
+        raise error(
+            "Error -5 while decompressing data: "
+            "incomplete or truncated stream")
+    return (out, consumed)
+
+
+def _decompress_gzip(data: bytes,
+                     zdict: bytes) -> tuple[bytes, int]:
+    header_len = _parse_gzip_header(data)
+    if header_len == -2:
+        raise error(
+            "Error -3 while decompressing data: "
+            "incorrect header check")
+    if header_len < 0:
+        raise error(
+            "Error -5 while decompressing data: "
+            "incomplete or truncated stream")
+    out, consumed = _inflate_checked(
+        data[header_len:], -15, zdict)
+    trailer = header_len + consumed
+    if len(data) - trailer < 8:
+        raise error(
+            "Error -5 while decompressing data: "
+            "incomplete or truncated stream")
+    crc = int.from_bytes(data[trailer:trailer + 4], "little")
+    isize = int.from_bytes(data[trailer + 4:trailer + 8],
+                           "little")
+    if crc != _pyaot_zlib.crc32(out, 0) \
+            or isize != (len(out) & 0xFFFFFFFF):
+        raise error(
+            "Error -3 while decompressing data: "
+            "incorrect data check")
+    return (out, trailer + 8)
+
+
+def decompress(data: Any, wbits: int = MAX_WBITS,
+               bufsize: int = DEF_BUF_SIZE) -> bytes:
+    raw_data = _as_bytes(data)
+    kind_info = _wbits_kind(wbits)
+    if kind_info is None:
+        raise error(
+            "Error -2 while preparing to decompress data: "
+            "inconsistent stream state")
+    kind = kind_info[0]
+    if kind == 3:
+        if len(raw_data) >= 2 and raw_data[0] == 0x1F \
+                and raw_data[1] == 0x8B:
+            kind = 2
+        else:
+            kind = 1
+    if kind == 2:
+        out, _used = _decompress_gzip(raw_data, b"")
+        return out
+    out, _used = _inflate_checked(raw_data, wbits, b"")
+    return out
+
+
+class compressobj:
+    def __init__(self, level: int = -1, method: int = DEFLATED,
+                 wbits: int = MAX_WBITS,
+                 memLevel: int = DEF_MEM_LEVEL, strategy: int = 0,
+                 zdict: Any = None):
+        kind_info = _wbits_kind(wbits, True)
+        if level < -1 or level > 9 or method != DEFLATED \
+                or memLevel < 1 or memLevel > 9 \
+                or strategy < 0 or strategy > 4 \
+                or kind_info is None or kind_info[0] == 3:
+            raise ValueError("Invalid initialization option")
+        self._level = 6 if level < 0 else level
+        self._strategy = strategy
+        self._kind = kind_info[0]
+        self._winbits = kind_info[1]
+        self._zdict = _as_bytes(zdict) if zdict else b""
+        self._buf = bytearray()
+        self._started = False
+        self._finished = False
+        self._adler = 1
+        self._crc = 0
+        self._isize = 0
+
+    def compress(self, data: Any) -> bytes:
+        if self._finished:
+            raise error(
+                "Error -2 while compressing data: "
+                "inconsistent stream state")
+        self._buf += _as_bytes(data)
+        return b""
+
+    def _header(self) -> bytes:
+        if self._started:
+            return b""
+        self._started = True
+        if self._kind == 1:
+            return _zlib_header(self._level, self._winbits,
+                                self._zdict)
+        if self._kind == 2:
+            return _gzip_header(self._level)
+        return b""
+
+    def flush(self, mode: int = Z_FINISH) -> bytes:
+        if self._finished or mode < 0 or mode > 6:
+            raise error(
+                "Error -2 while flushing: inconsistent stream state")
+        if mode == Z_NO_FLUSH:
+            return b""
+        data = bytes(self._buf)
+        self._buf = bytearray()
+        self._adler = _pyaot_zlib.adler32(data, self._adler)
+        self._crc = _pyaot_zlib.crc32(data, self._crc)
+        self._isize += len(data)
+        zdict = self._zdict if not self._started else b""
+        out = self._header()
+        if mode == Z_FINISH:
+            out += _pyaot_zlib.deflate(
+                data, self._level, self._strategy,
+                self._winbits, zdict, 1)
+            if self._kind == 1:
+                out += self._adler.to_bytes(4, "big")
+            elif self._kind == 2:
+                out += _gzip_trailer(self._crc, self._isize)
+            self._finished = True
+        else:
+            # Z_SYNC_FLUSH / Z_FULL_FLUSH exactly (segments are
+            # independent); Z_PARTIAL_FLUSH / Z_BLOCK / Z_TREES
+            # approximated by a sync flush.
+            out += _pyaot_zlib.deflate(
+                data, self._level, self._strategy,
+                self._winbits, zdict, 0)
+        return out
+
+    def copy(self) -> Any:
+        other = compressobj(self._level, DEFLATED,
+                            self._wbits_value(), DEF_MEM_LEVEL,
+                            self._strategy, self._zdict)
+        other._buf = bytearray(self._buf)
+        other._started = self._started
+        other._finished = self._finished
+        other._adler = self._adler
+        other._crc = self._crc
+        other._isize = self._isize
+        return other
+
+    def _wbits_value(self) -> int:
+        if self._kind == 0:
+            return -self._winbits
+        if self._kind == 2:
+            return self._winbits + 16
+        return self._winbits
+
+
+class decompressobj:
+    def __init__(self, wbits: int = MAX_WBITS,
+                 zdict: Any = b""):
+        kind_info = _wbits_kind(wbits)
+        if kind_info is None:
+            raise ValueError("Invalid initialization option")
+        self._wbits = wbits
+        self._kind = kind_info[0]
+        self._zdict = _as_bytes(zdict) if zdict else b""
+        self._in = bytearray()
+        self._pending = bytearray()
+        self._produced = 0
+        self.eof = False
+        self.unused_data = b""
+        self.unconsumed_tail = b""
+
+    def _process(self) -> None:
+        if self.eof:
+            return
+        data = bytes(self._in)
+        kind = self._kind
+        if kind == 3:
+            if len(data) < 2:
+                return
+            kind = 2 if data[0] == 0x1F and data[1] == 0x8B else 1
+            self._kind = kind
+        if kind == 2:
+            header_len = _parse_gzip_header(data)
+            if header_len == -2:
+                raise error(
+                    "Error -3 while decompressing data: "
+                    "incorrect header check")
+            if header_len < 0:
+                return
+            out, consumed, status, errmsg = _pyaot_zlib.inflate(
+                data[header_len:], -15, self._zdict)
+            if status == 2:
+                raise error(errmsg)
+            if len(out) > self._produced:
+                self._pending += out[self._produced:]
+                self._produced = len(out)
+            if status == 0:
+                trailer = header_len + consumed
+                if len(data) - trailer >= 8:
+                    crc = int.from_bytes(
+                        data[trailer:trailer + 4], "little")
+                    isize = int.from_bytes(
+                        data[trailer + 4:trailer + 8], "little")
+                    if crc != _pyaot_zlib.crc32(out, 0) \
+                            or isize != (len(out) & 0xFFFFFFFF):
+                        raise error(
+                            "Error -3 while decompressing data: "
+                            "incorrect data check")
+                    self.eof = True
+                    self.unused_data = data[trailer + 8:]
+            return
+        out, consumed, status, errmsg = _pyaot_zlib.inflate(
+            data, self._wbits, self._zdict)
+        if status == 2:
+            raise error(errmsg)
+        if len(out) > self._produced:
+            self._pending += out[self._produced:]
+            self._produced = len(out)
+        if status == 0:
+            self.eof = True
+            self.unused_data = data[consumed:]
+
+    def decompress(self, data: Any,
+                   max_length: int = 0) -> bytes:
+        if max_length < 0:
+            raise ValueError("max_length must be non-negative")
+        if data is self.unconsumed_tail and self.unconsumed_tail:
+            raw = b""
+        else:
+            raw = _as_bytes(data)
+        if raw:
+            if self.eof:
+                self.unused_data += raw
+            else:
+                self._in += raw
+                self._process()
+        if max_length and len(self._pending) > max_length:
+            out = bytes(self._pending[:max_length])
+            self._pending = self._pending[max_length:]
+            # Identity marker for the standard drain loop
+            # decompress(unconsumed_tail, max_length).
+            self.unconsumed_tail = bytes(self._in)
+            return out
+        out = bytes(self._pending)
+        self._pending = bytearray()
+        self.unconsumed_tail = b""
+        return out
+
+    def flush(self, length: int = 0) -> bytes:
+        self._process()
+        if length > 0 and len(self._pending) > length:
+            out = bytes(self._pending[:length])
+            self._pending = self._pending[length:]
+            return out
+        out = bytes(self._pending)
+        self._pending = bytearray()
+        self.unconsumed_tail = b""
+        return out
+
+    def copy(self) -> Any:
+        other = decompressobj(self._wbits, self._zdict)
+        other._kind = self._kind
+        other._in = bytearray(self._in)
+        other._pending = bytearray(self._pending)
+        other._produced = self._produced
+        other.eof = self.eof
+        other.unused_data = self.unused_data
+        return other
+
+
+def crc32(data: Any, value: int = 0) -> int:
+    return _pyaot_zlib.crc32(_as_bytes(data), value)
+
+
+def adler32(data: Any, value: int = 1) -> int:
+    return _pyaot_zlib.adler32(_as_bytes(data), value)
+'''
+
+_GZIP = r'''
+# gzip subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# GzipFile/compress/decompress/open over the zlib shim (own
+# DEFLATE).  Multi-member reading, FEXTRA/FNAME/FCOMMENT/FHCRC
+# headers, CRC/ISIZE verification, text mode via a small wrapper.
+# Limits: reading decompresses the whole stream into memory on
+# first read (seek/tell are then exact); writing buffers until
+# flush/close or 64 KiB.
+import os
+import time
+import zlib
+from typing import Any
+
+__all__ = ["open", "compress", "decompress", "GzipFile",
+           "BadGzipFile"]
+
+
+
+class BadGzipFile(OSError):
+    pass
+
+
+def _xfl(level: int) -> int:
+    if level == 9:
+        return 2
+    if level == 1:
+        return 4
+    return 0
+
+
+def _header(filename: str, level: int, mtime: int,
+            os_byte: int) -> bytes:
+    if filename:
+        name = os.path.basename(filename)
+        if name.endswith(".gz"):
+            name = name[:-3]
+        # Header names are latin-1 in CPython; non-latin-1
+        # characters are dropped there too (errors="replace"
+        # is not used; encode with latin-1 fallback below).
+        encoded = bytearray()
+        for ch in name:
+            code = ord(ch)
+            encoded.append(code if code < 256 else 63)
+        return bytes([0x1F, 0x8B, 8, 8]) + \
+            (mtime & 0xFFFFFFFF).to_bytes(4, "little") + \
+            bytes([_xfl(level), os_byte]) + bytes(encoded) + b"\x00"
+    return bytes([0x1F, 0x8B, 8, 0]) + \
+        (mtime & 0xFFFFFFFF).to_bytes(4, "little") + \
+        bytes([_xfl(level), os_byte])
+
+
+def _check_level(level: int) -> None:
+    if level < 0 or level > 9:
+        raise zlib.error("Bad compression level")
+
+
+def compress(data: Any, compresslevel: int = 9,
+             mtime: Any = None) -> bytes:
+    _check_level(compresslevel)
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError(
+            "a bytes-like object is required, not '"
+            + type(data).__name__ + "'")
+    raw_data = bytes(data)
+    if mtime is None:
+        mtime = int(time.time())
+    obj = zlib.compressobj(compresslevel, zlib.DEFLATED, -15)
+    body = obj.compress(raw_data)
+    body += obj.flush()
+    trailer = (zlib.crc32(raw_data) & 0xFFFFFFFF).to_bytes(
+        4, "little") + \
+        (len(raw_data) & 0xFFFFFFFF).to_bytes(4, "little")
+    return _header("", compresslevel, int(mtime), 3) + body + \
+        trailer
+
+
+def _parse_header(data: bytes, pos: int) -> Any:
+    # (header_end, filename) or raise BadGzipFile/EOFError
+    if len(data) - pos >= 2 and (data[pos] != 0x1F
+                                 or data[pos + 1] != 0x8B):
+        raise BadGzipFile(
+            "Not a gzipped file (" + repr(data[pos:pos + 2]) + ")")
+    if len(data) - pos < 10:
+        raise EOFError(
+            "Compressed file ended before the end-of-stream "
+            "marker was reached")
+    if data[pos + 2] != 8:
+        raise BadGzipFile(
+            "Unknown compression method")
+    flg = data[pos + 3]
+    p = pos + 10
+    if flg & 0x04:
+        if len(data) < p + 2:
+            raise EOFError(
+                "Compressed file ended before the "
+                "end-of-stream marker was reached")
+        xlen = data[p] | (data[p + 1] << 8)
+        p += 2 + xlen
+        if len(data) < p:
+            raise EOFError(
+                "Compressed file ended before the "
+                "end-of-stream marker was reached")
+    filename = ""
+    if flg & 0x08:
+        end = data.find(b"\x00", p)
+        if end < 0:
+            raise EOFError(
+                "Compressed file ended before the "
+                "end-of-stream marker was reached")
+        filename = data[p:end].decode("latin-1")
+        p = end + 1
+    if flg & 0x10:
+        end = data.find(b"\x00", p)
+        if end < 0:
+            raise EOFError(
+                "Compressed file ended before the "
+                "end-of-stream marker was reached")
+        p = end + 1
+    if flg & 0x02:
+        if len(data) < p + 2:
+            raise EOFError(
+                "Compressed file ended before the "
+                "end-of-stream marker was reached")
+        p += 2
+    return (p, filename)
+
+
+def _decompress_members(data: bytes) -> bytes:
+    out = bytearray()
+    pos = 0
+    while pos < len(data):
+        header_end, _name = _parse_header(data, pos)
+        obj = zlib.decompressobj(-15)
+        try:
+            chunk = obj.decompress(data[header_end:])
+        except zlib.error:
+            raise BadGzipFile("Compressed file is corrupt")
+        if not obj.eof:
+            raise EOFError(
+                "Compressed file ended before the "
+                "end-of-stream marker was reached")
+        trailer = len(data) - len(obj.unused_data)
+        if len(data) - trailer < 8:
+            raise EOFError(
+                "Compressed file ended before the "
+                "end-of-stream marker was reached")
+        crc = int.from_bytes(data[trailer:trailer + 4], "little")
+        isize = int.from_bytes(data[trailer + 4:trailer + 8],
+                               "little")
+        if crc != zlib.crc32(chunk):
+            raise BadGzipFile("CRC check failed")
+        if isize != (len(chunk) & 0xFFFFFFFF):
+            raise BadGzipFile("Incorrect length of data produced")
+        out += chunk
+        pos = trailer + 8
+    return bytes(out)
+
+
+def decompress(data: Any) -> bytes:
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError(
+            "a bytes-like object is required, not '"
+            + type(data).__name__ + "'")
+    return _decompress_members(bytes(data))
+
+
+class _FdFile:
+    """Minimal binary file over os.open (the module-level open()
+    below shadows the builtin inside this shim)."""
+
+    def __init__(self, filename: Any, mode: str):
+        flags = {"rb": os.O_RDONLY,
+                 "wb": os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                 "ab": os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                 "xb": os.O_WRONLY | os.O_CREAT | os.O_EXCL}[mode]
+        self._fd = os.open(str(filename), flags, 0o666)
+        self._mode = mode
+        self._closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks = []
+            while True:
+                chunk = os.read(self._fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+        return os.read(self._fd, size)
+
+    def write(self, data: Any) -> int:
+        return os.write(self._fd, bytes(data))
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            os.close(self._fd)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+
+class GzipFile:
+    def __init__(self, filename: Any = None, mode: Any = None,
+                 compresslevel: int = 9, fileobj: Any = None,
+                 mtime: Any = None):
+        _check_level(compresslevel)
+        if mode is None:
+            mode = "rb"
+        if mode in ("r", "rb"):
+            self._mode = "rb"
+        elif mode in ("w", "wb"):
+            self._mode = "wb"
+        elif mode in ("a", "ab"):
+            self._mode = "ab"
+        elif mode in ("x", "xb"):
+            self._mode = "xb"
+        else:
+            raise ValueError("Invalid mode: " + repr(mode))
+        self.compresslevel = compresslevel
+        self._closed = False
+        self._myfileobj = None
+        if fileobj is None:
+            if filename is None:
+                raise TypeError(
+                    "filename must be given if fileobj is None")
+            fileobj = _FdFile(filename, self._mode)
+            self._myfileobj = fileobj
+            self.name = filename
+        else:
+            self.name = filename if filename is not None else ""
+        self._fileobj = fileobj
+        self._pos = 0
+        self._buffer = bytearray()
+        self._data = None
+        self._crc = 0
+        self._isize = 0
+        self._compressor = None
+        if self._mode != "rb":
+            if mtime is None:
+                mtime = int(time.time())
+            self._fileobj.write(_header(
+                self.name if isinstance(self.name, str) else "",
+                compresslevel, int(mtime), 255))
+            self._compressor = zlib.compressobj(
+                compresslevel, zlib.DEFLATED, -15)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+
+    def readable(self) -> bool:
+        return self._mode == "rb"
+
+    def writable(self) -> bool:
+        return self._mode != "rb"
+
+    def seekable(self) -> bool:
+        return True
+
+    def _load(self) -> None:
+        if self._data is None:
+            raw = self._fileobj.read()
+            if raw is None:
+                raw = b""
+            self._data = _decompress_members(bytes(raw))
+
+    def read(self, size: int = -1) -> bytes:
+        self._check_open()
+        if self._mode != "rb":
+            raise OSError("read() on write-only GzipFile")
+        self._load()
+        if size is None or size < 0:
+            size = len(self._data) - self._pos
+        chunk = self._data[self._pos:self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+    def readline(self, size: int = -1) -> bytes:
+        self._check_open()
+        if self._mode != "rb":
+            raise OSError("readline() on write-only GzipFile")
+        self._load()
+        if self._pos >= len(self._data):
+            return b""
+        end = self._data.find(b"\n", self._pos)
+        end = len(self._data) if end < 0 else end + 1
+        if size is not None and size >= 0 and end - self._pos > size:
+            end = self._pos + size
+        chunk = self._data[self._pos:end]
+        self._pos = end
+        return chunk
+
+    def readlines(self, hint: int = -1) -> Any:
+        lines = []
+        total = 0
+        while True:
+            line = self.readline()
+            if not line:
+                break
+            lines.append(line)
+            total += len(line)
+            if hint is not None and hint > 0 and total >= hint:
+                break
+        return lines
+
+    def __iter__(self) -> Any:
+        return self
+
+    def __next__(self) -> bytes:
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def write(self, data: Any) -> int:
+        self._check_open()
+        if self._mode == "rb":
+            raise OSError("write() on read-only GzipFile")
+        if isinstance(data, str):
+            raise TypeError(
+                "a bytes-like object is required, not 'str'")
+        raw = bytes(data)
+        self._buffer += raw
+        self._crc = zlib.crc32(raw, self._crc)
+        self._isize += len(raw)
+        self._pos += len(raw)
+        if len(self._buffer) >= 65536:
+            self._flush_buffer(zlib.Z_SYNC_FLUSH)
+        return len(raw)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def _flush_buffer(self, mode: int) -> None:
+        data = bytes(self._buffer)
+        self._buffer = bytearray()
+        out = self._compressor.compress(data)
+        out += self._compressor.flush(mode)
+        if out:
+            self._fileobj.write(out)
+
+    def flush(self, zlib_mode: int = zlib.Z_SYNC_FLUSH) -> None:
+        self._check_open()
+        if self._mode != "rb":
+            self._flush_buffer(zlib_mode)
+        if hasattr(self._fileobj, "flush"):
+            self._fileobj.flush()
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        self._check_open()
+        if self._mode == "rb":
+            self._load()
+            if whence == 0:
+                pos = offset
+            elif whence == 1:
+                pos = self._pos + offset
+            elif whence == 2:
+                pos = len(self._data) + offset
+            else:
+                raise ValueError("invalid whence")
+            if pos < 0:
+                raise OSError("negative seek position")
+            old = self._pos
+            self._pos = pos
+            return pos
+        if whence != 0:
+            raise OSError(
+                "seek() in write mode only supports SEEK_SET")
+        if offset < self._pos:
+            raise OSError(
+                "seek() in write mode cannot go backwards")
+        old = self._pos
+        if offset > self._pos:
+            self.write(b"\x00" * (offset - self._pos))
+        return old
+
+    def tell(self) -> int:
+        self._check_open()
+        return self._pos
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._mode != "rb":
+                self._flush_buffer(zlib.Z_FINISH)
+                trailer = (self._crc & 0xFFFFFFFF).to_bytes(
+                    4, "little") + \
+                    (self._isize & 0xFFFFFFFF).to_bytes(
+                        4, "little")
+                self._fileobj.write(trailer)
+                if hasattr(self._fileobj, "flush"):
+                    self._fileobj.flush()
+        finally:
+            if self._myfileobj is not None:
+                self._myfileobj.close()
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any,
+                 exc_tb: Any) -> bool:
+        self.close()
+        return False
+
+
+class _TextGzipFile:
+    def __init__(self, binary: Any, encoding: str,
+                 errors: str, newline: Any):
+        self._binary = binary
+        self._encoding = encoding
+        self._errors = errors
+        self._newline = newline
+        self.name = binary.name
+
+    @property
+    def closed(self) -> bool:
+        return self._binary.closed
+
+    def read(self, size: int = -1) -> str:
+        if size is None or size < 0:
+            text = self._binary.read().decode(
+                self._encoding, self._errors)
+            return self._translate(text)
+        # approximate character count by decoding incrementally
+        text = ""
+        while len(text) < size:
+            chunk = self._binary.read(size - len(text))
+            if not chunk:
+                break
+            text += chunk.decode(self._encoding, self._errors)
+        return self._translate(text)
+
+    def _translate(self, text: str) -> str:
+        if self._newline is None:
+            return text.replace("\r\n", "\n").replace("\r", "\n")
+        return text
+
+    def readline(self, size: int = -1) -> str:
+        return self._translate(
+            self._binary.readline().decode(
+                self._encoding, self._errors))
+
+    def readlines(self, hint: int = -1) -> Any:
+        return [self._translate(line.decode(
+            self._encoding, self._errors))
+            for line in self._binary.readlines()]
+
+    def write(self, text: str) -> int:
+        if self._newline is None or self._newline == "\n":
+            data = text.replace("\n", os.linesep) \
+                if self._newline is None else text
+        else:
+            data = text.replace("\n", self._newline)
+        self._binary.write(data.encode(self._encoding,
+                                       self._errors))
+        return len(text)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        self._binary.flush()
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._binary.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._binary.tell()
+
+    def close(self) -> None:
+        self._binary.close()
+
+    def __iter__(self) -> Any:
+        return self
+
+    def __next__(self) -> str:
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any,
+                 exc_tb: Any) -> bool:
+        self.close()
+        return False
+
+
+def open(filename: Any, mode: str = "rb",
+         compresslevel: int = 9, encoding: Any = None,
+         errors: Any = None, newline: Any = None) -> Any:
+    if "t" in mode:
+        binary_mode = mode.replace("t", "b") \
+            if "b" not in mode else mode
+        binary = GzipFile(filename, binary_mode, compresslevel)
+        return _TextGzipFile(
+            binary, encoding if encoding else "utf-8",
+            errors if errors else "strict", newline)
+    if encoding is not None or errors is not None \
+            or newline is not None:
+        raise ValueError(
+            "Argument 'encoding' not supported in binary mode"
+            if encoding is not None else
+            "Argument 'errors' not supported in binary mode"
+            if errors is not None else
+            "Argument 'newline' not supported in binary mode")
+    return GzipFile(filename, mode, compresslevel)
+'''
+
+_ZIPFILE = r'''
+# zipfile subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# ZipFile read/write/append, ZipInfo, ZIP_STORED/ZIP_DEFLATED
+# via the zlib shim, ZIP64 read/write extras, data descriptors
+# on read, UTF-8/cp437 filenames, archive/member comments,
+# extract/extractall with path sanitisation, testzip, streaming
+# open() for read and write.  Limits: the archive is buffered
+# in memory (written to the file/fileobj on close; a fileobj is
+# rewritten from offset 0); ZIP_BZIP2/ZIP_LZMA raise
+# RuntimeError (no bz2/lzma shims); encrypted entries cannot be
+# read or written (RuntimeError, like a missing password);
+# multi-disk archives raise BadZipFile.
+import os
+import time
+import warnings
+import zlib
+from typing import Any
+
+__all__ = ["ZipFile", "ZipInfo", "BadZipFile", "BadZipfile",
+           "LargeZipFile", "is_zipfile", "ZIP_STORED",
+           "ZIP_DEFLATED", "ZIP_BZIP2", "ZIP_LZMA"]
+
+ZIP_STORED = 0
+ZIP_DEFLATED = 8
+ZIP_BZIP2 = 12
+ZIP_LZMA = 14
+
+_LOCAL_SIG = 0x04034B50
+_CENTRAL_SIG = 0x02014B50
+_EOCD_SIG = 0x06054B50
+_EOCD64_SIG = 0x06064B50
+_EOCD64_LOC_SIG = 0x07064B50
+_DD_SIG = 0x08074B50
+
+
+class BadZipFile(Exception):
+    pass
+
+
+BadZipfile = BadZipFile
+
+
+class LargeZipFile(Exception):
+    pass
+
+
+def _u16(data: bytes, pos: int) -> int:
+    return data[pos] | (data[pos + 1] << 8)
+
+
+def _u32(data: bytes, pos: int) -> int:
+    return int.from_bytes(data[pos:pos + 4], "little")
+
+
+def _u64(data: bytes, pos: int) -> int:
+    return int.from_bytes(data[pos:pos + 8], "little")
+
+
+def _p16(value: int) -> bytes:
+    return (value & 0xFFFF).to_bytes(2, "little")
+
+
+def _p32(value: int) -> bytes:
+    return (value & 0xFFFFFFFF).to_bytes(4, "little")
+
+
+def _p64(value: int) -> bytes:
+    return (value & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little")
+
+
+def _dos_time(date_time: Any) -> Any:
+    year, month, day, hour, minute, second = date_time
+    if year < 1980:
+        year, month, day, hour, minute, second = \
+            1980, 1, 1, 0, 0, 0
+    dos_date = ((year - 1980) << 9) | (month << 5) | day
+    dos_time = (hour << 11) | (minute << 5) | (second // 2)
+    return (dos_time, dos_date)
+
+
+def _dos_to_tuple(dos_time: int, dos_date: int) -> Any:
+    return (((dos_date >> 9) & 0x7F) + 1980,
+            max(1, (dos_date >> 5) & 0x0F),
+            max(1, dos_date & 0x1F),
+            (dos_time >> 11) & 0x1F,
+            (dos_time >> 5) & 0x3F,
+            (dos_time & 0x1F) * 2)
+
+
+class ZipInfo:
+    def __init__(self, filename: str = "NoName",
+                 date_time: Any = (1980, 1, 1, 0, 0, 0)):
+        self.filename = filename
+        self.date_time = date_time
+        self.compress_type = ZIP_STORED
+        self.comment = b""
+        self.extra = b""
+        self.internal_attr = 0
+        self.external_attr = 0
+        self.create_system = 3 if os.name == "posix" else 0
+        self.create_version = 20
+        self.extract_version = 20
+        self.flag_bits = 0
+        self.volume = 0
+        self.CRC = 0
+        self.compress_size = 0
+        self.file_size = 0
+        self.header_offset = 0
+        self._raw_time = 0
+
+    def is_dir(self) -> bool:
+        return self.filename.endswith("/")
+
+    def __repr__(self) -> str:
+        return "<ZipInfo filename=" + repr(self.filename) + \
+            " file_size=" + str(self.file_size) + ">"
+
+
+class _ZipExtFile:
+    def __init__(self, data: bytes, name: str):
+        self._data = data
+        self._pos = 0
+        self.name = name
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        if size is None or size < 0:
+            size = len(self._data) - self._pos
+        chunk = self._data[self._pos:self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+    def readline(self, size: int = -1) -> bytes:
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        if self._pos >= len(self._data):
+            return b""
+        end = self._data.find(b"\n", self._pos)
+        end = len(self._data) if end < 0 else end + 1
+        if size is not None and size >= 0 and end - self._pos > size:
+            end = self._pos + size
+        chunk = self._data[self._pos:end]
+        self._pos = end
+        return chunk
+
+    def readlines(self, hint: int = -1) -> Any:
+        lines = []
+        total = 0
+        while True:
+            line = self.readline()
+            if not line:
+                break
+            lines.append(line)
+            total += len(line)
+            if hint is not None and hint > 0 and total >= hint:
+                break
+        return lines
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 0:
+            pos = offset
+        elif whence == 1:
+            pos = self._pos + offset
+        elif whence == 2:
+            pos = len(self._data) + offset
+        else:
+            raise ValueError("invalid whence")
+        if pos < 0:
+            raise OSError("negative seek position")
+        self._pos = pos
+        return pos
+
+    def tell(self) -> int:
+        return self._pos
+
+    def close(self) -> None:
+        self._closed = True
+
+    def __iter__(self) -> Any:
+        return self
+
+    def __next__(self) -> bytes:
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any,
+                 exc_tb: Any) -> bool:
+        self.close()
+        return False
+
+
+class _ZipWriteFile:
+    def __init__(self, zip_file: Any, zinfo: Any,
+                 compress_type: Any, compresslevel: Any):
+        self._zip = zip_file
+        self._zinfo = zinfo
+        self._compress_type = compress_type
+        self._compresslevel = compresslevel
+        self._buffer = bytearray()
+        self._closed = False
+        self.name = zinfo.filename
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    def write(self, data: Any) -> int:
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        if isinstance(data, str):
+            raise TypeError(
+                "a bytes-like object is required, not 'str'")
+        raw = bytes(data)
+        self._buffer += raw
+        return len(raw)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def tell(self) -> int:
+        return len(self._buffer)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._zip._write_entry(
+            self._zinfo, bytes(self._buffer),
+            self._compress_type, self._compresslevel)
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any,
+                 exc_tb: Any) -> bool:
+        self.close()
+        return False
+
+
+class ZipFile:
+    def __init__(self, file: Any, mode: str = "r",
+                 compression: int = ZIP_STORED,
+                 allowZip64: bool = True,
+                 compresslevel: Any = None,
+                 strict_timestamps: bool = True):
+        if mode not in ("r", "w", "a", "x"):
+            raise ValueError("ZipFile requires mode 'r', 'w', "
+                             "'x', or 'a'")
+        if compression not in (ZIP_STORED, ZIP_DEFLATED,
+                               ZIP_BZIP2, ZIP_LZMA):
+            raise NotImplementedError(
+                "That compression method is not supported")
+        self.mode = mode
+        self.compression = compression
+        self.compresslevel = compresslevel
+        self.allowZip64 = allowZip64
+        self._strict_timestamps = strict_timestamps
+        self._closed = False
+        self._comment = b""
+        self._entries = []
+        self._data = b""
+        self._path = None
+        self._fileobj = None
+        self._pwd = None
+        self.NameToInfo = {}
+        if isinstance(file, str):
+            self._path = str(file)
+            self.filename = str(file)
+        else:
+            self._fileobj = file
+            self.filename = getattr(file, "name", None)
+        if mode == "r":
+            self._data = self._read_all()
+            self._parse()
+        elif mode == "a":
+            try:
+                self._data = self._read_all()
+            except (OSError, IOError):
+                self._data = b""
+            if self._data:
+                self._parse()
+                # keep only the local-entry prefix
+                self._data = self._data[:self._central_offset]
+            else:
+                self._data = b""
+        elif mode == "x":
+            if self._path is not None and os.path.exists(self._path):
+                raise FileExistsError(
+                    "[Errno 17] File exists: " + repr(self._path))
+            self._data = b""
+        else:
+            self._data = b""
+        self._rebuild_index()
+
+    def _read_all(self) -> bytes:
+        if self._path is not None:
+            f = open(self._path, "rb")
+            try:
+                return f.read()
+            finally:
+                f.close()
+        fileobj = self._fileobj
+        try:
+            fileobj.seek(0)
+        except Exception:
+            pass
+        data = fileobj.read()
+        return bytes(data) if data else b""
+
+    def _rebuild_index(self) -> None:
+        self.NameToInfo = {}
+        for info in self._entries:
+            self.NameToInfo[info.filename] = info
+
+    @property
+    def comment(self) -> bytes:
+        return self._comment
+
+    @comment.setter
+    def comment(self, value: Any) -> None:
+        if isinstance(value, str):
+            value = value.encode("utf-8")
+        self._comment = bytes(value)
+
+    def _parse(self) -> None:
+        data = self._data
+        if len(data) < 22:
+            raise BadZipFile("File is not a zip file")
+        # find EOCD
+        search = min(len(data), 22 + 65536)
+        eocd = -1
+        for pos in range(len(data) - 22, len(data) - search - 1,
+                         -1):
+            if _u32(data, pos) == _EOCD_SIG and \
+                    pos + 22 + _u16(data, pos + 20) == len(data):
+                eocd = pos
+                break
+        if eocd < 0:
+            raise BadZipFile("File is not a zip file")
+        disk = _u16(data, eocd + 4)
+        cd_disk = _u16(data, eocd + 6)
+        count = _u16(data, eocd + 10)
+        cd_size = _u32(data, eocd + 12)
+        cd_offset = _u32(data, eocd + 16)
+        self._comment = data[eocd + 22:]
+        if count == 0xFFFF or cd_size == 0xFFFFFFFF \
+                or cd_offset == 0xFFFFFFFF:
+            # ZIP64 locator sits just before the EOCD
+            loc = eocd - 20
+            if loc < 0 or _u32(data, loc) != _EOCD64_LOC_SIG:
+                raise BadZipFile("File is not a zip file")
+            eocd64 = _u64(data, loc + 8)
+            if eocd64 + 56 > len(data) or \
+                    _u32(data, eocd64) != _EOCD64_SIG:
+                raise BadZipFile("File is not a zip file")
+            disk = _u32(data, eocd64 + 16)
+            cd_disk = _u32(data, eocd64 + 20)
+            count = _u64(data, eocd64 + 32)
+            cd_size = _u64(data, eocd64 + 40)
+            cd_offset = _u64(data, eocd64 + 48)
+        if disk != 0 or cd_disk != 0:
+            raise BadZipFile(
+                "zipfile does not support multi-disk archives")
+        self._central_offset = cd_offset
+        pos = cd_offset
+        entries = []
+        for _i in range(count):
+            if pos + 46 > len(data) or \
+                    _u32(data, pos) != _CENTRAL_SIG:
+                raise BadZipFile("File is not a zip file")
+            info = ZipInfo()
+            info.create_version = _u16(data, pos + 4)
+            info.create_system = info.create_version >> 8
+            info.create_version = info.create_version & 0xFF
+            info.extract_version = _u16(data, pos + 6)
+            info.flag_bits = _u16(data, pos + 8)
+            info.compress_type = _u16(data, pos + 10)
+            dos_time = _u16(data, pos + 12)
+            dos_date = _u16(data, pos + 14)
+            info.date_time = _dos_to_tuple(dos_time, dos_date)
+            info.CRC = _u32(data, pos + 16)
+            info.compress_size = _u32(data, pos + 20)
+            info.file_size = _u32(data, pos + 24)
+            name_len = _u16(data, pos + 28)
+            extra_len = _u16(data, pos + 30)
+            comment_len = _u16(data, pos + 32)
+            info.volume = _u16(data, pos + 34)
+            info.internal_attr = _u16(data, pos + 36)
+            info.external_attr = _u32(data, pos + 38)
+            info.header_offset = _u32(data, pos + 42)
+            name_bytes = data[pos + 46:pos + 46 + name_len]
+            if info.flag_bits & 0x800:
+                info.filename = name_bytes.decode("utf-8")
+            else:
+                info.filename = name_bytes.decode("cp437")
+            info.extra = data[pos + 46 + name_len:
+                              pos + 46 + name_len + extra_len]
+            info.comment = data[pos + 46 + name_len + extra_len:
+                                pos + 46 + name_len + extra_len
+                                + comment_len]
+            self._parse_zip64_extra(info)
+            entries.append(info)
+            pos += 46 + name_len + extra_len + comment_len
+        self._entries = entries
+
+    def _parse_zip64_extra(self, info: Any) -> None:
+        extra = info.extra
+        pos = 0
+        while pos + 4 <= len(extra):
+            tag = _u16(extra, pos)
+            size = _u16(extra, pos + 2)
+            body = extra[pos + 4:pos + 4 + size]
+            if tag == 0x0001:
+                p = 0
+                if info.file_size == 0xFFFFFFFF and p + 8 <= len(body):
+                    info.file_size = _u64(body, p)
+                    p += 8
+                if info.compress_size == 0xFFFFFFFF \
+                        and p + 8 <= len(body):
+                    info.compress_size = _u64(body, p)
+                    p += 8
+                if info.header_offset == 0xFFFFFFFF \
+                        and p + 8 <= len(body):
+                    info.header_offset = _u64(body, p)
+                    p += 8
+            pos += 4 + size
+
+    def infolist(self) -> Any:
+        return list(self._entries)
+
+    def namelist(self) -> Any:
+        return [info.filename for info in self._entries]
+
+    def getinfo(self, name: str) -> Any:
+        info = self.NameToInfo.get(name)
+        if info is None:
+            raise KeyError(
+                "There is no item named " + repr(name)
+                + " in the archive")
+        return info
+
+    def setpassword(self, pwd: Any) -> None:
+        self._pwd = pwd
+
+    def _entry_data(self, info: Any, pwd: Any) -> bytes:
+        if info.flag_bits & 0x01:
+            if pwd is None:
+                pwd = self._pwd
+            if pwd is None:
+                raise RuntimeError(
+                    "File " + repr(info.filename)
+                    + " is encrypted, password required "
+                    "for extraction")
+            raise RuntimeError(
+                "pyaot: encrypted zip entries are not supported")
+        data = self._data
+        pos = info.header_offset
+        if pos + 30 > len(data) or _u32(data, pos) != _LOCAL_SIG:
+            raise BadZipFile("File is not a zip file")
+        name_len = _u16(data, pos + 26)
+        extra_len = _u16(data, pos + 28)
+        start = pos + 30 + name_len + extra_len
+        comp = data[start:start + info.compress_size]
+        if len(comp) < info.compress_size:
+            raise BadZipFile("File is not a zip file")
+        if info.compress_type == ZIP_STORED:
+            out = comp
+        elif info.compress_type == ZIP_DEFLATED:
+            try:
+                out = zlib.decompress(comp, -15)
+            except zlib.error as exc:
+                raise BadZipFile(
+                    "Bad CRC-32 for file " + repr(info.filename)) \
+                    from exc
+        elif info.compress_type == ZIP_BZIP2:
+            raise RuntimeError(
+                "Compression type requires the (missing) "
+                "bz2 module")
+        elif info.compress_type == ZIP_LZMA:
+            raise RuntimeError(
+                "Compression type requires the (missing) "
+                "lzma module")
+        else:
+            raise NotImplementedError(
+                "That compression method is not supported")
+        if len(out) != info.file_size:
+            raise BadZipFile(
+                "Bad CRC-32 for file " + repr(info.filename))
+        if zlib.crc32(out) != info.CRC:
+            raise BadZipFile(
+                "Bad CRC-32 for file " + repr(info.filename))
+        return out
+
+    def read(self, name: Any, pwd: Any = None) -> bytes:
+        info = name if isinstance(name, ZipInfo) \
+            else self.getinfo(name)
+        return self._entry_data(info, pwd)
+
+    def open(self, name: Any, mode: str = "r", pwd: Any = None,
+             force_zip64: bool = False) -> Any:
+        if mode == "r":
+            info = name if isinstance(name, ZipInfo) \
+                else self.getinfo(name)
+            return _ZipExtFile(self._entry_data(info, pwd),
+                               info.filename)
+        if mode == "w":
+            if self.mode == "r":
+                raise ValueError(
+                    "open() requires mode 'w', 'x', or 'a'")
+            if isinstance(name, ZipInfo):
+                zinfo = name
+            else:
+                zinfo = ZipInfo(name, time.localtime()[:6])
+                zinfo.compress_type = self.compression
+                zinfo.external_attr = 0o600 << 16
+            if zinfo.filename.endswith("/"):
+                raise ValueError(
+                    "Can't write to a directory: "
+                    + repr(zinfo.filename))
+            return _ZipWriteFile(self, zinfo, None, None)
+        raise ValueError("open() requires mode 'r' or 'w'")
+
+    def testzip(self) -> Any:
+        for info in self._entries:
+            try:
+                self._entry_data(info, None)
+            except BadZipFile:
+                return info.filename
+        return None
+
+    def printdir(self, file: Any = None) -> None:
+        lines = []
+        for info in self._entries:
+            lines.append(
+                info.filename + " " + str(info.date_time)
+                + " " + str(info.file_size))
+        text = "\n".join(lines)
+        if file is None:
+            print(text)
+        else:
+            file.write(text + "\n")
+
+    def _sanitize(self, name: str) -> str:
+        # CPython extract() sanitisation
+        name = name.replace("\\", "/")
+        drive, name = os.path.splitdrive(name)
+        invalid = ("", ".", "..")
+        parts = [p for p in name.split(os.path.sep)
+                 if p not in invalid]
+        return os.path.sep.join(parts) if parts else ""
+
+    def extract(self, member: Any, path: Any = None,
+                pwd: Any = None) -> str:
+        info = member if isinstance(member, ZipInfo) \
+            else self.getinfo(member)
+        target = self._sanitize(info.filename)
+        if path is not None:
+            target = os.path.join(str(path), target)
+        if info.is_dir():
+            os.makedirs(target, exist_ok=True)
+            return target
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        data = self._entry_data(info, pwd)
+        f = open(target, "wb")
+        try:
+            f.write(data)
+        finally:
+            f.close()
+        mode = (info.external_attr >> 16) & 0xFFFF
+        if mode:
+            try:
+                os.chmod(target, mode)
+            except OSError:
+                pass
+        return target
+
+    def extractall(self, path: Any = None, members: Any = None,
+                   pwd: Any = None) -> None:
+        if members is None:
+            members = self._entries
+        for member in members:
+            self.extract(member, path, pwd)
+
+    def _write_entry(self, zinfo: Any, data: bytes,
+                     compress_type: Any,
+                     compresslevel: Any) -> None:
+        if self.mode == "r":
+            raise ValueError(
+                "writestr() requires mode 'w', 'x', or 'a'")
+        if compress_type is None:
+            compress_type = zinfo.compress_type
+        if compresslevel is None:
+            compresslevel = self.compresslevel
+        if compress_type == ZIP_BZIP2:
+            raise RuntimeError(
+                "Compression type requires the (missing) "
+                "bz2 module")
+        if compress_type == ZIP_LZMA:
+            raise RuntimeError(
+                "Compression type requires the (missing) "
+                "lzma module")
+        if compress_type not in (ZIP_STORED, ZIP_DEFLATED):
+            raise NotImplementedError(
+                "That compression method is not supported")
+        if zinfo.filename in self.NameToInfo:
+            warnings.warn(
+                "Duplicate name: " + repr(zinfo.filename),
+                UserWarning)
+        zinfo.compress_type = compress_type
+        zinfo.file_size = len(data)
+        zinfo.CRC = zlib.crc32(data)
+        if compress_type == ZIP_DEFLATED:
+            level = -1 if compresslevel is None else compresslevel
+            obj = zlib.compressobj(level, zlib.DEFLATED, -15)
+            comp = obj.compress(data)
+            comp += obj.flush()
+            if len(comp) >= len(data) and len(data) > 0:
+                # CPython keeps DEFLATED even when larger; keep
+                # the type but that is what it does too.
+                pass
+        else:
+            comp = data
+        zinfo.compress_size = len(comp)
+        zinfo.header_offset = len(self._data)
+        name_bytes, flag_bits = self._encode_name(zinfo.filename)
+        zinfo.flag_bits = flag_bits
+        dos_time, dos_date = _dos_time(zinfo.date_time)
+        zip64 = self._needs_zip64(zinfo)
+        if zip64 and not self.allowZip64:
+            raise LargeZipFile("Filesize would require ZIP64")
+        local_extra = self._zip64_extra(zinfo, local=True) \
+            if zip64 else b""
+        extract_version = 45 if zip64 else 20
+        zinfo.extract_version = extract_version
+        if zinfo.create_version < extract_version:
+            zinfo.create_version = extract_version
+        header = _p32(_LOCAL_SIG) + _p16(extract_version) + \
+            _p16(flag_bits) + _p16(compress_type) + \
+            _p16(dos_time) + _p16(dos_date) + \
+            _p32(0xFFFFFFFF if zip64 else zinfo.CRC) + \
+            _p32(0xFFFFFFFF if zip64 else zinfo.compress_size) + \
+            _p32(0xFFFFFFFF if zip64 else zinfo.file_size) + \
+            _p16(len(name_bytes)) + _p16(len(local_extra)) + \
+            name_bytes + local_extra
+        # CRC/sizes are known, so no data descriptor; but the
+        # local header carries real values unless ZIP64.
+        if zip64:
+            header = _p32(_LOCAL_SIG) + _p16(extract_version) + \
+                _p16(flag_bits) + _p16(compress_type) + \
+                _p16(dos_time) + _p16(dos_date) + \
+                _p32(zinfo.CRC) + _p32(0xFFFFFFFF) + \
+                _p32(0xFFFFFFFF) + \
+                _p16(len(name_bytes)) + _p16(len(local_extra)) + \
+                name_bytes + local_extra
+        self._data += header + comp
+        self._entries.append(zinfo)
+        self.NameToInfo[zinfo.filename] = zinfo
+
+    def _needs_zip64(self, zinfo: Any) -> bool:
+        return zinfo.file_size >= 0xFFFFFFFF or \
+            zinfo.compress_size >= 0xFFFFFFFF or \
+            zinfo.header_offset >= 0xFFFFFFFF
+
+    def _zip64_extra(self, zinfo: Any, local: bool) -> bytes:
+        body = b""
+        if local or zinfo.file_size >= 0xFFFFFFFF:
+            body += _p64(zinfo.file_size)
+        if local or zinfo.compress_size >= 0xFFFFFFFF:
+            body += _p64(zinfo.compress_size)
+        if not local and zinfo.header_offset >= 0xFFFFFFFF:
+            body += _p64(zinfo.header_offset)
+        return _p16(0x0001) + _p16(len(body)) + body
+
+    def _encode_name(self, name: str) -> Any:
+        try:
+            return (name.encode("ascii"), 0)
+        except UnicodeEncodeError:
+            return (name.encode("utf-8"), 0x800)
+
+    def writestr(self, zinfo_or_arcname: Any, data: Any,
+                 compress_type: Any = None,
+                 compresslevel: Any = None) -> None:
+        if isinstance(zinfo_or_arcname, ZipInfo):
+            zinfo = zinfo_or_arcname
+        else:
+            zinfo = ZipInfo(zinfo_or_arcname,
+                            time.localtime()[:6])
+            zinfo.compress_type = self.compression
+            zinfo.external_attr = 0o600 << 16
+            if zinfo.filename.endswith("/"):
+                zinfo.external_attr = (0o40775 << 16) | 0x10
+        if isinstance(data, str):
+            raw = data.encode("utf-8")
+        else:
+            raw = bytes(data)
+        self._write_entry(zinfo, raw, compress_type,
+                          compresslevel)
+
+    def write(self, filename: str, arcname: Any = None,
+              compress_type: Any = None,
+              compresslevel: Any = None) -> None:
+        if arcname is None:
+            arcname = filename
+            drive, arcname = os.path.splitdrive(arcname)
+            while arcname[:1] in (os.path.sep, "/"):
+                arcname = arcname[1:]
+        st = os.stat(filename)
+        is_dir = os.path.isdir(filename)
+        if is_dir:
+            if not arcname.endswith("/"):
+                arcname += "/"
+            data = b""
+        else:
+            f = open(str(filename), "rb")
+            try:
+                data = f.read()
+            finally:
+                f.close()
+        zinfo = ZipInfo(arcname,
+                        time.localtime(st.st_mtime)[:6])
+        zinfo.compress_type = self.compression
+        zinfo.external_attr = (st.st_mode & 0xFFFF) << 16
+        if is_dir:
+            zinfo.external_attr |= 0x10
+        self._write_entry(zinfo, data, compress_type,
+                          compresslevel)
+
+    def _central_directory(self) -> bytes:
+        out = bytearray()
+        for info in self._entries:
+            name_bytes, flag_bits = self._encode_name(
+                info.filename)
+            dos_time, dos_date = _dos_time(info.date_time)
+            zip64 = self._needs_zip64(info)
+            extra = info.extra
+            # strip any existing zip64 extra, re-add if needed
+            extra = self._strip_zip64(extra)
+            if zip64:
+                extra += self._zip64_extra(info, local=False)
+            create_version = (info.create_system << 8) | \
+                info.create_version
+            out += _p32(_CENTRAL_SIG) + _p16(create_version) + \
+                _p16(info.extract_version) + _p16(flag_bits) + \
+                _p16(info.compress_type) + _p16(dos_time) + \
+                _p16(dos_date) + _p32(info.CRC) + \
+                _p32(0xFFFFFFFF if info.compress_size >= 0xFFFFFFFF
+                     else info.compress_size) + \
+                _p32(0xFFFFFFFF if info.file_size >= 0xFFFFFFFF
+                     else info.file_size) + \
+                _p16(len(name_bytes)) + _p16(len(extra)) + \
+                _p16(len(info.comment)) + _p16(info.volume) + \
+                _p16(info.internal_attr) + \
+                _p32(info.external_attr) + \
+                _p32(0xFFFFFFFF if info.header_offset >= 0xFFFFFFFF
+                     else info.header_offset) + \
+                name_bytes + extra + info.comment
+        return bytes(out)
+
+    def _strip_zip64(self, extra: bytes) -> bytes:
+        out = bytearray()
+        pos = 0
+        while pos + 4 <= len(extra):
+            tag = _u16(extra, pos)
+            size = _u16(extra, pos + 2)
+            if tag != 0x0001:
+                out += extra[pos:pos + 4 + size]
+            pos += 4 + size
+        return bytes(out)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self.mode == "r":
+            return
+        central = self._central_directory()
+        cd_offset = len(self._data)
+        count = len(self._entries)
+        out = bytearray(self._data)
+        out += central
+        zip64 = count >= 0xFFFF or cd_offset >= 0xFFFFFFFF or \
+            len(central) >= 0xFFFFFFFF
+        if zip64:
+            if not self.allowZip64:
+                raise LargeZipFile(
+                    "Archive size would require ZIP64")
+            eocd64_offset = len(out)
+            out += _p32(_EOCD64_SIG) + _p64(44) + \
+                _p16(45) + _p16(45) + _p32(0) + _p32(0) + \
+                _p64(count) + _p64(count) + \
+                _p64(len(central)) + _p64(cd_offset)
+            out += _p32(_EOCD64_LOC_SIG) + _p32(0) + \
+                _p64(eocd64_offset) + _p32(1)
+        out += _p32(_EOCD_SIG) + _p16(0) + _p16(0) + \
+            _p16(min(count, 0xFFFF)) + _p16(min(count, 0xFFFF)) + \
+            _p32(min(len(central), 0xFFFFFFFF)) + \
+            _p32(min(cd_offset, 0xFFFFFFFF)) + \
+            _p16(len(self._comment)) + self._comment
+        data = bytes(out)
+        if self._path is not None:
+            f = open(self._path, "wb")
+            try:
+                f.write(data)
+            finally:
+                f.close()
+        else:
+            fileobj = self._fileobj
+            try:
+                fileobj.seek(0)
+            except Exception:
+                pass
+            fileobj.write(data)
+            try:
+                fileobj.truncate(len(data))
+            except Exception:
+                pass
+            if hasattr(fileobj, "flush"):
+                fileobj.flush()
+        self._data = data
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any,
+                 exc_tb: Any) -> bool:
+        self.close()
+        return False
+
+
+def is_zipfile(filename: Any) -> bool:
+    try:
+        if isinstance(filename, str):
+            f = open(str(filename), "rb")
+            try:
+                data = f.read()
+            finally:
+                f.close()
+        else:
+            try:
+                pos = filename.tell()
+            except Exception:
+                pos = None
+            try:
+                filename.seek(0)
+            except Exception:
+                pass
+            data = filename.read()
+            if pos is not None:
+                try:
+                    filename.seek(pos)
+                except Exception:
+                    pass
+        if not data or len(data) < 22:
+            return False
+        import io
+        ZipFile(io.BytesIO(bytes(data)))
+        return True
+    except Exception:
+        return False
+'''
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -17518,5 +19392,8 @@ SHIM_SOURCES = {
     "xml.etree.ElementTree": _XML_ETREE_ELEMENTTREE,
     "fnmatch": _FNMATCH,
     "posixpath": _POSIXPATH,
+    "zlib": _ZLIB,
+    "gzip": _GZIP,
+    "zipfile": _ZIPFILE,
     "_pyaot_builtin_bases": _BUILTIN_BASES,
 }
