@@ -59,7 +59,10 @@ def _parse_args(argv):
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=60, **kw)
+    # 180s: large shim graphs (fastapi/flask/ssl) compile in
+    # ~45-65s alone and slower under CPU quota contention.
+    return subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=180, **kw)
 
 
 def check_program(path, tmp):
@@ -76,7 +79,11 @@ def check_program(path, tmp):
     # the system interpreter).
     interp = sys.executable
     source = open(path).read()
-    if "import aiohttp" in source or "import requests" in source:
+    if any(pkg in source for pkg in
+           ("import aiohttp", "import requests", "import fastapi",
+            "from fastapi", "import flask", "from flask",
+            "import uvicorn", "from pydantic", "import starlette",
+            "from starlette")):
         venv = os.path.expanduser(
             "~/workspace/gpt4free-test/.venv/bin/python")
         if os.path.isfile(venv):

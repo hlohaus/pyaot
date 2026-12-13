@@ -821,15 +821,67 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `requests.exceptions` hierarchy. Shared core: real
     HTTP/1.1, redirects with history, gzip decompression,
     cookies, query params, Basic auth, `http://` proxy.
-    Limits: **HTTP only — HTTPS/WSS raise documented errors
-    (no TLS standalone; use `--ffi`/`--bundle` for the real
-    packages)**, bodies are fully buffered (streaming APIs
+    Limits: bodies are fully buffered (streaming APIs
     iterate the buffer), requests run synchronously inside
     the coroutine (no concurrent I/O), no connection
     pooling, no WebSocket client (`ws_connect` raises
     `ClientError`), and `aiohttp.web` is a stub raising
     `NotImplementedError` on use. Under `--ffi` the real
     installed `aiohttp`/`requests` are used.
+  - `ssl` + HTTPS: real TLS over OpenSSL, loaded at runtime
+    via `dlopen` (`libssl.so.3`/`.so`/`.so.1.1`, macOS
+    `.dylib`) — no link-time dependency, so standalone
+    binaries stay libc/libm-only until TLS is used; if
+    OpenSSL is absent, a clear `SSLError` is raised (never
+    faked). `SSLContext` client+server, `wrap_socket`,
+    SNI, hostname + system-CA verification, ALPN,
+    `load_cert_chain` (incl. password), `load_verify_locations`
+    (cafile/capath/cadata), `create_default_context`,
+    `getpeercert` subject/issuer, `cipher()`/`version()`.
+    HTTPS works in `http.client.HTTPSConnection`, the
+    `aiohttp` shim (`TCPConnector(ssl=…)`, per-request
+    `ssl=`) and the `requests` shim (`verify=`/`cert=`), and
+    `uvicorn` `ssl_keyfile`/`ssl_certfile`. Limits: no
+    MemoryBIO/`wrap_bio`, no SNI callback, no session
+    resumption, `SSLSocket` wraps rather than subclasses
+    `socket`, HTTPS proxies (CONNECT) unsupported. Under
+    `--ffi` the real stdlib `ssl` is used.
+  - Web framework subsets (foreign packages, shimmed
+    standalone over the `socket` shim; real packages under
+    `--ffi`): `starlette` (applications/routing/requests/
+    responses/websockets/datastructures/middleware incl.
+    CORS/staticfiles/background/exceptions/status/types),
+    `fastapi` (`FastAPI`/`APIRouter`, method + websocket
+    decorators, path/query/header/cookie/form/file/body
+    injection, `Depends` incl. `Annotated[…, Depends(…)]`
+    and security dependencies `HTTPBearer`/`HTTPBasic`/
+    API-key/OAuth2-password-bearer, 422 validation errors,
+    exception handlers, middleware, mount, streaming
+    responses, basic `openapi()` + `/openapi.json`/`/docs`/
+    `/redoc`), `flask` (`Flask`/`Blueprint`, route
+    converters, `request`/`g`/`session`, `jsonify`/
+    `redirect`/`abort`/`send_file`/`send_from_directory`,
+    `render_template(_string)` subset, `url_for`,
+    `test_client`, WSGI app, sequential `run()`), `uvicorn`
+    (`run`/`Config`/`Server`, `"module:attr"` + factory,
+    lifespan, TLS via `ssl_keyfile`/`ssl_certfile`),
+    `pydantic` (`BaseModel` defaults/`Field`/validators/
+    serializers/`model_dump`/`model_validate`, `RootModel`,
+    `TypeAdapter`), `a2wsgi` (`WSGIMiddleware`/
+    `ASGIMiddleware`), and a `markitdown` stub (registry +
+    converter dispatch; built-in conversion raises
+    `NotImplementedError`, never faked). Real HTTP serving
+    (chunked request/response, WebSocket frames in the
+    Starlette/FastAPI path). Limits: **sequential serving —
+    one connection at a time, `Connection: close`**; no
+    pydantic annotation-driven validation (coercion only
+    from a default value's type; model-annotated FastAPI
+    parameters receive the parsed dict standalone);
+    `response_model` recorded, not enforced; basic OpenAPI;
+    Flask template subset with autoescape **off** and an
+    unsigned session cookie; `uvicorn` `reload=True` raises
+    and `workers>1` is ignored with a note; no TLS in Flask
+    `run()`.
   - `os` process/fd primitives: `pipe`, `fork`, `execv`/`execve`,
     `_exit`, `waitpid`, `kill`, `dup`/`dup2`, `close`, `read`,
     `write`, `open`, `setsid`, `getppid`, `isatty`,
@@ -1437,26 +1489,27 @@ then `importlib`, `operator`, `ipaddress`, and `atexit`, then
 `traceback`, `fnmatch`, and `posixpath`, then `zlib`, `gzip`,
 and `zipfile` (own DEFLATE in the C prelude, no libz),
 then `difflib`, then `aiohttp` (client subset) and
-`requests`:
-standalone **35/264** compile (was 0/264 before the first eight
+`requests`, then `ssl`/HTTPS (real TLS over runtime-loaded
+OpenSSL), `starlette`, `fastapi`, `flask`, `uvicorn`,
+`pydantic`, `a2wsgi`, and a `markitdown` stub:
+standalone **40/264** compile (was 0/264 before the first eight
 shims, when `functools` alone blocked 68 files and
-`contextlib` 30). None of `subprocess` (36 files), `http` (28),
-`socket` (8), `importlib` (47), `operator` (14), `ipaddress`
-(7), `atexit` (5), `weakref` (6), `webbrowser` (4), `xml` (4),
-`tempfile` (3), `email` (3), `hmac` (2), `collections` (2),
-`concurrent` (2), `fnmatch` (6), or `zipfile`/`gzip` (5) block
-anything any more, but nearly every file they unblocked now
-fails on its next missing import deeper in the graph; 200
-files are blocked by 18 missing imports (14 top-level
-packages), largest `markitdown` (166, up from 10 as the
-`aiohttp`/`requests` graph opened — most provider files
-reach it transitively), `fastapi` (7), `flask` (6),
-`builtins`/`uvicorn` (5 each). `aiohttp` (147) and
-`requests` (18) no longer block anything. No pure-stdlib
-blockers remain except `builtins`/`signal` (5/1 files); the
-rest are foreign packages (`markitdown`, `uvicorn`,
-`fastapi`, `flask`, …) that belong to
-`--ffi`/`--bundle`. `--ffi`
+`contextlib` 30; 35/264 before the web-framework tranche).
+None of `subprocess` (36 files), `http` (28), `socket` (8),
+`importlib` (47), `operator` (14), `ipaddress` (7), `atexit`
+(5), `weakref` (6), `webbrowser` (4), `xml` (4), `tempfile`
+(3), `email` (3), `hmac` (2), `collections` (2), `concurrent`
+(2), `fnmatch` (6), `zipfile`/`gzip` (5), `aiohttp` (147),
+`requests` (18), `markitdown` (166), `fastapi` (7), `flask`
+(6), or `uvicorn` (5) block anything any more, but nearly
+every file they unblocked now fails on its next missing
+import deeper in the graph; 188 files are blocked by 9
+missing imports (9 top-level packages), largest `bs4`
+(174 — BeautifulSoup, reached transitively by most provider
+files), `builtins` (5), `Crypto`/`gpt4all` (2 each). No
+pure-stdlib blockers remain except `builtins`/`signal`
+(5/1 files); the rest are foreign packages (`bs4`, …) that
+belong to `--ffi`/`--bundle`. `--ffi`
 sampled every 6th file **44/44** compile (2026-12-12; a full
 `--ffi` recount is impractical because each entry point re-infers
 its whole dependency graph, ~14 s for large-graph files even

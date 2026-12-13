@@ -6985,7 +6985,7 @@ _SOCKET = r'''
 # over IPv4/IPv6 and AF_UNIX stream/datagram sockets, DNS
 # resolution in connect/bind (getaddrinfo), timeouts via
 # SO_RCVTIMEO/SO_SNDTIMEO, non-blocking mode via os.set_blocking.
-# Limits: no TLS (ssl module is not shimmed), no ancillary data
+# Limits: no ancillary data
 # (sendmsg/recvmsg), getsockopt only for int options set through
 # setsockopt in this process, getaddrinfo returns a single
 # resolved address.  POSIX only (Windows raises OSError ENOSYS
@@ -9195,9 +9195,10 @@ _HTTP_CLIENT = r'''
 #
 # Real HTTP/1.1 client over the socket shim: request/response,
 # Content-Length and chunked bodies, headers, keep-alive
-# basics.  HTTPSConnection raises NotImplementedError (no TLS
-# in the standalone runtime; use --ffi for real ssl).
+# basics.  HTTPSConnection wraps the socket with the ssl shim
+# (real TLS via dlopen()ed OpenSSL; SNI always sent).
 import socket
+import ssl
 from typing import Any
 
 HTTP_PORT = 80
@@ -9702,11 +9703,29 @@ class HTTPSConnection(HTTPConnection):
         HTTPConnection.__init__(
             self, host, port, timeout=timeout,
             source_address=source_address, blocksize=blocksize)
+        self._context = context
+        self._check_hostname = check_hostname
+        self.key_file = key_file
+        self.cert_file = cert_file
 
     def connect(self) -> None:
-        raise NotImplementedError(
-            "pyaot http.client: HTTPS/TLS is not supported in "
-            "the standalone runtime (use --ffi for real ssl)")
+        if self.sock is not None:
+            return
+        context = self._context
+        if context is None:
+            context = ssl.create_default_context()
+            if self.cert_file is not None:
+                context.load_cert_chain(self.cert_file,
+                                        self.key_file)
+            if self._check_hostname is not None:
+                context.check_hostname = \
+                    bool(self._check_hostname)
+            self._context = context
+        HTTPConnection.connect(self)
+        # SNI is always sent (hostname verification itself is
+        # governed by context.check_hostname).
+        self.sock = context.wrap_socket(
+            self.sock, server_hostname=self.host)
 '''
 
 _HTTP_SERVER = r'''
@@ -19981,19 +20000,766 @@ class HtmlDiff:
             "use --ffi for the real stdlib module")
 '''
 
+_SSL = r'''
+# ssl subset (embedded pyaot shim, standalone only; under --ffi
+# the real stdlib module is used).
+#
+# Real TLS: the native _pyaot_ssl layer dlopen()s OpenSSL
+# (libssl.so.3 / libssl.so / libssl.so.1.1) at runtime -- no
+# link-time dependency, and a clear SSLError if libssl is
+# absent (TLS is never faked).  Certificate chain + hostname
+# verification, SNI, ALPN (client offer and server selection),
+# client certificates, password-protected keys, min/max
+# protocol versions, options and cipher lists are applied to
+# the real OpenSSL context.
+#
+# Limits: no MemoryBIO / wrap_bio / SSLObject, no session
+# resumption control, no SNI servername callback, no
+# get_server_certificate, getpeercert() returns only the
+# subject/issuer entries (parsed from the oneline DN), enum
+# types (Purpose, VerifyMode, TLSVersion, Options) are plain
+# int holders rather than enum.Enum, and SSLSocket wraps
+# rather than subclasses socket.socket.
+import base64
+import os
+import socket
+from typing import Any
+
+# Native TLS primitives; only exists in compiled programs
+# (this source is embedded, never imported by CPython).
+import _pyaot_ssl
+
+CERT_NONE = 0
+CERT_OPTIONAL = 1
+CERT_REQUIRED = 2
+
+PROTOCOL_TLS = 2
+PROTOCOL_SSLv23 = 2
+PROTOCOL_TLS_CLIENT = 16
+PROTOCOL_TLS_SERVER = 17
+PROTOCOL_TLSv1 = 3
+PROTOCOL_TLSv1_1 = 4
+PROTOCOL_TLSv1_2 = 5
+
+OP_ALL = 0x80000050
+OP_NO_SSLv2 = 0x01000000
+OP_NO_SSLv3 = 0x02000000
+OP_NO_TLSv1 = 0x04000000
+OP_NO_TLSv1_2 = 0x08000000
+OP_NO_TLSv1_1 = 0x10000000
+OP_NO_TLSv1_3 = 0x20000000
+OP_NO_COMPRESSION = 0x00020000
+OP_CIPHER_SERVER_PREFERENCE = 0x00400000
+OP_SINGLE_ECDH_USE = 0x00080000
+OP_SINGLE_DH_USE = 0x00100000
+OP_ENABLE_MIDDLEBOX_COMPAT = 0x00100000
+_OP_KNOWN_MASK = (OP_NO_SSLv2 | OP_NO_SSLv3 | OP_NO_TLSv1 |
+                  OP_NO_TLSv1_1 | OP_NO_TLSv1_2 | OP_NO_TLSv1_3 |
+                  OP_NO_COMPRESSION |
+                  OP_CIPHER_SERVER_PREFERENCE |
+                  OP_SINGLE_ECDH_USE | OP_SINGLE_DH_USE)
+
+VERIFY_DEFAULT = 0
+VERIFY_CRL_CHECK_LEAF = 4
+VERIFY_CRL_CHECK_CHAIN = 12
+VERIFY_X509_STRICT = 32
+VERIFY_X509_TRUSTED_FIRST = 32768
+
+HAS_ALPN = True
+HAS_NPN = False
+HAS_SNI = True
+HAS_ECDH = True
+HAS_SSLv2 = False
+HAS_SSLv3 = False
+HAS_TLSv1 = True
+HAS_TLSv1_1 = True
+HAS_TLSv1_2 = True
+HAS_TLSv1_3 = True
+HAS_NEVER_CHECK_COMMON_NAME = True
+
+OPENSSL_VERSION = _pyaot_ssl.version()
+OPENSSL_VERSION_NUMBER = 0
+OPENSSL_VERSION_INFO = (0, 0, 0, 0, 0)
+
+
+class Purpose:
+    SERVER_AUTH = 1
+    CLIENT_AUTH = 2
+
+
+class VerifyMode:
+    CERT_NONE = 0
+    CERT_OPTIONAL = 1
+    CERT_REQUIRED = 2
+
+
+class TLSVersion:
+    MINIMUM_SUPPORTED = -2
+    SSLv3 = 768
+    TLSv1 = 769
+    TLSv1_1 = 770
+    TLSv1_2 = 771
+    TLSv1_3 = 772
+    MAXIMUM_SUPPORTED = -1
+
+
+class Options:
+    OP_ALL = OP_ALL
+    OP_NO_SSLv2 = OP_NO_SSLv2
+    OP_NO_SSLv3 = OP_NO_SSLv3
+    OP_NO_TLSv1 = OP_NO_TLSv1
+    OP_NO_TLSv1_1 = OP_NO_TLSv1_1
+    OP_NO_TLSv1_2 = OP_NO_TLSv1_2
+    OP_NO_TLSv1_3 = OP_NO_TLSv1_3
+    OP_NO_COMPRESSION = OP_NO_COMPRESSION
+    OP_CIPHER_SERVER_PREFERENCE = OP_CIPHER_SERVER_PREFERENCE
+    OP_SINGLE_ECDH_USE = OP_SINGLE_ECDH_USE
+    OP_SINGLE_DH_USE = OP_SINGLE_DH_USE
+
+
+class VerifyFlags:
+    VERIFY_DEFAULT = VERIFY_DEFAULT
+    VERIFY_CRL_CHECK_LEAF = VERIFY_CRL_CHECK_LEAF
+    VERIFY_CRL_CHECK_CHAIN = VERIFY_CRL_CHECK_CHAIN
+    VERIFY_X509_STRICT = VERIFY_X509_STRICT
+    VERIFY_X509_TRUSTED_FIRST = VERIFY_X509_TRUSTED_FIRST
+
+
+class SSLError(OSError):
+    pass
+
+
+class SSLZeroReturnError(SSLError):
+    pass
+
+
+class SSLWantReadError(SSLError):
+    pass
+
+
+class SSLWantWriteError(SSLError):
+    pass
+
+
+class SSLEOFError(SSLError):
+    pass
+
+
+class SSLTimeoutError(SSLError):
+    pass
+
+
+class SSLCertVerificationError(SSLError, ValueError):
+    pass
+
+
+CertificateError = SSLCertVerificationError
+
+
+def _require_native() -> None:
+    if not _pyaot_ssl.available():
+        message = _pyaot_ssl.error()
+        raise SSLError(
+            "pyaot ssl: OpenSSL libssl is not available at "
+            "runtime" + (": " + message if message else ""))
+
+
+def _raise_last() -> None:
+    kind = _pyaot_ssl.error_kind()
+    message = _pyaot_ssl.error() or "TLS operation failed"
+    if kind == 2:
+        raise SSLCertVerificationError(message)
+    if kind == 3:
+        raise SSLEOFError(message)
+    if kind == 4:
+        raise SSLWantReadError(message)
+    if kind == 5:
+        raise SSLWantWriteError(message)
+    if kind == 6:
+        raise SSLTimeoutError(message)
+    raise SSLError(message)
+
+
+def _parse_dn(oneline: str) -> Any:
+    # "/CN=localhost/O=Example" (legacy) or "CN = localhost, ..."
+    names = {"CN": "commonName", "O": "organizationName",
+             "OU": "organizationalUnitName",
+             "C": "countryName", "ST": "stateOrProvinceName",
+             "L": "localityName", "emailAddress": "emailAddress",
+             "serialNumber": "serialNumber"}
+    result: list[Any] = []
+    if not oneline:
+        return ()
+    if oneline.startswith("/"):
+        parts = oneline[1:].split("/")
+    else:
+        parts = [part.strip() for part in oneline.split(",")]
+    for part in parts:
+        if "=" not in part:
+            continue
+        key, _, value = part.partition("=")
+        key = key.strip()
+        result.append(((names.get(key, key), value.strip()),))
+    return tuple(result)
+
+
+class SSLSocket:
+    def __init__(self, context: Any, sock: Any,
+                 server_side: bool, server_hostname: Any,
+                 suppress_ragged_eofs: bool):
+        self.context: Any = context
+        self._server_side = server_side
+        self.server_hostname: Any = server_hostname
+        self.suppress_ragged_eofs = suppress_ragged_eofs
+        self.family = sock.family
+        self.type = sock.type
+        self.proto = sock.proto
+        self._timeout: Any = sock.gettimeout()
+        self._fd = sock.detach()
+        self._handle = -1
+        self._closed = False
+        self._handshake_done = False
+
+    def _temp_sock(self) -> Any:
+        # Borrow the fd for plain-socket queries (peer name,
+        # timeouts); the wrapper object must not be closed.
+        return socket.socket(self.family, self.type, self.proto,
+                             fileno=self._fd)
+
+    def do_handshake(self) -> None:
+        if self._handshake_done:
+            return
+        _require_native()
+        context = self.context
+        context._apply_verify_mode()
+        hostname = ""
+        if self.server_hostname:
+            hostname = str(self.server_hostname)
+        check = 1 if (context.check_hostname and
+                      not self._server_side) else 0
+        handle = _pyaot_ssl.wrap(context._handle, self._fd,
+                             1 if self._server_side else 0,
+                             hostname, check)
+        if handle < 0:
+            _raise_last()
+        self._handle = handle
+        self._handshake_done = True
+
+    def _ensure(self) -> None:
+        if self._closed:
+            raise ValueError("I/O operation on closed SSLSocket")
+        if not self._handshake_done:
+            self.do_handshake()
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        self._ensure()
+        data = _pyaot_ssl.read(self._handle, bufsize)
+        if data:
+            return data
+        kind = _pyaot_ssl.error_kind()
+        if kind == 0:
+            return b""
+        if kind == 3 and self.suppress_ragged_eofs:
+            return b""
+        _raise_last()
+        return b""
+
+    def recv_into(self, buffer: Any, nbytes: int = 0,
+                  flags: int = 0) -> int:
+        size = nbytes if nbytes > 0 else len(buffer)
+        data = self.recv(size, flags)
+        for i in range(len(data)):
+            buffer[i] = data[i]
+        return len(data)
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        self._ensure()
+        if isinstance(data, str):
+            data = data.encode()
+        count = _pyaot_ssl.write(self._handle, bytes(data))
+        if count < 0:
+            _raise_last()
+        return count
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        if isinstance(data, str):
+            data = data.encode()
+        view: bytes = bytes(data)
+        sent = 0
+        while sent < len(view):
+            count = self.send(view[sent:])
+            if count == 0:
+                raise SSLEOFError("TLS connection broken")
+            sent += count
+
+    def makefile(self, mode: str = "r", buffering: Any = None,
+                 encoding: Any = None, errors: Any = None,
+                 newline: Any = None) -> Any:
+        if "b" not in mode:
+            mode = mode + "b"
+        return socket._SocketFile(self, mode)
+
+    def getpeercert(self, binary_form: bool = False) -> Any:
+        if binary_form:
+            raise NotImplementedError(
+                "pyaot ssl: getpeercert(binary_form=True) is "
+                "not supported")
+        self._ensure()
+        if self.context.verify_mode == CERT_NONE:
+            return None if self._server_side else {}
+        subject = _pyaot_ssl.peer_cert_subject(self._handle)
+        if not subject:
+            return None if self._server_side else {}
+        issuer = _pyaot_ssl.peer_cert_issuer(self._handle)
+        return {"subject": _parse_dn(subject),
+                "issuer": _parse_dn(issuer)}
+
+    def cipher(self) -> Any:
+        self._ensure()
+        name = _pyaot_ssl.cipher(self._handle)
+        if not name:
+            return None
+        return (name, _pyaot_ssl.tls_version(self._handle),
+                _pyaot_ssl.cipher_bits(self._handle))
+
+    def version(self) -> Any:
+        self._ensure()
+        value = _pyaot_ssl.tls_version(self._handle)
+        return value if value else None
+
+    def selected_alpn_protocol(self) -> Any:
+        self._ensure()
+        value = _pyaot_ssl.selected_alpn(self._handle)
+        return value if value else None
+
+    def selected_npn_protocol(self) -> Any:
+        return None
+
+    def compression(self) -> Any:
+        return None
+
+    def get_channel_binding(self, cb_type: str = "tls-unique") -> Any:
+        raise NotImplementedError(
+            "pyaot ssl: get_channel_binding is not supported")
+
+    def unwrap(self) -> Any:
+        self._ensure()
+        result = _pyaot_ssl.shutdown(self._handle)
+        if result < 0 and _pyaot_ssl.error_kind() not in (0, 3):
+            _raise_last()
+        _pyaot_ssl.close(self._handle)
+        self._handle = -1
+        self._closed = True
+        return socket.socket(self.family, self.type, self.proto,
+                             fileno=self._fd)
+
+    def shutdown(self, how: int) -> None:
+        self._temp_sock().shutdown(how)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._handle >= 0:
+            _pyaot_ssl.close(self._handle)
+            self._handle = -1
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+
+    def detach(self) -> int:
+        if self._handle >= 0:
+            _pyaot_ssl.close(self._handle)
+            self._handle = -1
+        self._closed = True
+        return self._fd
+
+    def fileno(self) -> int:
+        return -1 if self._closed else self._fd
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def settimeout(self, value: Any) -> None:
+        self._timeout = value
+        self._temp_sock().settimeout(value)
+
+    def gettimeout(self) -> Any:
+        return self._timeout
+
+    def setblocking(self, flag: bool) -> None:
+        self.settimeout(None if flag else 0)
+
+    def getblocking(self) -> bool:
+        return self._timeout is None or self._timeout != 0
+
+    def setsockopt(self, level: int, optname: int,
+                   value: Any) -> None:
+        self._temp_sock().setsockopt(level, optname, value)
+
+    def getsockopt(self, level: int, optname: int,
+                   buflen: int = 0) -> Any:
+        return self._temp_sock().getsockopt(level, optname, buflen)
+
+    def getsockname(self) -> Any:
+        return self._temp_sock().getsockname()
+
+    def getpeername(self) -> Any:
+        return self._temp_sock().getpeername()
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+    def __repr__(self) -> str:
+        return ("<ssl.SSLSocket fd=" + str(self.fileno()) +
+                ", family=" + str(self.family) +
+                ", type=" + str(self.type) +
+                ", proto=" + str(self.proto) + ">")
+
+
+class SSLContext:
+    def __init__(self, protocol: int = PROTOCOL_TLS,
+                 cert_reqs: Any = None, keyfile: Any = None,
+                 certfile: Any = None):
+        _require_native()
+        self.protocol = protocol
+        if protocol == PROTOCOL_TLS_SERVER:
+            kind = 1
+        elif protocol == PROTOCOL_TLS_CLIENT:
+            kind = 0
+        else:
+            kind = 2
+        self._server = protocol == PROTOCOL_TLS_SERVER
+        handle = _pyaot_ssl.ctx_new(kind)
+        if handle < 0:
+            _raise_last()
+        self._handle = handle
+        self._check_hostname = False
+        self._verify_mode = CERT_NONE
+        self._options = OP_ALL | OP_NO_SSLv3
+        self._minimum_version = TLSVersion.MINIMUM_SUPPORTED
+        self._maximum_version = TLSVersion.MAXIMUM_SUPPORTED
+        self.verify_flags = VERIFY_X509_TRUSTED_FIRST
+        if protocol == PROTOCOL_TLS_CLIENT:
+            self._verify_mode = CERT_REQUIRED
+            self._check_hostname = True
+            self.load_default_certs(Purpose.SERVER_AUTH)
+        self._apply_verify_mode()
+        if cert_reqs is not None:
+            self.verify_mode = cert_reqs
+        if certfile is not None:
+            self.load_cert_chain(certfile, keyfile)
+
+    def _apply_verify_mode(self) -> None:
+        if self._verify_mode == CERT_NONE:
+            mode = 0
+        elif self._verify_mode == CERT_OPTIONAL:
+            mode = 1
+        elif self._server:
+            mode = 3
+        else:
+            mode = 1
+        _pyaot_ssl.ctx_set_verify(self._handle, mode)
+
+    @property
+    def verify_mode(self) -> int:
+        return self._verify_mode
+
+    @verify_mode.setter
+    def verify_mode(self, value: int) -> None:
+        if value == CERT_NONE and self._check_hostname:
+            raise ValueError(
+                "Cannot set verify_mode to CERT_NONE when "
+                "check_hostname is enabled.")
+        self._verify_mode = int(value)
+        self._apply_verify_mode()
+
+    @property
+    def check_hostname(self) -> bool:
+        return self._check_hostname
+
+    @check_hostname.setter
+    def check_hostname(self, value: bool) -> None:
+        if value and self._verify_mode == CERT_NONE:
+            raise ValueError(
+                "check_hostname requires a SSL context with "
+                "either CERT_OPTIONAL or CERT_REQUIRED")
+        self._check_hostname = bool(value)
+
+    @property
+    def options(self) -> int:
+        return self._options
+
+    @options.setter
+    def options(self, value: int) -> None:
+        self._options = int(value)
+        _pyaot_ssl.ctx_set_options(
+            self._handle, self._options & _OP_KNOWN_MASK)
+
+    @property
+    def minimum_version(self) -> int:
+        return self._minimum_version
+
+    @minimum_version.setter
+    def minimum_version(self, value: int) -> None:
+        self._minimum_version = int(value)
+        self._apply_versions()
+
+    @property
+    def maximum_version(self) -> int:
+        return self._maximum_version
+
+    @maximum_version.setter
+    def maximum_version(self, value: int) -> None:
+        self._maximum_version = int(value)
+        self._apply_versions()
+
+    def _apply_versions(self) -> None:
+        low = self._minimum_version
+        high = self._maximum_version
+        _pyaot_ssl.ctx_set_min_max_proto(
+            self._handle, low if low > 0 else 0,
+            high if high > 0 else 0)
+
+    def load_cert_chain(self, certfile: Any, keyfile: Any = None,
+                        password: Any = None) -> None:
+        if password is not None and callable(password):
+            password = password()
+        if isinstance(password, bytes):
+            password = password.decode()
+        result = _pyaot_ssl.ctx_load_cert_chain(
+            self._handle, str(certfile),
+            str(keyfile) if keyfile is not None else "",
+            str(password) if password is not None else "")
+        if result < 0:
+            _raise_last()
+
+    def load_verify_locations(self, cafile: Any = None,
+                              capath: Any = None,
+                              cadata: Any = None) -> None:
+        if cadata is not None:
+            import tempfile
+            data = cadata
+            if isinstance(data, str):
+                data = data.encode()
+            fd, path = tempfile.mkstemp(prefix="pyaot-ca-",
+                                        suffix=".pem")
+            try:
+                os.write(fd, data)
+                os.close(fd)
+                result = _pyaot_ssl.ctx_load_verify(
+                    self._handle, path, "")
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            if result < 0:
+                _raise_last()
+            return
+        result = _pyaot_ssl.ctx_load_verify(
+            self._handle,
+            str(cafile) if cafile is not None else "",
+            str(capath) if capath is not None else "")
+        if result < 0:
+            _raise_last()
+
+    def load_default_certs(self, purpose: Any = None) -> None:
+        result = _pyaot_ssl.ctx_set_default_verify(self._handle)
+        if result < 0:
+            _raise_last()
+
+    def set_default_verify_paths(self) -> None:
+        self.load_default_certs()
+
+    def set_alpn_protocols(self, protocols: Any) -> None:
+        _pyaot_ssl.ctx_set_alpn(
+            self._handle, ",".join([str(p) for p in protocols]))
+
+    def set_npn_protocols(self, protocols: Any) -> None:
+        raise NotImplementedError(
+            "pyaot ssl: NPN is not supported (use ALPN)")
+
+    def set_ciphers(self, ciphers: str) -> None:
+        result = _pyaot_ssl.ctx_set_ciphers(self._handle,
+                                            str(ciphers))
+        if result < 0:
+            _raise_last()
+
+    def set_ecdh_curve(self, curve_name: str) -> None:
+        raise NotImplementedError(
+            "pyaot ssl: set_ecdh_curve is not supported")
+
+    def set_servername_callback(self, callback: Any) -> None:
+        raise NotImplementedError(
+            "pyaot ssl: SNI servername callback is not "
+            "supported")
+
+    def set_session_id_context(self, session_id: Any) -> None:
+        pass
+
+    def wrap_socket(self, sock: Any, server_side: bool = False,
+                    do_handshake_on_connect: bool = True,
+                    suppress_ragged_eofs: bool = True,
+                    server_hostname: Any = None,
+                    session: Any = None) -> Any:
+        if server_side and server_hostname is not None:
+            raise ValueError(
+                "server_hostname can only be specified in "
+                "client mode")
+        if self._check_hostname and not server_side and \
+                not server_hostname:
+            raise ValueError(
+                "check_hostname requires server_hostname")
+        result: Any = SSLSocket(self, sock, server_side,
+                                server_hostname,
+                                suppress_ragged_eofs)
+        if do_handshake_on_connect:
+            try:
+                result.do_handshake()
+            except Exception:
+                result.close()
+                raise
+        return result
+
+    def wrap_bio(self, incoming: Any, outgoing: Any,
+                 server_side: bool = False,
+                 server_hostname: Any = None,
+                 session: Any = None) -> Any:
+        raise NotImplementedError(
+            "pyaot ssl: wrap_bio/MemoryBIO is not supported "
+            "in the standalone runtime")
+
+    def __repr__(self) -> str:
+        return "<ssl.SSLContext protocol=" + str(self.protocol) + ">"
+
+
+def create_default_context(purpose: Any = Purpose.SERVER_AUTH,
+                           cafile: Any = None,
+                           capath: Any = None,
+                           cadata: Any = None) -> Any:
+    if purpose == Purpose.CLIENT_AUTH:
+        context: Any = SSLContext(PROTOCOL_TLS_SERVER)
+    else:
+        context = SSLContext(PROTOCOL_TLS_CLIENT)
+    if cafile is not None or capath is not None or \
+            cadata is not None:
+        context.load_verify_locations(cafile=cafile,
+                                      capath=capath,
+                                      cadata=cadata)
+    else:
+        context.load_default_certs(purpose)
+    return context
+
+
+def _create_unverified_context(protocol: int = PROTOCOL_TLS,
+                               cert_reqs: Any = CERT_NONE,
+                               check_hostname: bool = False,
+                               purpose: Any = Purpose.SERVER_AUTH,
+                               certfile: Any = None,
+                               keyfile: Any = None,
+                               cafile: Any = None,
+                               capath: Any = None,
+                               cadata: Any = None) -> Any:
+    context: Any = SSLContext(PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = CERT_NONE
+    if certfile is not None:
+        context.load_cert_chain(certfile, keyfile)
+    return context
+
+
+class _DefaultVerifyPaths:
+    def __init__(self):
+        self.cafile: Any = os.environ.get("SSL_CERT_FILE")
+        self.capath: Any = os.environ.get("SSL_CERT_DIR")
+        self.openssl_cafile_env = "SSL_CERT_FILE"
+        self.openssl_cafile = self.cafile
+        self.openssl_capath_env = "SSL_CERT_DIR"
+        self.openssl_capath = self.capath
+
+    def __repr__(self) -> str:
+        return ("DefaultVerifyPaths(cafile=" + repr(self.cafile) +
+                ", capath=" + repr(self.capath) + ")")
+
+
+def get_default_verify_paths() -> Any:
+    return _DefaultVerifyPaths()
+
+
+def DER_cert_to_PEM_cert(der_cert_bytes: Any) -> str:
+    encoded = base64.b64encode(bytes(der_cert_bytes)).decode()
+    lines: list[Any] = []
+    for i in range(0, len(encoded), 64):
+        lines.append(encoded[i:i + 64])
+    return ("-----BEGIN CERTIFICATE-----\n" + "\n".join(lines) +
+            "\n-----END CERTIFICATE-----\n")
+
+
+def PEM_cert_to_DER_cert(pem_cert_string: str) -> bytes:
+    body = ""
+    for line in pem_cert_string.splitlines():
+        line = line.strip()
+        if line and not line.startswith("-----"):
+            body += line
+    return base64.b64decode(body.encode())
+
+
+class MemoryBIO:
+    def __init__(self, *args: Any, **kwargs: Any):
+        raise NotImplementedError(
+            "pyaot ssl: MemoryBIO is not supported in the "
+            "standalone runtime")
+
+
+class SSLObject:
+    def __init__(self, *args: Any, **kwargs: Any):
+        raise NotImplementedError(
+            "pyaot ssl: SSLObject/wrap_bio is not supported "
+            "in the standalone runtime")
+
+
+def get_server_certificate(addr: Any, ssl_version: Any = None,
+                           ca_certs: Any = None) -> str:
+    raise NotImplementedError(
+        "pyaot ssl: get_server_certificate is not supported "
+        "in the standalone runtime")
+
+
+def cert_time_to_seconds(cert_time: str) -> int:
+    raise NotImplementedError(
+        "pyaot ssl: cert_time_to_seconds is not supported "
+        "in the standalone runtime")
+
+
+def match_hostname(cert: Any, hostname: str) -> None:
+    raise NotImplementedError(
+        "pyaot ssl: match_hostname is not supported; hostname "
+        "verification happens in the handshake")
+'''
+
 _HTTPCORE = r'''
 # Shared HTTP client core for the aiohttp/requests shims
 # (embedded pyaot shim, standalone only).
 #
 # Real HTTP/1.1 over the http.client + socket shims: redirects,
 # gzip, cookies, query params, basic auth from URL, http://
-# proxies (absolute-URI form).  Limits: no TLS -- https:// and
-# wss:// raise TlsError (documented; use --ffi for real ssl);
-# response bodies are fully buffered (streaming APIs iterate
-# over the buffer); no connection pooling/keep-alive reuse.
+# proxies (absolute-URI form), https:// via the ssl shim (real
+# TLS through dlopen()ed OpenSSL; verify / ssl_context threaded
+# through fetch()).  Limits: https through a proxy (CONNECT)
+# raises TlsError; response bodies are fully buffered
+# (streaming APIs iterate over the buffer); no connection
+# pooling/keep-alive reuse.
 import base64
 import gzip
 import http.client
+import ssl
 import urllib.parse
 from typing import Any
 
@@ -20213,10 +20979,38 @@ def _jar_set(jar: list, name: str, value: str) -> list:
     return jar
 
 
+_context_cache: dict[Any, Any] = {}
+
+
+def _context_for(verify: Any, ssl_context: Any) -> Any:
+    # Contexts are cached: each one holds a native OpenSSL
+    # context handle, so creating one per request would exhaust
+    # the handle table on long-lived clients.
+    if ssl_context is not None:
+        return ssl_context
+    if verify is False:
+        key = "unverified"
+    elif isinstance(verify, str):
+        key = "cafile:" + verify
+    else:
+        key = "default"
+    context = _context_cache.get(key)
+    if context is None:
+        if verify is False:
+            context = ssl._create_unverified_context()
+        elif isinstance(verify, str):
+            context = ssl.create_default_context(cafile=verify)
+        else:
+            context = ssl.create_default_context()
+        _context_cache[key] = context
+    return context
+
+
 def fetch(method: str, url: str, headers: Any = None,
           body: Any = None, timeout: Any = None,
           allow_redirects: bool = True, max_redirects: int = 30,
-          proxy: Any = None, cookies: Any = None) -> Any:
+          proxy: Any = None, cookies: Any = None,
+          verify: Any = True, ssl_context: Any = None) -> Any:
     jar: list[Any] = []
     if cookies:
         if hasattr(cookies, "items"):
@@ -20229,19 +21023,15 @@ def fetch(method: str, url: str, headers: Any = None,
     for _hop in range(max_redirects + 2):
         parsed = urllib.parse.urlparse(current_url)
         scheme = parsed.scheme.lower() if parsed.scheme else "http"
-        if scheme in ("https", "wss"):
-            raise TlsError(
-                "pyaot: HTTPS/TLS is not supported in the "
-                "standalone runtime (no ssl shim); use --ffi "
-                "for real TLS: " + current_url)
-        if scheme not in ("http", "ws"):
+        if scheme not in ("http", "ws", "https", "wss"):
             raise ConnError("unsupported URL scheme: " + scheme)
+        use_tls = scheme in ("https", "wss")
         host = parsed.hostname
         if not host:
             raise ConnError("invalid URL (no host): " + current_url)
         port = parsed.port
         if port is None or int(port) < 0:
-            port = 80
+            port = 443 if use_tls else 80
         path = parsed.path if parsed.path else "/"
         if parsed.query:
             path = path + "?" + parsed.query
@@ -20268,8 +21058,14 @@ def fetch(method: str, url: str, headers: Any = None,
             proxy_text = str(proxy)
             if proxy_text.startswith("https://"):
                 raise TlsError(
-                    "pyaot: https proxies need TLS (not "
-                    "supported standalone): " + proxy_text)
+                    "pyaot: https proxies (CONNECT over TLS) "
+                    "are not supported standalone: " +
+                    proxy_text)
+            if use_tls:
+                raise TlsError(
+                    "pyaot: https through an http proxy needs "
+                    "CONNECT (not supported standalone): " +
+                    current_url)
             pparsed = urllib.parse.urlparse(
                 proxy_text if "://" in proxy_text
                 else "http://" + proxy_text)
@@ -20289,8 +21085,13 @@ def fetch(method: str, url: str, headers: Any = None,
                     ptoken = base64.b64encode(
                         (puser + ":" + ppass).encode()).decode()
                     hdrs["Proxy-Authorization"] = "Basic " + ptoken
-        conn = http.client.HTTPConnection(
-            connect_host, connect_port, timeout=timeout)
+        if use_tls:
+            conn = http.client.HTTPSConnection(
+                connect_host, connect_port, timeout=timeout,
+                context=_context_for(verify, ssl_context))
+        else:
+            conn = http.client.HTTPConnection(
+                connect_host, connect_port, timeout=timeout)
         try:
             conn.request(current_method, request_target,
                          body=current_body,
@@ -20300,6 +21101,8 @@ def fetch(method: str, url: str, headers: Any = None,
             resp_headers = CIMultiDict(resp.getheaders())
             status = int(resp.status)
             reason = str(resp.reason)
+        except ssl.SSLError as exc:
+            raise TlsError(str(exc))
         except TimeoutError as exc:
             raise TimeoutErr(str(exc))
         except OSError as exc:
@@ -20349,8 +21152,9 @@ _AIOHTTP = r'''
 # async iteration over lines), raise_for_status, ClientTimeout,
 # TCPConnector/BaseConnector/UnixConnector, FormData, CookieJar,
 # ClientError hierarchy, WSMsgType.
-# Limits: real HTTP only -- https:// raises ClientConnectorError
-# (no TLS in the standalone runtime; use --ffi); bodies are
+# Limits: https:// works via the ssl shim (ssl=/ssl_context=
+# on TCPConnector or per-request; ssl=False disables verify);
+# bodies are
 # fully buffered before the response is returned (streaming
 # iterates the buffer, not the socket); requests run
 # synchronously inside the coroutine (no concurrent I/O);
@@ -20489,6 +21293,8 @@ class TCPConnector(BaseConnector):
         super().__init__()
         self._limit = limit
         self._limit_per_host = limit_per_host
+        self._ssl = ssl
+        self._ssl_context = ssl_context
 
 
 class UnixConnector(BaseConnector):
@@ -20856,6 +21662,23 @@ class ClientSession:
                 cookies[str(key)] = str(value)
         timeout = kwargs.get("timeout", self._timeout)
         proxy = kwargs.get("proxy", self._proxy)
+        ssl_param = kwargs.get("ssl", None)
+        ssl_context = kwargs.get("ssl_context", None)
+        if ssl_param is None and self._connector is not None:
+            ssl_param = getattr(self._connector, "_ssl", None)
+        if ssl_context is None and self._connector is not None:
+            ssl_context = getattr(self._connector,
+                                  "_ssl_context", None)
+        verify: Any = True
+        if ssl_context is None:
+            if ssl_param is False:
+                verify = False
+            elif ssl_param is True or ssl_param is None:
+                verify = True
+            elif hasattr(ssl_param, "wrap_socket"):
+                ssl_context = ssl_param
+            elif isinstance(ssl_param, str):
+                verify = ssl_param
         allow_redirects = kwargs.get("allow_redirects", True)
         max_redirects = int(kwargs.get("max_redirects", 30))
         try:
@@ -20864,7 +21687,8 @@ class ClientSession:
                 timeout=_timeout_value(timeout),
                 allow_redirects=bool(allow_redirects),
                 max_redirects=max_redirects, proxy=proxy,
-                cookies=cookies)
+                cookies=cookies, verify=verify,
+                ssl_context=ssl_context)
         except _core.TlsError as exc:
             raise ClientConnectorError(str(exc))
         except _core.TimeoutErr as exc:
@@ -20989,12 +21813,13 @@ _REQUESTS = r'''
 # headers/content/text/json/ok/url/history/cookies,
 # raise_for_status, iter_content/iter_lines, data/json/files
 # bodies, params, auth, timeout, proxies (http), redirects.
-# Limits: real HTTP only -- https:// raises SSLError (no TLS
-# in the standalone runtime; use --ffi); bodies are fully
+# Limits: https:// works via the ssl shim (verify= True/False/
+# CA-bundle path, cert= client certificate); bodies are fully
 # buffered (stream=True still buffers; iter_* iterate the
 # buffer); no connection pooling.
 import base64
 import json
+import ssl
 from typing import Any
 
 import _pyaot_httpcore as _core
@@ -21408,13 +22233,30 @@ class Session:
             scheme = full_url.split("://")[0]
             proxy = proxies.get(scheme) or proxies.get("http")
         allow_redirects = kwargs.get("allow_redirects", True)
+        verify = kwargs.get("verify", self.verify)
+        cert = kwargs.get("cert", self.cert)
+        ssl_context = None
+        if cert is not None:
+            if verify is False:
+                ssl_context = ssl._create_unverified_context()
+            elif isinstance(verify, str):
+                ssl_context = ssl.create_default_context(
+                    cafile=verify)
+            else:
+                ssl_context = ssl.create_default_context()
+            if isinstance(cert, (list, tuple)):
+                ssl_context.load_cert_chain(
+                    cert[0], cert[1] if len(cert) > 1 else None)
+            else:
+                ssl_context.load_cert_chain(cert)
         try:
             raw = _core.fetch(
                 method, full_url, headers=headers, body=body,
                 timeout=timeout,
                 allow_redirects=bool(allow_redirects),
                 max_redirects=int(self.max_redirects),
-                proxy=proxy, cookies=cookies)
+                proxy=proxy, cookies=cookies, verify=verify,
+                ssl_context=ssl_context)
         except _core.TlsError as exc:
             raise SSLError(str(exc))
         except _core.TimeoutErr as exc:
@@ -21502,6 +22344,9445 @@ from requests import (
     TooManyRedirects, URLRequired, UnrewindableBodyError)
 '''
 
+_PYAOT_WEBCORE = r'''
+# _pyaot_webcore: shared web-framework core (embedded pyaot shim,
+# standalone only; also runs under CPython for testing).
+#
+# Real HTTP/1.1 + WebSocket server transport over the socket shim,
+# request/response data containers, route-pattern matching
+# (FastAPI/Starlette {x} style and Flask <x> style), handler
+# parameter injection driven by the compiler's __pyaot_params__ /
+# __pyaot_marker:<param> function metadata (falling back to
+# inspect.signature under CPython), and JSON-able conversion.
+#
+# Limits (documented, not faked): the server is sequential (one
+# connection at a time, Connection: close, no keep-alive reuse);
+# request bodies are fully buffered; TLS only via a duck-typed
+# ssl_context object with wrap_socket() supplied by the ssl shim;
+# a handler parameter annotated with a model class whose class
+# object is not available at runtime (standalone pyaot: annotation
+# is source text only) receives the parsed JSON dict instead of a
+# constructed model instance -- under CPython the real annotation
+# class is constructed when possible.
+import asyncio
+import base64
+import hashlib
+import inspect
+import json
+import socket
+from typing import Any
+
+
+# ------------------------------------------------------------------
+# small helpers
+# ------------------------------------------------------------------
+
+class _Required:
+    def __repr__(self) -> str:
+        return "..."
+
+
+REQUIRED = _Required()
+
+
+class ValidationError(Exception):
+    """Carries a FastAPI-style list of error dicts (loc/msg/type)."""
+
+    def __init__(self, errors: Any):
+        super().__init__("validation error")
+        self.errors = errors
+
+
+class WebSocketDisconnect(Exception):
+    def __init__(self, code: int = 1000, reason: str = ""):
+        super().__init__(reason)
+        self.code = code
+        self.reason = reason
+
+
+def is_awaitable(value: Any) -> bool:
+    return value is not None and hasattr(value, "__await__")
+
+
+async def _drive(coro: Any) -> Any:
+    return await coro
+
+
+def run_coro(coro: Any) -> Any:
+    # asyncio.run(any_coro) does not drive an Any-typed coroutine
+    # in standalone pyaot; wrapping it in an async def that awaits
+    # it does (verified).  Under CPython this is equivalent.
+    return asyncio.run(_drive(coro))
+
+
+async def call_maybe_async(fn: Any, args: Any = None,
+                           kwargs: Any = None) -> Any:
+    if args is None:
+        args = []
+    if kwargs is None:
+        kwargs = {}
+    result = fn(*args, **kwargs)
+    if is_awaitable(result):
+        result = await result
+    return result
+
+
+def _hex(value: int) -> str:
+    digits = "0123456789abcdef"
+    if value == 0:
+        return "0"
+    out = ""
+    while value > 0:
+        out = digits[value % 16] + out
+        value = value // 16
+    return out
+
+
+def join_bytes(chunks: Any) -> bytes:
+    # b"".join(list) yields b"" in compiled pyaot (verified);
+    # concatenate manually.
+    result = b""
+    for chunk in chunks:
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        result = result + bytes(chunk)
+    return result
+
+
+def unquote(text: str, plus: bool = False) -> str:
+    if plus:
+        text = text.replace("+", " ")
+    if "%" not in text:
+        return text
+    out: Any = []
+    raw: Any = bytearray()
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "%" and i + 2 < len(text) + 0 and i + 3 <= len(text):
+            try:
+                raw.append(int(text[i + 1:i + 3], 16))
+                i += 3
+                continue
+            except Exception:
+                pass
+        if raw:
+            out.append(bytes(raw).decode("utf-8", "replace"))
+            raw = bytearray()
+        out.append(ch)
+        i += 1
+    if raw:
+        out.append(bytes(raw).decode("utf-8", "replace"))
+    return "".join(out)
+
+
+def quote(text: str, safe: str = "/") -> str:
+    out: Any = []
+    for ch in str(text):
+        if (ch.isalnum() or ch in "-_.~" or ch in safe):
+            out.append(ch)
+        else:
+            for byte in ch.encode("utf-8"):
+                hex_text = _hex(byte).upper()
+                if len(hex_text) < 2:
+                    hex_text = "0" + hex_text
+                out.append("%" + hex_text)
+    return "".join(out)
+
+
+def parse_query_string(query_string: str) -> Any:
+    """-> dict[str, list[str]] preserving order of first sight."""
+    result: Any = {}
+    if not query_string:
+        return result
+    for part in query_string.split("&"):
+        if not part:
+            continue
+        if "=" in part:
+            name = part.split("=", 1)[0]
+            value = part.split("=", 1)[1]
+        else:
+            name = part
+            value = ""
+        name = unquote(name, True)
+        value = unquote(value, True)
+        if name in result:
+            result[name] = result[name] + [value]
+        else:
+            result[name] = [value]
+    return result
+
+
+def parse_cookies(header_value: Any) -> Any:
+    result: Any = {}
+    if not header_value:
+        return result
+    for part in str(header_value).split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" in part:
+            name = part.split("=", 1)[0].strip()
+            value = part.split("=", 1)[1].strip()
+        else:
+            name = part
+            value = ""
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            value = value[1:-1]
+        result[name] = unquote(value)
+    return result
+
+
+STATUS_REASONS = {
+    100: "Continue", 101: "Switching Protocols",
+    102: "Processing", 103: "Early Hints",
+    200: "OK", 201: "Created", 202: "Accepted",
+    203: "Non-Authoritative Information", 204: "No Content",
+    205: "Reset Content", 206: "Partial Content",
+    207: "Multi-Status", 208: "Already Reported",
+    226: "IM Used",
+    300: "Multiple Choices", 301: "Moved Permanently",
+    302: "Found", 303: "See Other", 304: "Not Modified",
+    307: "Temporary Redirect", 308: "Permanent Redirect",
+    400: "Bad Request", 401: "Unauthorized",
+    402: "Payment Required", 403: "Forbidden", 404: "Not Found",
+    405: "Method Not Allowed", 406: "Not Acceptable",
+    407: "Proxy Authentication Required", 408: "Request Timeout",
+    409: "Conflict", 410: "Gone", 411: "Length Required",
+    412: "Precondition Failed", 413: "Request Entity Too Large",
+    414: "Request-URI Too Long", 415: "Unsupported Media Type",
+    416: "Requested Range Not Satisfiable",
+    417: "Expectation Failed", 418: "I'm a Teapot",
+    421: "Misdirected Request", 422: "Unprocessable Entity",
+    423: "Locked", 424: "Failed Dependency", 425: "Too Early",
+    426: "Upgrade Required", 428: "Precondition Required",
+    429: "Too Many Requests",
+    431: "Request Header Fields Too Large",
+    451: "Unavailable For Legal Reasons",
+    500: "Internal Server Error", 501: "Not Implemented",
+    502: "Bad Gateway", 503: "Service Unavailable",
+    504: "Gateway Timeout", 505: "HTTP Version Not Supported",
+    507: "Insufficient Storage", 511: "Network Authentication Required",
+}
+
+
+# ------------------------------------------------------------------
+# Headers
+# ------------------------------------------------------------------
+
+def header_pairs(headers: Any) -> Any:
+    """Normalize dict / Headers / list-of-pairs / ASGI byte pairs."""
+    pairs: Any = []
+    if headers is None:
+        return pairs
+    if hasattr(headers, "_pairs"):
+        for pair in headers._pairs:
+            pairs.append((str(pair[0]), str(pair[1])))
+        return pairs
+    if hasattr(headers, "items"):
+        for key in headers:
+            pairs.append((str(key), str(headers[key])))
+        return pairs
+    for pair in headers:
+        name = pair[0]
+        value = pair[1]
+        if isinstance(name, bytes):
+            name = name.decode("latin-1")
+        if isinstance(value, bytes):
+            value = value.decode("latin-1")
+        pairs.append((str(name), str(value)))
+    return pairs
+
+
+class Headers:
+    """Case-insensitive multi-value header mapping (mutable)."""
+
+    def __init__(self, headers: Any = None, raw: Any = None):
+        if raw is not None:
+            self._pairs: Any = header_pairs(raw)
+        else:
+            self._pairs = header_pairs(headers)
+
+    @property
+    def raw(self) -> Any:
+        return self.raw_list()
+
+    def raw_list(self) -> Any:
+        result: Any = []
+        for pair in self._pairs:
+            result.append((str(pair[0]).encode("latin-1"),
+                           str(pair[1]).encode("latin-1")))
+        return result
+
+    def get(self, name: str, default: Any = None) -> Any:
+        lower = str(name).lower()
+        for pair in self._pairs:
+            if str(pair[0]).lower() == lower:
+                return pair[1]
+        return default
+
+    def get_list(self, name: str, default: Any = None) -> Any:
+        lower = str(name).lower()
+        values: Any = []
+        for pair in self._pairs:
+            if str(pair[0]).lower() == lower:
+                values.append(pair[1])
+        if values:
+            return values
+        return default if default is not None else []
+
+    def __getitem__(self, name: str) -> str:
+        value = self.get(name)
+        if value is None:
+            raise KeyError(name)
+        return str(value)
+
+    def __setitem__(self, name: str, value: Any) -> None:
+        lower = str(name).lower()
+        kept: Any = []
+        for pair in self._pairs:
+            if str(pair[0]).lower() != lower:
+                kept.append(pair)
+        kept.append((str(name), str(value)))
+        self._pairs = kept
+
+    def __delitem__(self, name: str) -> None:
+        lower = str(name).lower()
+        kept: Any = []
+        found = False
+        for pair in self._pairs:
+            if str(pair[0]).lower() == lower:
+                found = True
+            else:
+                kept.append(pair)
+        if not found:
+            raise KeyError(name)
+        self._pairs = kept
+
+    def append(self, name: str, value: Any) -> None:
+        self._pairs = self._pairs + [(str(name), str(value))]
+
+    def setdefault(self, name: str, value: Any) -> Any:
+        existing = self.get(name)
+        if existing is not None:
+            return existing
+        self.append(name, value)
+        return value
+
+    def update(self, other: Any) -> None:
+        for pair in header_pairs(other):
+            self[pair[0]] = pair[1]
+
+    def __contains__(self, name: str) -> bool:
+        return self.get(name) is not None
+
+    def keys(self) -> Any:
+        seen: Any = []
+        lowered: Any = []
+        for pair in self._pairs:
+            low = str(pair[0]).lower()
+            if low not in lowered:
+                lowered.append(low)
+                seen.append(pair[0])
+        return seen
+
+    def values(self) -> Any:
+        return [self.get(key) for key in self.keys()]
+
+    def items(self) -> Any:
+        return [(key, self.get(key)) for key in self.keys()]
+
+    def multi_items(self) -> Any:
+        return list(self._pairs)
+
+    def __iter__(self) -> Any:
+        for key in self.keys():
+            yield key
+
+    def __len__(self) -> int:
+        return len(self.keys())
+
+    def copy(self) -> Any:
+        return Headers(list(self._pairs))
+
+    def __repr__(self) -> str:
+        return "Headers(" + repr(self._pairs) + ")"
+
+
+# ------------------------------------------------------------------
+# UploadFile / in-memory file
+# ------------------------------------------------------------------
+
+class MemFile:
+    """BytesIO-like file object (sync read/write/seek/tell)."""
+
+    def __init__(self, data: bytes = b""):
+        self._data: Any = bytes(data)
+        self._pos = 0
+        self.closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunk = self._data[self._pos:]
+            self._pos = len(self._data)
+            return chunk
+        chunk = self._data[self._pos:self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+    def write(self, data: Any) -> int:
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        data = bytes(data)
+        before = self._data[:self._pos]
+        after = self._data[self._pos + len(data):]
+        self._data = before + data + after
+        self._pos += len(data)
+        return len(data)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 0:
+            self._pos = offset
+        elif whence == 1:
+            self._pos += offset
+        else:
+            self._pos = len(self._data) + offset
+        if self._pos < 0:
+            self._pos = 0
+        return self._pos
+
+    def tell(self) -> int:
+        return self._pos
+
+    def getvalue(self) -> bytes:
+        return self._data
+
+    def close(self) -> None:
+        self.closed = True
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def __iter__(self) -> Any:
+        while True:
+            line = self.readline()
+            if not line:
+                break
+            yield line
+
+    def readline(self, size: int = -1) -> bytes:
+        start = self._pos
+        idx = self._data.find(b"\n", start)
+        if idx < 0:
+            end = len(self._data)
+        else:
+            end = idx + 1
+        if size is not None and size >= 0:
+            end = min(end, start + size)
+        self._pos = end
+        return self._data[start:end]
+
+
+class UploadFile:
+    """Starlette/FastAPI-style uploaded file (buffered in memory)."""
+
+    def __init__(self, filename: Any = None, content_type: Any = None,
+                 data: bytes = b"", headers: Any = None,
+                 file: Any = None, size: Any = None):
+        self.filename = filename
+        self.content_type = content_type
+        if file is not None:
+            self.file: Any = file
+            try:
+                self._data: Any = bytes(file.getvalue())
+            except Exception:
+                self._data = bytes(data)
+        else:
+            self._data = bytes(data)
+            self.file = MemFile(self._data)
+        self.size = size if size is not None else len(self._data)
+        self.headers = Headers(headers)
+
+    async def read(self, size: int = -1) -> bytes:
+        return self.file.read(size)
+
+    async def write(self, data: Any) -> int:
+        written = self.file.write(data)
+        self._data = self.file.getvalue()
+        self.size = len(self._data)
+        return written
+
+    async def seek(self, offset: int, whence: int = 0) -> int:
+        return self.file.seek(offset, whence)
+
+    async def close(self) -> None:
+        self.file.close()
+
+    def tell(self) -> int:
+        return self.file.tell()
+
+    def __repr__(self) -> str:
+        return ("UploadFile(filename=" + repr(self.filename) +
+                ", size=" + repr(self.size) + ")")
+
+
+# ------------------------------------------------------------------
+# RequestData / ResponseData
+# ------------------------------------------------------------------
+
+class RequestData:
+    def __init__(self, method: str = "GET", path: str = "/",
+                 query_string: str = "", headers: Any = None,
+                 body: bytes = b"", client: Any = None,
+                 server: Any = None, scheme: str = "http",
+                 http_version: str = "1.1", raw_path: Any = None):
+        self.method = str(method).upper()
+        self.path = path
+        self.raw_path = raw_path if raw_path is not None else path
+        self.query_string = query_string
+        self.query_params: Any = parse_query_string(query_string)
+        self.headers = Headers(headers)
+        self.body: Any = bytes(body)
+        self.client = client
+        self.server = server
+        self.scheme = scheme
+        self.http_version = http_version
+        self.cookies: Any = parse_cookies(self.headers.get("cookie"))
+        self.path_params: Any = {}
+        self._json_cache: Any = None
+        self._json_parsed = False
+        self._form_cache: Any = None
+        self._files_cache: Any = None
+        ctype = self.headers.get("content-type") or ""
+        self.content_type = str(ctype).split(";")[0].strip().lower()
+        self._conn: Any = None
+        self._reader: Any = None
+
+
+    def json(self) -> Any:
+        if not self._json_parsed:
+            self._json_parsed = True
+            if self.body:
+                text: str = self.body.decode("utf-8")
+                self._json_cache = json.loads(text)
+            else:
+                self._json_cache = None
+        return self._json_cache
+
+    def _parse_form(self) -> None:
+        if self._form_cache is not None:
+            return
+        form: Any = {}
+        files: Any = {}
+        ctype = self.headers.get("content-type") or ""
+        if self.content_type == "multipart/form-data":
+            boundary = ""
+            for part in str(ctype).split(";"):
+                part = part.strip()
+                if part.startswith("boundary="):
+                    boundary = part[len("boundary="):].strip()
+                    if len(boundary) >= 2 and boundary[0] == '"':
+                        boundary = boundary[1:-1]
+            if boundary:
+                _parse_multipart(self.body, boundary, form, files)
+        elif self.body:
+            form = parse_query_string(self.body.decode("utf-8",
+                                                       "replace"))
+        self._form_cache = form
+        self._files_cache = files
+
+    def form(self) -> Any:
+        """dict[str, list[str]] of form fields."""
+        self._parse_form()
+        return self._form_cache
+
+    def files(self) -> Any:
+        """dict[str, list[UploadFile]] of uploaded files."""
+        self._parse_form()
+        return self._files_cache
+
+
+def _parse_multipart(body: bytes, boundary: str, form: Any,
+                     files: Any) -> None:
+    delimiter = b"--" + boundary.encode("utf-8")
+    parts = body.split(delimiter)
+    for part in parts:
+        if not part or part in (b"--", b"--\r\n", b"\r\n"):
+            continue
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        elif part.startswith(b"\n"):
+            part = part[1:]
+        if part.endswith(b"--"):
+            part = part[:-2]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        elif part.endswith(b"\n"):
+            part = part[:-1]
+        split_at = part.find(b"\r\n\r\n")
+        sep_len = 4
+        if split_at < 0:
+            split_at = part.find(b"\n\n")
+            sep_len = 2
+        if split_at < 0:
+            continue
+        header_blob = part[:split_at].decode("latin-1")
+        content = part[split_at + sep_len:]
+        disposition = ""
+        part_ctype = None
+        for line in header_blob.split("\n"):
+            line = line.strip()
+            lower = line.lower()
+            if lower.startswith("content-disposition:"):
+                disposition = line.split(":", 1)[1].strip()
+            elif lower.startswith("content-type:"):
+                part_ctype = line.split(":", 1)[1].strip()
+        name = None
+        filename = None
+        for piece in disposition.split(";"):
+            piece = piece.strip()
+            if piece.startswith("name="):
+                name = piece[5:].strip().strip('"')
+            elif piece.startswith("filename="):
+                filename = piece[9:].strip().strip('"')
+        if name is None:
+            continue
+        if filename is not None:
+            upload = UploadFile(filename=filename,
+                                content_type=part_ctype,
+                                data=content)
+            if name in files:
+                files[name] = files[name] + [upload]
+            else:
+                files[name] = [upload]
+        else:
+            value = content.decode("utf-8", "replace")
+            if name in form:
+                form[name] = form[name] + [value]
+            else:
+                form[name] = [value]
+
+
+class ResponseData:
+    def __init__(self, status: int = 200, headers: Any = None,
+                 body: Any = b"", background: Any = None):
+        self.status = int(status)
+        self.headers: Any = header_pairs(headers)
+        self.body: Any = body
+        self.background: Any = background
+
+    def body_bytes(self) -> bytes:
+        if isinstance(self.body, bytes):
+            return self.body
+        if isinstance(self.body, str):
+            return self.body.encode("utf-8")
+        chunks: Any = []
+        for chunk in self.body:
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8")
+            chunks.append(bytes(chunk))
+        return join_bytes(chunks)
+
+
+# ------------------------------------------------------------------
+# route patterns
+# ------------------------------------------------------------------
+
+_CONVERTERS = ("str", "int", "float", "path", "uuid")
+
+
+def compile_route(pattern: str) -> Any:
+    """Compile {name}, {name:int|float|path|str}, <name>,
+    <int:name>, <float:name>, <path:name> patterns.
+
+    Returns dict with pattern/segments/params.  A segment may mix
+    static text and one parameter (e.g. /files/{name}.txt)."""
+    if not pattern:
+        pattern = "/"
+    segments: Any = []
+    params: Any = []
+    raw_segments = pattern.split("/")
+    for raw in raw_segments:
+        segment: Any = {"text": raw, "name": None,
+                        "converter": "str", "prefix": "",
+                        "suffix": ""}
+        name = None
+        converter = "str"
+        prefix = ""
+        suffix = ""
+        if "{" in raw and "}" in raw:
+            start = raw.find("{")
+            end = raw.find("}", start)
+            inner = raw[start + 1:end]
+            prefix = raw[:start]
+            suffix = raw[end + 1:]
+            if ":" in inner:
+                name = inner.split(":", 1)[0]
+                converter = inner.split(":", 1)[1]
+            else:
+                name = inner
+        elif "<" in raw and ">" in raw:
+            start = raw.find("<")
+            end = raw.find(">", start)
+            inner = raw[start + 1:end]
+            prefix = raw[:start]
+            suffix = raw[end + 1:]
+            if ":" in inner:
+                converter = inner.split(":", 1)[0]
+                name = inner.split(":", 1)[1]
+            else:
+                name = inner
+        if name is not None:
+            if converter not in _CONVERTERS:
+                converter = "str"
+            segment["name"] = name
+            segment["converter"] = converter
+            segment["prefix"] = prefix
+            segment["suffix"] = suffix
+            params.append(name)
+        segments.append(segment)
+    return {"pattern": pattern, "segments": segments,
+            "params": params}
+
+
+def _convert_path_value(value: str, converter: str) -> Any:
+    if converter == "int":
+        return int(value)
+    if converter == "float":
+        return float(value)
+    return value
+
+
+def match_route(compiled: Any, path: str) -> Any:
+    """-> dict of path params (converted) or None."""
+    if isinstance(compiled, str):
+        compiled = compile_route(compiled)
+    segments = compiled["segments"]
+    parts = path.split("/")
+    result: Any = {}
+    idx = 0
+    for seg_idx in range(len(segments)):
+        segment = segments[seg_idx]
+        name = segment["name"]
+        if name is not None and segment["converter"] == "path" \
+                and not segment["prefix"] and not segment["suffix"]:
+            rest = "/".join(parts[idx:])
+            if seg_idx == len(segments) - 1:
+                result[name] = unquote(rest)
+                idx = len(parts)
+                continue
+            # path converter mid-pattern: consume up to the point
+            # where the remaining static segments can match.
+            remaining = len(segments) - seg_idx - 1
+            if len(parts) - idx < remaining + 1:
+                return None
+            take = len(parts) - idx - remaining
+            result[name] = unquote("/".join(parts[idx:idx + take]))
+            idx += take
+            continue
+        if idx >= len(parts):
+            return None
+        part = parts[idx]
+        idx += 1
+        if name is None:
+            if part != segment["text"]:
+                return None
+            continue
+        prefix = segment["prefix"]
+        suffix = segment["suffix"]
+        if prefix and not part.startswith(prefix):
+            return None
+        if suffix and not part.endswith(suffix):
+            return None
+        value = part[len(prefix):]
+        if suffix:
+            value = value[:len(value) - len(suffix)]
+        if value == "" and segment["converter"] != "path":
+            return None
+        try:
+            result[name] = _convert_path_value(unquote(value),
+                                               segment["converter"])
+        except Exception:
+            return None
+    if idx != len(parts):
+        return None
+    return result
+
+
+def build_path(compiled: Any, params: Any) -> str:
+    if isinstance(compiled, str):
+        compiled = compile_route(compiled)
+    out: Any = []
+    for segment in compiled["segments"]:
+        name = segment["name"]
+        if name is None:
+            out.append(segment["text"])
+        else:
+            value = params[name] if name in params else ""
+            if segment["converter"] == "path":
+                text = quote(str(value), "/")
+            else:
+                text = quote(str(value), "")
+            out.append(segment["prefix"] + text + segment["suffix"])
+    return "/".join(out)
+
+
+# ------------------------------------------------------------------
+# parameter metadata + conversion + injection
+# ------------------------------------------------------------------
+
+_PRIMITIVES = ("int", "float", "str", "bool", "bytes", "dict",
+               "list", "Any", "any")
+
+
+def _annotation_name(annotation: Any) -> str:
+    if annotation is None:
+        return ""
+    if isinstance(annotation, str):
+        return annotation
+    name = getattr(annotation, "__name__", None)
+    if name:
+        return str(name)
+    text = str(annotation)
+    # typing constructs: typing.Optional[int] -> Optional[int]
+    if text.startswith("typing."):
+        text = text[len("typing."):]
+    return text
+
+
+def _literal_default(source: str) -> Any:
+    """Parse a default-value source snippet (pyaot metadata)."""
+    text = source.strip()
+    if text in ("None", ""):
+        return None
+    if text == "True":
+        return True
+    if text == "False":
+        return False
+    if text == "...":
+        return REQUIRED
+    if len(text) >= 2 and text[0] in ("'", '"') \
+            and text[-1] == text[0]:
+        inner = text[1:-1]
+        return inner.replace("\\'", "'").replace('\\"', '"') \
+            .replace("\\\\", "\\").replace("\\n", "\n") \
+            .replace("\\t", "\t")
+    try:
+        return int(text)
+    except Exception:
+        pass
+    try:
+        return float(text)
+    except Exception:
+        pass
+    if text in ("[]", "list()"):
+        return []
+    if text in ("{}", "dict()"):
+        return {}
+    return REQUIRED  # not statically a literal: treat as required
+
+
+
+class _SourceMarker:
+    """Marker reconstructed from annotation/default source when
+    the compiler could not evaluate the marker expression."""
+
+    def __init__(self, kind: str, default: Any = None,
+                 alias: Any = None):
+        self._pyaot_marker_kind = kind
+        self.default: Any = default
+        self.alias = alias
+        self.dependency: Any = None
+        self.embed: Any = None
+
+
+def _source_marker(annotation: str, default_src: str,
+                   param_default: Any) -> Any:
+    text = annotation + " " + default_src
+    for name, kind in (("Depends", "depends"), ("Query", "query"),
+                       ("Header", "header"), ("Cookie", "cookie"),
+                       ("Form", "form"), ("File", "file"),
+                       ("Body", "body"), ("Path", "path")):
+        if name + "(" in text:
+            if kind == "depends":
+                return None
+            return _SourceMarker(kind, default=param_default)
+    return None
+
+
+def parse_params(fn: Any) -> Any:
+    """-> list of dicts: name, kind (pos/kwonly/vararg/kwarg),
+    annotation (source text), annotation_obj (class or None,
+    CPython only), has_default, default, marker (object or None).
+    """
+    target = fn
+    spec = getattr(target, "__pyaot_params__", None)
+    if spec is None and hasattr(target, "__call__"):
+        call = getattr(target, "__call__", None)
+        if call is not None:
+            spec = getattr(call, "__pyaot_params__", None)
+            if spec is not None:
+                target = call
+    if spec is not None:
+        params: Any = []
+        for line in str(spec).split("\n"):
+            if not line:
+                continue
+            fields = line.split("\t")
+            while len(fields) < 4:
+                fields.append("")
+            name = fields[0]
+            marker = getattr(fn, "__pyaot_marker:" + name, None)
+            if marker is None and target is not fn:
+                marker = getattr(target, "__pyaot_marker:" + name,
+                                 None)
+            default_src = fields[3]
+            has_default = default_src != ""
+            default = None
+            if marker is not None:
+                default = marker
+            elif has_default:
+                default = _literal_default(default_src)
+                marker = _source_marker(fields[2], default_src,
+                                        default)
+            else:
+                marker = _source_marker(fields[2], default_src,
+                                        REQUIRED)
+            params.append({
+                "name": name, "kind": fields[1],
+                "annotation": fields[2], "annotation_obj": None,
+                "has_default": has_default, "default": default,
+                "marker": marker,
+            })
+        return params
+    # CPython fallback
+    try:
+        signature = inspect.signature(fn)
+    except Exception:
+        return []
+    params = []
+    for param in signature.parameters.values():
+        kind = "pos"
+        kind_text = str(param.kind)
+        if "VAR_POSITIONAL" in kind_text:
+            kind = "vararg"
+        elif "VAR_KEYWORD" in kind_text:
+            kind = "kwarg"
+        elif "KEYWORD_ONLY" in kind_text:
+            kind = "kwonly"
+        annotation = ""
+        annotation_obj = None
+        ann = param.annotation
+        if str(ann) != "<class 'inspect._empty'>" \
+                and ann is not inspect.Parameter.empty:
+            annotation = _annotation_name(ann)
+            if isinstance(ann, type):
+                annotation_obj = ann
+        has_default = param.default is not inspect.Parameter.empty
+        default = param.default if has_default else None
+        marker = None
+        if has_default and hasattr(default, "_pyaot_marker_kind"):
+            marker = default
+        params.append({
+            "name": param.name, "kind": kind,
+            "annotation": annotation,
+            "annotation_obj": annotation_obj,
+            "has_default": has_default, "default": default,
+            "marker": marker,
+        })
+    return params
+
+
+def _unwrap_optional(annotation: str) -> Any:
+    """-> (inner, is_optional)"""
+    text = annotation.strip()
+    for prefix in ("Optional[", "typing.Optional["):
+        if text.startswith(prefix) and text.endswith("]"):
+            return (text[len(prefix):-1].strip(), True)
+    if "|" in text:
+        pieces = [piece.strip() for piece in text.split("|")]
+        non_none = [piece for piece in pieces
+                    if piece not in ("None", "NoneType")]
+        if len(non_none) == 1 and len(pieces) > 1:
+            return (non_none[0], True)
+    return (text, False)
+
+
+def _list_inner(annotation: str) -> Any:
+    text = annotation.strip()
+    for prefix in ("list[", "List[", "typing.List[", "Sequence[",
+                   "typing.Sequence["):
+        if text.startswith(prefix) and text.endswith("]"):
+            return text[len(prefix):-1].strip()
+    return None
+
+
+def _is_list_annotation(annotation: str) -> bool:
+    inner = _unwrap_optional(annotation)[0].strip()
+    if _list_inner(inner) is not None:
+        return True
+    return inner.split("[")[0].split(".")[-1].strip() in (
+        "list", "List")
+
+
+def convert_value(value: Any, annotation_src: Any) -> Any:
+    """Convert a string (or already-typed) value per annotation
+    source text.  Raises ValueError on failure."""
+    annotation = _annotation_name(annotation_src).strip()
+    if not annotation or annotation in ("Any", "any", "str"):
+        return value
+    inner_opt = _unwrap_optional(annotation)
+    if inner_opt[1]:
+        if value is None or value == "":
+            return None
+        return convert_value(value, inner_opt[0])
+    inner_list = _list_inner(annotation)
+    if inner_list is not None:
+        if isinstance(value, list):
+            return [convert_value(item, inner_list)
+                    for item in value]
+        return [convert_value(value, inner_list)]
+    base = annotation.split("[")[0].split(".")[-1]
+    if base == "int":
+        if isinstance(value, bool):
+            return int(value)
+        return int(str(value).strip())
+    if base == "float":
+        return float(str(value).strip())
+    if base == "bool":
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in ("true", "1", "yes", "on", "t", "y"):
+            return True
+        if text in ("false", "0", "no", "off", "f", "n", ""):
+            return False
+        raise ValueError("invalid boolean: " + str(value))
+    if base == "bytes":
+        if isinstance(value, bytes):
+            return value
+        return str(value).encode("utf-8")
+    if base in ("dict", "Dict"):
+        if isinstance(value, dict):
+            return value
+        text_value: str = str(value)
+        return json.loads(text_value)
+    if base in ("list", "List"):
+        if isinstance(value, list):
+            return value
+        return [value]
+    return value
+
+
+def jsonable(obj: Any) -> Any:
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, bytes):
+        return obj.decode("utf-8", "replace")
+    if isinstance(obj, dict):
+        result: Any = {}
+        for key in obj:
+            result[str(key)] = jsonable(obj[key])
+        return result
+    if isinstance(obj, (list, tuple)):
+        return [jsonable(item) for item in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [jsonable(item) for item in obj]
+    if hasattr(obj, "model_dump"):
+        return jsonable(obj.model_dump())
+    if hasattr(obj, "dict") and callable(getattr(obj, "dict")) \
+            and hasattr(obj, "__fields__"):
+        return jsonable(obj.dict())
+    if hasattr(obj, "isoformat"):
+        try:
+            return obj.isoformat()
+        except Exception:
+            pass
+    if hasattr(obj, "__dict__"):
+        data = obj.__dict__
+        if isinstance(data, dict) and data:
+            result = {}
+            for key in data:
+                if not str(key).startswith("_"):
+                    result[str(key)] = jsonable(data[key])
+            if result:
+                return result
+    return str(obj)
+
+
+def clean_endpoint_name(name: Any) -> str:
+    text = str(name or "endpoint")
+    prefix = "_pyaot_undecorated_"
+    if text.startswith(prefix):
+        text = text[len(prefix):]
+        # strip trailing _<digits> uniquifier
+        idx = len(text)
+        while idx > 0 and text[idx - 1].isdigit():
+            idx -= 1
+        if idx > 0 and idx < len(text) and text[idx - 1] == "_":
+            text = text[:idx - 1]
+    return text
+
+
+def _validation_error(loc: Any, msg: str, err_type: str) -> Any:
+    return {"loc": loc, "msg": msg, "type": err_type}
+
+
+def _is_model_annotation(annotation: str) -> bool:
+    if not annotation:
+        return False
+    inner = _unwrap_optional(annotation)[0]
+    if _list_inner(inner) is not None:
+        return False
+    base = inner.split("[")[0].split(".")[-1].strip()
+    if base in _PRIMITIVES:
+        return False
+    if base in ("Request", "WebSocket", "Response", "UploadFile",
+                "HTTPConnection", "BackgroundTasks", "State"):
+        return False
+    return True
+
+
+def _construct_model(param: Any, data: Any) -> Any:
+    """Construct annotation class from body data when the class
+    object is available (CPython); otherwise return data as-is."""
+    cls = param.get("annotation_obj")
+    if cls is None or not isinstance(data, dict):
+        return data
+    if hasattr(cls, "model_validate"):
+        try:
+            return cls.model_validate(data)
+        except Exception:
+            return data
+    try:
+        return cls(**data)
+    except Exception:
+        return data
+
+
+async def inject_call(fn: Any, ctx: Any, extra: Any = None) -> Any:
+    """Call fn with parameters injected from ctx.
+
+    ctx keys: request, websocket, response_obj, path_params,
+    query (dict of lists), headers (Headers), cookies, data
+    (RequestData), app, scope, background_tasks.
+    Raises ValidationError with FastAPI-style error dicts.
+    """
+    if extra is None:
+        extra = {}
+    params = parse_params(fn)
+    # A bare endpoint taking just (request)/(websocket) or no
+    # params at all still goes through the general path below.
+    kwargs: Any = {}
+    errors: Any = []
+    data = ctx.get("data")
+    query = ctx.get("query") or {}
+    headers = ctx.get("headers")
+    cookies = ctx.get("cookies") or {}
+    path_params = ctx.get("path_params") or {}
+    method = str(ctx.get("method") or "GET").upper()
+    body_methods = method in ("POST", "PUT", "PATCH", "DELETE")
+    for param in params:
+        name = param["name"]
+        kind = param["kind"]
+        if name in ("self", "cls") or kind in ("vararg", "kwarg"):
+            continue
+        annotation = param["annotation"] or ""
+        base_ann = _unwrap_optional(annotation)[0] \
+            .split("[")[0].split(".")[-1].strip()
+        marker = param["marker"]
+        if name in extra:
+            kwargs[name] = extra[name]
+            continue
+        if base_ann in ("Request", "HTTPConnection") \
+                or name == "request":
+            if ctx.get("request") is not None:
+                kwargs[name] = ctx["request"]
+                continue
+        if base_ann == "WebSocket" or name == "websocket":
+            if ctx.get("websocket") is not None:
+                kwargs[name] = ctx["websocket"]
+                continue
+        if base_ann == "Response" or name == "response":
+            if ctx.get("response_obj") is not None:
+                kwargs[name] = ctx["response_obj"]
+                continue
+        if base_ann == "BackgroundTasks" \
+                or name == "background_tasks":
+            if ctx.get("background_tasks") is not None:
+                kwargs[name] = ctx["background_tasks"]
+                continue
+        marker_kind = None
+        if marker is not None:
+            marker_kind = getattr(marker, "_pyaot_marker_kind", None)
+        if marker_kind == "depends":
+            dependency = getattr(marker, "dependency", None)
+            if dependency is None:
+                dependency = param["annotation_obj"]
+            if dependency is None:
+                errors.append(_validation_error(
+                    ["depends", name], "missing dependency",
+                    "value_error"))
+                continue
+            kwargs[name] = await inject_call(dependency, ctx)
+            continue
+        alias = None
+        marker_default = REQUIRED
+        if marker is not None:
+            alias = getattr(marker, "alias", None)
+            marker_default = getattr(marker, "default", REQUIRED)
+        lookup = alias if alias else name
+        found = False
+        value = None
+        loc_kind = "query"
+        if marker_kind == "header":
+            loc_kind = "header"
+            header_name = lookup.replace("_", "-") \
+                if not alias else lookup
+            if headers is not None:
+                if _is_list_annotation(annotation):
+                    values = headers.get_list(header_name)
+                    if values:
+                        found = True
+                        value = values
+                else:
+                    raw = headers.get(header_name)
+                    if raw is not None:
+                        found = True
+                        value = raw
+        elif marker_kind == "cookie":
+            loc_kind = "cookie"
+            if lookup in cookies:
+                found = True
+                value = cookies[lookup]
+        elif marker_kind == "path":
+            loc_kind = "path"
+            if lookup in path_params:
+                found = True
+                value = path_params[lookup]
+        elif marker_kind in ("form", "file"):
+            loc_kind = "body"
+            if data is not None:
+                files = data.files()
+                form = data.form()
+                if lookup in files:
+                    found = True
+                    uploads = files[lookup]
+                    if _is_list_annotation(annotation):
+                        value = uploads
+                    else:
+                        value = uploads[0]
+                elif lookup in form:
+                    found = True
+                    values = form[lookup]
+                    if _is_list_annotation(annotation):
+                        value = values
+                    else:
+                        value = values[0]
+        elif marker_kind == "body":
+            loc_kind = "body"
+            body = _body_json(ctx)
+            if getattr(marker, "embed", False) \
+                    and isinstance(body, dict) and lookup in body:
+                found = True
+                value = body[lookup]
+            elif body is not None:
+                found = True
+                value = _construct_model(param, body) \
+                    if _is_model_annotation(annotation) else body
+        elif marker_kind == "query":
+            loc_kind = "query"
+            if lookup in query:
+                found = True
+                values = query[lookup]
+                if _is_list_annotation(annotation):
+                    value = values
+                else:
+                    value = values[0]
+        else:
+            # No marker: path, then files/form (when a form body
+            # was sent), then query, then JSON body.
+            if name in path_params:
+                loc_kind = "path"
+                found = True
+                value = path_params[name]
+            elif base_ann == "UploadFile" and data is not None:
+                loc_kind = "body"
+                files = data.files()
+                if name in files:
+                    found = True
+                    value = files[name][0]
+                elif len(files) == 1:
+                    for key in files:
+                        found = True
+                        value = files[key][0]
+            elif data is not None and body_methods \
+                    and data.content_type in (
+                        "multipart/form-data",
+                        "application/x-www-form-urlencoded") \
+                    and (name in data.files()
+                         or name in data.form()):
+                loc_kind = "body"
+                files = data.files()
+                form = data.form()
+                if name in files:
+                    found = True
+                    uploads = files[name]
+                    if _is_list_annotation(annotation):
+                        value = uploads
+                    else:
+                        value = uploads[0]
+                else:
+                    found = True
+                    values = form[name]
+                    if _is_list_annotation(annotation):
+                        value = values
+                    else:
+                        value = values[0]
+            elif name in query:
+                loc_kind = "query"
+                found = True
+                values = query[name]
+                if _is_list_annotation(annotation):
+                    value = values
+                else:
+                    value = values[0]
+            elif body_methods and data is not None and data.body:
+                body = _body_json(ctx)
+                if isinstance(body, dict) and name in body \
+                        and not _is_model_annotation(annotation):
+                    loc_kind = "body"
+                    found = True
+                    value = body[name]
+                elif (_is_model_annotation(annotation)
+                        or base_ann in ("dict", "Dict", "list",
+                                        "List")) \
+                        and body is not None:
+                    loc_kind = "body"
+                    found = True
+                    value = _construct_model(param, body)
+        if found:
+            try:
+                if isinstance(value, UploadFile) \
+                        or (isinstance(value, list) and value
+                            and isinstance(value[0], UploadFile)):
+                    kwargs[name] = value
+                elif _is_model_annotation(annotation) \
+                        and isinstance(value, dict):
+                    kwargs[name] = _construct_model(param, value)
+                else:
+                    kwargs[name] = convert_value(value, annotation)
+            except Exception:
+                errors.append(_validation_error(
+                    [loc_kind, name],
+                    "value is not a valid " +
+                    (base_ann or "value"),
+                    "type_error." + (base_ann or "value")))
+            continue
+        # Not found: defaults / optional / required.
+        if marker is not None:
+            if marker_default is REQUIRED:
+                errors.append(_validation_error(
+                    [loc_kind, name], "field required",
+                    "value_error.missing"))
+            else:
+                kwargs[name] = marker_default
+            continue
+        if param["has_default"]:
+            default = param["default"]
+            if default is REQUIRED:
+                errors.append(_validation_error(
+                    [loc_kind, name], "field required",
+                    "value_error.missing"))
+            else:
+                kwargs[name] = default
+            continue
+        if _unwrap_optional(annotation)[1]:
+            kwargs[name] = None
+            continue
+        errors.append(_validation_error(
+            [loc_kind, name], "field required",
+            "value_error.missing"))
+    if errors:
+        raise ValidationError(errors)
+    if not params and not kwargs:
+        # Callable instance / class whose parameter metadata is
+        # not available (e.g. HTTPBearer() instance under pyaot:
+        # __call__ carries no __pyaot_params__).  Try no-arg,
+        # then with the request injected.
+        try:
+            result = fn()
+        except TypeError:
+            request_obj = ctx.get("request")
+            if request_obj is None or type(fn).__name__ in (
+                    "function", "builtin_function_or_method",
+                    "method"):
+                raise
+            try:
+                result = fn(request=request_obj)
+            except TypeError:
+                result = fn(request_obj)
+        if is_awaitable(result):
+            result = await result
+        return result
+    result = fn(**kwargs)
+    if is_awaitable(result):
+        result = await result
+    return result
+
+
+def _body_json(ctx: Any) -> Any:
+    data = ctx.get("data")
+    if data is None or not data.body:
+        return None
+    try:
+        return data.json()
+    except Exception:
+        raise ValidationError([_validation_error(
+            ["body"], "invalid JSON", "value_error.json")])
+
+
+# ------------------------------------------------------------------
+# HTTP wire protocol
+# ------------------------------------------------------------------
+
+class _ConnReader:
+    """Buffered reader over a socket-like object (recv)."""
+
+    def __init__(self, conn: Any, buffer: bytes = b""):
+        self.conn: Any = conn
+        self.buffer: Any = bytes(buffer)
+
+    def _fill(self) -> bool:
+        chunk = self.conn.recv(65536)
+        if not chunk:
+            return False
+        self.buffer = self.buffer + bytes(chunk)
+        return True
+
+    def readline(self, limit: int = 65536) -> bytes:
+        while b"\n" not in self.buffer:
+            if len(self.buffer) > limit:
+                break
+            if not self._fill():
+                break
+        idx = self.buffer.find(b"\n")
+        if idx < 0:
+            line = self.buffer
+            self.buffer = b""
+            return line
+        line = self.buffer[:idx + 1]
+        self.buffer = self.buffer[idx + 1:]
+        return line
+
+    def read_exactly(self, count: int) -> bytes:
+        while len(self.buffer) < count:
+            if not self._fill():
+                break
+        chunk = self.buffer[:count]
+        self.buffer = self.buffer[count:]
+        return chunk
+
+    def read_some(self, count: int) -> bytes:
+        if self.buffer:
+            chunk = self.buffer[:count]
+            self.buffer = self.buffer[count:]
+            return chunk
+        return bytes(self.conn.recv(count))
+
+
+def read_http_request(conn: Any, server: Any = None,
+                      scheme: str = "http",
+                      reader: Any = None) -> Any:
+    """Read one HTTP request from conn -> RequestData or None."""
+    if reader is None:
+        reader = _ConnReader(conn)
+    line = reader.readline()
+    while line in (b"\r\n", b"\n"):
+        line = reader.readline()
+    if not line:
+        return None
+    text = line.decode("latin-1").strip()
+    parts = text.split(" ")
+    if len(parts) < 2:
+        return None
+    method = parts[0]
+    target = parts[1]
+    version = "1.1"
+    if len(parts) >= 3 and parts[2].startswith("HTTP/"):
+        version = parts[2][5:]
+    pairs: Any = []
+    while True:
+        header_line = reader.readline()
+        if header_line in (b"\r\n", b"\n", b""):
+            break
+        header_text = header_line.decode("latin-1").rstrip("\r\n")
+        if ":" not in header_text:
+            continue
+        name = header_text.split(":", 1)[0].strip()
+        value = header_text.split(":", 1)[1].strip()
+        pairs.append((name, value))
+    headers = Headers(pairs)
+    body = b""
+    transfer = str(headers.get("transfer-encoding") or "").lower()
+    if "chunked" in transfer:
+        chunks: Any = []
+        while True:
+            size_line = reader.readline().strip()
+            if not size_line:
+                break
+            size_text = size_line.split(b";")[0]
+            try:
+                size = int(size_text.decode("latin-1"), 16)
+            except Exception:
+                break
+            if size == 0:
+                # trailers until blank line
+                while True:
+                    trailer = reader.readline()
+                    if trailer in (b"\r\n", b"\n", b""):
+                        break
+                break
+            chunks.append(reader.read_exactly(size))
+            reader.readline()  # trailing CRLF
+        body = join_bytes(chunks)
+    else:
+        length = headers.get("content-length")
+        if length is not None:
+            try:
+                count = int(str(length).strip())
+            except Exception:
+                count = 0
+            if count > 0:
+                if str(headers.get("expect") or "").lower() \
+                        == "100-continue":
+                    conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+                body = reader.read_exactly(count)
+    if "?" in target:
+        raw_path = target.split("?", 1)[0]
+        query_string = target.split("?", 1)[1]
+    else:
+        raw_path = target
+        query_string = ""
+    # absolute-form target (proxy style)
+    if "://" in raw_path:
+        after = raw_path.split("://", 1)[1]
+        slash = after.find("/")
+        raw_path = after[slash:] if slash >= 0 else "/"
+    path = unquote(raw_path)
+    client = None
+    try:
+        peer = conn.getpeername()
+        if peer:
+            client = (str(peer[0]), int(peer[1]))
+    except Exception:
+        client = None
+    request = RequestData(method=method, path=path,
+                          query_string=query_string, headers=pairs,
+                          body=body, client=client, server=server,
+                          scheme=scheme, http_version=version,
+                          raw_path=raw_path)
+    request._conn = conn
+    request._reader = reader
+    return request
+
+
+def write_response(conn: Any, response: Any,
+                   request: Any = None) -> None:
+    """Write a ResponseData (body bytes or list of chunks)."""
+    status = int(response.status)
+    reason = STATUS_REASONS.get(status, "")
+    headers = Headers(response.headers)
+    body = response.body
+    chunks: Any = None
+    if isinstance(body, (bytes, str)):
+        data = body.encode("utf-8") if isinstance(body, str) \
+            else bytes(body)
+        if headers.get("content-length") is None \
+                and status not in (204, 304):
+            headers.append("content-length", str(len(data)))
+        chunks = [data]
+    else:
+        chunks = []
+        total = 0
+        for chunk in body:
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8")
+            chunk = bytes(chunk)
+            chunks.append(chunk)
+            total += len(chunk)
+        if headers.get("content-length") is None \
+                and status not in (204, 304):
+            headers.append("content-length", str(total))
+    if headers.get("connection") is None:
+        headers.append("connection", "close")
+    head = "HTTP/1.1 " + str(status) + " " + reason + "\r\n"
+    for pair in headers._pairs:
+        head += str(pair[0]) + ": " + str(pair[1]) + "\r\n"
+    head += "\r\n"
+    conn.sendall(head.encode("latin-1"))
+    if request is not None and request.method == "HEAD":
+        return
+    for chunk in chunks:
+        if chunk:
+            conn.sendall(chunk)
+
+
+# ------------------------------------------------------------------
+# WebSocket wire protocol
+# ------------------------------------------------------------------
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def websocket_accept_key(key: str) -> str:
+    digest = hashlib.sha1((key + _WS_GUID).encode("utf-8")).digest()
+    return base64.b64encode(digest).decode("latin-1")
+
+
+class WSConnection:
+    """Server-side WebSocket framing over a socket-like object."""
+
+    def __init__(self, conn: Any, reader: Any = None):
+        self.conn: Any = conn
+        self.reader: Any = reader if reader is not None \
+            else _ConnReader(conn)
+        self.closed = False
+        self.close_code = 1000
+        self.close_reason = ""
+
+    def handshake(self, request: Any, subprotocol: Any = None,
+                  extra_headers: Any = None) -> None:
+        key = request.headers.get("sec-websocket-key") or ""
+        lines = ["HTTP/1.1 101 Switching Protocols",
+                 "Upgrade: websocket",
+                 "Connection: Upgrade",
+                 "Sec-WebSocket-Accept: " +
+                 websocket_accept_key(str(key))]
+        if subprotocol:
+            lines.append("Sec-WebSocket-Protocol: " +
+                         str(subprotocol))
+        for pair in header_pairs(extra_headers):
+            lines.append(str(pair[0]) + ": " + str(pair[1]))
+        self.conn.sendall(("\r\n".join(lines) + "\r\n\r\n")
+                          .encode("latin-1"))
+
+    def send_frame(self, opcode: int, payload: bytes) -> None:
+        payload = bytes(payload)
+        header: Any = bytearray()
+        header.append(0x80 | opcode)
+        length = len(payload)
+        if length < 126:
+            header.append(length)
+        elif length < 65536:
+            header.append(126)
+            header.append((length >> 8) & 255)
+            header.append(length & 255)
+        else:
+            header.append(127)
+            for shift in (56, 48, 40, 32, 24, 16, 8, 0):
+                header.append((length >> shift) & 255)
+        self.conn.sendall(bytes(header) + payload)
+
+    def send_text(self, text: str) -> None:
+        self.send_frame(1, str(text).encode("utf-8"))
+
+    def send_bytes(self, data: bytes) -> None:
+        self.send_frame(2, bytes(data))
+
+    def send_close(self, code: int = 1000, reason: str = "") -> None:
+        if self.closed:
+            return
+        self.closed = True
+        payload = bytes([(code >> 8) & 255, code & 255]) + \
+            str(reason).encode("utf-8")
+        try:
+            self.send_frame(8, payload)
+        except Exception:
+            pass
+
+    def receive_message(self) -> Any:
+        """-> ("text", str) | ("bytes", bytes) | ("close", code,
+        reason).  Ping is answered with pong transparently."""
+        fragments: Any = []
+        fragment_opcode = 0
+        while True:
+            head = self.reader.read_exactly(2)
+            if len(head) < 2:
+                self.closed = True
+                return ("close", 1006, "")
+            first = head[0]
+            second = head[1]
+            fin = (first & 0x80) != 0
+            opcode = first & 0x0F
+            masked = (second & 0x80) != 0
+            length = second & 0x7F
+            if length == 126:
+                ext = self.reader.read_exactly(2)
+                length = (ext[0] << 8) | ext[1]
+            elif length == 127:
+                ext = self.reader.read_exactly(8)
+                length = 0
+                for byte in ext:
+                    length = (length << 8) | byte
+            mask_key = b""
+            if masked:
+                mask_key = self.reader.read_exactly(4)
+            payload = self.reader.read_exactly(length) \
+                if length else b""
+            if masked and payload:
+                unmasked: Any = bytearray()
+                for i in range(len(payload)):
+                    unmasked.append(payload[i] ^ mask_key[i % 4])
+                payload = bytes(unmasked)
+            if opcode == 9:  # ping
+                try:
+                    self.send_frame(10, payload)
+                except Exception:
+                    pass
+                continue
+            if opcode == 10:  # pong
+                continue
+            if opcode == 8:  # close
+                code = 1000
+                reason = ""
+                if len(payload) >= 2:
+                    code = (payload[0] << 8) | payload[1]
+                    reason = payload[2:].decode("utf-8", "replace")
+                self.close_code = code
+                self.close_reason = reason
+                if not self.closed:
+                    self.send_close(code, "")
+                self.closed = True
+                return ("close", code, reason)
+            if opcode in (1, 2):
+                fragment_opcode = opcode
+                fragments = [payload]
+            elif opcode == 0:
+                fragments.append(payload)
+            else:
+                continue
+            if fin:
+                data = join_bytes(fragments)
+                if fragment_opcode == 1:
+                    return ("text", data.decode("utf-8", "replace"))
+                return ("bytes", data)
+
+
+# ------------------------------------------------------------------
+# ASGI / WSGI servers (sequential)
+# ------------------------------------------------------------------
+
+def scope_from_request(request: Any, app: Any = None) -> Any:
+    headers: Any = []
+    for pair in request.headers._pairs:
+        headers.append([str(pair[0]).lower().encode("latin-1"),
+                        str(pair[1]).encode("latin-1")])
+    scope: Any = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": request.http_version,
+        "method": request.method,
+        "scheme": request.scheme,
+        "path": request.path,
+        "raw_path": str(request.raw_path).encode("latin-1"),
+        "query_string": request.query_string.encode("latin-1"),
+        "root_path": "",
+        "headers": headers,
+        "client": request.client,
+        "server": request.server,
+        "state": {},
+    }
+    if app is not None:
+        scope["app"] = app
+    return scope
+
+
+def request_data_from_scope(scope: Any, body: bytes = b"") -> Any:
+    query = scope.get("query_string") or b""
+    if isinstance(query, bytes):
+        query = query.decode("latin-1")
+    data = RequestData(
+        method=scope.get("method") or "GET",
+        path=scope.get("path") or "/",
+        query_string=query,
+        headers=scope.get("headers") or [],
+        body=body,
+        client=scope.get("client"),
+        server=scope.get("server"),
+        scheme=scope.get("scheme") or "http",
+        http_version=scope.get("http_version") or "1.1")
+    data.path_params = dict(scope.get("path_params") or {})
+    return data
+
+
+class _AsgiSender:
+    """Incremental ASGI http sender writing to the socket."""
+
+    def __init__(self, conn: Any, request: Any):
+        self.conn: Any = conn
+        self.request: Any = request
+        self.started = False
+        self.chunked = False
+        self.status = 200
+        self.finished = False
+
+    async def send(self, message: Any) -> None:
+        msg_type = message.get("type")
+        if msg_type == "http.response.start":
+            self.status = int(message.get("status") or 200)
+            headers = Headers(message.get("headers") or [])
+            if headers.get("content-length") is None \
+                    and self.status not in (204, 304):
+                headers.append("transfer-encoding", "chunked")
+                self.chunked = True
+            if headers.get("connection") is None:
+                headers.append("connection", "close")
+            reason = STATUS_REASONS.get(self.status, "")
+            head = "HTTP/1.1 " + str(self.status) + " " + \
+                reason + "\r\n"
+            for pair in headers._pairs:
+                head += str(pair[0]) + ": " + str(pair[1]) + "\r\n"
+            head += "\r\n"
+            self.conn.sendall(head.encode("latin-1"))
+            self.started = True
+        elif msg_type == "http.response.body":
+            body = message.get("body") or b""
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            more = bool(message.get("more_body"))
+            if self.request.method != "HEAD" and body:
+                if self.chunked:
+                    size_line = _hex(len(body)) + "\r\n"
+                    self.conn.sendall(size_line.encode("latin-1")
+                                      + bytes(body) + b"\r\n")
+                else:
+                    self.conn.sendall(bytes(body))
+            if not more:
+                if self.chunked and self.request.method != "HEAD":
+                    self.conn.sendall(b"0\r\n\r\n")
+                self.finished = True
+        elif msg_type == "http.response.pathsend":
+            # Not negotiated; ignore (app should not send it).
+            pass
+
+
+def _is_websocket_request(request: Any) -> bool:
+    upgrade = str(request.headers.get("upgrade") or "").lower()
+    return upgrade == "websocket"
+
+
+async def _run_startup(app: Any) -> None:
+    hook = getattr(app, "_pyaot_startup", None)
+    if hook is not None:
+        result = hook()
+        if is_awaitable(result):
+            await result
+
+
+async def _run_shutdown(app: Any) -> None:
+    hook = getattr(app, "_pyaot_shutdown", None)
+    if hook is not None:
+        result = hook()
+        if is_awaitable(result):
+            await result
+
+
+def serve_asgi(app: Any, host: str = "127.0.0.1", port: int = 8000,
+               ssl_context: Any = None, log: Any = None,
+               should_exit: Any = None) -> None:
+    """Sequential real HTTP + WebSocket ASGI server.
+
+    One connection at a time; Connection: close.  ssl_context is
+    duck-typed: wrap_socket(sock, server_side=True) -> socket-like
+    with recv/sendall/close (provided by the ssl shim)."""
+    scheme = "https" if ssl_context is not None else "http"
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        server_sock.setsockopt(socket.SOL_SOCKET,
+                               socket.SO_REUSEADDR, 1)
+    except Exception:
+        pass
+    server_sock.bind((host, int(port)))
+    server_sock.listen(128)
+    try:
+        server_sock.settimeout(0.5)
+    except Exception:
+        pass
+    if log is not None:
+        log("Serving on " + scheme + "://" + str(host) + ":" +
+            str(port))
+    try:
+        run_coro(_run_startup(app))
+    except Exception:
+        pass
+    try:
+        while True:
+            if should_exit is not None and should_exit():
+                break
+            try:
+                accepted = server_sock.accept()
+            except Exception:
+                continue
+            conn = accepted[0]
+            try:
+                if ssl_context is not None:
+                    conn = ssl_context.wrap_socket(
+                        conn, server_side=True)
+                _handle_asgi_connection(app, conn, host, port,
+                                        scheme, log)
+            except Exception as exc:
+                if log is not None:
+                    log("connection error: " + repr(exc))
+            try:
+                conn.close()
+            except Exception:
+                pass
+    finally:
+        try:
+            run_coro(_run_shutdown(app))
+        except Exception:
+            pass
+        try:
+            server_sock.close()
+        except Exception:
+            pass
+
+
+def _handle_asgi_connection(app: Any, conn: Any, host: str,
+                            port: int, scheme: str,
+                            log: Any) -> None:
+    try:
+        conn.settimeout(30)
+    except Exception:
+        pass
+    request = read_http_request(conn, server=(host, int(port)),
+                                scheme=scheme)
+    if request is None:
+        return
+    if log is not None:
+        log(request.method + " " + request.path)
+    if _is_websocket_request(request):
+        _handle_websocket(app, conn, request)
+        return
+    scope = scope_from_request(request, app)
+    body_sent = [False]
+
+    async def receive() -> Any:
+        if not body_sent[0]:
+            body_sent[0] = True
+            return {"type": "http.request", "body": request.body,
+                    "more_body": False}
+        return {"type": "http.disconnect"}
+
+    sender = _AsgiSender(conn, request)
+    try:
+        run_coro(app(scope, receive, sender.send))
+    except Exception as exc:
+        if log is not None:
+            log("app error: " + repr(exc))
+        if not sender.started:
+            payload = b"Internal Server Error"
+            write_response(conn, ResponseData(
+                500, [("content-type", "text/plain")], payload),
+                request)
+        elif not sender.finished and sender.chunked:
+            try:
+                conn.sendall(b"0\r\n\r\n")
+            except Exception:
+                pass
+
+
+def _handle_websocket(app: Any, conn: Any, request: Any) -> None:
+    ws = WSConnection(conn, request._reader)
+    headers: Any = []
+    for pair in request.headers._pairs:
+        headers.append([str(pair[0]).lower().encode("latin-1"),
+                        str(pair[1]).encode("latin-1")])
+    scope: Any = {
+        "type": "websocket",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": request.http_version,
+        "scheme": "wss" if request.scheme == "https" else "ws",
+        "path": request.path,
+        "raw_path": str(request.raw_path).encode("latin-1"),
+        "query_string": request.query_string.encode("latin-1"),
+        "root_path": "",
+        "headers": headers,
+        "client": request.client,
+        "server": request.server,
+        "subprotocols": [piece.strip() for piece in str(
+            request.headers.get("sec-websocket-protocol") or "")
+            .split(",") if piece.strip()],
+        "state": {},
+        "app": app,
+    }
+    state = {"connected": False, "accepted": False}
+
+    async def receive() -> Any:
+        if not state["connected"]:
+            state["connected"] = True
+            return {"type": "websocket.connect"}
+        message = ws.receive_message()
+        if message[0] == "close":
+            return {"type": "websocket.disconnect",
+                    "code": message[1], "reason": message[2]}
+        if message[0] == "text":
+            return {"type": "websocket.receive", "text": message[1]}
+        return {"type": "websocket.receive", "bytes": message[1]}
+
+    async def send(message: Any) -> None:
+        msg_type = message.get("type")
+        if msg_type == "websocket.accept":
+            if not state["accepted"]:
+                state["accepted"] = True
+                ws.handshake(request,
+                             message.get("subprotocol"),
+                             message.get("headers"))
+        elif msg_type == "websocket.send":
+            if not state["accepted"]:
+                state["accepted"] = True
+                ws.handshake(request)
+            if message.get("text") is not None:
+                ws.send_text(message["text"])
+            elif message.get("bytes") is not None:
+                ws.send_bytes(message["bytes"])
+        elif msg_type == "websocket.close":
+            code = int(message.get("code") or 1000)
+            reason = str(message.get("reason") or "")
+            if not state["accepted"]:
+                # Reject the handshake with an HTTP error.
+                payload = b"Forbidden"
+                write_response(conn, ResponseData(
+                    403, [("content-type", "text/plain")], payload),
+                    request)
+                state["accepted"] = True
+            else:
+                ws.send_close(code, reason)
+
+    try:
+        run_coro(app(scope, receive, send))
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        try:
+            ws.send_close(1011, "")
+        except Exception:
+            pass
+
+
+def serve_wsgi(app: Any, host: str = "127.0.0.1", port: int = 8000,
+               ssl_context: Any = None, log: Any = None,
+               should_exit: Any = None) -> None:
+    """Sequential WSGI server (for the Flask/Werkzeug shims)."""
+    scheme = "https" if ssl_context is not None else "http"
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        server_sock.setsockopt(socket.SOL_SOCKET,
+                               socket.SO_REUSEADDR, 1)
+    except Exception:
+        pass
+    server_sock.bind((host, int(port)))
+    server_sock.listen(128)
+    try:
+        server_sock.settimeout(0.5)
+    except Exception:
+        pass
+    if log is not None:
+        log("Serving on " + scheme + "://" + str(host) + ":" +
+            str(port))
+    try:
+        while True:
+            if should_exit is not None and should_exit():
+                break
+            try:
+                accepted = server_sock.accept()
+            except Exception:
+                continue
+            conn = accepted[0]
+            try:
+                if ssl_context is not None:
+                    conn = ssl_context.wrap_socket(
+                        conn, server_side=True)
+                _handle_wsgi_connection(app, conn, host, port,
+                                        scheme, log)
+            except Exception as exc:
+                if log is not None:
+                    log("connection error: " + repr(exc))
+            try:
+                conn.close()
+            except Exception:
+                pass
+    finally:
+        try:
+            server_sock.close()
+        except Exception:
+            pass
+
+
+def _handle_wsgi_connection(app: Any, conn: Any, host: str,
+                            port: int, scheme: str,
+                            log: Any) -> None:
+    try:
+        conn.settimeout(30)
+    except Exception:
+        pass
+    request = read_http_request(conn, server=(host, int(port)),
+                                scheme=scheme)
+    if request is None:
+        return
+    if log is not None:
+        log(request.method + " " + request.path)
+    environ: Any = {
+        "REQUEST_METHOD": request.method,
+        "SCRIPT_NAME": "",
+        "PATH_INFO": request.path,
+        "QUERY_STRING": request.query_string,
+        "CONTENT_TYPE": request.headers.get("content-type") or "",
+        "CONTENT_LENGTH": str(len(request.body)),
+        "SERVER_NAME": str(host),
+        "SERVER_PORT": str(port),
+        "SERVER_PROTOCOL": "HTTP/" + request.http_version,
+        "wsgi.version": (1, 0),
+        "wsgi.url_scheme": scheme,
+        "wsgi.input": MemFile(request.body),
+        "wsgi.errors": MemFile(),
+        "wsgi.multithread": False,
+        "wsgi.multiprocess": False,
+        "wsgi.run_once": False,
+        "REMOTE_ADDR": request.client[0] if request.client else "",
+        "REMOTE_PORT": str(request.client[1])
+        if request.client else "",
+    }
+    for pair in request.headers._pairs:
+        key = "HTTP_" + str(pair[0]).upper().replace("-", "_")
+        if key in ("HTTP_CONTENT_TYPE", "HTTP_CONTENT_LENGTH"):
+            continue
+        if key in environ:
+            environ[key] = environ[key] + ", " + str(pair[1])
+        else:
+            environ[key] = str(pair[1])
+    captured: Any = {}
+
+    def start_response(status: Any, headers: Any,
+                       exc_info: Any = None) -> Any:
+        captured["status"] = status
+        captured["headers"] = headers
+        written: Any = []
+
+        def write(data: Any) -> None:
+            written.append(data)
+
+        captured["written"] = written
+        return write
+
+    try:
+        result = app(environ, start_response)
+        chunks: Any = []
+        if captured.get("written"):
+            chunks.extend(captured["written"])
+        for chunk in result:
+            chunks.append(chunk)
+        if hasattr(result, "close"):
+            result.close()
+    except Exception as exc:
+        if log is not None:
+            log("app error: " + repr(exc))
+        write_response(conn, ResponseData(
+            500, [("content-type", "text/plain")],
+            b"Internal Server Error"), request)
+        return
+    status_text = str(captured.get("status") or "200 OK")
+    try:
+        status_code = int(status_text.split(" ")[0])
+    except Exception:
+        status_code = 200
+    write_response(conn, ResponseData(
+        status_code, captured.get("headers") or [], chunks),
+        request)
+'''
+
+_STARLETTE = r'''
+# starlette subset (embedded pyaot shim): re-exports.
+from starlette.applications import Starlette
+from starlette.background import BackgroundTask, BackgroundTasks
+from starlette.datastructures import (FormData, Headers, QueryParams,
+                                      State, UploadFile, URL)
+from starlette.exceptions import HTTPException, WebSocketException
+from starlette.middleware import Middleware
+from starlette.requests import HTTPConnection, Request
+from starlette.responses import (FileResponse, HTMLResponse,
+                                 JSONResponse, PlainTextResponse,
+                                 RedirectResponse, Response,
+                                 StreamingResponse)
+from starlette.routing import (Mount, NoMatchFound, Route, Router,
+                               WebSocketRoute)
+from starlette.staticfiles import StaticFiles
+from starlette.websockets import (WebSocket, WebSocketDisconnect,
+                                  WebSocketState)
+
+__version__ = "0.0.0-pyaot-shim"
+'''
+
+_STARLETTE_APPLICATIONS = r'''
+# starlette.applications subset (embedded pyaot shim).
+import _pyaot_webcore as _core
+from starlette.datastructures import State
+from starlette.middleware import Middleware
+from starlette.routing import Mount, Router
+from typing import Any
+
+
+class Starlette:
+    def __init__(self, debug: bool = False, routes: Any = None,
+                 middleware: Any = None,
+                 exception_handlers: Any = None,
+                 on_startup: Any = None, on_shutdown: Any = None,
+                 lifespan: Any = None):
+        self.debug = bool(debug)
+        self.state = State()
+        self.user_middleware: Any = list(middleware) \
+            if middleware else []
+        self.router = Router(routes=routes,
+                             exception_handlers=exception_handlers,
+                             on_startup=on_startup,
+                             on_shutdown=on_shutdown,
+                             lifespan=lifespan)
+        self.exception_handlers = self.router.exception_handlers
+        self.routes: Any = self.router.routes
+        self._lifespan: Any = lifespan
+
+    def add_middleware(self, middleware_class: Any,
+                       *args: Any, **kwargs: Any) -> None:
+        self.user_middleware.insert(
+            0, Middleware(middleware_class, *args, **kwargs))
+
+    def add_exception_handler(self, exc_class_or_status: Any,
+                              handler: Any) -> None:
+        self.router.exception_handlers[exc_class_or_status] = handler
+
+    def exception_handler(self, exc_class_or_status: Any) -> Any:
+        def decorator(func: Any) -> Any:
+            self.add_exception_handler(exc_class_or_status, func)
+            return func
+        return decorator
+
+    def add_route(self, path: str, endpoint: Any,
+                  methods: Any = None, name: Any = None,
+                  include_in_schema: bool = True) -> None:
+        self.router.add_route(path, endpoint, methods=methods,
+                              name=name,
+                              include_in_schema=include_in_schema)
+
+    def add_websocket_route(self, path: str, endpoint: Any,
+                            name: Any = None) -> None:
+        self.router.add_websocket_route(path, endpoint, name=name)
+
+    def route(self, path: str, methods: Any = None,
+              name: Any = None,
+              include_in_schema: bool = True) -> Any:
+        return self.router.route(path, methods=methods, name=name,
+                                 include_in_schema=include_in_schema)
+
+    def websocket_route(self, path: str, name: Any = None) -> Any:
+        return self.router.websocket_route(path, name=name)
+
+    def mount(self, path: str, app: Any, name: Any = None) -> None:
+        self.router.mount(path, app, name=name)
+
+    def url_path_for(self, name: str, **path_params: Any) -> str:
+        return self.router.url_path_for(name, **path_params)
+
+    def on_event(self, event_type: str) -> Any:
+        def decorator(func: Any) -> Any:
+            if event_type == "startup":
+                self.router.on_startup.append(func)
+            elif event_type == "shutdown":
+                self.router.on_shutdown.append(func)
+            return func
+        return decorator
+
+    async def _pyaot_startup(self) -> None:
+        await self.router.startup()
+
+    async def _pyaot_shutdown(self) -> None:
+        await self.router.shutdown()
+
+    def _build_app(self) -> Any:
+        app: Any = self.router
+        for middleware in reversed(self.user_middleware):
+            cls = getattr(middleware, "cls", None)
+            if cls is not None:
+                app = cls(app, *middleware.args,
+                          **middleware.kwargs)
+            else:
+                app = middleware(app)
+        return app
+
+    async def __call__(self, scope: Any, receive: Any,
+                     send: Any) -> None:
+        if "app" not in scope:
+            scope = dict(scope)
+            scope["app"] = self
+        if scope.get("type") == "lifespan" \
+                and self._lifespan is not None:
+            await self._run_lifespan(scope, receive, send)
+            return
+        app = self._build_app()
+        await app(scope, receive, send)
+
+    async def _run_lifespan(self, scope: Any, receive: Any,
+                            send: Any) -> None:
+        # lifespan(app) is an async context manager in Starlette;
+        # subset: drive __aenter__/__aexit__ around the messages.
+        context = self._lifespan(self)
+        entered = False
+        while True:
+            message = await receive()
+            if message.get("type") == "lifespan.startup":
+                try:
+                    if hasattr(context, "__aenter__"):
+                        await context.__aenter__()
+                        entered = True
+                    await self.router.startup()
+                except Exception as exc:
+                    await send({"type": "lifespan.startup.failed",
+                                "message": str(exc)})
+                    return
+                await send({"type": "lifespan.startup.complete"})
+            elif message.get("type") == "lifespan.shutdown":
+                await self.router.shutdown()
+                if entered and hasattr(context, "__aexit__"):
+                    await context.__aexit__(None, None, None)
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+'''
+
+_STARLETTE_BACKGROUND = r'''
+# starlette.background subset (embedded pyaot shim).
+import _pyaot_webcore as _core
+from typing import Any
+
+
+class BackgroundTask:
+    def __init__(self, func: Any, *args: Any, **kwargs: Any):
+        self.func: Any = func
+        self.args: Any = list(args)
+        self.kwargs: Any = dict(kwargs)
+
+    async def __call__(self) -> None:
+        result = self.func(*self.args, **self.kwargs)
+        if _core.is_awaitable(result):
+            await result
+
+
+class BackgroundTasks:
+    def __init__(self, tasks: Any = None):
+        self.tasks: Any = list(tasks) if tasks else []
+
+    def add_task(self, func: Any, *args: Any, **kwargs: Any) -> None:
+        self.tasks.append(BackgroundTask(func, *args, **kwargs))
+
+    async def __call__(self) -> None:
+        for task in self.tasks:
+            await task()
+'''
+
+_STARLETTE_DATASTRUCTURES = r'''
+# starlette.datastructures subset (embedded pyaot shim).
+import _pyaot_webcore as _core
+from typing import Any
+
+Headers = _core.Headers
+UploadFile = _core.UploadFile
+
+
+class MutableHeaders(_core.Headers):
+    pass
+
+
+class URL:
+    def __init__(self, url: Any = "", scope: Any = None, **kwargs: Any):
+        if scope is not None:
+            scheme = scope.get("scheme") or "http"
+            server = scope.get("server")
+            host = ""
+            if server:
+                host = str(server[0])
+                port = server[1]
+                default_port = 443 if scheme in ("https", "wss") \
+                    else 80
+                if port and int(port) != default_port:
+                    host = host + ":" + str(port)
+            path = scope.get("path") or "/"
+            root = scope.get("root_path") or ""
+            query = scope.get("query_string") or b""
+            if isinstance(query, bytes):
+                query = query.decode("latin-1")
+            url = scheme + "://" + host + root + path
+            if query:
+                url = url + "?" + query
+        text = str(url)
+        self._url = text
+        self.scheme = ""
+        self.netloc = ""
+        self.path = ""
+        self.query = ""
+        self.fragment = ""
+        rest = text
+        if "#" in rest:
+            self.fragment = rest.split("#", 1)[1]
+            rest = rest.split("#", 1)[0]
+        if "?" in rest:
+            self.query = rest.split("?", 1)[1]
+            rest = rest.split("?", 1)[0]
+        if "://" in rest:
+            self.scheme = rest.split("://", 1)[0]
+            rest = rest.split("://", 1)[1]
+            if "/" in rest:
+                self.netloc = rest.split("/", 1)[0]
+                self.path = "/" + rest.split("/", 1)[1]
+            else:
+                self.netloc = rest
+                self.path = "/"
+        else:
+            self.path = rest
+        for key in kwargs:
+            setattr(self, key, kwargs[key])
+        if kwargs:
+            self._url = self._build()
+        self._refresh()
+
+    def _build(self) -> str:
+        text = ""
+        if self.scheme:
+            text = self.scheme + "://" + self.netloc
+        text = text + (self.path or "/")
+        if self.query:
+            text = text + "?" + self.query
+        if self.fragment:
+            text = text + "#" + self.fragment
+        return text
+
+    def _refresh(self) -> None:
+        host = self.netloc
+        self.username = None
+        self.password = None
+        if "@" in host:
+            userinfo = host.split("@")[0]
+            host = host.split("@")[-1]
+            self.username = userinfo.split(":")[0] or None
+            if ":" in userinfo:
+                self.password = userinfo.split(":", 1)[1] or None
+        self.port = None
+        if ":" in host:
+            try:
+                self.port = int(host.rsplit(":", 1)[1])
+            except Exception:
+                self.port = None
+            host = host.rsplit(":", 1)[0]
+        self.hostname = host or None
+
+    def replace(self, **kwargs: Any) -> Any:
+        values: Any = {
+            "scheme": self.scheme, "netloc": self.netloc,
+            "path": self.path, "query": self.query,
+            "fragment": self.fragment,
+        }
+        for key in kwargs:
+            values[key] = kwargs[key]
+        result = URL("")
+        result.scheme = values["scheme"]
+        result.netloc = values["netloc"]
+        result.path = values["path"]
+        result.query = values["query"]
+        result.fragment = values["fragment"]
+        result._url = result._build()
+        result._refresh()
+        return result
+
+    def include_query_params(self, **kwargs: Any) -> Any:
+        params = _core.parse_query_string(self.query)
+        for key in kwargs:
+            params[key] = [str(kwargs[key])]
+        parts: Any = []
+        for key in params:
+            for value in params[key]:
+                parts.append(_core.quote(str(key), "") + "=" +
+                             _core.quote(str(value), ""))
+        return self.replace(query="&".join(parts))
+
+    def remove_query_params(self, keys: Any) -> Any:
+        if isinstance(keys, str):
+            keys = [keys]
+        params = _core.parse_query_string(self.query)
+        parts: Any = []
+        for key in params:
+            if key in keys:
+                continue
+            for value in params[key]:
+                parts.append(_core.quote(str(key), "") + "=" +
+                             _core.quote(str(value), ""))
+        return self.replace(query="&".join(parts))
+
+    def __str__(self) -> str:
+        return self._url
+
+    def __repr__(self) -> str:
+        return "URL(" + repr(self._url) + ")"
+
+    def __eq__(self, other: Any) -> bool:
+        return str(self) == str(other)
+
+
+class QueryParams:
+    def __init__(self, *args: Any, **kwargs: Any):
+        self._dict: Any = {}
+        if args:
+            value = args[0]
+            if isinstance(value, str):
+                self._dict = _core.parse_query_string(value)
+            elif isinstance(value, dict):
+                for key in value:
+                    item = value[key]
+                    if isinstance(item, list):
+                        self._dict[key] = [str(v) for v in item]
+                    else:
+                        self._dict[key] = [str(item)]
+            elif hasattr(value, "_dict"):
+                self._dict = dict(value._dict)
+            else:
+                for pair in value:
+                    key = str(pair[0])
+                    if key in self._dict:
+                        self._dict[key] = self._dict[key] + \
+                            [str(pair[1])]
+                    else:
+                        self._dict[key] = [str(pair[1])]
+        for key in kwargs:
+            self._dict[key] = [str(kwargs[key])]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        values = self._dict.get(key)
+        if values:
+            return values[0]
+        return default
+
+    def get_list(self, key: str) -> Any:
+        return list(self._dict.get(key) or [])
+
+    def __getitem__(self, key: str) -> str:
+        value = self.get(key)
+        if value is None:
+            raise KeyError(key)
+        return str(value)
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._dict
+
+    def keys(self) -> Any:
+        return list(self._dict.keys())
+
+    def values(self) -> Any:
+        return [self.get(key) for key in self._dict]
+
+    def items(self) -> Any:
+        return [(key, self.get(key)) for key in self._dict]
+
+    def multi_items(self) -> Any:
+        result: Any = []
+        for key in self._dict:
+            for value in self._dict[key]:
+                result.append((key, value))
+        return result
+
+    def __iter__(self) -> Any:
+        for key in self._dict:
+            yield key
+
+    def __len__(self) -> int:
+        return len(self._dict)
+
+    def __str__(self) -> str:
+        parts: Any = []
+        for pair in self.multi_items():
+            parts.append(_core.quote(str(pair[0]), "") + "=" +
+                         _core.quote(str(pair[1]), ""))
+        return "&".join(parts)
+
+    def __repr__(self) -> str:
+        return "QueryParams(" + repr(str(self)) + ")"
+
+
+class FormData:
+    def __init__(self, *args: Any, **kwargs: Any):
+        self._dict: Any = {}
+        if args:
+            value = args[0]
+            if isinstance(value, dict):
+                for key in value:
+                    item = value[key]
+                    if isinstance(item, list):
+                        self._dict[key] = list(item)
+                    else:
+                        self._dict[key] = [item]
+            elif hasattr(value, "_dict"):
+                self._dict = dict(value._dict)
+            else:
+                for pair in value:
+                    key = str(pair[0])
+                    if key in self._dict:
+                        self._dict[key] = self._dict[key] + [pair[1]]
+                    else:
+                        self._dict[key] = [pair[1]]
+        for key in kwargs:
+            self._dict[key] = [kwargs[key]]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        values = self._dict.get(key)
+        if values:
+            return values[0]
+        return default
+
+    def get_list(self, key: str) -> Any:
+        return list(self._dict.get(key) or [])
+
+    def __getitem__(self, key: str) -> Any:
+        value = self.get(key)
+        if value is None:
+            raise KeyError(key)
+        return value
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._dict[key] = [value]
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._dict
+
+    def keys(self) -> Any:
+        return list(self._dict.keys())
+
+    def values(self) -> Any:
+        return [self.get(key) for key in self._dict]
+
+    def items(self) -> Any:
+        return [(key, self.get(key)) for key in self._dict]
+
+    def multi_items(self) -> Any:
+        result: Any = []
+        for key in self._dict:
+            for value in self._dict[key]:
+                result.append((key, value))
+        return result
+
+    def __iter__(self) -> Any:
+        for key in self._dict:
+            yield key
+
+    def __len__(self) -> int:
+        return len(self._dict)
+
+    async def close(self) -> None:
+        for key in self._dict:
+            for value in self._dict[key]:
+                if hasattr(value, "close"):
+                    result = value.close()
+                    if _core.is_awaitable(result):
+                        await result
+
+    def __repr__(self) -> str:
+        return "FormData(" + repr(self.multi_items()) + ")"
+
+
+class State:
+    def __init__(self, state: Any = None):
+        self._state: Any = dict(state) if state else {}
+
+    def __getattr__(self, name: str) -> Any:
+        state = self.__dict__.get("_state") or {}
+        if name in state:
+            return state[name]
+        raise AttributeError(name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "_state":
+            self.__dict__["_state"] = value
+        else:
+            self._state[name] = value
+
+    def __delattr__(self, name: str) -> None:
+        if name in self._state:
+            del self._state[name]
+        else:
+            raise AttributeError(name)
+
+
+class Address:
+    def __init__(self, host: str = "", port: int = 0):
+        self.host = host
+        self.port = port
+
+
+class Secret:
+    def __init__(self, value: str):
+        self._value = value
+
+    def __str__(self) -> str:
+        return "**********"
+
+    def __repr__(self) -> str:
+        return "Secret('**********')"
+'''
+
+_STARLETTE_EXCEPTIONS = r'''
+# starlette.exceptions subset (embedded pyaot shim).
+import _pyaot_webcore as _core
+from typing import Any
+
+
+class HTTPException(Exception):
+    def __init__(self, status_code: int, detail: Any = None,
+                 headers: Any = None):
+        if detail is None:
+            detail = _core.STATUS_REASONS.get(int(status_code), "")
+        super().__init__(detail)
+        self.status_code = int(status_code)
+        self.detail = detail
+        self.headers = headers
+
+    def __repr__(self) -> str:
+        return ("HTTPException(status_code=" +
+                repr(self.status_code) + ", detail=" +
+                repr(self.detail) + ")")
+
+
+class WebSocketException(Exception):
+    def __init__(self, code: int = 1008, reason: Any = None):
+        super().__init__(reason)
+        self.code = int(code)
+        self.reason = reason
+'''
+
+_STARLETTE_MIDDLEWARE = r'''
+# starlette.middleware subset (embedded pyaot shim).
+from typing import Any
+
+
+class Middleware:
+    def __init__(self, cls: Any, *args: Any, **kwargs: Any):
+        self.cls: Any = cls
+        self.args: Any = list(args)
+        self.kwargs: Any = dict(kwargs)
+
+    def __repr__(self) -> str:
+        name = getattr(self.cls, "__name__", "middleware")
+        return "Middleware(" + str(name) + ")"
+'''
+
+_STARLETTE_MIDDLEWARE_CORS = r'''
+# starlette.middleware.cors subset (embedded pyaot shim).
+import _pyaot_webcore as _core
+from starlette.datastructures import Headers
+from starlette.responses import PlainTextResponse
+from typing import Any
+
+
+class _CorsSendWrapper:
+    def __init__(self, send: Any, cors_headers: Any):
+        self._send: Any = send
+        self._cors_headers: Any = cors_headers
+
+    async def send(self, message: Any) -> None:
+        if message.get("type") == "http.response.start":
+            existing = Headers(raw=message.get("headers") or [])
+            for pair in self._cors_headers:
+                if existing.get(pair[0]) is None:
+                    existing.append(pair[0], pair[1])
+            message = dict(message)
+            message["headers"] = existing.raw_list()
+        await self._send(message)
+
+
+class CORSMiddleware:
+    def __init__(self, app: Any, allow_origins: Any = None,
+                 allow_methods: Any = None,
+                 allow_headers: Any = None,
+                 allow_credentials: bool = False,
+                 allow_origin_regex: Any = None,
+                 expose_headers: Any = None,
+                 max_age: int = 600):
+        self.app: Any = app
+        self.allow_origins: Any = list(allow_origins) \
+            if allow_origins else []
+        self.allow_methods: Any = list(allow_methods) \
+            if allow_methods else ["GET"]
+        self.allow_headers: Any = list(allow_headers) \
+            if allow_headers else []
+        self.allow_credentials = bool(allow_credentials)
+        self.allow_origin_regex = allow_origin_regex
+        self.expose_headers: Any = list(expose_headers) \
+            if expose_headers else []
+        self.max_age = int(max_age)
+
+    def _origin_allowed(self, origin: str) -> bool:
+        if "*" in self.allow_origins:
+            return True
+        return origin in self.allow_origins
+
+    def _allow_origin_value(self, origin: str) -> str:
+        if "*" in self.allow_origins \
+                and not self.allow_credentials:
+            return "*"
+        return origin
+
+    def _cors_headers(self, origin: str) -> Any:
+        headers: Any = [("access-control-allow-origin",
+                          self._allow_origin_value(origin)),
+                         ("vary", "Origin")]
+        if self.allow_credentials:
+            headers.append(("access-control-allow-credentials",
+                            "true"))
+        if self.expose_headers:
+            headers.append(("access-control-expose-headers",
+                            ", ".join(self.expose_headers)))
+        return headers
+
+    async def __call__(self, scope: Any, receive: Any,
+                       send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(raw=scope.get("headers") or [])
+        origin = headers.get("origin")
+        if not origin or not self._origin_allowed(str(origin)):
+            await self.app(scope, receive, send)
+            return
+        origin = str(origin)
+        method = str(scope.get("method") or "GET").upper()
+        if method == "OPTIONS" and headers.get(
+                "access-control-request-method"):
+            preflight: Any = self._cors_headers(origin)
+            if "*" in self.allow_methods:
+                methods = str(headers.get(
+                    "access-control-request-method"))
+            else:
+                methods = ", ".join(self.allow_methods)
+            preflight.append(("access-control-allow-methods",
+                              methods))
+            if self.allow_headers:
+                if "*" in self.allow_headers:
+                    requested = headers.get(
+                        "access-control-request-headers") or ""
+                    if requested:
+                        preflight.append(
+                            ("access-control-allow-headers",
+                             str(requested)))
+                else:
+                    preflight.append(
+                        ("access-control-allow-headers",
+                         ", ".join(self.allow_headers)))
+            preflight.append(("access-control-max-age",
+                              str(self.max_age)))
+            response = PlainTextResponse("OK", status_code=200,
+                                         headers=preflight)
+            await response(scope, receive, send)
+            return
+        cors_headers = self._cors_headers(origin)
+        # Bound-method wrapper, not a closure: closures defined
+        # in async functions and called via Any corrupt their
+        # arguments in compiled pyaot (verified).
+        wrapper = _CorsSendWrapper(send, cors_headers)
+        await self.app(scope, receive, wrapper.send)
+'''
+
+_STARLETTE_REQUESTS = r'''
+# starlette.requests subset (embedded pyaot shim).
+#
+# Request/HTTPConnection over an ASGI scope + receive callable.
+# Body is buffered on first read (stream() yields the buffer).
+# Attributes are plain fields (not properties) so they work when
+# the request object is Any-typed in compiled code.
+import json
+
+import _pyaot_webcore as _core
+from starlette.datastructures import (FormData, Headers, QueryParams,
+                                      State, URL)
+from typing import Any
+
+
+class HTTPConnection:
+    def __init__(self, scope: Any, receive: Any = None):
+        self.scope: Any = scope
+        self._receive: Any = receive
+        self._data: Any = None  # cached RequestData (dispatch)
+        self._body: Any = None
+        self._form: Any = None
+        self._is_disconnected = False
+        self.headers = Headers(raw=scope.get("headers") or [])
+        query = scope.get("query_string") or b""
+        if isinstance(query, bytes):
+            query = query.decode("latin-1")
+        self.query_params = QueryParams(query)
+        self.url = URL(scope=scope)
+        self.base_url = URL(
+            self.url.scheme + "://" + self.url.netloc +
+            (scope.get("root_path") or "") + "/")
+        self.path_params: Any = scope.get("path_params") or {}
+        self.client: Any = scope.get("client")
+        self.cookies: Any = _core.parse_cookies(
+            self.headers.get("cookie"))
+        self.app: Any = scope.get("app")
+        if "state" not in scope:
+            scope["state"] = {}
+        self.state = State(scope["state"])
+        self.session: Any = scope.get("session")
+        self.auth: Any = scope.get("auth")
+        self.user: Any = scope.get("user")
+
+
+class Request(HTTPConnection):
+    def __init__(self, scope: Any, receive: Any = None,
+                 send: Any = None):
+        super().__init__(scope, receive)
+        self._send: Any = send
+        self.method = str(scope.get("method") or "GET")
+
+    async def stream(self) -> Any:
+        if self._body is not None:
+            if self._body:
+                yield self._body
+            return
+        chunks: Any = []
+        while True:
+            if self._receive is None:
+                break
+            message = await self._receive()
+            if message.get("type") == "http.disconnect":
+                self._is_disconnected = True
+                break
+            chunk = message.get("body") or b""
+            if chunk:
+                chunks.append(bytes(chunk))
+                yield bytes(chunk)
+            if not message.get("more_body"):
+                break
+        self._body = _core.join_bytes(chunks)
+
+    async def body(self) -> bytes:
+        if self._body is None:
+            chunks: Any = []
+            async for chunk in self.stream():
+                chunks.append(chunk)
+            # Note: stream()'s own cache assignment is not relied
+            # on (async-generator frame quirk in compiled code).
+            self._body = _core.join_bytes(chunks)
+        return self._body
+
+    async def json(self) -> Any:
+        data = await self.body()
+        text: str = data.decode("utf-8")
+        return json.loads(text)
+
+    async def form(self, max_files: Any = None,
+                   max_fields: Any = None,
+                   max_part_size: Any = None) -> Any:
+        if self._form is None:
+            data = await self._request_data()
+            merged: Any = {}
+            form = data.form()
+            files = data.files()
+            for key in form:
+                merged[key] = list(form[key])
+            for key in files:
+                if key in merged:
+                    merged[key] = merged[key] + list(files[key])
+                else:
+                    merged[key] = list(files[key])
+            self._form = FormData(merged)
+        return self._form
+
+    async def _request_data(self) -> Any:
+        if self._data is None:
+            body = await self.body()
+            self._data = _core.request_data_from_scope(
+                self.scope, body)
+        return self._data
+
+    async def is_disconnected(self) -> bool:
+        return self._is_disconnected
+
+    def url_for(self, name: str, **path_params: Any) -> Any:
+        app = self.app
+        if app is not None and hasattr(app, "url_path_for"):
+            path = app.url_path_for(name, **path_params)
+            return URL(str(self.base_url).rstrip("/") + str(path))
+        raise KeyError(name)
+'''
+
+_STARLETTE_RESPONSES = r'''
+# starlette.responses subset (embedded pyaot shim).
+#
+# Response/JSONResponse/HTMLResponse/PlainTextResponse/
+# RedirectResponse/FileResponse/StreamingResponse as ASGI apps.
+# FileResponse buffers the file (documented subset limit) but
+# sends it in chunks.
+import json
+import mimetypes
+import os
+
+import _pyaot_webcore as _core
+from starlette.background import BackgroundTask
+from starlette.datastructures import MutableHeaders, URL
+from typing import Any
+
+
+class Response:
+    media_type = None
+    charset = "utf-8"
+
+    def __init__(self, content: Any = None, status_code: int = 200,
+                 headers: Any = None, media_type: Any = None,
+                 background: Any = None):
+        self.status_code = int(status_code)
+        self.background: Any = background
+        self.body_iterator: Any = None
+        if media_type is not None:
+            self.media_type = media_type
+        self.init_headers(headers)
+        self.body: Any = self.render(content)
+        if self.body and self.headers.get("content-length") is None:
+            self.headers["content-length"] = str(len(self.body))
+
+    def render(self, content: Any) -> bytes:
+        if content is None:
+            return b""
+        if isinstance(content, bytes):
+            return content
+        return str(content).encode(self.charset)
+
+    def init_headers(self, headers: Any = None) -> None:
+        self.headers = MutableHeaders(headers)
+        if self.media_type is not None and \
+                self.headers.get("content-type") is None:
+            content_type = self.media_type
+            if content_type.startswith("text/"):
+                content_type = content_type + "; charset=" + \
+                    self.charset
+            self.headers["content-type"] = content_type
+
+    def set_cookie(self, key: str, value: str = "",
+                   max_age: Any = None, expires: Any = None,
+                   path: Any = "/", domain: Any = None,
+                   secure: bool = False, httponly: bool = False,
+                   samesite: Any = "lax") -> None:
+        cookie = key + "=" + _core.quote(str(value), "")
+        if max_age is not None:
+            cookie = cookie + "; Max-Age=" + str(int(max_age))
+        if expires is not None:
+            cookie = cookie + "; Expires=" + str(expires)
+        if path:
+            cookie = cookie + "; Path=" + str(path)
+        if domain:
+            cookie = cookie + "; Domain=" + str(domain)
+        if secure:
+            cookie = cookie + "; Secure"
+        if httponly:
+            cookie = cookie + "; HttpOnly"
+        if samesite:
+            cookie = cookie + "; SameSite=" + str(samesite)
+        self.headers.append("set-cookie", cookie)
+
+    def delete_cookie(self, key: str, path: Any = "/",
+                      domain: Any = None, secure: bool = False,
+                      httponly: bool = False,
+                      samesite: Any = "lax") -> None:
+        self.set_cookie(key, "", max_age=0, path=path,
+                        domain=domain, secure=secure,
+                        httponly=httponly, samesite=samesite)
+
+    async def __call__(self, scope: Any, receive: Any,
+                       send: Any) -> None:
+        # Streaming branch lives in the base class: Any-typed
+        # dispatch may not reach StreamingResponse.__call__ in
+        # compiled code (verified: empty body).
+        if getattr(self, "body_iterator", None) is not None:
+            await send({
+                "type": "http.response.start",
+                "status": self.status_code,
+                "headers": self.headers.raw_list(),
+            })
+            iterator: Any = self.body_iterator
+            if isinstance(iterator, (str, bytes)):
+                await self._send_chunk(send, iterator)
+            elif type(iterator).__name__ == "async_generator" or (
+                    hasattr(iterator, "__anext__")
+                    and not hasattr(iterator, "__next__")):
+                async for chunk in iterator:
+                    await self._send_chunk(send, chunk)
+            else:
+                for chunk in iterator:
+                    if _core.is_awaitable(chunk):
+                        chunk = await chunk
+                    await self._send_chunk(send, chunk)
+            await send({
+                "type": "http.response.body",
+                "body": b"",
+                "more_body": False,
+            })
+            if self.background is not None:
+                result = self.background()
+                if _core.is_awaitable(result):
+                    await result
+            return
+        await send({
+            "type": "http.response.start",
+            "status": self.status_code,
+            "headers": self.headers.raw_list(),
+        })
+        await send({
+            "type": "http.response.body",
+            "body": self.body,
+            "more_body": False,
+        })
+        if self.background is not None:
+            result = self.background()
+            if _core.is_awaitable(result):
+                await result
+
+
+    async def _send_chunk(self, send: Any, chunk: Any) -> None:
+        if isinstance(chunk, str):
+            chunk = chunk.encode(self.charset)
+        await send({
+            "type": "http.response.body",
+            "body": bytes(chunk),
+            "more_body": True,
+        })
+
+
+class HTMLResponse(Response):
+    media_type = "text/html"
+
+
+class PlainTextResponse(Response):
+    media_type = "text/plain"
+
+
+class JSONResponse(Response):
+    media_type = "application/json"
+
+    def render(self, content: Any) -> bytes:
+        return json.dumps(
+            _core.jsonable(content), ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8")
+
+
+class RedirectResponse(Response):
+    def __init__(self, url: Any, status_code: int = 307,
+                 headers: Any = None, background: Any = None):
+        self.url = str(url)
+        merged = MutableHeaders(headers)
+        merged["location"] = self.url
+        super().__init__(content=b"", status_code=status_code,
+                         headers=merged, background=background)
+
+
+class StreamingResponse(Response):
+    def __init__(self, content: Any, status_code: int = 200,
+                 headers: Any = None, media_type: Any = None,
+                 background: Any = None):
+        self.body_iterator: Any = content
+        self.status_code = int(status_code)
+        self.background = background
+        if media_type is not None:
+            self.media_type = media_type
+        self.init_headers(headers)
+        self.body = b""
+
+
+class FileResponse(Response):
+    def __init__(self, path: Any, status_code: int = 200,
+                 headers: Any = None, media_type: Any = None,
+                 background: Any = None, filename: Any = None,
+                 stat_result: Any = None,
+                 content_disposition_type: str = "attachment"):
+        self.path = str(path)
+        self.filename = filename
+        self.status_code = int(status_code)
+        self.background = background
+        handle = open(self.path, "rb")
+        try:
+            self.body = handle.read()
+        finally:
+            handle.close()
+        if media_type is None:
+            guessed = mimetypes.guess_type(self.path)
+            media_type = guessed[0] if guessed else None
+            if media_type is None:
+                media_type = "text/plain"
+        self.media_type = media_type
+        self.init_headers(headers)
+        self.headers["content-length"] = str(len(self.body))
+        if filename is not None:
+            disposition = content_disposition_type + \
+                '; filename="' + str(filename) + '"'
+            self.headers["content-disposition"] = disposition
+
+    async def __call__(self, scope: Any, receive: Any,
+                       send: Any) -> None:
+        await send({
+            "type": "http.response.start",
+            "status": self.status_code,
+            "headers": self.headers.raw_list(),
+        })
+        offset = 0
+        while offset < len(self.body):
+            chunk = self.body[offset:offset + 65536]
+            offset += len(chunk)
+            await send({
+                "type": "http.response.body",
+                "body": chunk,
+                "more_body": offset < len(self.body),
+            })
+        if not self.body:
+            await send({
+                "type": "http.response.body",
+                "body": b"",
+                "more_body": False,
+            })
+        if self.background is not None:
+            result = self.background()
+            if _core.is_awaitable(result):
+                await result
+'''
+
+_STARLETTE_ROUTING = r'''
+# starlette.routing subset (embedded pyaot shim).
+#
+# Route/WebSocketRoute/Mount/Router with {name}/{name:int}/
+# {name:path} patterns, exception handlers (status code or
+# exception class), and url_path_for by route name.
+import json
+
+import _pyaot_webcore as _core
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.websockets import WebSocket, WebSocketDisconnect
+from typing import Any
+
+
+class NoMatchFound(Exception):
+    pass
+
+
+class BaseRoute:
+    path = ""
+    name = None
+    methods = None
+
+    def matches(self, scope: Any) -> Any:
+        return (False, {})
+
+    def url_path_for(self, name: str, **path_params: Any) -> str:
+        raise NoMatchFound(name)
+
+    async def handle(self, scope: Any, receive: Any,
+                     send: Any) -> None:
+        raise NotImplementedError()
+
+    async def __call__(self, scope: Any, receive: Any,
+                       send: Any) -> None:
+        await self.handle(scope, receive, send)
+
+
+def _endpoint_name(endpoint: Any) -> str:
+    name = getattr(endpoint, "__name__", None)
+    if name:
+        return _core.clean_endpoint_name(name)
+    cls = type(endpoint)
+    return str(getattr(cls, "__name__", "endpoint"))
+
+
+class Route(BaseRoute):
+    def __init__(self, path: str, endpoint: Any = None,
+                 methods: Any = None, name: Any = None,
+                 include_in_schema: bool = True,
+                 middleware: Any = None):
+        self.path = path
+        self.endpoint: Any = endpoint
+        if methods is None:
+            methods = ["GET"]
+        self.methods = [str(m).upper() for m in methods]
+        if "GET" in self.methods and "HEAD" not in self.methods:
+            self.methods.append("HEAD")
+        self.name = name if name is not None \
+            else _endpoint_name(endpoint)
+        self.include_in_schema = include_in_schema
+        self.middleware: Any = list(middleware) if middleware \
+            else []
+        self._compiled = _core.compile_route(path)
+        self.param_convertors: Any = {}
+        for segment in self._compiled["segments"]:
+            if segment["name"]:
+                self.param_convertors[segment["name"]] = \
+                    segment["converter"]
+
+    def matches(self, scope: Any) -> Any:
+        if scope.get("type") != "http":
+            return (False, {})
+        params = _core.match_route(self._compiled,
+                                   scope.get("path") or "/")
+        if params is None:
+            return (False, {})
+        method = str(scope.get("method") or "GET").upper()
+        child: Any = {"path_params": params, "endpoint": self.endpoint}
+        if method not in self.methods:
+            return ("partial", child)
+        return (True, child)
+
+    def url_path_for(self, name: str, **path_params: Any) -> str:
+        if name != self.name:
+            raise NoMatchFound(name)
+        return _core.build_path(self._compiled, path_params)
+
+    async def handle(self, scope: Any, receive: Any,
+                     send: Any) -> None:
+        app: Any = self._endpoint_app()
+        for middleware in reversed(self.middleware):
+            app = _wrap_middleware(middleware, app)
+        await app(scope, receive, send)
+
+    def _endpoint_app(self) -> Any:
+        endpoint = self.endpoint
+
+        async def app(scope: Any, receive: Any, send: Any) -> None:
+            params = _core.parse_params(endpoint)
+            names = [p["name"] for p in params
+                     if p["kind"] not in ("vararg", "kwarg")]
+            if len(names) >= 3 and names[0] == "scope":
+                result = endpoint(scope, receive, send)
+                if _core.is_awaitable(result):
+                    await result
+                return
+            request = Request(scope, receive, send)
+            if names:
+                result = endpoint(request)
+            else:
+                result = endpoint()
+            if _core.is_awaitable(result):
+                result = await result
+            if result is not None:
+                await result(scope, receive, send)
+
+        return app
+
+
+class WebSocketRoute(BaseRoute):
+    def __init__(self, path: str, endpoint: Any = None,
+                 name: Any = None, middleware: Any = None):
+        self.path = path
+        self.endpoint: Any = endpoint
+        self.methods = None
+        self.name = name if name is not None \
+            else _endpoint_name(endpoint)
+        self.middleware: Any = list(middleware) if middleware \
+            else []
+        self._compiled = _core.compile_route(path)
+
+    def matches(self, scope: Any) -> Any:
+        if scope.get("type") != "websocket":
+            return (False, {})
+        params = _core.match_route(self._compiled,
+                                   scope.get("path") or "/")
+        if params is None:
+            return (False, {})
+        return (True, {"path_params": params,
+                       "endpoint": self.endpoint})
+
+    def url_path_for(self, name: str, **path_params: Any) -> str:
+        if name != self.name:
+            raise NoMatchFound(name)
+        return _core.build_path(self._compiled, path_params)
+
+    async def handle(self, scope: Any, receive: Any,
+                     send: Any) -> None:
+        websocket = WebSocket(scope, receive, send)
+        params = _core.parse_params(self.endpoint)
+        names = [p["name"] for p in params
+                 if p["kind"] not in ("vararg", "kwarg")]
+        if len(names) >= 3 and names[0] == "scope":
+            result = self.endpoint(scope, receive, send)
+        elif names:
+            result = self.endpoint(websocket)
+        else:
+            result = self.endpoint()
+        if _core.is_awaitable(result):
+            await result
+
+
+class Mount(BaseRoute):
+    def __init__(self, path: str, app: Any = None,
+                 routes: Any = None, name: Any = None,
+                 middleware: Any = None):
+        self.path = path.rstrip("/")
+        self.name = name
+        self.methods = None
+        self.middleware: Any = list(middleware) if middleware \
+            else []
+        if routes is not None:
+            self.app: Any = Router(routes=routes)
+            self.routes: Any = list(routes)
+        else:
+            self.app = app
+            self.routes = list(getattr(app, "routes", []) or [])
+        self._compiled = _core.compile_route(self.path)
+
+    def matches(self, scope: Any) -> Any:
+        path = scope.get("path") or "/"
+        prefix = self.path
+        # Parameterized mount prefix: match segment-wise.
+        if "{" in prefix:
+            segments = prefix.split("/")
+            parts = path.split("/")
+            if len(parts) < len(segments):
+                return (False, {})
+            head = "/".join(parts[:len(segments)])
+            params = _core.match_route(self._compiled, head)
+            if params is None:
+                return (False, {})
+            remaining = "/" + "/".join(parts[len(segments):])
+            return (True, {"path_params": params,
+                           "root_path": head,
+                           "remaining_path": remaining})
+        if path == prefix or path.startswith(prefix + "/"):
+            remaining = path[len(prefix):] or "/"
+            return (True, {"path_params": {},
+                           "root_path": prefix,
+                           "remaining_path": remaining})
+        return (False, {})
+
+    def url_path_for(self, name: str, **path_params: Any) -> str:
+        if self.name is not None and name == self.name:
+            return self.path or "/"
+        if self.name is not None and \
+                name.startswith(self.name + ":"):
+            inner = name[len(self.name) + 1:]
+            for route in self.routes:
+                try:
+                    return self.path + route.url_path_for(
+                        inner, **path_params)
+                except NoMatchFound:
+                    continue
+        for route in self.routes:
+            try:
+                return self.path + route.url_path_for(
+                    name, **path_params)
+            except NoMatchFound:
+                continue
+        raise NoMatchFound(name)
+
+    async def handle(self, scope: Any, receive: Any,
+                     send: Any) -> None:
+        child = dict(scope)
+        root = scope.get("root_path") or ""
+        matched_root = scope.get("_mount_root") or self.path
+        child["root_path"] = root + matched_root
+        child["path"] = scope.get("_remaining_path") or "/"
+        app: Any = self.app
+        for middleware in reversed(self.middleware):
+            app = _wrap_middleware(middleware, app)
+        await app(child, receive, send)
+
+
+def _wrap_middleware(middleware: Any, app: Any) -> Any:
+    cls = getattr(middleware, "cls", None)
+    if cls is not None:
+        return cls(app, *middleware.args, **middleware.kwargs)
+    return middleware(app)
+
+
+class Router:
+    def __init__(self, routes: Any = None, redirect_slashes: bool = True,
+                 default: Any = None, on_startup: Any = None,
+                 on_shutdown: Any = None, lifespan: Any = None,
+                 middleware: Any = None,
+                 exception_handlers: Any = None):
+        self.routes: Any = list(routes) if routes else []
+        self.redirect_slashes = redirect_slashes
+        self.default: Any = default
+        self.on_startup: Any = list(on_startup) if on_startup \
+            else []
+        self.on_shutdown: Any = list(on_shutdown) if on_shutdown \
+            else []
+        self.lifespan: Any = lifespan
+        self.middleware: Any = list(middleware) if middleware \
+            else []
+        self.exception_handlers: Any = dict(exception_handlers) \
+            if exception_handlers else {}
+        self._started = False
+
+    def add_route(self, path: str, endpoint: Any,
+                  methods: Any = None, name: Any = None,
+                  include_in_schema: bool = True,
+                  middleware: Any = None) -> None:
+        self.routes.append(Route(path, endpoint, methods=methods,
+                                 name=name,
+                                 include_in_schema=include_in_schema,
+                                 middleware=middleware))
+
+    def add_websocket_route(self, path: str, endpoint: Any,
+                            name: Any = None,
+                            middleware: Any = None) -> None:
+        self.routes.append(WebSocketRoute(path, endpoint,
+                                          name=name,
+                                          middleware=middleware))
+
+    def mount(self, path: str, app: Any, name: Any = None) -> None:
+        self.routes.append(Mount(path, app=app, name=name))
+
+    def route(self, path: str, methods: Any = None,
+              name: Any = None, include_in_schema: bool = True) -> Any:
+        def decorator(func: Any) -> Any:
+            self.add_route(path, func, methods=methods, name=name,
+                           include_in_schema=include_in_schema)
+            return func
+        return decorator
+
+    def websocket_route(self, path: str, name: Any = None) -> Any:
+        def decorator(func: Any) -> Any:
+            self.add_websocket_route(path, func, name=name)
+            return func
+        return decorator
+
+    def url_path_for(self, name: str, **path_params: Any) -> str:
+        for route in self.routes:
+            try:
+                return route.url_path_for(name, **path_params)
+            except NoMatchFound:
+                continue
+        raise NoMatchFound(name)
+
+    async def _run_hooks(self, hooks: Any) -> None:
+        for hook in hooks:
+            result = hook()
+            if _core.is_awaitable(result):
+                await result
+
+    async def startup(self) -> None:
+        if not self._started:
+            self._started = True
+            await self._run_hooks(self.on_startup)
+
+    async def shutdown(self) -> None:
+        if self._started:
+            self._started = False
+            await self._run_hooks(self.on_shutdown)
+
+    async def __call__(self, scope: Any, receive: Any,
+                     send: Any) -> None:
+        if scope.get("type") == "lifespan":
+            await self._lifespan(scope, receive, send)
+            return
+        app: Any = self._dispatch_app()
+        for middleware in reversed(self.middleware):
+            app = _wrap_middleware(middleware, app)
+        try:
+            await app(scope, receive, send)
+        except HTTPException as exc:
+            await self._handle_http_exception(exc, scope, receive,
+                                              send)
+        except WebSocketDisconnect:
+            raise
+        except Exception as exc:
+            handler = self._exception_handler_for(exc)
+            if handler is None:
+                raise
+            await self._call_handler(handler, exc, scope, receive,
+                                     send)
+
+    async def _lifespan(self, scope: Any, receive: Any,
+                        send: Any) -> None:
+        while True:
+            message = await receive()
+            if message.get("type") == "lifespan.startup":
+                try:
+                    await self.startup()
+                except Exception as exc:
+                    await send({"type": "lifespan.startup.failed",
+                                "message": str(exc)})
+                    return
+                await send({"type": "lifespan.startup.complete"})
+            elif message.get("type") == "lifespan.shutdown":
+                await self.shutdown()
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+
+    def _exception_handler_for(self, exc: Any) -> Any:
+        for key in self.exception_handlers:
+            if isinstance(key, int):
+                continue
+            try:
+                if isinstance(exc, key):
+                    return self.exception_handlers[key]
+            except Exception:
+                continue
+        return None
+
+    async def _call_handler(self, handler: Any, exc: Any,
+                            scope: Any, receive: Any,
+                            send: Any) -> None:
+        if scope.get("type") == "websocket":
+            websocket = WebSocket(scope, receive, send)
+            result = handler(websocket, exc)
+        else:
+            request = Request(scope, receive, send)
+            result = handler(request, exc)
+        if _core.is_awaitable(result):
+            result = await result
+        if result is not None and scope.get("type") == "http":
+            await result(scope, receive, send)
+
+    async def _handle_http_exception(self, exc: Any, scope: Any,
+                                     receive: Any,
+                                     send: Any) -> None:
+        handler = self.exception_handlers.get(exc.status_code)
+        if handler is None:
+            handler = self._exception_handler_for(exc)
+        if handler is not None:
+            await self._call_handler(handler, exc, scope, receive,
+                                     send)
+            return
+        if scope.get("type") == "websocket":
+            await send({"type": "websocket.close",
+                        "code": 1008,
+                        "reason": str(exc.detail)})
+            return
+        response = PlainTextResponse(str(exc.detail),
+                                     status_code=exc.status_code,
+                                     headers=exc.headers)
+        await response(scope, receive, send)
+
+    def _dispatch_app(self) -> Any:
+        router = self
+
+        async def app(scope: Any, receive: Any, send: Any) -> None:
+            await router._dispatch(scope, receive, send)
+
+        return app
+
+    async def _dispatch(self, scope: Any, receive: Any,
+                        send: Any) -> None:
+        partial = None
+        for route in self.routes:
+            match = route.matches(scope)
+            matched = match[0]
+            child = match[1]
+            if matched is True:
+                child_scope = dict(scope)
+                params = dict(scope.get("path_params") or {})
+                for key in (child.get("path_params") or {}):
+                    params[key] = child["path_params"][key]
+                child_scope["path_params"] = params
+                if child.get("endpoint") is not None:
+                    child_scope["endpoint"] = child["endpoint"]
+                if child.get("remaining_path") is not None:
+                    child_scope["_remaining_path"] = \
+                        child["remaining_path"]
+                    child_scope["_mount_root"] = \
+                        child.get("root_path")
+                await route.handle(child_scope, receive, send)
+                return
+            if matched == "partial" and partial is None:
+                partial = route
+        if partial is not None:
+            allow = ", ".join(partial.methods or [])
+            raise HTTPException(
+                405, headers={"allow": allow})
+        if self.default is not None:
+            await self.default(scope, receive, send)
+            return
+        if scope.get("type") == "websocket":
+            await send({"type": "websocket.close", "code": 1008,
+                        "reason": ""})
+            return
+        raise HTTPException(404)
+'''
+
+_STARLETTE_STATICFILES = r'''
+# starlette.staticfiles subset (embedded pyaot shim).
+import os
+
+import _pyaot_webcore as _core
+from starlette.responses import FileResponse, PlainTextResponse
+from typing import Any
+
+
+class StaticFiles:
+    def __init__(self, directory: Any = None, packages: Any = None,
+                 html: bool = False, check_dir: bool = True,
+                 follow_symlink: bool = False):
+        if directory is None and packages:
+            # packages=[("pkg", "static")] resolution needs the
+            # package location; subset: treat as relative dir.
+            first = packages[0]
+            if isinstance(first, (list, tuple)):
+                directory = str(first[1])
+            else:
+                directory = str(first)
+        self.directory = str(directory) if directory else "."
+        self.html = bool(html)
+        self.follow_symlink = bool(follow_symlink)
+        if check_dir and not os.path.isdir(self.directory):
+            raise RuntimeError(
+                "Directory '" + self.directory + "' does not exist")
+
+    async def __call__(self, scope: Any, receive: Any,
+                       send: Any) -> None:
+        if scope.get("type") not in ("http", "websocket"):
+            return
+        path = scope.get("path") or "/"
+        root_path = scope.get("root_path") or ""
+        if root_path and path.startswith(root_path):
+            path = path[len(root_path):]
+        relative = path.lstrip("/")
+        # Reject traversal outside the static directory.
+        parts: Any = []
+        safe = True
+        for piece in relative.split("/"):
+            if piece in ("", "."):
+                continue
+            if piece == "..":
+                safe = False
+                break
+            parts.append(piece)
+        if not safe:
+            response = PlainTextResponse("Not Found",
+                                         status_code=404)
+            await response(scope, receive, send)
+            return
+        full = self.directory
+        for piece in parts:
+            full = os.path.join(full, piece)
+        if os.path.isdir(full):
+            if self.html:
+                index = os.path.join(full, "index.html")
+                if os.path.isfile(index):
+                    response = FileResponse(index)
+                    await response(scope, receive, send)
+                    return
+            response = PlainTextResponse("Not Found",
+                                         status_code=404)
+            await response(scope, receive, send)
+            return
+        if not os.path.isfile(full):
+            if self.html:
+                fallback = os.path.join(self.directory,
+                                        "404.html")
+                if os.path.isfile(fallback):
+                    response = FileResponse(fallback,
+                                            status_code=404)
+                    await response(scope, receive, send)
+                    return
+            response = PlainTextResponse("Not Found",
+                                         status_code=404)
+            await response(scope, receive, send)
+            return
+        response = FileResponse(full)
+        await response(scope, receive, send)
+'''
+
+_STARLETTE_STATUS = r'''
+# starlette.status subset (embedded pyaot shim): full HTTP_* set.
+
+HTTP_100_CONTINUE = 100
+HTTP_101_SWITCHING_PROTOCOLS = 101
+HTTP_102_PROCESSING = 102
+HTTP_103_EARLY_HINTS = 103
+HTTP_200_OK = 200
+HTTP_201_CREATED = 201
+HTTP_202_ACCEPTED = 202
+HTTP_203_NON_AUTHORITATIVE_INFORMATION = 203
+HTTP_204_NO_CONTENT = 204
+HTTP_205_RESET_CONTENT = 205
+HTTP_206_PARTIAL_CONTENT = 206
+HTTP_207_MULTI_STATUS = 207
+HTTP_208_ALREADY_REPORTED = 208
+HTTP_226_IM_USED = 226
+HTTP_300_MULTIPLE_CHOICES = 300
+HTTP_301_MOVED_PERMANENTLY = 301
+HTTP_302_FOUND = 302
+HTTP_303_SEE_OTHER = 303
+HTTP_304_NOT_MODIFIED = 304
+HTTP_307_TEMPORARY_REDIRECT = 307
+HTTP_308_PERMANENT_REDIRECT = 308
+HTTP_400_BAD_REQUEST = 400
+HTTP_401_UNAUTHORIZED = 401
+HTTP_402_PAYMENT_REQUIRED = 402
+HTTP_403_FORBIDDEN = 403
+HTTP_404_NOT_FOUND = 404
+HTTP_405_METHOD_NOT_ALLOWED = 405
+HTTP_406_NOT_ACCEPTABLE = 406
+HTTP_407_PROXY_AUTHENTICATION_REQUIRED = 407
+HTTP_408_REQUEST_TIMEOUT = 408
+HTTP_409_CONFLICT = 409
+HTTP_410_GONE = 410
+HTTP_411_LENGTH_REQUIRED = 411
+HTTP_412_PRECONDITION_FAILED = 412
+HTTP_413_REQUEST_ENTITY_TOO_LARGE = 413
+HTTP_414_REQUEST_URI_TOO_LONG = 414
+HTTP_415_UNSUPPORTED_MEDIA_TYPE = 415
+HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE = 416
+HTTP_417_EXPECTATION_FAILED = 417
+HTTP_418_IM_A_TEAPOT = 418
+HTTP_421_MISDIRECTED_REQUEST = 421
+HTTP_422_UNPROCESSABLE_ENTITY = 422
+HTTP_423_LOCKED = 423
+HTTP_424_FAILED_DEPENDENCY = 424
+HTTP_425_TOO_EARLY = 425
+HTTP_426_UPGRADE_REQUIRED = 426
+HTTP_428_PRECONDITION_REQUIRED = 428
+HTTP_429_TOO_MANY_REQUESTS = 429
+HTTP_431_REQUEST_HEADER_FIELDS_TOO_LARGE = 431
+HTTP_451_UNAVAILABLE_FOR_LEGAL_REASONS = 451
+HTTP_500_INTERNAL_SERVER_ERROR = 500
+HTTP_501_NOT_IMPLEMENTED = 501
+HTTP_502_BAD_GATEWAY = 502
+HTTP_503_SERVICE_UNAVAILABLE = 503
+HTTP_504_GATEWAY_TIMEOUT = 504
+HTTP_505_HTTP_VERSION_NOT_SUPPORTED = 505
+HTTP_507_INSUFFICIENT_STORAGE = 507
+HTTP_511_NETWORK_AUTHENTICATION_REQUIRED = 511
+
+# WebSocket close codes
+WS_1000_NORMAL_CLOSURE = 1000
+WS_1001_GOING_AWAY = 1001
+WS_1002_PROTOCOL_ERROR = 1002
+WS_1003_UNSUPPORTED_DATA = 1003
+WS_1005_NO_STATUS_RECEIVED = 1005
+WS_1006_ABNORMAL_CLOSURE = 1006
+WS_1007_INVALID_FRAME_PAYLOAD_DATA = 1007
+WS_1008_POLICY_VIOLATION = 1008
+WS_1009_MESSAGE_TOO_BIG = 1009
+WS_1010_MANDATORY_EXTENSION = 1010
+WS_1011_INTERNAL_ERROR = 1011
+WS_1012_SERVICE_RESTART = 1012
+WS_1013_TRY_AGAIN_LATER = 1013
+WS_1014_BAD_GATEWAY = 1014
+WS_1015_TLS_HANDSHAKE = 1015
+'''
+
+_STARLETTE_TYPES = r'''
+# starlette.types subset (embedded pyaot shim): ASGI aliases.
+from typing import Any
+
+Scope = Any
+Message = Any
+Receive = Any
+Send = Any
+ASGIApp = Any
+Lifespan = Any
+ExceptionHandler = Any
+'''
+
+_STARLETTE_WEBSOCKETS = r'''
+# starlette.websockets subset (embedded pyaot shim).
+import json
+
+import _pyaot_webcore as _core
+from starlette.requests import HTTPConnection
+from typing import Any
+
+WebSocketDisconnect = _core.WebSocketDisconnect
+
+
+class WebSocketState:
+    CONNECTING = "CONNECTING"
+    CONNECTED = "CONNECTED"
+    DISCONNECTED = "DISCONNECTED"
+
+
+class WebSocket(HTTPConnection):
+    def __init__(self, scope: Any, receive: Any = None,
+                 send: Any = None):
+        super().__init__(scope, receive)
+        self._send: Any = send
+        self.client_state = WebSocketState.CONNECTING
+        self.application_state = WebSocketState.CONNECTING
+        self._accepted = False
+
+    async def receive(self) -> Any:
+        message = await self._receive()
+        if message.get("type") == "websocket.connect":
+            self.client_state = WebSocketState.CONNECTED
+        elif message.get("type") == "websocket.disconnect":
+            self.client_state = WebSocketState.DISCONNECTED
+        return message
+
+    async def send(self, message: Any) -> None:
+        await self._send(message)
+        if message.get("type") == "websocket.accept":
+            self.application_state = WebSocketState.CONNECTED
+        elif message.get("type") == "websocket.close":
+            self.application_state = WebSocketState.DISCONNECTED
+
+    async def accept(self, subprotocol: Any = None,
+                     headers: Any = None) -> None:
+        message = await self.receive()
+        if message.get("type") != "websocket.connect":
+            raise WebSocketDisconnect(
+                code=1006, reason="expected websocket.connect")
+        self._accepted = True
+        send_headers: Any = None
+        if headers:
+            send_headers = _core.header_pairs(headers)
+        await self.send({
+            "type": "websocket.accept",
+            "subprotocol": subprotocol,
+            "headers": send_headers,
+        })
+
+    async def close(self, code: int = 1000,
+                    reason: Any = None) -> None:
+        await self.send({
+            "type": "websocket.close",
+            "code": int(code),
+            "reason": str(reason) if reason else "",
+        })
+
+    async def receive_text(self) -> str:
+        message = await self._receive_message()
+        if message.get("text") is not None:
+            return str(message["text"])
+        data = message.get("bytes") or b""
+        return bytes(data).decode("utf-8", "replace")
+
+    async def receive_bytes(self) -> bytes:
+        message = await self._receive_message()
+        if message.get("bytes") is not None:
+            return bytes(message["bytes"])
+        return str(message.get("text") or "").encode("utf-8")
+
+    async def receive_json(self, mode: str = "text") -> Any:
+        if mode == "binary":
+            data = await self.receive_bytes()
+            decoded: str = data.decode("utf-8")
+            return json.loads(decoded)
+        text: str = await self.receive_text()
+        return json.loads(text)
+
+    async def _receive_message(self) -> Any:
+        while True:
+            message = await self.receive()
+            msg_type = message.get("type")
+            if msg_type == "websocket.receive":
+                return message
+            if msg_type == "websocket.disconnect":
+                raise WebSocketDisconnect(
+                    code=int(message.get("code") or 1000),
+                    reason=str(message.get("reason") or ""))
+            # websocket.connect before accept: keep waiting.
+
+    async def send_text(self, data: str) -> None:
+        await self.send({"type": "websocket.send",
+                         "text": str(data)})
+
+    async def send_bytes(self, data: bytes) -> None:
+        await self.send({"type": "websocket.send",
+                         "bytes": bytes(data)})
+
+    async def send_json(self, data: Any,
+                        mode: str = "text") -> None:
+        text = json.dumps(_core.jsonable(data),
+                          ensure_ascii=False)
+        if mode == "binary":
+            await self.send_bytes(text.encode("utf-8"))
+        else:
+            await self.send_text(text)
+
+    async def iter_text(self) -> Any:
+        try:
+            while True:
+                yield await self.receive_text()
+        except WebSocketDisconnect:
+            return
+
+    async def iter_bytes(self) -> Any:
+        try:
+            while True:
+                yield await self.receive_bytes()
+        except WebSocketDisconnect:
+            return
+
+    async def iter_json(self) -> Any:
+        try:
+            while True:
+                yield await self.receive_json()
+        except WebSocketDisconnect:
+            return
+
+    def url_for(self, name: str, **path_params: Any) -> Any:
+        from starlette.datastructures import URL
+        app = self.app
+        if app is not None and hasattr(app, "url_path_for"):
+            path = app.url_path_for(name, **path_params)
+            return URL(str(self.base_url).rstrip("/") + str(path))
+        raise KeyError(name)
+'''
+
+_FASTAPI = r'''
+# fastapi subset (embedded pyaot shim, standalone only; also
+# runs under CPython for testing).
+#
+# FastAPI/APIRouter with decorator routing, Depends/Query/Header/
+# Form/Body/File/Cookie/Path markers, handler injection (path,
+# query, header, cookie, form, file, JSON body, dependencies,
+# security callables), 422 validation errors, basic OpenAPI at
+# /openapi.json + /docs, middleware, mounts, exception handlers,
+# on_event/lifespan, WebSocket routes.
+#
+# Limits (documented): no pydantic validation/coercion beyond
+# primitive conversion -- a body parameter annotated with a model
+# class receives the parsed JSON dict in standalone pyaot (the
+# class object is not available from annotation source text);
+# under CPython the annotation class is constructed.  response_model
+# is recorded but not enforced.  OpenAPI is basic (paths, methods,
+# parameters, 200 response).
+import json
+
+import _pyaot_webcore as _core
+from fastapi.exceptions import HTTPException, RequestValidationError
+from starlette.background import BackgroundTask, BackgroundTasks
+from starlette.datastructures import MutableHeaders, State, UploadFile
+from starlette.exceptions import HTTPException as _StarletteHTTPException
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import (FileResponse, HTMLResponse,
+                                 JSONResponse, PlainTextResponse,
+                                 RedirectResponse, Response,
+                                 StreamingResponse)
+from starlette.websockets import WebSocket, WebSocketDisconnect
+from typing import Any
+
+__version__ = "0.0.0-pyaot-shim"
+
+
+# ------------------------------------------------------------------
+# parameter markers
+# ------------------------------------------------------------------
+
+class _Marker:
+    def __init__(self, kind: str, default: Any = None,
+                 alias: Any = None, dependency: Any = None,
+                 embed: Any = None, title: Any = None,
+                 description: Any = None, examples: Any = None,
+                 deprecated: Any = None, include_in_schema: bool = True,
+                 **kwargs: Any):
+        self._pyaot_marker_kind = kind
+        if default is Ellipsis or type(default).__name__ == "ellipsis":
+            default = _core.REQUIRED
+        self.default: Any = default
+        self.alias = alias
+        self.dependency: Any = dependency
+        self.embed = embed
+        self.title = title
+        self.description = description
+        self.examples: Any = examples
+        self.deprecated = deprecated
+        self.include_in_schema = include_in_schema
+        self.extra: Any = dict(kwargs)
+
+
+def _marker(kind: str, default: Any, kwargs: Any) -> Any:
+    return _Marker(kind, default=default, **kwargs)
+
+
+def Query(default: Any = ..., **kwargs: Any) -> Any:
+    return _marker("query", default, kwargs)
+
+
+def Header(default: Any = ..., **kwargs: Any) -> Any:
+    return _marker("header", default, kwargs)
+
+
+def Cookie(default: Any = ..., **kwargs: Any) -> Any:
+    return _marker("cookie", default, kwargs)
+
+
+def Path(default: Any = ..., **kwargs: Any) -> Any:
+    return _marker("path", default, kwargs)
+
+
+def Form(default: Any = ..., **kwargs: Any) -> Any:
+    return _marker("form", default, kwargs)
+
+
+def File(default: Any = ..., **kwargs: Any) -> Any:
+    return _marker("file", default, kwargs)
+
+
+def Body(default: Any = ..., **kwargs: Any) -> Any:
+    return _marker("body", default, kwargs)
+
+
+def Depends(dependency: Any = None, *, use_cache: bool = True) -> Any:
+    marker = _Marker("depends", default=None,
+                     dependency=dependency)
+    marker.use_cache = use_cache
+    return marker
+
+
+def Security(dependency: Any = None, scopes: Any = None,
+             use_cache: bool = True) -> Any:
+    marker = Depends(dependency, use_cache=use_cache)
+    marker.scopes = list(scopes) if scopes else []
+    return marker
+
+
+# ------------------------------------------------------------------
+# routes
+# ------------------------------------------------------------------
+
+class APIRoute:
+    def __init__(self, path: str, endpoint: Any = None,
+                 methods: Any = None, name: Any = None,
+                 status_code: Any = None, tags: Any = None,
+                 summary: Any = None, description: Any = None,
+                 dependencies: Any = None,
+                 response_model: Any = None,
+                 include_in_schema: bool = True,
+                 deprecated: bool = False,
+                 is_websocket: bool = False,
+                 mount_app: Any = None):
+        self.path = path
+        self.endpoint: Any = endpoint
+        if methods is None:
+            methods = ["GET"]
+        self.methods: Any = [str(m).upper() for m in methods]
+        if "GET" in self.methods and "HEAD" not in self.methods:
+            self.methods.append("HEAD")
+        if name is not None:
+            self.name = name
+        elif endpoint is not None:
+            self.name = _core.clean_endpoint_name(
+                getattr(endpoint, "__name__", "endpoint"))
+        else:
+            self.name = None
+        self.status_code = status_code
+        self.tags: Any = list(tags) if tags else []
+        self.summary = summary
+        self.description = description
+        self.dependencies: Any = list(dependencies) \
+            if dependencies else []
+        self.response_model: Any = response_model
+        self.include_in_schema = include_in_schema
+        self.deprecated = deprecated
+        self.is_websocket = is_websocket
+        self.mount_app: Any = mount_app
+        self._compiled = _core.compile_route(path)
+
+
+class _ResponsePlaceholder:
+    """Injected `response: Response` parameter: status/headers
+    set by the handler are merged into the final response."""
+
+    def __init__(self):
+        self.status_code: Any = None
+        self.headers = MutableHeaders()
+
+    def set_cookie(self, key: str, value: str = "",
+                   max_age: Any = None, expires: Any = None,
+                   path: Any = "/", domain: Any = None,
+                   secure: bool = False, httponly: bool = False,
+                   samesite: Any = "lax") -> None:
+        cookie = key + "=" + _core.quote(str(value), "")
+        if max_age is not None:
+            cookie = cookie + "; Max-Age=" + str(int(max_age))
+        if path:
+            cookie = cookie + "; Path=" + str(path)
+        if domain:
+            cookie = cookie + "; Domain=" + str(domain)
+        if secure:
+            cookie = cookie + "; Secure"
+        if httponly:
+            cookie = cookie + "; HttpOnly"
+        if samesite:
+            cookie = cookie + "; SameSite=" + str(samesite)
+        self.headers.append("set-cookie", cookie)
+
+    def delete_cookie(self, key: str, path: Any = "/",
+                      domain: Any = None, secure: bool = False,
+                      httponly: bool = False,
+                      samesite: Any = "lax") -> None:
+        self.set_cookie(key, "", max_age=0, path=path,
+                        domain=domain, secure=secure,
+                        httponly=httponly, samesite=samesite)
+
+
+class APIRouter:
+    def __init__(self, prefix: str = "", tags: Any = None,
+                 dependencies: Any = None,
+                 default_response_class: Any = None,
+                 responses: Any = None, deprecated: Any = None,
+                 include_in_schema: bool = True,
+                 on_startup: Any = None, on_shutdown: Any = None,
+                 lifespan: Any = None, route_class: Any = None,
+                 **kwargs: Any):
+        self.prefix = prefix
+        self.tags: Any = list(tags) if tags else []
+        self.dependencies: Any = list(dependencies) \
+            if dependencies else []
+        self.routes: Any = []
+        self.on_startup: Any = list(on_startup) if on_startup \
+            else []
+        self.on_shutdown: Any = list(on_shutdown) if on_shutdown \
+            else []
+        self.exception_handlers: Any = {}
+        self.include_in_schema = include_in_schema
+
+    def add_api_route(self, path: str, endpoint: Any,
+                      methods: Any = None, **kwargs: Any) -> None:
+        tags = list(self.tags)
+        for tag in (kwargs.get("tags") or []):
+            if tag not in tags:
+                tags.append(tag)
+        dependencies = list(self.dependencies) + \
+            list(kwargs.get("dependencies") or [])
+        route = APIRoute(
+            self.prefix + path, endpoint, methods=methods,
+            name=kwargs.get("name"),
+            status_code=kwargs.get("status_code"),
+            tags=tags, summary=kwargs.get("summary"),
+            description=kwargs.get("description"),
+            dependencies=dependencies,
+            response_model=kwargs.get("response_model"),
+            include_in_schema=kwargs.get("include_in_schema", True),
+            deprecated=bool(kwargs.get("deprecated", False)))
+        self.routes.append(route)
+
+    def add_api_websocket_route(self, path: str, endpoint: Any,
+                                **kwargs: Any) -> None:
+        dependencies = list(self.dependencies) + \
+            list(kwargs.get("dependencies") or [])
+        route = APIRoute(
+            self.prefix + path, endpoint, methods=[],
+            name=kwargs.get("name"),
+            tags=list(self.tags), dependencies=dependencies,
+            is_websocket=True)
+        self.routes.append(route)
+
+    def api_route(self, path: str, methods: Any = None,
+                  **kwargs: Any) -> Any:
+        def decorator(func: Any) -> Any:
+            self.add_api_route(path, func, methods=methods,
+                               **kwargs)
+            return func
+        return decorator
+
+    def websocket(self, path: str, **kwargs: Any) -> Any:
+        def decorator(func: Any) -> Any:
+            self.add_api_websocket_route(path, func, **kwargs)
+            return func
+        return decorator
+
+    def get(self, path: str, **kwargs: Any) -> Any:
+        return self.api_route(path, methods=["GET"], **kwargs)
+
+    def post(self, path: str, **kwargs: Any) -> Any:
+        return self.api_route(path, methods=["POST"], **kwargs)
+
+    def put(self, path: str, **kwargs: Any) -> Any:
+        return self.api_route(path, methods=["PUT"], **kwargs)
+
+    def delete(self, path: str, **kwargs: Any) -> Any:
+        return self.api_route(path, methods=["DELETE"], **kwargs)
+
+    def patch(self, path: str, **kwargs: Any) -> Any:
+        return self.api_route(path, methods=["PATCH"], **kwargs)
+
+    def head(self, path: str, **kwargs: Any) -> Any:
+        return self.api_route(path, methods=["HEAD"], **kwargs)
+
+    def options(self, path: str, **kwargs: Any) -> Any:
+        return self.api_route(path, methods=["OPTIONS"], **kwargs)
+
+    def trace(self, path: str, **kwargs: Any) -> Any:
+        return self.api_route(path, methods=["TRACE"], **kwargs)
+
+    def include_router(self, router: Any, prefix: str = "",
+                       tags: Any = None,
+                       dependencies: Any = None,
+                       **kwargs: Any) -> None:
+        for route in router.routes:
+            merged_tags = list(route.tags)
+            for tag in (tags or []):
+                if tag not in merged_tags:
+                    merged_tags.append(tag)
+            merged_deps = list(dependencies or []) + \
+                list(route.dependencies)
+            clone = APIRoute(
+                self.prefix + prefix + route.path,
+                route.endpoint, methods=list(route.methods),
+                name=route.name, status_code=route.status_code,
+                tags=merged_tags, summary=route.summary,
+                description=route.description,
+                dependencies=merged_deps,
+                response_model=route.response_model,
+                include_in_schema=route.include_in_schema,
+                deprecated=route.deprecated,
+                is_websocket=route.is_websocket,
+                mount_app=route.mount_app)
+            self.routes.append(clone)
+        for key in router.exception_handlers:
+            if key not in self.exception_handlers:
+                self.exception_handlers[key] = \
+                    router.exception_handlers[key]
+        self.on_startup.extend(router.on_startup)
+        self.on_shutdown.extend(router.on_shutdown)
+
+    def on_event(self, event_type: str) -> Any:
+        def decorator(func: Any) -> Any:
+            if event_type == "startup":
+                self.on_startup.append(func)
+            elif event_type == "shutdown":
+                self.on_shutdown.append(func)
+            return func
+        return decorator
+
+    def exception_handler(self, exc_class_or_status: Any) -> Any:
+        def decorator(func: Any) -> Any:
+            self.exception_handlers[exc_class_or_status] = func
+            return func
+        return decorator
+
+    def add_exception_handler(self, exc_class_or_status: Any,
+                              handler: Any) -> None:
+        self.exception_handlers[exc_class_or_status] = handler
+
+
+# ------------------------------------------------------------------
+# application
+# ------------------------------------------------------------------
+
+class FastAPI:
+    def __init__(self, title: str = "FastAPI",
+                 description: Any = None, version: str = "0.1.0",
+                 openapi_url: Any = "/openapi.json",
+                 docs_url: Any = "/docs",
+                 redoc_url: Any = "/redoc",
+                 middleware: Any = None,
+                 exception_handlers: Any = None,
+                 on_startup: Any = None, on_shutdown: Any = None,
+                 lifespan: Any = None, dependencies: Any = None,
+                 default_response_class: Any = None,
+                 root_path: str = "", debug: bool = False,
+                 **kwargs: Any):
+        self.title = title
+        self.description = description
+        self.version = version
+        self.openapi_url = openapi_url
+        self.docs_url = docs_url
+        self.redoc_url = redoc_url
+        self.debug = bool(debug)
+        self.root_path = root_path
+        self.state = State()
+        self.user_middleware: Any = list(middleware) \
+            if middleware else []
+        self.exception_handlers: Any = dict(exception_handlers) \
+            if exception_handlers else {}
+        self.on_startup_handlers: Any = list(on_startup) \
+            if on_startup else []
+        self.on_shutdown_handlers: Any = list(on_shutdown) \
+            if on_shutdown else []
+        self.dependencies: Any = list(dependencies) \
+            if dependencies else []
+        self._lifespan: Any = lifespan
+        self._lifespan_context: Any = None
+        self._openapi_schema: Any = None
+        self.router = APIRouter()
+        self.routes: Any = self.router.routes
+        self._setup_docs()
+
+    # -- route registration (delegates to the root router) ------
+    def add_api_route(self, path: str, endpoint: Any,
+                      methods: Any = None, **kwargs: Any) -> None:
+        self.router.add_api_route(path, endpoint, methods=methods,
+                                  **kwargs)
+
+    def add_api_websocket_route(self, path: str, endpoint: Any,
+                                **kwargs: Any) -> None:
+        self.router.add_api_websocket_route(path, endpoint, **kwargs)
+
+    def api_route(self, path: str, methods: Any = None,
+                  **kwargs: Any) -> Any:
+        return self.router.api_route(path, methods=methods,
+                                     **kwargs)
+
+    def websocket(self, path: str, **kwargs: Any) -> Any:
+        return self.router.websocket(path, **kwargs)
+
+    def get(self, path: str, **kwargs: Any) -> Any:
+        return self.router.get(path, **kwargs)
+
+    def post(self, path: str, **kwargs: Any) -> Any:
+        return self.router.post(path, **kwargs)
+
+    def put(self, path: str, **kwargs: Any) -> Any:
+        return self.router.put(path, **kwargs)
+
+    def delete(self, path: str, **kwargs: Any) -> Any:
+        return self.router.delete(path, **kwargs)
+
+    def patch(self, path: str, **kwargs: Any) -> Any:
+        return self.router.patch(path, **kwargs)
+
+    def head(self, path: str, **kwargs: Any) -> Any:
+        return self.router.head(path, **kwargs)
+
+    def options(self, path: str, **kwargs: Any) -> Any:
+        return self.router.options(path, **kwargs)
+
+    def trace(self, path: str, **kwargs: Any) -> Any:
+        return self.router.trace(path, **kwargs)
+
+    def include_router(self, router: Any, prefix: str = "",
+                       tags: Any = None,
+                       dependencies: Any = None,
+                       **kwargs: Any) -> None:
+        self.router.include_router(router, prefix=prefix,
+                                   tags=tags,
+                                   dependencies=dependencies,
+                                   **kwargs)
+        for key in self.router.exception_handlers:
+            if key not in self.exception_handlers:
+                self.exception_handlers[key] = \
+                    self.router.exception_handlers[key]
+        self._openapi_schema = None
+
+    def mount(self, path: str, app: Any, name: Any = None) -> None:
+        route = APIRoute(path.rstrip("/"), None, methods=[],
+                         name=name, mount_app=app,
+                         include_in_schema=False)
+        self.routes.append(route)
+
+    def add_middleware(self, middleware_class: Any,
+                       *args: Any, **kwargs: Any) -> None:
+        self.user_middleware.insert(
+            0, Middleware(middleware_class, *args, **kwargs))
+
+    def add_exception_handler(self, exc_class_or_status: Any,
+                              handler: Any) -> None:
+        self.exception_handlers[exc_class_or_status] = handler
+
+    def exception_handler(self, exc_class_or_status: Any) -> Any:
+        def decorator(func: Any) -> Any:
+            self.add_exception_handler(exc_class_or_status, func)
+            return func
+        return decorator
+
+    def on_event(self, event_type: str) -> Any:
+        def decorator(func: Any) -> Any:
+            if event_type == "startup":
+                self.on_startup_handlers.append(func)
+            elif event_type == "shutdown":
+                self.on_shutdown_handlers.append(func)
+            return func
+        return decorator
+
+    def url_path_for(self, name: str, **path_params: Any) -> str:
+        for route in self.routes:
+            if route.name == name and route.mount_app is None:
+                return _core.build_path(route._compiled,
+                                        path_params)
+        raise KeyError(name)
+
+    # -- OpenAPI / docs ------------------------------------------
+    def _setup_docs(self) -> None:
+        app = self
+        if self.openapi_url:
+            async def openapi_endpoint(request: Any) -> Any:
+                return JSONResponse(app.openapi())
+            self.add_api_route(self.openapi_url, openapi_endpoint,
+                               methods=["GET"],
+                               include_in_schema=False,
+                               name="openapi")
+        if self.docs_url:
+            async def docs_endpoint(request: Any) -> Any:
+                return HTMLResponse(_docs_html(app))
+            self.add_api_route(self.docs_url, docs_endpoint,
+                               methods=["GET"],
+                               include_in_schema=False,
+                               name="swagger_ui_html")
+        if self.redoc_url:
+            async def redoc_endpoint(request: Any) -> Any:
+                return HTMLResponse(_redoc_html(app))
+            self.add_api_route(self.redoc_url, redoc_endpoint,
+                               methods=["GET"],
+                               include_in_schema=False,
+                               name="redoc_html")
+
+    def openapi(self) -> Any:
+        if self._openapi_schema is not None:
+            return self._openapi_schema
+        paths: Any = {}
+        for route in self.routes:
+            if not route.include_in_schema \
+                    or route.mount_app is not None \
+                    or route.is_websocket:
+                continue
+            operations: Any = paths.get(route.path)
+            if operations is None:
+                operations = {}
+                paths[route.path] = operations
+            parameters = _openapi_parameters(route)
+            for method in route.methods:
+                if method == "HEAD":
+                    continue
+                operation: Any = {
+                    "summary": route.summary or route.name or "",
+                    "operationId": (route.name or "endpoint") +
+                    "_" + method.lower(),
+                    "responses": {
+                        str(route.status_code or 200): {
+                            "description": "Successful Response",
+                            "content": {"application/json": {
+                                "schema": {}}},
+                        },
+                    },
+                }
+                if route.tags:
+                    operation["tags"] = list(route.tags)
+                if parameters:
+                    operation["parameters"] = parameters
+                operations[method.lower()] = operation
+        info: Any = {"title": self.title, "version": self.version}
+        if self.description:
+            info["description"] = self.description
+        self._openapi_schema = {
+            "openapi": "3.1.0",
+            "info": info,
+            "paths": paths,
+            "components": {"schemas": {}},
+        }
+        return self._openapi_schema
+
+    # -- lifecycle ------------------------------------------------
+    async def _run_hooks(self, hooks: Any) -> None:
+        for hook in hooks:
+            result = hook()
+            if _core.is_awaitable(result):
+                await result
+
+    async def _pyaot_startup(self) -> None:
+        if self._lifespan is not None:
+            context = self._lifespan(self)
+            if hasattr(context, "__aenter__"):
+                await context.__aenter__()
+                self._lifespan_context = context
+        await self._run_hooks(self.on_startup_handlers)
+        await self._run_hooks(self.router.on_startup)
+
+    async def _pyaot_shutdown(self) -> None:
+        await self._run_hooks(self.on_shutdown_handlers)
+        await self._run_hooks(self.router.on_shutdown)
+        context = self._lifespan_context
+        if context is not None and hasattr(context, "__aexit__"):
+            await context.__aexit__(None, None, None)
+            self._lifespan_context = None
+
+    # -- ASGI ------------------------------------------------------
+    async def __call__(self, scope: Any, receive: Any,
+                       send: Any) -> None:
+        if "app" not in scope:
+            scope = dict(scope)
+            scope["app"] = self
+        if scope.get("type") == "lifespan":
+            await self._run_lifespan(scope, receive, send)
+            return
+        app: Any = self._dispatch
+        for middleware in reversed(self.user_middleware):
+            cls = getattr(middleware, "cls", None)
+            if cls is not None:
+                app = cls(app, *middleware.args,
+                          **middleware.kwargs)
+            else:
+                app = middleware(app)
+        await app(scope, receive, send)
+
+    async def _run_lifespan(self, scope: Any, receive: Any,
+                            send: Any) -> None:
+        while True:
+            message = await receive()
+            if message.get("type") == "lifespan.startup":
+                try:
+                    await self._pyaot_startup()
+                except Exception as exc:
+                    await send({"type": "lifespan.startup.failed",
+                                "message": str(exc)})
+                    return
+                await send({"type": "lifespan.startup.complete"})
+            elif message.get("type") == "lifespan.shutdown":
+                await self._pyaot_shutdown()
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+
+    async def _dispatch(self, scope: Any, receive: Any,
+                        send: Any) -> None:
+        scope_type = scope.get("type")
+        path = scope.get("path") or "/"
+        method = str(scope.get("method") or "GET").upper()
+        partial = None
+        for route in self.routes:
+            if route.mount_app is not None:
+                prefix = route.path
+                if path == prefix or path.startswith(prefix + "/"):
+                    child = dict(scope)
+                    child["root_path"] = \
+                        (scope.get("root_path") or "") + prefix
+                    child["path"] = path[len(prefix):] or "/"
+                    await route.mount_app(child, receive, send)
+                    return
+                continue
+            params = _core.match_route(route._compiled, path)
+            if params is None:
+                continue
+            if scope_type == "websocket":
+                if not route.is_websocket:
+                    continue
+                await self._handle_websocket(route, params, scope,
+                                             receive, send)
+                return
+            if route.is_websocket:
+                continue
+            if method not in route.methods:
+                if partial is None:
+                    partial = route
+                continue
+            await self._handle_http(route, params, scope, receive,
+                                    send)
+            return
+        if scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 1008,
+                        "reason": ""})
+            return
+        if partial is not None:
+            response = JSONResponse(
+                {"detail": "Method Not Allowed"}, status_code=405,
+                headers={"allow": ", ".join(partial.methods)})
+        else:
+            response = JSONResponse({"detail": "Not Found"},
+                                    status_code=404)
+        await response(scope, receive, send)
+
+    def _make_ctx(self, request: Any, data: Any, params: Any,
+                  scope: Any, websocket: Any = None) -> Any:
+        return {
+            "request": request,
+            "websocket": websocket,
+            "response_obj": _ResponsePlaceholder(),
+            "path_params": params,
+            "query": data.query_params if data else {},
+            "headers": data.headers if data else request.headers,
+            "cookies": data.cookies if data else request.cookies,
+            "data": data,
+            "method": data.method if data else "GET",
+            "app": self,
+            "scope": scope,
+            "background_tasks": BackgroundTasks(),
+        }
+
+    async def _run_dependencies(self, route: Any, ctx: Any) -> None:
+        dependencies = list(self.dependencies) + \
+            list(route.dependencies)
+        for dependency in dependencies:
+            if hasattr(dependency, "_pyaot_marker_kind"):
+                fn = getattr(dependency, "dependency", None)
+            else:
+                fn = dependency
+            if fn is not None:
+                await _core.inject_call(fn, ctx)
+
+    async def _handle_http(self, route: Any, params: Any,
+                           scope: Any, receive: Any,
+                           send: Any) -> None:
+        child_scope = dict(scope)
+        child_scope["path_params"] = params
+        child_scope["endpoint"] = route.endpoint
+        request = Request(child_scope, receive, send)
+        try:
+            body = await request.body()
+            data = _core.request_data_from_scope(child_scope, body)
+            data.path_params = params
+            request._data = data
+            ctx = self._make_ctx(request, data, params, child_scope)
+            await self._run_dependencies(route, ctx)
+            result = await _core.inject_call(route.endpoint, ctx)
+            response = _to_response(result, route.status_code,
+                                    ctx["response_obj"],
+                                    ctx["background_tasks"])
+        except _core.ValidationError as exc:
+            response = await self._validation_response(
+                exc, request, child_scope, receive, send)
+            if response is None:
+                return
+        except _StarletteHTTPException as exc:
+            response = await self._http_exception_response(
+                exc, request, child_scope, receive, send)
+            if response is None:
+                return
+        except Exception as exc:
+            handler = self._handler_for(exc)
+            if handler is None:
+                raise
+            response = await self._call_exception_handler(
+                handler, request, exc, child_scope, receive, send)
+            if response is None:
+                return
+        await response(child_scope, receive, send)
+
+    async def _handle_websocket(self, route: Any, params: Any,
+                                scope: Any, receive: Any,
+                                send: Any) -> None:
+        child_scope = dict(scope)
+        child_scope["path_params"] = params
+        child_scope["endpoint"] = route.endpoint
+        websocket = WebSocket(child_scope, receive, send)
+        data = _core.request_data_from_scope(child_scope, b"")
+        data.path_params = params
+        ctx = self._make_ctx(websocket, data, params, child_scope,
+                             websocket=websocket)
+        try:
+            await self._run_dependencies(route, ctx)
+            await _core.inject_call(route.endpoint, ctx)
+        except WebSocketDisconnect:
+            pass
+        except _core.ValidationError:
+            await send({"type": "websocket.close", "code": 1008,
+                        "reason": "validation error"})
+        except _StarletteHTTPException as exc:
+            await send({"type": "websocket.close", "code": 1008,
+                        "reason": str(exc.detail)})
+
+    def _handler_for(self, exc: Any) -> Any:
+        for key in self.exception_handlers:
+            if isinstance(key, int):
+                continue
+            try:
+                if isinstance(exc, key):
+                    return self.exception_handlers[key]
+            except Exception:
+                continue
+        return None
+
+    async def _call_exception_handler(self, handler: Any,
+                                      request: Any, exc: Any,
+                                      scope: Any, receive: Any,
+                                      send: Any) -> Any:
+        result = handler(request, exc)
+        if _core.is_awaitable(result):
+            result = await result
+        return result
+
+    async def _validation_response(self, exc: Any, request: Any,
+                                   scope: Any, receive: Any,
+                                   send: Any) -> Any:
+        validation = RequestValidationError(exc.errors)
+        handler = self._handler_for(validation)
+        if handler is not None:
+            return await self._call_exception_handler(
+                handler, request, validation, scope, receive, send)
+        return JSONResponse({"detail": exc.errors},
+                            status_code=422)
+
+    async def _http_exception_response(self, exc: Any,
+                                       request: Any, scope: Any,
+                                       receive: Any,
+                                       send: Any) -> Any:
+        handler = self.exception_handlers.get(exc.status_code)
+        if handler is None:
+            handler = self._handler_for(exc)
+        if handler is not None:
+            return await self._call_exception_handler(
+                handler, request, exc, scope, receive, send)
+        return JSONResponse({"detail": exc.detail},
+                            status_code=exc.status_code,
+                            headers=exc.headers)
+
+
+def _to_response(result: Any, status_code: Any, placeholder: Any,
+                 background_tasks: Any) -> Any:
+    if isinstance(result, Response):
+        response = result
+    else:
+        status = status_code if status_code is not None else 200
+        response = JSONResponse(_core.jsonable(result),
+                                status_code=int(status))
+    if placeholder is not None:
+        if placeholder.status_code is not None \
+                and not isinstance(result, Response):
+            response.status_code = int(placeholder.status_code)
+        for pair in placeholder.headers._pairs:
+            response.headers.append(pair[0], pair[1])
+    if background_tasks is not None and background_tasks.tasks \
+            and response.background is None:
+        response.background = background_tasks
+    return response
+
+
+def _openapi_parameters(route: Any) -> Any:
+    parameters: Any = []
+    if route.endpoint is None:
+        return parameters
+    path_names: Any = []
+    for segment in route._compiled["segments"]:
+        if segment["name"]:
+            path_names.append(segment["name"])
+    for param in _core.parse_params(route.endpoint):
+        name = param["name"]
+        annotation = param["annotation"] or ""
+        base = annotation.split("[")[0].split(".")[-1].strip()
+        if name in ("self", "request", "websocket", "response",
+                    "background_tasks"):
+            continue
+        if base in ("Request", "WebSocket", "Response",
+                    "BackgroundTasks", "UploadFile"):
+            continue
+        marker = param["marker"]
+        marker_kind = None
+        if marker is not None:
+            marker_kind = getattr(marker, "_pyaot_marker_kind",
+                                  None)
+        if marker_kind == "depends":
+            continue
+        if marker_kind in ("form", "file", "body"):
+            continue
+        if name in path_names or marker_kind == "path":
+            location = "path"
+            required = True
+        elif marker_kind == "header":
+            location = "header"
+            required = not param["has_default"]
+        elif marker_kind == "cookie":
+            location = "cookie"
+            required = not param["has_default"]
+        elif base and base not in ("int", "float", "str", "bool",
+                                   "bytes", "list", "dict",
+                                   "Any"):
+            continue  # body model
+        else:
+            location = "query"
+            required = not param["has_default"]
+        schema_type = "string"
+        if base == "int":
+            schema_type = "integer"
+        elif base == "float":
+            schema_type = "number"
+        elif base == "bool":
+            schema_type = "boolean"
+        parameters.append({
+            "name": name, "in": location, "required": required,
+            "schema": {"type": schema_type},
+        })
+    return parameters
+
+
+def _docs_html(app: Any) -> str:
+    return (
+        "<!DOCTYPE html><html><head><title>" + app.title +
+        " - Swagger UI</title></head><body>"
+        "<div id=\"swagger-ui\"></div>"
+        "<script src=\"https://cdn.jsdelivr.net/npm/"
+        "swagger-ui-dist@5/swagger-ui-bundle.js\"></script>"
+        "<script>SwaggerUIBundle({url: '" +
+        str(app.openapi_url) +
+        "', dom_id: '#swagger-ui'})</script>"
+        "</body></html>")
+
+
+def _redoc_html(app: Any) -> str:
+    return (
+        "<!DOCTYPE html><html><head><title>" + app.title +
+        " - ReDoc</title></head><body>"
+        "<redoc spec-url=\"" + str(app.openapi_url) + "\"></redoc>"
+        "<script src=\"https://cdn.jsdelivr.net/npm/redoc@2/"
+        "bundles/redoc.standalone.js\"></script>"
+        "</body></html>")
+'''
+
+_FASTAPI_ENCODERS = r'''
+# fastapi.encoders subset (embedded pyaot shim).
+import _pyaot_webcore as _core
+from typing import Any
+
+
+def jsonable_encoder(obj: Any, include: Any = None,
+                     exclude: Any = None, by_alias: bool = False,
+                     exclude_unset: bool = False,
+                     exclude_defaults: bool = False,
+                     exclude_none: bool = False,
+                     custom_encoder: Any = None) -> Any:
+    if custom_encoder:
+        for key in custom_encoder:
+            try:
+                if isinstance(obj, key):
+                    return jsonable_encoder(custom_encoder[key](obj))
+            except Exception:
+                continue
+    result = _core.jsonable(obj)
+    if isinstance(result, dict):
+        if include is not None:
+            kept: Any = {}
+            for key in result:
+                if key in include:
+                    kept[key] = result[key]
+            result = kept
+        if exclude is not None:
+            kept = {}
+            for key in result:
+                if key not in exclude:
+                    kept[key] = result[key]
+            result = kept
+        if exclude_none:
+            kept = {}
+            for key in result:
+                if result[key] is not None:
+                    kept[key] = result[key]
+            result = kept
+    return result
+'''
+
+_FASTAPI_EXCEPTIONS = r'''
+# fastapi.exceptions subset (embedded pyaot shim).
+import _pyaot_webcore as _core
+from starlette.exceptions import HTTPException as _StarletteHTTPException
+from typing import Any
+
+
+class HTTPException(_StarletteHTTPException):
+    pass
+
+
+class RequestValidationError(Exception):
+    def __init__(self, errors: Any, body: Any = None):
+        super().__init__(str(errors))
+        self._errors: Any = list(errors)
+        self.body: Any = body
+
+    def errors(self) -> Any:
+        return list(self._errors)
+
+
+class ResponseValidationError(RequestValidationError):
+    pass
+
+
+class WebSocketRequestValidationError(RequestValidationError):
+    pass
+
+
+ValidationError = RequestValidationError
+'''
+
+_FASTAPI_MIDDLEWARE_CORS = r'''
+# fastapi.middleware.cors subset (embedded pyaot shim).
+from starlette.middleware.cors import CORSMiddleware
+'''
+
+_FASTAPI_RESPONSES = r'''
+# fastapi.responses subset (embedded pyaot shim): re-exports.
+from starlette.responses import (FileResponse, HTMLResponse,
+                                 JSONResponse, PlainTextResponse,
+                                 RedirectResponse, Response,
+                                 StreamingResponse)
+
+# No orjson/ujson in the standalone runtime; JSONResponse is the
+# sound equivalent (documented).
+ORJSONResponse = JSONResponse
+UJSONResponse = JSONResponse
+'''
+
+_FASTAPI_SECURITY = r'''
+# fastapi.security subset (embedded pyaot shim).
+#
+# HTTPBearer/HTTPBasic/APIKeyHeader/APIKeyQuery/APIKeyCookie/
+# OAuth2PasswordBearer as dependency callables: instance(request)
+# -> credentials or raises HTTPException (403 Not authenticated,
+# matching FastAPI) unless auto_error=False.
+import base64
+
+from fastapi.exceptions import HTTPException
+from typing import Any
+
+
+class HTTPAuthorizationCredentials:
+    def __init__(self, scheme: str, credentials: str):
+        self.scheme = scheme
+        self.credentials = credentials
+
+
+class HTTPBasicCredentials:
+    def __init__(self, username: str, password: str):
+        self.username = username
+        self.password = password
+
+
+class SecurityBase:
+    scheme_name = None
+
+
+class HTTPBase(SecurityBase):
+    def __init__(self, scheme: str, scheme_name: Any = None,
+                 description: Any = None, auto_error: bool = True):
+        self.scheme = scheme
+        self.scheme_name = scheme_name or type(self).__name__
+        self.description = description
+        self.auto_error = bool(auto_error)
+
+    def _authorization(self, request: Any) -> Any:
+        value = request.headers.get("authorization")
+        if not value:
+            return None
+        parts = str(value).split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != \
+                self.scheme.lower():
+            return None
+        return parts[1].strip()
+
+
+class HTTPBearer(HTTPBase):
+    def __init__(self, bearerFormat: Any = None,
+                 scheme_name: Any = None, description: Any = None,
+                 auto_error: bool = True):
+        super().__init__("Bearer", scheme_name=scheme_name,
+                         description=description,
+                         auto_error=auto_error)
+        self.bearer_format = bearerFormat
+
+    def __call__(self, request: Any) -> Any:
+        credentials = self._authorization(request)
+        if credentials is None:
+            if self.auto_error:
+                raise HTTPException(
+                    status_code=403, detail="Not authenticated",
+                    headers={"WWW-Authenticate": "Bearer"})
+            return None
+        return HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials=credentials)
+
+
+class HTTPBasic(HTTPBase):
+    def __init__(self, scheme_name: Any = None,
+                 description: Any = None, auto_error: bool = True):
+        super().__init__("Basic", scheme_name=scheme_name,
+                         description=description,
+                         auto_error=auto_error)
+
+    def __call__(self, request: Any) -> Any:
+        credentials = self._authorization(request)
+        if credentials is None:
+            if self.auto_error:
+                raise HTTPException(
+                    status_code=401, detail="Not authenticated",
+                    headers={"WWW-Authenticate": "Basic"})
+            return None
+        try:
+            decoded = base64.b64decode(
+                credentials.encode("latin-1")).decode("utf-8")
+        except Exception:
+            decoded = ""
+        if ":" in decoded:
+            username = decoded.split(":", 1)[0]
+            password = decoded.split(":", 1)[1]
+        else:
+            username = decoded
+            password = ""
+        return HTTPBasicCredentials(username=username,
+                                    password=password)
+
+
+class APIKeyBase(SecurityBase):
+    def __init__(self, name: str, scheme_name: Any = None,
+                 description: Any = None, auto_error: bool = True):
+        self.name = name
+        self.scheme_name = scheme_name or type(self).__name__
+        self.description = description
+        self.auto_error = bool(auto_error)
+
+    def _check(self, value: Any) -> Any:
+        if not value:
+            if self.auto_error:
+                raise HTTPException(status_code=403,
+                                    detail="Not authenticated")
+            return None
+        return value
+
+
+class APIKeyHeader(APIKeyBase):
+    def __call__(self, request: Any) -> Any:
+        return self._check(request.headers.get(self.name))
+
+
+class APIKeyQuery(APIKeyBase):
+    def __call__(self, request: Any) -> Any:
+        return self._check(request.query_params.get(self.name))
+
+
+class APIKeyCookie(APIKeyBase):
+    def __call__(self, request: Any) -> Any:
+        return self._check(request.cookies.get(self.name))
+
+
+class OAuth2PasswordBearer(SecurityBase):
+    def __init__(self, tokenUrl: str, scheme_name: Any = None,
+                 scopes: Any = None, description: Any = None,
+                 auto_error: bool = True):
+        self.token_url = tokenUrl
+        self.scheme_name = scheme_name or type(self).__name__
+        self.scopes: Any = dict(scopes) if scopes else {}
+        self.description = description
+        self.auto_error = bool(auto_error)
+
+    def __call__(self, request: Any) -> Any:
+        value = request.headers.get("authorization")
+        token = None
+        if value:
+            parts = str(value).split(" ", 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                token = parts[1].strip()
+        if token is None:
+            if self.auto_error:
+                raise HTTPException(
+                    status_code=401, detail="Not authenticated",
+                    headers={"WWW-Authenticate": "Bearer"})
+            return None
+        return token
+
+
+class OAuth2PasswordRequestForm:
+    """Form fields for the OAuth2 password flow (plain container;
+    construct from form data in the handler)."""
+
+    def __init__(self, username: str = "", password: str = "",
+                 scope: str = "", client_id: Any = None,
+                 client_secret: Any = None, grant_type: Any = None):
+        self.username = username
+        self.password = password
+        self.scope = scope
+        self.scopes: Any = scope.split() if scope else []
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.grant_type = grant_type
+'''
+
+_FASTAPI_STATICFILES = r'''
+# fastapi.staticfiles subset (embedded pyaot shim).
+from starlette.staticfiles import StaticFiles
+'''
+
+_FLASK = r'''
+# flask subset (embedded pyaot shim, standalone only; also runs on CPython).
+#
+# Self-contained: real HTTP via the socket shim, sequential (one request at
+# a time; threaded=True is accepted and ignored).  A sibling
+# _pyaot_webcore module is NOT required; if present it is only consulted
+# for pattern matching via getattr fallbacks, and any mismatch falls back
+# to the matcher in this file.
+#
+# Limits (documented, never faked): no TLS in app.run(), no reloader, no
+# thread-local contexts (single global context, sequential serving),
+# session cookie is unsigned base64 JSON (not secure; do not trust it),
+# template engine is a minimal Jinja subset with autoescape OFF, no
+# signals, no CLI, url_for only for registered endpoints.
+import base64
+import json
+from json import dumps as _json_dumps
+import mimetypes
+import os
+import re
+import socket
+import sys
+from typing import Any
+
+import _pyaot_webcore as _webcore
+
+__version__ = "0.1-pyaot-shim"
+
+_STATUS_TEXT = {
+    100: "Continue", 101: "Switching Protocols",
+    200: "OK", 201: "Created", 202: "Accepted", 203: "Non-Authoritative Information",
+    204: "No Content", 205: "Reset Content", 206: "Partial Content",
+    301: "Moved Permanently", 302: "Found", 303: "See Other",
+    304: "Not Modified", 307: "Temporary Redirect", 308: "Permanent Redirect",
+    400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+    404: "Not Found", 405: "Method Not Allowed", 406: "Not Acceptable",
+    408: "Request Timeout", 409: "Conflict", 410: "Gone",
+    411: "Length Required", 413: "Payload Too Large",
+    414: "URI Too Long", 415: "Unsupported Media Type",
+    416: "Range Not Satisfiable", 422: "Unprocessable Entity",
+    429: "Too Many Requests",
+    500: "Internal Server Error", 501: "Not Implemented",
+    502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout",
+}
+
+
+def _status_text(code):
+    return _STATUS_TEXT.get(int(code), "Unknown")
+
+
+# ---------------------------------------------------------------- headers
+class Headers:
+    """Case-insensitive multi-value header container (list of pairs)."""
+
+    def __init__(self, pairs: Any = None):
+        self._items = []
+        if pairs is not None:
+            if isinstance(pairs, dict):
+                for k in pairs:
+                    self.add(k, pairs[k])
+            elif isinstance(pairs, Headers):
+                for pair in pairs._items:
+                    self._items.append([pair[0], pair[1]])
+            else:
+                for pair in pairs:
+                    self.add(pair[0], pair[1])
+
+    def add(self, key, value):
+        self._items.append([str(key), str(value)])
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        lk = str(key).lower()
+        for pair in self._items:
+            if pair[0].lower() == lk:
+                return pair[1]
+        return default
+
+    def getlist(self, key):
+        lk = str(key).lower()
+        out = []
+        for pair in self._items:
+            if pair[0].lower() == lk:
+                out.append(pair[1])
+        return out
+
+    def __getitem__(self, key):
+        v = self.get(key)
+        if v is None:
+            raise KeyError(key)
+        return v
+
+    def __setitem__(self, key, value):
+        lk = str(key).lower()
+        kept = []
+        for pair in self._items:
+            if pair[0].lower() != lk:
+                kept.append(pair)
+        kept.append([str(key), str(value)])
+        self._items = kept
+
+    def __delitem__(self, key):
+        lk = str(key).lower()
+        self._items = [p for p in self._items if p[0].lower() != lk]
+
+    def __contains__(self, key):
+        return self.get(key) is not None
+
+    def __iter__(self):
+        seen = []
+        for pair in self._items:
+            if pair[0] not in seen:
+                seen.append(pair[0])
+        return iter(seen)
+
+    def __len__(self):
+        return len(self._items)
+
+    def keys(self):
+        return [k for k in self]
+
+    def values(self):
+        return [self.get(k) for k in self]
+
+    def items(self):
+        return [(pair[0], pair[1]) for pair in self._items]
+
+    def setdefault(self, key, value):
+        v = self.get(key)
+        if v is None:
+            self.add(key, value)
+            return value
+        return v
+
+    def pop(self, key, default=None):
+        v = self.get(key, default)
+        if key in self:
+            del self[key]
+        return v
+
+    def copy(self):
+        return Headers(self)
+
+    def to_wsgi_list(self):
+        return [(pair[0], pair[1]) for pair in self._items]
+
+    def __repr__(self):
+        return "Headers(" + repr(self.items()) + ")"
+
+
+class MultiDict:
+    """dict of lists; .get/__getitem__ return the first value."""
+
+    def __init__(self, mapping: Any = None):
+        self._lists = {}
+        if mapping is not None:
+            if isinstance(mapping, MultiDict):
+                for k in mapping._lists:
+                    self._lists[k] = list(mapping._lists[k])
+            elif isinstance(mapping, dict):
+                for k in mapping:
+                    v = mapping[k]
+                    if isinstance(v, list):
+                        self._lists[k] = list(v)
+                    else:
+                        self._lists[k] = [v]
+            else:
+                for pair in mapping:
+                    self.add(pair[0], pair[1])
+
+    def add(self, key, value):
+        if key in self._lists:
+            self._lists[key].append(value)
+        else:
+            self._lists[key] = [value]
+
+    def get(self, key: Any, default: Any = None, type: Any = None) -> Any:
+        vals = self._lists.get(key)
+        if not vals:
+            return default
+        v = vals[0]
+        if type is not None:
+            try:
+                return type(v)
+            except Exception:
+                return default
+        return v
+
+    def getlist(self, key, type=None):
+        vals = list(self._lists.get(key, []))
+        if type is not None:
+            out = []
+            for v in vals:
+                try:
+                    out.append(type(v))
+                except Exception:
+                    pass
+            return out
+        return vals
+
+    def __getitem__(self, key):
+        vals = self._lists.get(key)
+        if not vals:
+            raise KeyError(key)
+        return vals[0]
+
+    def __setitem__(self, key, value):
+        self._lists[key] = [value]
+
+    def __delitem__(self, key):
+        del self._lists[key]
+
+    def __contains__(self, key):
+        return key in self._lists
+
+    def __iter__(self):
+        return iter(list(self._lists.keys()))
+
+    def __len__(self):
+        return len(self._lists)
+
+    def keys(self):
+        return list(self._lists.keys())
+
+    def values(self):
+        return [self._lists[k][0] for k in self._lists]
+
+    def items(self, multi=False):
+        if multi:
+            out = []
+            for k in self._lists:
+                for v in self._lists[k]:
+                    out.append((k, v))
+            return out
+        return [(k, self._lists[k][0]) for k in self._lists]
+
+    def lists(self):
+        return [(k, list(self._lists[k])) for k in self._lists]
+
+    def to_dict(self, flat=True):
+        if flat:
+            return dict(self.items())
+        return dict(self.lists())
+
+    def copy(self):
+        return MultiDict(self)
+
+    def update(self, other):
+        if isinstance(other, MultiDict):
+            for k in other._lists:
+                self._lists[k] = list(other._lists[k])
+        elif isinstance(other, dict):
+            for k in other:
+                self._lists[k] = [other[k]]
+
+    def __repr__(self):
+        return "MultiDict(" + repr(self.items(multi=True)) + ")"
+
+
+def _unquote_plus(s):
+    s = s.replace("+", " ")
+    out = []
+    i = 0
+    raw = bytearray()
+    while i < len(s):
+        c = s[i]
+        if c == "%" and i + 2 < len(s) + 1 and i + 3 <= len(s):
+            try:
+                raw.append(int(s[i + 1:i + 3], 16))
+                i += 3
+                continue
+            except Exception:
+                pass
+        if raw:
+            out.append(bytes(raw).decode("utf-8", "replace"))
+            raw = bytearray()
+        out.append(c)
+        i += 1
+    if raw:
+        out.append(bytes(raw).decode("utf-8", "replace"))
+    return "".join(out)
+
+
+def _quote(s, safe="/"):
+    out = []
+    for ch in str(s):
+        if ch.isalnum() or ch in "-_.~" or ch in safe:
+            out.append(ch)
+        else:
+            for b in ch.encode("utf-8"):
+                out.append("%" + format(b, "02X"))
+    return "".join(out)
+
+
+def _parse_qs(qs):
+    md = MultiDict()
+    if not qs:
+        return md
+    if isinstance(qs, bytes):
+        qs = qs.decode("utf-8", "replace")
+    for part in qs.split("&"):
+        if part == "":
+            continue
+        if "=" in part:
+            k = part.split("=", 1)[0]
+            v = part.split("=", 1)[1]
+        else:
+            k = part
+            v = ""
+        md.add(_unquote_plus(k), _unquote_plus(v))
+    return md
+
+
+def _parse_cookies(header):
+    out = {}
+    if not header:
+        return out
+    for part in header.split(";"):
+        part = part.strip()
+        if "=" in part:
+            k = part.split("=", 1)[0].strip()
+            v = part.split("=", 1)[1].strip()
+            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                v = v[1:-1]
+            out[k] = _unquote_plus(v)
+    return out
+
+
+# ---------------------------------------------------------------- escaping
+class Markup(str):
+    def __html__(self):
+        return str(self)
+
+
+def escape(s) -> Any:
+    if hasattr(s, "__html__"):
+        return Markup(s.__html__())
+    t = str(s)
+    t = t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    t = t.replace('"', "&#34;").replace("'", "&#39;")
+    return Markup(t)
+
+
+# ---------------------------------------------------------------- exceptions
+class HTTPException(Exception):
+    def __init__(self, code: Any = 500, description: Any = None, response: Any = None):
+        self.code = int(code)
+        self.description = description or _status_text(self.code)
+        self.response = response
+        super().__init__(str(self.code) + " " + self.description)
+
+    def get_response(self, environ=None):
+        if self.response is not None:
+            return self.response
+        body = ("<!doctype html><title>" + str(self.code) + " " +
+                _status_text(self.code) + "</title><h1>" +
+                _status_text(self.code) + "</h1><p>" +
+                str(escape(self.description)) + "</p>")
+        return Response(body, status=self.code,
+                        content_type="text/html; charset=utf-8")
+
+
+def abort(code: Any, description: Any = None, **kwargs):
+    if isinstance(code, Response):
+        raise HTTPException(code.status_code, description, response=code)
+    raise HTTPException(code, description)
+
+
+# ---------------------------------------------------------------- files
+class FileStorage:
+    def __init__(self, stream: Any = None, filename: Any = None, name: Any = None,
+                 content_type=None, headers=None):
+        if stream is None:
+            import io
+            stream = io.BytesIO(b"")
+        self.stream = stream
+        self.filename = filename or ""
+        self.name = name or ""
+        self.content_type = content_type or "application/octet-stream"
+        self.headers = headers if headers is not None else Headers()
+
+    @property
+    def mimetype(self):
+        return self.content_type.split(";")[0].strip()
+
+    def read(self, size=-1):
+        return self.stream.read(size)
+
+    def seek(self, pos, whence=0):
+        return self.stream.seek(pos, whence)
+
+    def tell(self):
+        return self.stream.tell()
+
+    def save(self, dst, buffer_size=16384):
+        if isinstance(dst, str):
+            f = open(dst, "wb")
+            try:
+                self.stream.seek(0)
+                while True:
+                    chunk = self.stream.read(buffer_size)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            finally:
+                f.close()
+        else:
+            self.stream.seek(0)
+            while True:
+                chunk = self.stream.read(buffer_size)
+                if not chunk:
+                    break
+                dst.write(chunk)
+
+    def close(self):
+        try:
+            self.stream.close()
+        except Exception:
+            pass
+
+    def __repr__(self):
+        return "FileStorage(" + repr(self.filename) + ")"
+
+
+def _parse_multipart(body, content_type):
+    """Return (form MultiDict, files MultiDict)."""
+    import io
+    form = MultiDict()
+    files = MultiDict()
+    boundary = None
+    for part in content_type.split(";"):
+        part = part.strip()
+        if part.startswith("boundary="):
+            boundary = part[len("boundary="):].strip().strip('"')
+    if not boundary:
+        return form, files
+    delim = b"--" + boundary.encode("utf-8")
+    chunks = body.split(delim)
+    for chunk in chunks[1:]:
+        if chunk.startswith(b"--"):
+            break
+        if chunk.startswith(b"\r\n"):
+            chunk = chunk[2:]
+        elif chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        if chunk.endswith(b"\r\n"):
+            chunk = chunk[:-2]
+        elif chunk.endswith(b"\n"):
+            chunk = chunk[:-1]
+        sep = chunk.find(b"\r\n\r\n")
+        hlen = 4
+        if sep < 0:
+            sep = chunk.find(b"\n\n")
+            hlen = 2
+        if sep < 0:
+            continue
+        head = chunk[:sep].decode("utf-8", "replace")
+        data = chunk[sep + hlen:]
+        disp = ""
+        ctype = "application/octet-stream"
+        for line in head.replace("\r\n", "\n").split("\n"):
+            if ":" in line:
+                hk = line.split(":", 1)[0].strip().lower()
+                hv = line.split(":", 1)[1].strip()
+                if hk == "content-disposition":
+                    disp = hv
+                elif hk == "content-type":
+                    ctype = hv
+        params = {}
+        for piece in disp.split(";")[1:]:
+            piece = piece.strip()
+            if "=" in piece:
+                pk = piece.split("=", 1)[0].strip()
+                pv = piece.split("=", 1)[1].strip().strip('"')
+                params[pk] = pv
+        name = params.get("name", "")
+        if "filename" in params:
+            files.add(name, FileStorage(io.BytesIO(data),
+                                        filename=params["filename"],
+                                        name=name, content_type=ctype))
+        else:
+            form.add(name, data.decode("utf-8", "replace"))
+    return form, files
+
+
+# ---------------------------------------------------------------- request
+class Request:
+    method: Any
+    path: Any
+    query_string: Any
+    headers: Any
+    environ: Any
+    scheme: Any
+    host: Any
+    remote_addr: Any
+    view_args: Any
+    endpoint: Any
+    blueprint: Any
+    url_rule: Any
+    stream: Any
+    args: Any
+    cookies: Any
+    form: Any
+    files: Any
+
+    def __init__(self, method: Any = "GET", path: Any = "/", query_string: Any = "",
+                 headers: Any = None, body: Any = b"", environ: Any = None,
+                 scheme: Any = "http", host: Any = None, remote_addr: Any = None):
+        self.method = str(method).upper()
+        self.path = path or "/"
+        if isinstance(query_string, bytes):
+            self.query_string = query_string
+        else:
+            self.query_string = str(query_string or "").encode("utf-8")
+        self.headers = headers if isinstance(headers, Headers) else Headers(headers)
+        if body is None:
+            body = b""
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self._body = body
+        self.environ = environ if environ is not None else {}
+        self.scheme = scheme
+        self.host = host or self.headers.get("Host", "localhost")
+        self.remote_addr = remote_addr
+        self.view_args = {}
+        self.endpoint = None
+        self.blueprint = None
+        self.url_rule = None
+        import io
+        self.stream = io.BytesIO(self._body)
+        self.args = _parse_qs(self.query_string)
+        self.cookies = _parse_cookies(self.headers.get("Cookie", ""))
+        self.form = MultiDict()
+        self.files = MultiDict()
+        ctype = self.content_type or ""
+        if ctype.startswith("application/x-www-form-urlencoded"):
+            self.form = _parse_qs(self._body)
+        elif ctype.startswith("multipart/form-data"):
+            parsed = _parse_multipart(self._body, ctype)
+            self.form = parsed[0]
+            self.files = parsed[1]
+
+    @property
+    def data(self):
+        return self._body
+
+    @property
+    def content_type(self):
+        return self.headers.get("Content-Type")
+
+    @property
+    def mimetype(self):
+        ct = self.content_type or ""
+        return ct.split(";")[0].strip()
+
+    @property
+    def content_length(self):
+        v = self.headers.get("Content-Length")
+        if v is None:
+            return len(self._body)
+        try:
+            return int(v)
+        except Exception:
+            return len(self._body)
+
+    @property
+    def is_json(self):
+        return self.mimetype == "application/json" or self.mimetype.endswith("+json")
+
+    @property
+    def full_path(self):
+        qs = self.query_string.decode("utf-8", "replace")
+        return self.path + "?" + qs if qs else self.path + "?"
+
+    @property
+    def url(self):
+        qs = self.query_string.decode("utf-8", "replace")
+        u = self.scheme + "://" + self.host + self.path
+        return u + "?" + qs if qs else u
+
+    @property
+    def base_url(self):
+        return self.scheme + "://" + self.host + self.path
+
+    @property
+    def host_url(self):
+        return self.scheme + "://" + self.host + "/"
+
+    @property
+    def values(self):
+        out = MultiDict(self.args)
+        for k in self.form:
+            for v in self.form.getlist(k):
+                out.add(k, v)
+        return out
+
+    @property
+    def json(self):
+        return self.get_json(silent=True)
+
+    def get_data(self, as_text=False, cache=True):
+        if as_text:
+            return self._body.decode("utf-8", "replace")
+        return self._body
+
+    def get_json(self, force=False, silent=False, cache=True):
+        if not force and not self.is_json:
+            if silent:
+                return None
+            abort(415)
+        try:
+            text: str = self._body.decode("utf-8")
+            return json.loads(text)
+        except Exception:
+            if silent:
+                return None
+            abort(400)
+
+    def __repr__(self):
+        return "<Request " + self.method + " " + self.path + ">"
+
+
+# ---------------------------------------------------------------- response
+def _jsonable(obj: Any) -> Any:
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _jsonable(obj[k]) for k in obj}
+    if isinstance(obj, (list, tuple)):
+        return [_jsonable(v) for v in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [_jsonable(v) for v in obj]
+    if isinstance(obj, bytes):
+        return obj.decode("utf-8", "replace")
+    if hasattr(obj, "model_dump"):
+        return _jsonable(obj.model_dump())
+    if hasattr(obj, "isoformat"):
+        return obj.isoformat()
+    if hasattr(obj, "__dict__"):
+        return _jsonable(vars(obj))
+    return str(obj)
+
+
+class Response:
+    status_code: Any
+    headers: Any
+    direct_passthrough: Any
+
+    default_mimetype = "text/html"
+
+    def __init__(self, response: Any = None, status: Any = 200, headers: Any = None,
+                 mimetype=None, content_type=None, direct_passthrough=False):
+        self.status_code = int(status)
+        self.headers = Headers(headers)
+        self.direct_passthrough = direct_passthrough
+        self._iterator = None
+        self._body = b""
+        if content_type is not None:
+            self.headers["Content-Type"] = content_type
+        elif mimetype is not None:
+            self.headers["Content-Type"] = mimetype
+        if response is not None:
+            self.set_data(response)
+        if "Content-Type" not in self.headers:
+            self.headers["Content-Type"] = self.default_mimetype + "; charset=utf-8"
+        self._sync_content_length()
+
+    def _sync_content_length(self):
+        if self._iterator is None:
+            self.headers["Content-Length"] = str(len(self._body))
+
+    @property
+    def status(self):
+        return str(self.status_code) + " " + _status_text(self.status_code)
+
+    @status.setter
+    def status(self, value):
+        if isinstance(value, int):
+            self.status_code = value
+        else:
+            self.status_code = int(str(value).split(" ")[0])
+
+    @property
+    def content_type(self):
+        return self.headers.get("Content-Type")
+
+    @content_type.setter
+    def content_type(self, value):
+        self.headers["Content-Type"] = value
+
+    @property
+    def mimetype(self):
+        ct = self.content_type or ""
+        return ct.split(";")[0].strip()
+
+    @mimetype.setter
+    def mimetype(self, value):
+        self.headers["Content-Type"] = value
+
+    @property
+    def is_streamed(self):
+        return self._iterator is not None
+
+    def set_data(self, value: Any):
+        if value is None:
+            self._body = b""
+            self._iterator = None
+        elif isinstance(value, bytes):
+            self._body = value
+            self._iterator = None
+        elif isinstance(value, str):
+            self._body = value.encode("utf-8")
+            self._iterator = None
+        elif isinstance(value, (dict, list)):
+            self._body = json.dumps(_jsonable(value)).encode("utf-8")
+            self._iterator = None
+            if "Content-Type" not in self.headers:
+                self.headers["Content-Type"] = "application/json"
+        elif hasattr(value, "__next__") or hasattr(value, "__iter__"):
+            self._iterator = iter(value)
+            self._body = b""
+            if "Content-Length" in self.headers:
+                del self.headers["Content-Length"]
+        else:
+            self._body = str(value).encode("utf-8")
+            self._iterator = None
+        self._sync_content_length()
+
+    @property
+    def data(self):
+        if self._iterator is not None:
+            chunks = []
+            for chunk in self._iterator:
+                if isinstance(chunk, str):
+                    chunks.append(chunk.encode("utf-8"))
+                else:
+                    chunks.append(bytes(chunk))
+            self._body = b"".join(chunks)
+            self._iterator = None
+            self._sync_content_length()
+        return self._body
+
+    @data.setter
+    def data(self, value: Any):
+        self.set_data(value)
+        self._sync_content_length()
+
+    @property
+    def text(self):
+        return self.data.decode("utf-8", "replace")
+
+    def get_data(self, as_text=False):
+        d = self.data
+        return d.decode("utf-8", "replace") if as_text else d
+
+    def get_json(self, force=False, silent=False):
+        try:
+            text: str = self.data.decode("utf-8")
+            return json.loads(text)
+        except Exception:
+            if silent:
+                return None
+            raise
+
+    @property
+    def json(self):
+        return self.get_json(silent=True)
+
+    def iter_encoded(self):
+        if self._iterator is not None:
+            for chunk in self._iterator:
+                if isinstance(chunk, str):
+                    yield chunk.encode("utf-8")
+                else:
+                    yield bytes(chunk)
+            self._iterator = None
+        else:
+            yield self._body
+
+    def __iter__(self):
+        return self.iter_encoded()
+
+    def set_cookie(self, key, value="", max_age=None, expires=None,
+                   path="/", domain=None, secure=False, httponly=False,
+                   samesite=None):
+        parts = [key + "=" + _quote(str(value), safe="")]
+        if max_age is not None:
+            parts.append("Max-Age=" + str(int(max_age)))
+        if expires is not None:
+            parts.append("Expires=" + str(expires))
+        if path:
+            parts.append("Path=" + str(path))
+        if domain:
+            parts.append("Domain=" + str(domain))
+        if secure:
+            parts.append("Secure")
+        if httponly:
+            parts.append("HttpOnly")
+        if samesite:
+            parts.append("SameSite=" + str(samesite))
+        self.headers.add("Set-Cookie", "; ".join(parts))
+
+    def delete_cookie(self, key, path="/", domain=None):
+        self.set_cookie(key, "", max_age=0, path=path, domain=domain)
+
+    def __repr__(self):
+        return "<Response " + str(self.status_code) + ">"
+
+
+# ---------------------------------------------------------------- routing
+_CONVERTERS = {
+    "string": ("[^/]+", str),
+    "str": ("[^/]+", str),
+    "int": ("[0-9]+", int),
+    "float": ("[0-9]+(\\.[0-9]+)?", float),
+    "path": (".+", str),
+    "uuid": ("[0-9a-fA-F-]{36}", str),
+}
+
+
+def _convert_value(conv: Any, raw: Any) -> Any:
+    if conv == "int":
+        return int(raw)
+    if conv == "float":
+        return float(raw)
+    return str(raw)
+
+
+class Rule:
+    rule: Any
+    endpoint: Any
+    methods: Any
+    view_func: Any
+    arguments: Any
+    blueprint: Any
+    _pattern: Any
+    _converters: Any
+
+    def __init__(self, rule: Any, endpoint: Any = None, methods: Any = None, view_func: Any = None):
+        rule_str = str(rule)
+        self.rule = rule_str if rule_str.startswith("/") else "/" + rule_str
+        self.endpoint = endpoint
+        ms = []
+        for m in (methods or ["GET"]):
+            ms.append(str(m).upper())
+        if "GET" in ms and "HEAD" not in ms:
+            ms.append("HEAD")
+        self.methods = ms
+        self.view_func = view_func
+        self.arguments = []
+        self._converters = {}
+        self._pattern = self._compile()
+
+    def _compile(self) -> Any:
+        pattern = ""
+        rest = str(self.rule)
+        while True:
+            i = rest.find("<")
+            if i < 0:
+                pattern += re.escape(rest)
+                break
+            j = rest.find(">", i)
+            if j < 0:
+                pattern += re.escape(rest)
+                break
+            pattern += re.escape(rest[:i])
+            spec = rest[i + 1:j]
+            conv = "string"
+            name = spec
+            if ":" in spec:
+                conv = spec.split(":", 1)[0]
+                name = spec.split(":", 1)[1]
+            name = name.strip()
+            self.arguments.append(name)
+            if conv.startswith("any(") and conv.endswith(")"):
+                choices = [c.strip() for c in conv[4:-1].split(",")]
+                regex = "(" + "|".join(re.escape(c) for c in choices) + ")"
+                self._converters[name] = "str"
+            elif conv in _CONVERTERS:
+                entry = _CONVERTERS[conv]
+                regex = "(" + entry[0] + ")"
+                self._converters[name] = conv
+            else:
+                regex = "([^/]+)"
+                self._converters[name] = "str"
+            pattern += regex
+            rest = rest[j + 1:]
+        return "^" + pattern + "$"
+
+    def match(self, path: Any) -> Any:
+        # Optional webcore pattern matching; any mismatch -> own matcher.
+        if _webcore is not None:
+            fn = getattr(_webcore, "match_route", None)
+            if fn is not None:
+                try:
+                    got = fn(self.rule, path, "flask")
+                    if isinstance(got, dict):
+                        out = {}
+                        for k in got:
+                            out[k] = _convert_value(
+                                self._converters.get(k, "str"), got[k])
+                        return out
+                except Exception:
+                    pass
+        m = re.compile(str(self._pattern)).match(str(path))
+        if m is None:
+            return None
+        out = {}
+        idx = 1
+        for name in self.arguments:
+            raw = m.group(idx)
+            idx += 1
+            # float pattern has an inner group; skip it if present
+            conv = self._converters.get(name, "str")
+            if conv == "float":
+                idx += 1
+            try:
+                out[name] = _convert_value(conv, raw)
+            except Exception:
+                return None
+        return out
+
+    def build(self, values: Any) -> Any:
+        out = self.rule
+        for name in self.arguments:
+            if name not in values:
+                raise KeyError("missing value for " + name)
+            # replace the <...:name> / <name> token
+            start = out.find("<")
+            while start >= 0:
+                end = out.find(">", start)
+                spec = out[start + 1:end]
+                nm = spec.split(":", 1)[1] if ":" in spec else spec
+                if nm.strip() == name:
+                    out = out[:start] + _quote(str(values[name])) + out[end + 1:]
+                    break
+                start = out.find("<", end)
+        return out
+
+    def __repr__(self):
+        return "<Rule " + self.rule + " -> " + str(self.endpoint) + ">"
+
+
+class Map:
+    def __init__(self):
+        self.rules = []
+
+    def add(self, rule):
+        self.rules.append(rule)
+
+    def iter_rules(self, endpoint=None):
+        out = []
+        for r in self.rules:
+            if endpoint is None or r.endpoint == endpoint:
+                out.append(r)
+        return out
+
+
+# ---------------------------------------------------------------- contexts
+_ctx = {"app": None, "request": None, "g": None, "session": None}
+
+
+class _AppCtxGlobals:
+    def __init__(self):
+        self.__dict__["_d"] = {}
+
+    def __getattr__(self, name):
+        d = self.__dict__["_d"]
+        if name in d:
+            return d[name]
+        raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        self.__dict__["_d"][name] = value
+
+    def __delattr__(self, name):
+        d = self.__dict__["_d"]
+        if name in d:
+            del d[name]
+
+    def get(self, name, default=None):
+        return self.__dict__["_d"].get(name, default)
+
+    def pop(self, name, default=None):
+        return self.__dict__["_d"].pop(name, default)
+
+    def setdefault(self, name, default=None):
+        d = self.__dict__["_d"]
+        if name not in d:
+            d[name] = default
+        return d[name]
+
+    def __contains__(self, name):
+        return name in self.__dict__["_d"]
+
+
+class _Session(dict):
+    def __init__(self, data=None):
+        super().__init__()
+        self.modified = False
+        self.new = data is None
+        if data:
+            for k in data:
+                super().__setitem__(k, data[k])
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.modified = True
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self.modified = True
+
+    def pop(self, key, default=None):
+        self.modified = True
+        return super().pop(key, default)
+
+    def clear(self):
+        super().clear()
+        self.modified = True
+
+    def update(self, *args, **kwargs):
+        super().update(*args, **kwargs)
+        self.modified = True
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return super().__getitem__(key)
+
+
+class _LocalProxy:
+    def __init__(self, key):
+        self.__dict__["_key"] = key
+
+    def _obj(self) -> Any:
+        obj = _ctx[self.__dict__["_key"]]
+        if obj is None:
+            raise RuntimeError("Working outside of request/application context")
+        return obj
+
+    def __getattr__(self, name: Any) -> Any:
+        return getattr(self._obj(), name)
+
+    def __setattr__(self, name: Any, value: Any):
+        setattr(self._obj(), name, value)
+
+    def __delattr__(self, name):
+        delattr(self._obj(), name)
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._obj()[key]
+
+    def __setitem__(self, key: Any, value: Any):
+        self._obj()[key] = value
+
+    def __delitem__(self, key: Any):
+        del self._obj()[key]
+
+    def __contains__(self, key):
+        return key in self._obj()
+
+    def __iter__(self):
+        return iter(self._obj())
+
+    def __len__(self):
+        return len(self._obj())
+
+    def __bool__(self):
+        obj = _ctx[self.__dict__["_key"]]
+        return bool(obj) if obj is not None else False
+
+    def __repr__(self):
+        obj = _ctx[self.__dict__["_key"]]
+        return repr(obj)
+
+
+# Singleton context objects (state swapped per dispatch; sequential
+# serving only).  Real instances instead of proxies: attribute access
+# on proxies is fragile in compiled pyaot code.
+request = Request()
+g = _AppCtxGlobals()
+session = _Session()
+current_app = _LocalProxy("app")
+
+
+def has_request_context():
+    return _ctx["request"] is not None
+
+
+def has_app_context():
+    return _ctx["app"] is not None
+
+
+def flash(message, category="message"):
+    sess = _ctx["session"]
+    if sess is None:
+        raise RuntimeError("flash outside request context")
+    flashes = sess.get("_flashes", [])
+    flashes = list(flashes)
+    flashes.append([category, message])
+    sess["_flashes"] = flashes
+
+
+def get_flashed_messages(with_categories=False, category_filter=None):
+    sess = _ctx["session"]
+    if sess is None:
+        return []
+    flashes = sess.pop("_flashes", [])
+    out = []
+    for item in flashes:
+        cat = item[0]
+        msg = item[1]
+        if category_filter and cat not in category_filter:
+            continue
+        out.append((cat, msg) if with_categories else msg)
+    return out
+
+
+# ---------------------------------------------------------------- helpers
+def jsonify(*args, **kwargs) -> Any:
+    if args and kwargs:
+        raise TypeError("jsonify() takes either args or kwargs")
+    if len(args) == 1:
+        data = args[0]
+    elif len(args) > 1:
+        data = list(args)
+    else:
+        data = kwargs
+    body = json.dumps(_jsonable(data)).encode("utf-8")
+    return Response(body, content_type="application/json")
+
+
+def _make_redirect_response(code):
+    return Response("", status=code)
+
+
+def redirect(location: Any, code: Any = 302, Response: Any = None):
+    cls = Response
+    resp = Response("", status=code) if Response is not None else _make_redirect_response(code)
+    resp.headers["Location"] = str(location)
+    return resp
+
+
+def make_response(*args) -> Any:
+    if not args:
+        return Response("")
+    if len(args) == 1:
+        return _to_response(args[0])
+    resp = _to_response(args[0])
+    if len(args) >= 2 and args[1] is not None:
+        if isinstance(args[1], int):
+            resp.status_code = args[1]
+        else:
+            resp.headers = Headers(args[1])
+    if len(args) >= 3 and args[2] is not None:
+        for pair in Headers(args[2]).items():
+            resp.headers[pair[0]] = pair[1]
+    return resp
+
+
+def _to_response(value: Any) -> Any:
+    if isinstance(value, Response):
+        return value
+    if value is None:
+        return Response("")
+    if isinstance(value, tuple):
+        body = value[0] if len(value) > 0 else ""
+        resp = _to_response(body)
+        if len(value) >= 2 and value[1] is not None:
+            if isinstance(value[1], int):
+                resp.status_code = value[1]
+            else:
+                for pair in Headers(value[1]).items():
+                    resp.headers[pair[0]] = pair[1]
+        if len(value) >= 3 and value[2] is not None:
+            for pair in Headers(value[2]).items():
+                resp.headers[pair[0]] = pair[1]
+        return resp
+    if isinstance(value, (dict, list)):
+        return jsonify(value)
+    if isinstance(value, str):
+        return Response(value, content_type="text/html; charset=utf-8")
+    if isinstance(value, bytes):
+        return Response(value, content_type="application/octet-stream")
+    if hasattr(value, "__next__") or hasattr(value, "__iter__"):
+        return Response(value, content_type="text/html; charset=utf-8")
+    return Response(str(value), content_type="text/html; charset=utf-8")
+
+
+def safe_join(directory, *paths):
+    base = os.path.abspath(directory)
+    target = base
+    for p in paths:
+        target = os.path.join(target, str(p).lstrip("/"))
+    target = os.path.abspath(target)
+    if target != base and not target.startswith(base + os.sep):
+        return None
+    return target
+
+
+def send_file(path_or_file: Any, mimetype=None, as_attachment=False,
+              download_name=None, attachment_filename=None,
+              max_age=None, conditional=False, etag=True,
+              last_modified=None, **kwargs):
+    download_name = download_name or attachment_filename
+    if isinstance(path_or_file, str):
+        if not os.path.isfile(path_or_file):
+            abort(404)
+        f = open(path_or_file, "rb")
+        try:
+            data = f.read()
+        finally:
+            f.close()
+        if download_name is None:
+            download_name = os.path.basename(path_or_file)
+        if mimetype is None:
+            guessed = mimetypes.guess_type(path_or_file)[0]
+            mimetype = guessed or "application/octet-stream"
+    else:
+        if hasattr(path_or_file, "read"):
+            try:
+                path_or_file.seek(0)
+            except Exception:
+                pass
+            data = path_or_file.read()
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+        else:
+            data = bytes(path_or_file)
+        if mimetype is None:
+            mimetype = "application/octet-stream"
+    resp = Response(data, content_type=mimetype)
+    if as_attachment and download_name:
+        resp.headers["Content-Disposition"] = (
+            'attachment; filename="' + download_name + '"')
+    if max_age is not None:
+        resp.headers["Cache-Control"] = "public, max-age=" + str(int(max_age))
+    return resp
+
+
+def send_from_directory(directory, path, **kwargs):
+    target = safe_join(directory, path)
+    if target is None or not os.path.isfile(target):
+        abort(404)
+    return send_file(target, **kwargs)
+
+
+def stream_with_context(generator_or_function):
+    return generator_or_function
+
+
+def after_this_request(f):
+    app = _ctx["app"]
+    if app is not None:
+        app._after_this.append(f)
+    return f
+
+
+def url_for(endpoint, **values):
+    app = _ctx["app"]
+    if app is None:
+        raise RuntimeError("url_for outside application context")
+    external = values.pop("_external", False)
+    scheme = values.pop("_scheme", None)
+    anchor = values.pop("_anchor", None)
+    method = values.pop("_method", None)
+    if endpoint == "static" and "filename" in values:
+        filename = values.pop("filename")
+        path = (app.static_url_path or "/static") + "/" + _quote(str(filename))
+    else:
+        rule = None
+        for r in app.url_map.rules:
+            if r.endpoint == endpoint:
+                rule = r
+                break
+        if rule is None:
+            raise KeyError("No route for endpoint " + repr(endpoint))
+        used = {}
+        for name in rule.arguments:
+            if name in values:
+                used[name] = values.pop(name)
+        path = rule.build(used)
+    if values:
+        qs = []
+        for k in values:
+            qs.append(_quote(str(k), safe="") + "=" +
+                      _quote(str(values[k]), safe=""))
+        path = path + "?" + "&".join(qs)
+    if external:
+        req = _ctx["request"]
+        host = req.host if req is not None else "localhost"
+        sch = scheme or (req.scheme if req is not None else "http")
+        path = sch + "://" + host + path
+    if anchor:
+        path = path + "#" + str(anchor)
+    return path
+
+
+# ---------------------------------------------------------------- templates
+# Minimal Jinja subset: {{ expr }}, {% if/elif/else/endif %},
+# {% for x in expr %}/{% endfor %} (loop.index/index0/first/last),
+# {% set x = expr %}.  Expressions: literals, dotted/indexed lookup,
+# calls of context callables, not/and/or, comparisons, in, + - * / %,
+# filters |default(v) |length |safe |e |upper |lower |join(sep) |string.
+# Autoescape is OFF (documented): use |e or escape() for untrusted data.
+
+def _lookup(obj, key) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    if isinstance(obj, (list, tuple)):
+        try:
+            return obj[int(key)]
+        except Exception:
+            return None
+    return getattr(obj, str(key), None)
+
+
+class _ExprParser:
+    def __init__(self, text: str, ctx):
+        self.tokens = self._tokenize(text)
+        self.pos = 0
+        self.ctx = ctx
+
+    def _tokenize(self, text):
+        toks = []
+        i = 0
+        n = len(text)
+        while i < n:
+            c = text[i]
+            if c in " \t\r\n":
+                i += 1
+            elif c in "'\"":
+                j = i + 1
+                buf = ""
+                while j < n and text[j] != c:
+                    if text[j] == "\\" and j + 1 < n:
+                        buf += text[j + 1]
+                        j += 2
+                    else:
+                        buf += text[j]
+                        j += 1
+                toks.append(["str", buf])
+                i = j + 1
+            elif c.isdigit():
+                j = i
+                while j < n and (text[j].isdigit() or text[j] == "."):
+                    j += 1
+                num = text[i:j]
+                toks.append(["num", float(num) if "." in num else int(num)])
+                i = j
+            elif c.isalpha() or c == "_":
+                j = i
+                while j < n and (text[j].isalnum() or text[j] == "_"):
+                    j += 1
+                toks.append(["name", text[i:j]])
+                i = j
+            elif text[i:i + 2] in ("==", "!=", "<=", ">="):
+                toks.append(["op", text[i:i + 2]])
+                i += 2
+            else:
+                toks.append(["op", c])
+                i += 1
+        toks.append(["end", ""])
+        return toks
+
+    def peek(self):
+        return self.tokens[self.pos]
+
+    def next(self):
+        t = self.tokens[self.pos]
+        self.pos += 1
+        return t
+
+    def expect_op(self, op):
+        t = self.next()
+        if t[1] != op:
+            raise ValueError("template: expected " + op)
+
+    def parse(self) -> Any:
+        v = self.parse_or()
+        return v
+
+    def parse_or(self) -> Any:
+        v = self.parse_and()
+        while self.peek()[0] == "name" and self.peek()[1] == "or":
+            self.next()
+            rhs = self.parse_and()
+            v = v if v else rhs
+        return v
+
+    def parse_and(self) -> Any:
+        v = self.parse_not()
+        while self.peek()[0] == "name" and self.peek()[1] == "and":
+            self.next()
+            rhs = self.parse_not()
+            v = rhs if v else v
+        return v
+
+    def parse_not(self) -> Any:
+        if self.peek()[0] == "name" and self.peek()[1] == "not":
+            self.next()
+            return not self.parse_not()
+        return self.parse_cmp()
+
+    def parse_cmp(self) -> Any:
+        v = self.parse_add()
+        while True:
+            t = self.peek()
+            op = None
+            if t[0] == "op" and t[1] in ("==", "!=", "<", ">", "<=", ">="):
+                op = t[1]
+                self.next()
+            elif t[0] == "name" and t[1] == "in":
+                op = "in"
+                self.next()
+            elif t[0] == "name" and t[1] == "is":
+                self.next()
+                neg = False
+                if self.peek()[1] == "not":
+                    self.next()
+                    neg = True
+                rhs = self.parse_add()
+                v = (v is rhs)
+                if neg:
+                    v = not v
+                continue
+            else:
+                break
+            rhs = self.parse_add()
+            if op == "==":
+                v = v == rhs
+            elif op == "!=":
+                v = v != rhs
+            elif op == "<":
+                v = v < rhs
+            elif op == ">":
+                v = v > rhs
+            elif op == "<=":
+                v = v <= rhs
+            elif op == ">=":
+                v = v >= rhs
+            elif op == "in":
+                v = v in rhs if rhs is not None else False
+        return v
+
+    def parse_add(self) -> Any:
+        v = self.parse_mul()
+        while self.peek()[0] == "op" and self.peek()[1] in ("+", "-"):
+            op = self.next()[1]
+            rhs = self.parse_mul()
+            if op == "+":
+                if isinstance(v, str) or isinstance(rhs, str):
+                    v = str(v) + str(rhs)
+                else:
+                    v = v + rhs
+            else:
+                v = v - rhs
+        return v
+
+    def parse_mul(self) -> Any:
+        v = self.parse_postfix()
+        while self.peek()[0] == "op" and self.peek()[1] in ("*", "/", "%"):
+            op = self.next()[1]
+            rhs = self.parse_postfix()
+            if op == "*":
+                v = v * rhs
+            elif op == "/":
+                v = v / rhs
+            else:
+                v = v % rhs
+        return v
+
+    def parse_postfix(self) -> Any:
+        v = self.parse_primary()
+        while True:
+            t = self.peek()
+            if t[0] == "op" and t[1] == ".":
+                self.next()
+                name = self.next()[1]
+                v = _lookup(v, name)
+            elif t[0] == "op" and t[1] == "[":
+                self.next()
+                key = self.parse_or()
+                self.expect_op("]")
+                v = _lookup(v, key)
+            elif t[0] == "op" and t[1] == "(":
+                self.next()
+                args = []
+                kwargs = {}
+                if self.peek()[1] != ")":
+                    while True:
+                        # kwarg lookahead: name = (but not ==)
+                        save = self.pos
+                        if (self.peek()[0] == "name" and
+                                self.tokens[self.pos + 1][1] == "="):
+                            kname = self.next()[1]
+                            self.next()
+                            kwargs[kname] = self.parse_or()
+                        else:
+                            self.pos = save
+                            args.append(self.parse_or())
+                        if self.peek()[1] == ",":
+                            self.next()
+                            continue
+                        break
+                self.expect_op(")")
+                v = v(*args, **kwargs) if callable(v) else None
+            elif t[0] == "op" and t[1] == "|":
+                self.next()
+                fname = self.next()[1]
+                fargs = []
+                if self.peek()[1] == "(":
+                    self.next()
+                    if self.peek()[1] != ")":
+                        while True:
+                            fargs.append(self.parse_or())
+                            if self.peek()[1] == ",":
+                                self.next()
+                                continue
+                            break
+                    self.expect_op(")")
+                v = self._filter(fname, v, fargs)
+            else:
+                break
+        return v
+
+    def _filter(self, name, v, args) -> Any:
+        if name in ("default", "d"):
+            return v if v else (args[0] if args else "")
+        if name == "length":
+            return len(v) if v is not None else 0
+        if name == "safe":
+            return Markup("" if v is None else str(v))
+        if name in ("e", "escape"):
+            return escape("" if v is None else v)
+        if name == "upper":
+            return str(v).upper()
+        if name == "lower":
+            return str(v).lower()
+        if name == "title":
+            return str(v).title()
+        if name == "join":
+            sep = str(args[0]) if args else ""
+            return sep.join(str(x) for x in (v or []))
+        if name == "string":
+            return "" if v is None else str(v)
+        if name == "int":
+            try:
+                return int(v)
+            except Exception:
+                return args[0] if args else 0
+        return v
+
+    def parse_primary(self) -> Any:
+        t = self.next()
+        if t[0] in ("str", "num"):
+            return t[1]
+        if t[0] == "name":
+            if t[1] in ("True", "true"):
+                return True
+            if t[1] in ("False", "false"):
+                return False
+            if t[1] in ("None", "none"):
+                return None
+            return self.ctx.get(t[1])
+        if t[1] == "(":
+            v = self.parse_or()
+            self.expect_op(")")
+            return v
+        if t[1] == "[":
+            out = []
+            if self.peek()[1] != "]":
+                while True:
+                    out.append(self.parse_or())
+                    if self.peek()[1] == ",":
+                        self.next()
+                        continue
+                    break
+            self.expect_op("]")
+            return out
+        if t[1] == "-":
+            return -self.parse_primary()
+        return None
+
+
+def _eval_expr(text: str, ctx: Any) -> Any:
+    return _ExprParser(text.strip(), ctx).parse()
+
+
+def _render_nodes(nodes, ctx, out):
+    for node in nodes:
+        kind = node[0]
+        if kind == "text":
+            out.append(node[1])
+        elif kind == "var":
+            v = _eval_expr(node[1], ctx)
+            out.append("" if v is None else str(v))
+        elif kind == "set":
+            ctx[node[1]] = _eval_expr(node[2], ctx)
+        elif kind == "if":
+            done = False
+            for branch in node[1]:
+                cond = branch[0]
+                if cond is None or _eval_expr(cond, ctx):
+                    _render_nodes(branch[1], ctx, out)
+                    done = True
+                    break
+            if not done and node[2]:
+                _render_nodes(node[2], ctx, out)
+        elif kind == "for":
+            var = node[1]
+            iterable = _eval_expr(node[2], ctx)
+            items = []
+            if iterable is not None:
+                if isinstance(iterable, dict):
+                    items = list(iterable.keys())
+                else:
+                    items = list(iterable)
+            if not items and node[4]:
+                _render_nodes(node[4], ctx, out)
+            old_var = ctx.get(var)
+            old_loop = ctx.get("loop")
+            total = len(items)
+            for i in range(total):
+                ctx[var] = items[i]
+                ctx["loop"] = {"index": i + 1, "index0": i,
+                               "first": i == 0, "last": i == total - 1,
+                               "length": total}
+                _render_nodes(node[3], ctx, out)
+            ctx[var] = old_var
+            ctx["loop"] = old_loop
+
+
+def _parse_template(source):
+    # tokenize into text/var/tag pieces
+    pieces = []
+    i = 0
+    n = len(source)
+    while i < n:
+        j1 = source.find("{{", i)
+        j2 = source.find("{%", i)
+        j3 = source.find("{#", i)
+        cands = [j for j in (j1, j2, j3) if j >= 0]
+        if not cands:
+            pieces.append(["text", source[i:]])
+            break
+        j = min(cands)
+        if j > i:
+            pieces.append(["text", source[i:j]])
+        if source[j:j + 2] == "{{":
+            end = source.find("}}", j)
+            pieces.append(["var", source[j + 2:end].strip()])
+            i = end + 2
+        elif source[j:j + 2] == "{#":
+            end = source.find("#}", j)
+            i = end + 2
+        else:
+            end = source.find("%}", j)
+            pieces.append(["tag", source[j + 2:end].strip()])
+            i = end + 2
+    # build tree with a stack; frames: [kind, node, current_body_list]
+    root = []
+    stack = [["root", None, root]]
+    for piece in pieces:
+        body = stack[-1][2]
+        if piece[0] in ("text", "var"):
+            body.append(piece)
+            continue
+        tag = piece[1]
+        word = tag.split(" ")[0] if tag else ""
+        rest = tag[len(word):].strip()
+        if word == "if":
+            node = ["if", [[rest, []]], []]
+            body.append(node)
+            stack.append(["if", node, node[1][0][1]])
+        elif word == "elif":
+            node = stack[-1][1]
+            branch = [rest, []]
+            node[1].append(branch)
+            stack[-1][2] = branch[1]
+        elif word == "else":
+            frame = stack[-1]
+            if frame[0] == "if":
+                frame[2] = frame[1][2]
+            elif frame[0] == "for":
+                frame[2] = frame[1][4]
+        elif word == "endif" or word == "endfor":
+            stack.pop()
+        elif word == "for":
+            # for x in expr
+            parts = rest.split(" in ", 1)
+            node = ["for", parts[0].strip(), parts[1].strip(), [], []]
+            body.append(node)
+            stack.append(["for", node, node[3]])
+        elif word == "set":
+            if "=" in rest:
+                nm = rest.split("=", 1)[0].strip()
+                ex = rest.split("=", 1)[1].strip()
+                body.append(["set", nm, ex])
+        # unknown tags (extends/block/include...) are ignored, documented
+    return root
+
+
+def _find_tag_end(source: str, start: int, words: Any) -> Any:
+    # Find next {% word %} at nesting depth 0 for words in `words`;
+    # returns (index_of_tag, end_of_tag, word, rest) or None.
+    depth = 0
+    i = start
+    while True:
+        j = source.find("{%", i)
+        if j < 0:
+            return None
+        end = source.find("%}", j)
+        if end < 0:
+            return None
+        tag = source[j + 2:end].strip()
+        word = tag.split(" ")[0] if tag else ""
+        if word in ("if", "for"):
+            depth += 1
+        elif word in ("endif", "endfor"):
+            if depth == 0 and word in words:
+                return (j, end + 2, word, tag[len(word):].strip())
+            depth -= 1
+        elif depth == 0 and word in words:
+            return (j, end + 2, word, tag[len(word):].strip())
+        i = end + 2
+
+
+def _render_source(source: str, ctx: Any) -> str:
+    out: list = []
+    i: int = 0
+    n = len(source)
+    while i < n:
+        j1 = source.find("{{", i)
+        j2 = source.find("{%", i)
+        j3 = source.find("{#", i)
+        j = -1
+        kind = ""
+        if j1 >= 0:
+            j = j1
+            kind = "var"
+        if j2 >= 0 and (j < 0 or j2 < j):
+            j = j2
+            kind = "tag"
+        if j3 >= 0 and (j < 0 or j3 < j):
+            j = j3
+            kind = "comment"
+        if j < 0:
+            out.append(source[i:])
+            break
+        if j > i:
+            out.append(source[i:j])
+        if kind == "var":
+            end = source.find("}}", j)
+            if end < 0:
+                break
+            v = _eval_expr(source[j + 2:end].strip(), ctx)
+            out.append("" if v is None else str(v))
+            i = end + 2
+        elif kind == "comment":
+            end = source.find("#}", j)
+            i = int(n) if end < 0 else end + 2
+        else:
+            end = source.find("%}", j)
+            if end < 0:
+                break
+            tag = source[j + 2:end].strip()
+            word = tag.split(" ")[0] if tag else ""
+            rest = tag[len(word):].strip()
+            after = end + 2
+            if word == "if":
+                # Collect branches until endif.
+                branches: list = []
+                cond: Any = rest
+                pos = after
+                else_body: Any = None
+                while True:
+                    found = _find_tag_end(source, pos,
+                                          ("elif", "else", "endif"))
+                    if found is None:
+                        branches.append([cond, source[pos:]])
+                        pos = n
+                        break
+                    branches.append([cond, source[pos:found[0]]])
+                    if found[2] == "elif":
+                        cond = found[3]
+                        pos = found[1]
+                        continue
+                    if found[2] == "else":
+                        fin = _find_tag_end(source, found[1],
+                                            ("endif",))
+                        if fin is None:
+                            else_body = source[found[1]:]
+                            pos = n
+                        else:
+                            else_body = source[found[1]:fin[0]]
+                            pos = fin[1]
+                        break
+                    pos = found[1]
+                    break
+                rendered = False
+                for branch in branches:
+                    if _eval_expr(str(branch[0]), ctx):
+                        out.append(_render_source(str(branch[1]),
+                                                  ctx))
+                        rendered = True
+                        break
+                if not rendered and else_body is not None:
+                    out.append(_render_source(str(else_body), ctx))
+                i = int(pos)
+            elif word == "for":
+                parts = rest.split(" in ", 1)
+                var_name = parts[0].strip()
+                expr = parts[1].strip() if len(parts) > 1 else ""
+                found = _find_tag_end(source, after,
+                                      ("else", "endfor"))
+                body = ""
+                else_body2: Any = None
+                pos2 = n
+                if found is None:
+                    body = source[after:]
+                elif found[2] == "else":
+                    body = source[after:found[0]]
+                    fin2 = _find_tag_end(source, found[1],
+                                         ("endfor",))
+                    if fin2 is None:
+                        else_body2 = source[found[1]:]
+                    else:
+                        else_body2 = source[found[1]:fin2[0]]
+                        pos2 = fin2[1]
+                else:
+                    body = source[after:found[0]]
+                    pos2 = found[1]
+                items = _eval_expr(expr, ctx)
+                count = 0
+                if items is not None:
+                    item_list = list(items)
+                    total = len(item_list)
+                    for idx in range(total):
+                        ctx[var_name] = item_list[idx]
+                        ctx["loop"] = {
+                            "index": idx + 1, "index0": idx,
+                            "first": idx == 0,
+                            "last": idx == total - 1,
+                            "length": total}
+                        out.append(_render_source(body, ctx))
+                        count += 1
+                if count == 0 and else_body2 is not None:
+                    out.append(_render_source(str(else_body2), ctx))
+                i = int(pos2)
+            elif word == "set":
+                if "=" in rest:
+                    nm = rest.split("=", 1)[0].strip()
+                    ex = rest.split("=", 1)[1].strip()
+                    ctx[nm] = _eval_expr(ex, ctx)
+                i = int(after)
+            else:
+                # Unknown tags (extends/block/include...) ignored,
+                # documented.
+                i = int(after)
+    return "".join(out)
+
+
+def render_template_string(source, **context):
+    ctx = {}
+    app = _ctx["app"]
+    if app is not None:
+        for proc in app._context_processors:
+            extra = proc()
+            if isinstance(extra, dict):
+                for k in extra:
+                    ctx[k] = extra[k]
+    ctx["url_for"] = url_for
+    ctx["request"] = _ctx["request"]
+    ctx["session"] = _ctx["session"]
+    ctx["g"] = _ctx["g"]
+    ctx["get_flashed_messages"] = get_flashed_messages
+    for k in context:
+        ctx[k] = context[k]
+    return _render_source(str(source), ctx)
+
+
+def render_template(template_name, **context):
+    app = _ctx["app"]
+    folders = []
+    if app is not None and app.template_folder:
+        folders.append(app.template_folder)
+    folders.append("templates")
+    folders.append(".")
+    for folder in folders:
+        path = os.path.join(folder, template_name)
+        if os.path.isfile(path):
+            f = open(path, "r")
+            try:
+                source = f.read()
+            finally:
+                f.close()
+            return render_template_string(source, **context)
+    raise IOError("Template not found: " + str(template_name))
+
+
+# ---------------------------------------------------------------- blueprint
+class Blueprint:
+    def __init__(self, name, import_name, url_prefix=None,
+                 static_folder=None, template_folder=None, **kwargs):
+        self.name = name
+        self.import_name = import_name
+        self.url_prefix = url_prefix
+        self.static_folder = static_folder
+        self.template_folder = template_folder
+        self._deferred = []
+        self._before = []
+        self._after = []
+        self._teardown = []
+        self._error_handlers = {}
+
+    def route(self, rule, **options):
+        def deco(f):
+            self._deferred.append([rule, options, f])
+            return f
+        return deco
+
+    def _method_route(self, method, rule, options):
+        options["methods"] = [method]
+        return self.route(rule, **options)
+
+    def get(self, rule, **options):
+        return self._method_route("GET", rule, options)
+
+    def post(self, rule, **options):
+        return self._method_route("POST", rule, options)
+
+    def put(self, rule, **options):
+        return self._method_route("PUT", rule, options)
+
+    def delete(self, rule, **options):
+        return self._method_route("DELETE", rule, options)
+
+    def patch(self, rule, **options):
+        return self._method_route("PATCH", rule, options)
+
+    def before_request(self, f):
+        self._before.append(f)
+        return f
+
+    def after_request(self, f):
+        self._after.append(f)
+        return f
+
+    def teardown_request(self, f):
+        self._teardown.append(f)
+        return f
+
+    def errorhandler(self, code_or_exc):
+        def deco(f):
+            self._error_handlers[code_or_exc] = f
+            return f
+        return deco
+
+    def register(self, app, options=None):
+        options = options or {}
+        prefix = options.get("url_prefix", self.url_prefix) or ""
+        for item in self._deferred:
+            rule = item[0]
+            opts = dict(item[1])
+            f = item[2]
+            endpoint = opts.pop("endpoint", None) or (self.name + "." + f.__name__)
+            full = prefix + (rule if rule.startswith("/") else "/" + rule)
+            app.add_url_rule(full, endpoint=endpoint, view_func=f,
+                             _blueprint=self.name, **opts)
+        for f in self._before:
+            app.before_request_funcs.append(f)
+        for f in self._after:
+            app.after_request_funcs.append(f)
+        for f in self._teardown:
+            app.teardown_request_funcs.append(f)
+        for k in self._error_handlers:
+            app.error_handler_spec[k] = self._error_handlers[k]
+
+
+class _Logger:
+    def _log(self, level, msg, args):
+        text = str(msg)
+        if args:
+            try:
+                text = text % args
+            except Exception:
+                pass
+        sys.stderr.write(level + ": " + text + "\n")
+
+    def info(self, msg, *args):
+        self._log("INFO", msg, args)
+
+    def warning(self, msg, *args):
+        self._log("WARNING", msg, args)
+
+    def error(self, msg, *args):
+        self._log("ERROR", msg, args)
+
+    def debug(self, msg, *args):
+        pass
+
+    def exception(self, msg, *args):
+        self._log("ERROR", msg, args)
+
+
+# ---------------------------------------------------------------- flask app
+class Flask:
+    def __init__(self, import_name, static_url_path=None,
+                 static_folder="static", template_folder="templates",
+                 instance_path=None, instance_relative_config=False,
+                 root_path=None):
+        self.import_name = import_name
+        self.name = import_name
+        self.static_folder = static_folder
+        self.static_url_path = static_url_path or (
+            "/" + static_folder if static_folder else None)
+        self.template_folder = template_folder
+        self.instance_path = instance_path or os.getcwd()
+        self.root_path = root_path or os.getcwd()
+        self.config = {
+            "DEBUG": False, "TESTING": False, "SECRET_KEY": None,
+            "SESSION_COOKIE_NAME": "session", "MAX_CONTENT_LENGTH": None,
+            "JSON_SORT_KEYS": True, "PROPAGATE_EXCEPTIONS": None,
+        }
+        self.url_map = Map()
+        self.view_functions = {}
+        self.blueprints = {}
+        self.extensions = {}
+        self.before_request_funcs = []
+        self.after_request_funcs = []
+        self.teardown_request_funcs = []
+        self.error_handler_spec = {}
+        self._context_processors = []
+        self._after_this = []
+        self.logger = _Logger()
+        self.debug = False
+        self.testing = False
+        if static_folder:
+            def _static(filename):
+                return send_from_directory(self.static_folder, filename)
+            self.add_url_rule(self.static_url_path + "/<path:filename>",
+                              endpoint="static", view_func=_static)
+
+    @property
+    def secret_key(self):
+        return self.config.get("SECRET_KEY")
+
+    @secret_key.setter
+    def secret_key(self, value):
+        self.config["SECRET_KEY"] = value
+
+    # -- registration ------------------------------------------------------
+    def add_url_rule(self, rule: Any, endpoint: Any = None, view_func: Any = None,
+                     methods=None, _blueprint=None, **options):
+        if endpoint is None and view_func is not None:
+            endpoint = view_func.__name__
+        if methods is None:
+            methods = options.pop("methods", None)
+        r = Rule(rule, endpoint=endpoint, methods=methods,
+                 view_func=view_func)
+        r.blueprint = _blueprint
+        self.url_map.add(r)
+        if view_func is not None:
+            self.view_functions[endpoint] = view_func
+        return r
+
+    def route(self, rule, **options):
+        def deco(f):
+            self.add_url_rule(rule, endpoint=options.pop("endpoint", None),
+                              view_func=f, **options)
+            return f
+        return deco
+
+    def _method_route(self, method, rule, options):
+        options["methods"] = [method]
+        return self.route(rule, **options)
+
+    def get(self, rule, **options):
+        return self._method_route("GET", rule, options)
+
+    def post(self, rule, **options):
+        return self._method_route("POST", rule, options)
+
+    def put(self, rule, **options):
+        return self._method_route("PUT", rule, options)
+
+    def delete(self, rule, **options):
+        return self._method_route("DELETE", rule, options)
+
+    def patch(self, rule, **options):
+        return self._method_route("PATCH", rule, options)
+
+    def head(self, rule, **options):
+        return self._method_route("HEAD", rule, options)
+
+    def options(self, rule, **options):
+        return self._method_route("OPTIONS", rule, options)
+
+    def before_request(self, f):
+        self.before_request_funcs.append(f)
+        return f
+
+    def after_request(self, f):
+        self.after_request_funcs.append(f)
+        return f
+
+    def teardown_request(self, f):
+        self.teardown_request_funcs.append(f)
+        return f
+
+    def teardown_appcontext(self, f):
+        return f
+
+    def errorhandler(self, code_or_exc):
+        def deco(f):
+            self.error_handler_spec[code_or_exc] = f
+            return f
+        return deco
+
+    def register_error_handler(self, code_or_exc, f):
+        self.error_handler_spec[code_or_exc] = f
+
+    def context_processor(self, f):
+        self._context_processors.append(f)
+        return f
+
+    def shell_context_processor(self, f):
+        return f
+
+    def template_filter(self, name=None):
+        def deco(f):
+            return f
+        if callable(name):
+            return name
+        return deco
+
+    def register_blueprint(self, blueprint, **options):
+        self.blueprints[blueprint.name] = blueprint
+        blueprint.register(self, options)
+
+    def make_response(self, *args):
+        return make_response(*args)
+
+    def url_for(self, endpoint, **values):
+        old = _ctx["app"]
+        _ctx["app"] = self
+        try:
+            return url_for(endpoint, **values)
+        finally:
+            _ctx["app"] = old
+
+    # -- dispatch ----------------------------------------------------------
+    def _find_handler(self, exc):
+        spec = self.error_handler_spec
+        if isinstance(exc, HTTPException) and exc.code in spec:
+            return spec[exc.code]
+        for key in spec:
+            if key in type(exc).__mro__:
+                return spec[key]
+        return None
+
+    def _handle_exception(self, exc):
+        handler = self._find_handler(exc)
+        if handler is not None:
+            try:
+                return _to_response(handler(exc))
+            except Exception:
+                pass
+        if isinstance(exc, HTTPException):
+            return exc.get_response()
+        if self.config.get("PROPAGATE_EXCEPTIONS") or self.testing and \
+                self.config.get("PROPAGATE_EXCEPTIONS"):
+            raise exc
+        sys.stderr.write("flask shim: unhandled " + repr(exc) + "\n")
+        return HTTPException(500).get_response()
+
+    def dispatch_request(self, req: Any) -> Any:
+        allowed = []
+        for rule in self.url_map.rules:
+            args = rule.match(req.path)
+            if args is None:
+                continue
+            if req.method == "OPTIONS" and "OPTIONS" not in rule.methods:
+                allowed = rule.methods
+                continue
+            if req.method not in rule.methods:
+                for m in rule.methods:
+                    if m not in allowed:
+                        allowed.append(m)
+                continue
+            req.view_args = args
+            req.__dict__["endpoint"] = rule.endpoint
+            req.__dict__["blueprint"] = getattr(rule, "blueprint", None)
+            req.__dict__["url_rule"] = rule
+            values = []
+            for arg_name in rule.arguments:
+                values.append(args[arg_name])
+            return rule.view_func(*values)
+        if req.method == "OPTIONS" and allowed:
+            resp = Response("")
+            resp.headers["Allow"] = ", ".join(allowed + ["OPTIONS"])
+            return resp
+        if allowed:
+            resp = HTTPException(405).get_response()
+            resp.headers["Allow"] = ", ".join(allowed)
+            handler = self._find_handler(HTTPException(405))
+            if handler is not None:
+                resp = _to_response(handler(HTTPException(405)))
+                if "Allow" not in resp.headers:
+                    resp.headers["Allow"] = ", ".join(allowed)
+            return resp
+        raise HTTPException(404)
+
+    def full_dispatch_request(self, req: Any) -> Any:
+        # session load (unsigned cookie, documented)
+        cookie_name = self.config.get("SESSION_COOKIE_NAME", "session")
+        raw = req.cookies.get(cookie_name)
+        sess = None
+        if raw:
+            try:
+                data = json.loads(base64.urlsafe_b64decode(
+                    raw.encode("utf-8")).decode("utf-8"))
+                if isinstance(data, dict):
+                    sess = _Session(data)
+            except Exception:
+                sess = None
+        if sess is None:
+            sess = _Session()
+        saved = dict(_ctx)
+        saved_req = {}
+        saved_req["method"] = request.method
+        saved_req["path"] = request.path
+        saved_req["query_string"] = request.query_string
+        saved_req["headers"] = request.headers
+        saved_req["_body"] = request._body
+        saved_req["environ"] = request.environ
+        saved_req["scheme"] = request.scheme
+        saved_req["host"] = request.host
+        saved_req["remote_addr"] = request.remote_addr
+        saved_req["view_args"] = request.view_args
+        saved_req["endpoint"] = request.endpoint
+        saved_req["blueprint"] = request.blueprint
+        saved_req["url_rule"] = request.url_rule
+        saved_req["stream"] = request.stream
+        saved_req["args"] = request.args
+        saved_req["cookies"] = request.cookies
+        saved_req["form"] = request.form
+        saved_req["files"] = request.files
+        request.method = req.method
+        request.path = req.path
+        request.query_string = req.query_string
+        request.headers = req.headers
+        request._body = req._body
+        request.environ = req.environ
+        request.scheme = req.scheme
+        request.host = req.host
+        request.remote_addr = req.remote_addr
+        request.view_args = req.view_args
+        request.endpoint = req.endpoint
+        request.blueprint = req.blueprint
+        request.url_rule = req.url_rule
+        request.stream = req.stream
+        request.args = req.args
+        request.cookies = req.cookies
+        request.form = req.form
+        request.files = req.files
+        req = request
+        g.__dict__["_d"] = {}
+        session.clear()
+        for _k in list(sess.keys()):
+            session[_k] = sess[_k]
+        session.modified = False
+        session.new = sess.new
+        sess = session
+        _ctx["app"] = self
+        _ctx["request"] = req
+        _ctx["g"] = g
+        _ctx["session"] = sess
+        self._after_this = []
+        exc = None
+        try:
+            resp = None
+            for f in self.before_request_funcs:
+                rv = f()
+                if rv is not None:
+                    resp = _to_response(rv)
+                    break
+            if resp is None:
+                resp = _to_response(self.dispatch_request(req))
+        except Exception as e:
+            exc = e
+            resp = self._handle_exception(e)
+        try:
+            for f in self.after_request_funcs:
+                rv = f(resp)
+                if rv is not None:
+                    resp = rv
+            for f in self._after_this:
+                rv = f(resp)
+                if rv is not None:
+                    resp = rv
+        except Exception as e:
+            resp = self._handle_exception(e)
+        if sess.modified or (len(sess) > 0 and sess.new):
+            if len(sess) == 0:
+                resp.delete_cookie(cookie_name)
+            else:
+                payload = base64.urlsafe_b64encode(
+                    json.dumps({k: sess[k] for k in sess}).encode("utf-8")).decode("utf-8")
+                resp.set_cookie(cookie_name, payload, httponly=True)
+        for f in self.teardown_request_funcs:
+            try:
+                f(exc)
+            except Exception:
+                pass
+        _ctx.update(saved)
+        _req_method = req.method
+        request.method = saved_req["method"]
+        request.path = saved_req["path"]
+        request.query_string = saved_req["query_string"]
+        request.headers = saved_req["headers"]
+        request._body = saved_req["_body"]
+        request.environ = saved_req["environ"]
+        request.scheme = saved_req["scheme"]
+        request.host = saved_req["host"]
+        request.remote_addr = saved_req["remote_addr"]
+        request.view_args = saved_req["view_args"]
+        request.endpoint = saved_req["endpoint"]
+        request.blueprint = saved_req["blueprint"]
+        request.url_rule = saved_req["url_rule"]
+        request.stream = saved_req["stream"]
+        request.args = saved_req["args"]
+        request.cookies = saved_req["cookies"]
+        request.form = saved_req["form"]
+        request.files = saved_req["files"]
+        if _req_method == "HEAD":
+            body_len = resp.headers.get("Content-Length")
+            resp._body = b""
+            resp._iterator = None
+            if body_len is not None:
+                resp.headers["Content-Length"] = body_len
+        return resp
+
+    # -- WSGI --------------------------------------------------------------
+    def wsgi_app(self, environ, start_response):
+        method = environ.get("REQUEST_METHOD", "GET")
+        path = environ.get("PATH_INFO", "/") or "/"
+        qs = environ.get("QUERY_STRING", "")
+        headers = Headers()
+        for key in environ:
+            if key.startswith("HTTP_"):
+                name = key[5:].replace("_", "-").title()
+                headers.add(name, environ[key])
+        if environ.get("CONTENT_TYPE"):
+            headers["Content-Type"] = environ["CONTENT_TYPE"]
+        if environ.get("CONTENT_LENGTH"):
+            headers["Content-Length"] = environ["CONTENT_LENGTH"]
+        body = b""
+        stream = environ.get("wsgi.input")
+        length = environ.get("CONTENT_LENGTH") or ""
+        if stream is not None and str(length).isdigit() and int(length) > 0:
+            body = stream.read(int(length))
+        req = Request(method, path, qs, headers, body, environ=environ,
+                      scheme=environ.get("wsgi.url_scheme", "http"),
+                      host=environ.get("HTTP_HOST") or environ.get("SERVER_NAME"),
+                      remote_addr=environ.get("REMOTE_ADDR"))
+        resp = self.full_dispatch_request(req)
+        start_response(resp.status, resp.headers.to_wsgi_list())
+        return resp.iter_encoded()
+
+    def __call__(self, environ, start_response):
+        return self.wsgi_app(environ, start_response)
+
+    # -- test client / run ---------------------------------------------------
+    def test_client(self, use_cookies=True, **kwargs):
+        return _TestClient(self, use_cookies=use_cookies)
+
+    def run(self, host=None, port=None, debug=None, threaded=False,
+            processes=1, use_reloader=False, **options):
+        # Sequential server; threaded/processes/reloader accepted+ignored,
+        # debug only sets the flag (no debugger, no reloader).
+        if debug is not None:
+            self.debug = debug
+            self.config["DEBUG"] = debug
+        host = host or "127.0.0.1"
+        port = int(port) if port is not None else 5000
+        serve(self, host, port)
+
+
+def _read_http_request(conn):
+    buf = b""
+    while b"\r\n\r\n" not in buf and b"\n\n" not in buf:
+        chunk = conn.recv(65536)
+        if not chunk:
+            return None
+        buf += chunk
+        if len(buf) > 1048576:
+            break
+    if b"\r\n\r\n" in buf:
+        head, body = buf.split(b"\r\n\r\n", 1)
+    else:
+        head, body = buf.split(b"\n\n", 1)
+    lines = head.decode("utf-8", "replace").replace("\r\n", "\n").split("\n")
+    parts = lines[0].split(" ")
+    method = parts[0] if parts else "GET"
+    target = parts[1] if len(parts) > 1 else "/"
+    headers = Headers()
+    for line in lines[1:]:
+        if ":" in line:
+            headers.add(line.split(":", 1)[0].strip(),
+                        line.split(":", 1)[1].strip())
+    if "?" in target:
+        path = target.split("?", 1)[0]
+        qs = target.split("?", 1)[1]
+    else:
+        path = target
+        qs = ""
+    path = _unquote_plus(path.replace("+", "%2B"))
+    clen = headers.get("Content-Length")
+    if clen is not None:
+        need = int(clen)
+        while len(body) < need:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            body += chunk
+        body = body[:need]
+    elif "chunked" in (headers.get("Transfer-Encoding") or "").lower():
+        decoded = b""
+        rest = body
+        while True:
+            while b"\r\n" not in rest:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                rest += chunk
+            size_line, rest = rest.split(b"\r\n", 1)
+            try:
+                size = int(size_line.strip().split(b";")[0], 16)
+            except Exception:
+                break
+            if size == 0:
+                break
+            while len(rest) < size + 2:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                rest += chunk
+            decoded += rest[:size]
+            rest = rest[size + 2:]
+        body = decoded
+    return Request(method, path, qs, headers, body,
+                   host=headers.get("Host"))
+
+
+def _write_response(conn, resp, method="GET"):
+    lines = ["HTTP/1.1 " + resp.status]
+    streamed = resp.is_streamed
+    for pair in resp.headers.items():
+        lines.append(pair[0] + ": " + pair[1])
+    if streamed and "Content-Length" not in resp.headers:
+        lines.append("Transfer-Encoding: chunked")
+    lines.append("Connection: close")
+    head = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+    conn.sendall(head)
+    if method == "HEAD":
+        return
+    if streamed:
+        for chunk in resp.iter_encoded():
+            if chunk:
+                conn.sendall(format(len(chunk), "x").encode("utf-8") +
+                             b"\r\n" + chunk + b"\r\n")
+        conn.sendall(b"0\r\n\r\n")
+    else:
+        data = resp.data
+        if data:
+            conn.sendall(data)
+
+
+def serve(app, host, port):
+    family = socket.AF_INET6 if ":" in str(host) else socket.AF_INET
+    srv = socket.socket(family, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, int(port)))
+    srv.listen(128)
+    sys.stderr.write(" * Running on http://" + str(host) + ":" +
+                     str(port) + "/ (pyaot flask shim, sequential)\n")
+    try:
+        while True:
+            conn = srv.accept()[0]
+            try:
+                req = _read_http_request(conn)
+                if req is not None:
+                    resp = app.full_dispatch_request(req)
+                    _write_response(conn, resp, req.method)
+            except Exception as e:
+                sys.stderr.write("flask shim serve error: " + repr(e) + "\n")
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    finally:
+        srv.close()
+
+
+# ---------------------------------------------------------------- test client
+class _SessionTransaction:
+    def __init__(self, client):
+        self.client = client
+        self.sess = _Session()
+
+    def __enter__(self):
+        raw = self.client.cookies.get("session")
+        if raw:
+            try:
+                data = json.loads(base64.urlsafe_b64decode(
+                    raw.encode("utf-8")).decode("utf-8"))
+                if isinstance(data, dict):
+                    self.sess = _Session(data)
+            except Exception:
+                pass
+        return self.sess
+
+    def __exit__(self, *exc):
+        payload = base64.urlsafe_b64encode(
+            json.dumps({k: self.sess[k] for k in self.sess}).encode("utf-8")).decode("utf-8")
+        self.client.cookies["session"] = payload
+        return False
+
+
+class _TestClient:
+    def __init__(self, app, use_cookies=True):
+        self.app = app
+        self.use_cookies = use_cookies
+        self.cookies = {}
+
+    def session_transaction(self):
+        return _SessionTransaction(self)
+
+    def _open(self, path: Any, method: Any = "GET", data: Any = None,
+             json: Any = None, headers: Any = None,
+             query_string: Any = None, content_type: Any = None,
+             follow_redirects: Any = False, environ_base: Any = None,
+             **kwargs):
+        if isinstance(path, Request):
+            req = path
+            resp = self.app.full_dispatch_request(req)
+            return resp
+        qs = ""
+        if "?" in path:
+            qs = path.split("?", 1)[1]
+            path = path.split("?", 1)[0]
+        if query_string:
+            if isinstance(query_string, dict):
+                extra = "&".join(
+                    _quote(str(k), safe="") + "=" + _quote(str(query_string[k]), safe="")
+                    for k in query_string)
+            else:
+                extra = str(query_string)
+            qs = (qs + "&" + extra) if qs else extra
+        hdrs = Headers(headers)
+        body = b""
+        if json is not None:
+            body = _json_dumps(_jsonable(json)).encode("utf-8")
+            if "Content-Type" not in hdrs:
+                hdrs["Content-Type"] = "application/json"
+        elif isinstance(data, dict):
+            has_file = False
+            for k in data:
+                v = data[k]
+                if isinstance(v, tuple) or hasattr(v, "read"):
+                    has_file = True
+            if has_file:
+                boundary = "----pyaotflaskboundary"
+                chunks = []
+                for k in data:
+                    v = data[k]
+                    if isinstance(v, tuple):
+                        fobj = v[0]
+                        fname = v[1] if len(v) > 1 else "file"
+                        content = fobj.read() if hasattr(fobj, "read") else fobj
+                        if isinstance(content, str):
+                            content = content.encode("utf-8")
+                        chunks.append(("--" + boundary + "\r\n"
+                                       'Content-Disposition: form-data; name="' +
+                                       k + '"; filename="' + fname + '"\r\n'
+                                       "Content-Type: application/octet-stream\r\n\r\n"
+                                       ).encode("utf-8") + content + b"\r\n")
+                    else:
+                        chunks.append(("--" + boundary + "\r\n"
+                                       'Content-Disposition: form-data; name="' +
+                                       k + '"\r\n\r\n' + str(v) + "\r\n"
+                                       ).encode("utf-8"))
+                chunks.append(("--" + boundary + "--\r\n").encode("utf-8"))
+                body = b"".join(chunks)
+                hdrs["Content-Type"] = "multipart/form-data; boundary=" + boundary
+            else:
+                body = "&".join(
+                    _quote(str(k), safe="") + "=" + _quote(str(data[k]), safe="")
+                    for k in data).encode("utf-8")
+                if "Content-Type" not in hdrs:
+                    hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+        elif isinstance(data, str):
+            body = data.encode("utf-8")
+        elif isinstance(data, bytes):
+            body = data
+        if content_type:
+            hdrs["Content-Type"] = content_type
+        if "Host" not in hdrs:
+            hdrs["Host"] = "localhost"
+        if self.use_cookies and self.cookies and "Cookie" not in hdrs:
+            hdrs["Cookie"] = "; ".join(
+                k + "=" + _quote(str(self.cookies[k]), safe="")
+                for k in self.cookies)
+        hdrs["Content-Length"] = str(len(body))
+        req = Request(method, path, qs, hdrs, body)
+        resp = self.app.full_dispatch_request(req)
+        if self.use_cookies:
+            for sc in resp.headers.getlist("Set-Cookie"):
+                first = sc.split(";")[0]
+                if "=" in first:
+                    ck = first.split("=", 1)[0].strip()
+                    cv = _unquote_plus(first.split("=", 1)[1].strip())
+                    if cv:
+                        self.cookies[ck] = cv
+                    elif ck in self.cookies:
+                        del self.cookies[ck]
+        if follow_redirects and resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("Location", "/")
+            if loc.startswith("http://") or loc.startswith("https://"):
+                loc = "/" + loc.split("/", 3)[3] if loc.count("/") >= 3 else "/"
+            return self._open(loc, method="GET", follow_redirects=True)
+        return resp
+
+    open = _open
+
+    def get(self, path: Any, **kwargs):
+        return self._open(path, method="GET", **kwargs)
+
+    def post(self, path: Any, **kwargs):
+        return self._open(path, method="POST", **kwargs)
+
+    def put(self, path: Any, **kwargs):
+        return self._open(path, method="PUT", **kwargs)
+
+    def delete(self, path: Any, **kwargs):
+        return self._open(path, method="DELETE", **kwargs)
+
+    def patch(self, path: Any, **kwargs):
+        return self._open(path, method="PATCH", **kwargs)
+
+    def head(self, path: Any, **kwargs):
+        return self._open(path, method="HEAD", **kwargs)
+
+    def options(self, path: Any, **kwargs):
+        return self._open(path, method="OPTIONS", **kwargs)
+
+
+__all__ = [
+    "Flask", "Blueprint", "Request", "Response", "Headers", "MultiDict",
+    "FileStorage", "HTTPException", "Markup", "escape", "request", "g",
+    "session", "current_app", "jsonify", "redirect", "abort",
+    "send_file", "send_from_directory", "safe_join", "render_template",
+    "render_template_string", "url_for", "make_response",
+    "stream_with_context", "after_this_request", "flash",
+    "get_flashed_messages", "has_request_context", "has_app_context",
+]
+'''
+
+_UVICORN = r'''
+# uvicorn subset (embedded pyaot shim, standalone; runs on CPython).
+#
+# Serving: if a sibling _pyaot_webcore with serve_asgi(app, host, port,
+# ssl_context=None, log=None, should_exit=None) exists it is used;
+# otherwise this file's own sequential socket loop drives the ASGI app
+# (one request at a time, HTTP/1.1, Connection: close, chunked request
+# and response bodies supported).  WebSockets are not implemented: a
+# websocket scope is never produced by the own loop (upgrade requests get
+# 501); with webcore, whatever webcore supports applies.
+# reload=True raises NotImplementedError; workers>1 is ignored with a
+# stderr note; unknown kwargs are stored on Config.extra (documented).
+import asyncio
+import socket
+import sys
+
+import _pyaot_webcore as _webcore
+
+try:
+    from uvicorn.config import Config, resolve_app
+except Exception:
+    try:
+        from uvicorn_config import Config, resolve_app
+    except Exception:
+        Config = None
+        resolve_app = None
+
+if Config is None:
+    # Last-resort inline fallback so this file alone still works.
+    import importlib as _importlib
+    import ssl as _ssl
+
+    def resolve_app(app, factory=False):
+        if isinstance(app, str):
+            mod_name = app.split(":", 1)[0]
+            attr = app.split(":", 1)[1]
+            obj = _importlib.import_module(mod_name)
+            for part in attr.split("."):
+                obj = getattr(obj, part)
+            return obj() if factory else obj
+        return app() if factory and callable(app) else app
+
+    class Config:
+        def __init__(self, app: Any, host: Any="127.0.0.1", port: Any=8000, factory: Any=False,
+                     reload: Any=False, workers: Any=1, ssl_keyfile: Any=None,
+                     ssl_certfile: Any=None, ssl_keyfile_password: Any=None,
+                     backlog: Any=2048, lifespan: Any="auto", log_level: Any=None,
+                     access_log: Any=True, **kwargs):
+            if reload:
+                raise NotImplementedError("uvicorn shim: reload unsupported")
+            self.app = app
+            self.host = host
+            self.port = int(port)
+            self.factory = factory
+            self.workers = workers
+            self.backlog = backlog
+            self.lifespan = lifespan
+            self.log_level = log_level
+            self.access_log = access_log
+            self.ssl_keyfile = ssl_keyfile
+            self.ssl_certfile = ssl_certfile
+            self.ssl_keyfile_password = ssl_keyfile_password
+            self.extra = kwargs
+            self.loaded_app = None
+            self.ssl_context = None
+
+        def load(self):
+            if self.loaded_app is None:
+                self.loaded_app = resolve_app(self.app, self.factory)
+            if self.ssl_certfile or self.ssl_keyfile:
+                ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(certfile=self.ssl_certfile,
+                                    keyfile=self.ssl_keyfile,
+                                    password=self.ssl_keyfile_password)
+                self.ssl_context = ctx
+            return self.loaded_app
+
+__version__ = "0.1-pyaot-shim"
+
+_STATUS_TEXT = {
+    200: "OK", 201: "Created", 202: "Accepted", 204: "No Content",
+    301: "Moved Permanently", 302: "Found", 303: "See Other",
+    304: "Not Modified", 307: "Temporary Redirect",
+    308: "Permanent Redirect", 400: "Bad Request", 401: "Unauthorized",
+    403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+    409: "Conflict", 413: "Payload Too Large", 422: "Unprocessable Entity",
+    429: "Too Many Requests", 500: "Internal Server Error",
+    501: "Not Implemented", 502: "Bad Gateway", 503: "Service Unavailable",
+}
+
+
+def _unquote(s):
+    out = []
+    raw = bytearray()
+    i = 0
+    while i < len(s):
+        if s[i] == "%" and i + 3 <= len(s):
+            try:
+                raw.append(int(s[i + 1:i + 3], 16))
+                i += 3
+                continue
+            except Exception:
+                pass
+        if raw:
+            out.append(bytes(raw).decode("utf-8", "replace"))
+            raw = bytearray()
+        out.append(s[i])
+        i += 1
+    if raw:
+        out.append(bytes(raw).decode("utf-8", "replace"))
+    return "".join(out)
+
+
+class Server:
+    def __init__(self, config):
+        self.config = config
+        self.should_exit = False
+        self.force_exit = False
+        self.started = False
+        self.sockets = []
+        self._lifespan_state = {}
+
+    def _log(self, msg):
+        level = self.config.log_level
+        if level not in ("error", "critical", "warning"):
+            sys.stderr.write("INFO:     " + msg + "\n")
+
+    def run(self, sockets=None):
+        asyncio.run(self.serve(sockets=sockets))
+
+    async def serve(self, sockets=None):
+        app = self.config.load()
+        # Preferred path: shared webcore ASGI server.
+        if _webcore is not None:
+            serve_asgi = _webcore.serve_asgi
+            if serve_asgi is not None:
+                self.started = True
+                self._log("Uvicorn running on http://" + str(self.config.host) +
+                          ":" + str(self.config.port) + " (webcore)")
+                result = serve_asgi(
+                    app, self.config.host, self.config.port,
+                    ssl_context=self.config.ssl_context,
+                    log=self._log,
+                    should_exit=lambda: self.should_exit)
+                if type(result).__name__ == "coroutine":
+                    await result
+                return
+        await self._serve_own(app)
+
+    async def _lifespan(self, app, phase):
+        # Lifespan in the fallback loop: drive startup/shutdown
+        # messages through one app call each.  Sequential runtime
+        # has no tasks, so a lifespan handler that waits for the
+        # shutdown message inside the startup call cannot be kept
+        # alive; the webcore serve_asgi path (preferred) handles
+        # lifespan via startup/shutdown hooks.  Documented limit.
+        messages = [{"type": "lifespan." + phase}]
+        state = {"done": False, "ok": True}
+
+        async def receive():
+            if messages:
+                return messages.pop(0)
+            return {"type": "lifespan.shutdown"}
+
+        async def send(message):
+            if message.get("type") in (
+                    "lifespan.startup.complete",
+                    "lifespan.shutdown.complete"):
+                state["done"] = True
+            elif message.get("type") in (
+                    "lifespan.startup.failed",
+                    "lifespan.shutdown.failed"):
+                state["done"] = True
+                state["ok"] = False
+
+        scope = {"type": "lifespan", "asgi": {"version": "3.0",
+                 "spec_version": "2.0"}, "state": self._lifespan_state}
+        try:
+            await app(scope, receive, send)
+        except Exception:
+            return False
+        return state["ok"]
+
+    async def _serve_own(self, app):
+        host = self.config.host
+        port = int(self.config.port)
+        family = socket.AF_INET6 if ":" in str(host) else socket.AF_INET
+        srv = socket.socket(family, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, port))
+        srv.listen(int(self.config.backlog or 128))
+        srv.settimeout(0.5)
+        self.sockets = [srv]
+        self.started = True
+        scheme = "https" if self.config.ssl_context is not None else "http"
+        self._log("Uvicorn running on " + scheme + "://" + str(host) +
+                  ":" + str(port) + " (pyaot shim, sequential)")
+        lifespan_on = getattr(self.config, "lifespan", "auto") != "off"
+        if lifespan_on:
+            try:
+                await self._lifespan(app, "startup")
+            except Exception:
+                lifespan_on = False
+        try:
+            while not self.should_exit and not self.force_exit:
+                try:
+                    accepted = srv.accept()
+                except Exception as accept_error:
+                    if type(accept_error).__name__ in (
+                            "timeout", "TimeoutError"):
+                        continue
+                    break
+                conn = accepted[0]
+                client = accepted[1]
+                try:
+                    if self.config.ssl_context is not None:
+                        conn = self.config.ssl_context.wrap_socket(
+                            conn, server_side=True)
+                    await self._handle(app, conn, client, scheme)
+                except Exception as e:
+                    sys.stderr.write("uvicorn shim error: " + repr(e) + "\n")
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        finally:
+            if lifespan_on:
+                await self._lifespan(app, "shutdown")
+            try:
+                srv.close()
+            except Exception:
+                pass
+            self.sockets = []
+
+    async def _handle(self, app, conn, client, scheme):
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = conn.recv(65536)
+            if not chunk:
+                return
+            buf += chunk
+            if len(buf) > 1048576:
+                break
+        head, body = buf.split(b"\r\n\r\n", 1)
+        lines = head.decode("utf-8", "replace").split("\r\n")
+        parts = lines[0].split(" ")
+        method = parts[0] if parts else "GET"
+        target = parts[1] if len(parts) > 1 else "/"
+        http_version = "1.1"
+        if len(parts) > 2 and "/" in parts[2]:
+            http_version = parts[2].split("/", 1)[1]
+        raw_headers = []
+        header_map = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k = line.split(":", 1)[0].strip()
+                v = line.split(":", 1)[1].strip()
+                raw_headers.append([k.lower().encode("utf-8"),
+                                    v.encode("utf-8")])
+                header_map[k.lower()] = v
+        if header_map.get("upgrade", "").lower() == "websocket":
+            conn.sendall(b"HTTP/1.1 501 Not Implemented\r\n"
+                         b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        if "?" in target:
+            raw_path = target.split("?", 1)[0]
+            qs = target.split("?", 1)[1]
+        else:
+            raw_path = target
+            qs = ""
+        if "content-length" in header_map:
+            need = int(header_map["content-length"])
+            while len(body) < need:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                body += chunk
+            body = body[:need]
+        elif "chunked" in header_map.get("transfer-encoding", "").lower():
+            decoded = b""
+            rest = body
+            while True:
+                while b"\r\n" not in rest:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    rest += chunk
+                size_line, rest = rest.split(b"\r\n", 1)
+                try:
+                    size = int(size_line.strip().split(b";")[0], 16)
+                except Exception:
+                    break
+                if size == 0:
+                    break
+                while len(rest) < size + 2:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    rest += chunk
+                decoded += rest[:size]
+                rest = rest[size + 2:]
+            body = decoded
+        host_hdr = header_map.get("host", str(self.config.host))
+        server_host = host_hdr.split(":")[0]
+        try:
+            server_port = int(host_hdr.split(":")[1])
+        except Exception:
+            server_port = int(self.config.port)
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": http_version,
+            "method": method,
+            "scheme": scheme,
+            "path": _unquote(raw_path),
+            "raw_path": raw_path.encode("utf-8"),
+            "query_string": qs.encode("utf-8"),
+            "root_path": getattr(self.config, "root_path", "") or "",
+            "headers": raw_headers,
+            "client": [client[0], client[1]] if client else None,
+            "server": [server_host, server_port],
+            "state": self._lifespan_state,
+        }
+        sent = {"done": False}
+        request_sent = {"done": False}
+
+        async def receive():
+            if not request_sent["done"]:
+                request_sent["done"] = True
+                return {"type": "http.request", "body": body,
+                        "more_body": False}
+            return {"type": "http.disconnect"}
+
+        status_holder = {"status": 500, "headers": [], "started": False}
+
+        async def send(message):
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                status_holder["status"] = int(message.get("status", 200))
+                status_holder["headers"] = message.get("headers", [])
+                status_holder["started"] = True
+                status = status_holder["status"]
+                out = ["HTTP/1.1 " + str(status) + " " +
+                       _STATUS_TEXT.get(status, "Unknown")]
+                has_length = False
+                for pair in status_holder["headers"]:
+                    k = pair[0].decode("utf-8", "replace")
+                    v = pair[1].decode("utf-8", "replace")
+                    if k.lower() == "content-length":
+                        has_length = True
+                    out.append(k + ": " + v)
+                if not has_length:
+                    out.append("Transfer-Encoding: chunked")
+                    status_holder["chunked"] = True
+                out.append("Connection: close")
+                conn.sendall(("\r\n".join(out) + "\r\n\r\n").encode("utf-8"))
+            elif mtype == "http.response.body":
+                data = message.get("body", b"") or b""
+                if method != "HEAD" and data:
+                    if status_holder.get("chunked"):
+                        conn.sendall(format(len(data), "x").encode("utf-8") +
+                                     b"\r\n" + data + b"\r\n")
+                    else:
+                        conn.sendall(data)
+                if not message.get("more_body", False):
+                    if status_holder.get("chunked"):
+                        conn.sendall(b"0\r\n\r\n")
+                    sent["done"] = True
+            elif mtype == "http.response.pathsend":
+                f = open(message["path"], "rb")
+                try:
+                    data = f.read()
+                finally:
+                    f.close()
+                if status_holder.get("chunked"):
+                    conn.sendall(format(len(data), "x").encode("utf-8") +
+                                 b"\r\n" + data + b"\r\n0\r\n\r\n")
+                else:
+                    conn.sendall(data)
+                sent["done"] = True
+
+        try:
+            await app(scope, receive, send)
+        except Exception as e:
+            sys.stderr.write("uvicorn shim app error: " + repr(e) + "\n")
+            if not status_holder["started"]:
+                payload = b"Internal Server Error"
+                conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\n"
+                             b"Content-Type: text/plain\r\n"
+                             b"Content-Length: " +
+                             str(len(payload)).encode("utf-8") +
+                             b"\r\nConnection: close\r\n\r\n" + payload)
+        if self.config.access_log:
+            self._log(str(client[0] if client else "-") + ' - "' + method +
+                      " " + target + '" ' + str(status_holder["status"]))
+
+    async def shutdown(self, sockets=None):
+        self.should_exit = True
+
+
+def run(app, host="127.0.0.1", port=8000, **kwargs):
+    config = Config(app, host=host, port=port, **kwargs)
+    server = Server(config)
+    server.run()
+
+
+__all__ = ["Config", "Server", "run", "resolve_app"]
+'''
+
+_UVICORN_CONFIG = r'''
+# uvicorn.config subset (embedded pyaot shim, standalone; runs on CPython).
+# Maps to module "uvicorn.config" when embedded; flat file name is
+# uvicorn_config.py for staging.  Limits: single process, sequential
+# serving, no reload (reload=True raises), workers>1 accepted and ignored
+# (documented), loop/http/ws/lifespan options stored; only "auto"/plain
+# behaviours are implemented by uvicorn.py.
+import importlib
+import ssl
+import sys
+from typing import Any
+
+
+def resolve_app(app, factory=False):
+    """Resolve "module:attr" (attr may be dotted) or pass callables through."""
+    if isinstance(app, str):
+        if ":" not in app:
+            raise ValueError("uvicorn app string must be 'module:attr': " + app)
+        mod_name = app.split(":", 1)[0]
+        attr = app.split(":", 1)[1]
+        module = importlib.import_module(mod_name)
+        obj = module
+        for part in attr.split("."):
+            obj = getattr(obj, part)
+        if factory:
+            obj = obj()
+        return obj
+    if factory and callable(app):
+        return app()
+    return app
+
+
+class Config:
+    def __init__(self, app: Any, host: Any="127.0.0.1", port: Any=8000, factory: Any=False,
+                 workers: Any=1, log_level: Any=None, access_log: Any=True,
+                 use_colors: Any=None, timeout_keep_alive: Any=5, backlog: Any=2048,
+                 timeout_graceful_shutdown: Any=None, ssl_keyfile: Any=None,
+                 ssl_certfile: Any=None, ssl_keyfile_password: Any=None,
+                 ssl_version: Any=None, ssl_cert_reqs: Any=None, ssl_ca_certs: Any=None,
+                 ssl_ciphers: Any=None, loop: Any="auto", http: Any="auto", ws: Any="auto",
+                 lifespan: Any="auto", reload: Any=False, reload_dirs: Any=None,
+                 reload_includes: Any=None, reload_excludes: Any=None,
+                 headers: Any=None, root_path: Any="", proxy_headers: Any=True,
+                 forwarded_allow_ips: Any=None, limit_concurrency: Any=None,
+                 limit_max_requests: Any=None, ws_max_size: Any=16777216,
+                 ws_ping_interval: Any=20.0, ws_ping_timeout: Any=20.0,
+                 env_file: Any=None, log_config: Any=None, server_header: Any=True,
+                 date_header: Any=True, **kwargs):
+        if reload:
+            raise NotImplementedError(
+                "uvicorn shim: reload=True is not supported standalone")
+        self.app = app
+        self.host = host
+        self.port = int(port)
+        self.factory = factory
+        self.workers = workers
+        self.log_level = log_level
+        self.access_log = access_log
+        self.use_colors = use_colors
+        self.timeout_keep_alive = timeout_keep_alive
+        self.backlog = backlog
+        self.timeout_graceful_shutdown = timeout_graceful_shutdown
+        self.ssl_keyfile = ssl_keyfile
+        self.ssl_certfile = ssl_certfile
+        self.ssl_keyfile_password = ssl_keyfile_password
+        self.ssl_version = ssl_version
+        self.ssl_cert_reqs = ssl_cert_reqs
+        self.ssl_ca_certs = ssl_ca_certs
+        self.ssl_ciphers = ssl_ciphers
+        self.loop = loop
+        self.http = http
+        self.ws = ws
+        self.lifespan = lifespan
+        self.reload = reload
+        self.headers = headers or []
+        self.root_path = root_path
+        self.proxy_headers = proxy_headers
+        self.forwarded_allow_ips = forwarded_allow_ips
+        self.limit_concurrency = limit_concurrency
+        self.limit_max_requests = limit_max_requests
+        self.ws_max_size = ws_max_size
+        self.ws_ping_interval = ws_ping_interval
+        self.ws_ping_timeout = ws_ping_timeout
+        self.server_header = server_header
+        self.date_header = date_header
+        # Unknown options are stored, not silently dropped (documented).
+        self.extra = kwargs
+        self.loaded_app = None
+        self.ssl_context = None
+        if workers is not None and int(workers) > 1:
+            sys.stderr.write(
+                "uvicorn shim: workers=" + str(workers) +
+                " ignored, serving single-process sequential\n")
+
+    def load(self):
+        if self.loaded_app is None:
+            self.loaded_app = resolve_app(self.app, factory=self.factory)
+        if self.ssl_certfile or self.ssl_keyfile:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=self.ssl_certfile,
+                                keyfile=self.ssl_keyfile,
+                                password=self.ssl_keyfile_password)
+            if self.ssl_ca_certs:
+                ctx.load_verify_locations(cafile=self.ssl_ca_certs)
+            if self.ssl_ciphers:
+                ctx.set_ciphers(self.ssl_ciphers)
+            self.ssl_context = ctx
+        return self.loaded_app
+
+    @property
+    def is_ssl(self):
+        return bool(self.ssl_certfile or self.ssl_keyfile)
+
+
+__all__ = ["Config", "resolve_app"]
+'''
+
+_PYDANTIC = r'''
+# pydantic subset (embedded pyaot shim, standalone; runs on CPython).
+#
+# DOCUMENTED LIMIT: no annotation-driven validation.  Standalone pyaot
+# does not evaluate annotations, so fields are discovered from class
+# __annotations__ keys + class-level defaults/Field() values, and only
+# basic coercion from the *default value's type* is applied (bool/int/
+# float/str/list/dict).  A field with no default is required.  Extra
+# kwargs are stored on the instance (and __pydantic_extra__) but excluded
+# from model_dump() unless model_config extra="allow".
+import copy as _copy
+import json
+from typing import Any
+
+
+class PydanticUndefinedType:
+    def __repr__(self):
+        return "PydanticUndefined"
+
+    def __bool__(self):
+        return False
+
+
+PydanticUndefined = PydanticUndefinedType()
+Undefined = PydanticUndefined
+
+
+class ValidationError(ValueError):
+    def __init__(self, errors, title="ValidationError"):
+        self._errors = errors
+        self.title = title
+        lines = [str(len(errors)) + " validation error(s) for " + title]
+        for e in errors:
+            lines.append(str(e.get("loc")) + ": " + str(e.get("msg")))
+        super().__init__("\n".join(lines))
+
+    def errors(self):
+        return list(self._errors)
+
+    def json(self):
+        return json.dumps(self._errors)
+
+
+class FieldInfo:
+    def __init__(self, default=PydanticUndefined, default_factory=None,
+                 alias=None, validation_alias=None, serialization_alias=None,
+                 title=None, description=None, examples=None, exclude=None,
+                 repr=True, **kwargs: Any):
+        self.default = default
+        self.default_factory = default_factory
+        self.alias = alias
+        self.validation_alias = validation_alias
+        self.serialization_alias = serialization_alias
+        self.title = title
+        self.description = description
+        self.examples = examples
+        self.exclude = exclude
+        self.repr = repr
+        self.extra = kwargs
+        self.annotation = None
+
+    def is_required(self):
+        return (self.default is PydanticUndefined and
+                self.default_factory is None)
+
+    def get_default(self):
+        if self.default_factory is not None:
+            return self.default_factory()
+        if self.default is PydanticUndefined:
+            return PydanticUndefined
+        return _copy.deepcopy(self.default)
+
+    def __repr__(self):
+        return "FieldInfo(default=" + repr(self.default) + ")"
+
+
+def Field(default=PydanticUndefined, default_factory=None, **kwargs: Any):
+    return FieldInfo(default=default, default_factory=default_factory,
+                     **kwargs)
+
+
+def PrivateAttr(default=PydanticUndefined, default_factory=None):
+    return FieldInfo(default=default, default_factory=default_factory)
+
+
+def ConfigDict(**kwargs: Any):
+    return dict(kwargs)
+
+
+def model_validator(mode="after"):
+    def deco(fn):
+        def wrapper(*args, **kwargs: Any):
+            return fn(*args, **kwargs)
+        wrapper.__pydantic_marker__ = ["model_validator", [], {"mode": mode}]
+        return wrapper
+    return deco
+
+
+def field_validator(*fields, mode="after"):
+    def deco(fn):
+        def wrapper(*args, **kwargs: Any):
+            return fn(*args, **kwargs)
+        wrapper.__pydantic_marker__ = ["field_validator", list(fields),
+                                  {"mode": mode}]
+        return wrapper
+    return deco
+
+
+def field_serializer(*fields):
+    def deco(fn):
+        def wrapper(*args, **kwargs: Any):
+            return fn(*args, **kwargs)
+        wrapper.__pydantic_marker__ = ["field_serializer", list(fields), {}]
+        return wrapper
+    return deco
+
+
+def model_serializer():
+    def deco(fn):
+        def wrapper(*args, **kwargs: Any):
+            return fn(*args, **kwargs)
+        wrapper.__pydantic_marker__ = ["model_serializer", [], {}]
+        return wrapper
+    return deco
+
+
+def computed_field(*args, **kwargs: Any):
+    # usable as @computed_field or @computed_field(...)
+    if args and callable(args[0]):
+        fn = args[0]
+        fn.__pydantic_marker__ = ["computed_field", [], {}]
+        return property(fn)
+
+    def deco(fn):
+        fn.__pydantic_marker__ = ["computed_field", [], kwargs]
+        return property(fn)
+    return deco
+
+
+def _collect_fields(cls: Any) -> Any:
+    """Ordered {name: FieldInfo} from annotations + defaults, base first."""
+    fields = {}
+    try:
+        mro = list(cls.__mro__)
+    except Exception:
+        # Compiled pyaot type objects expose no __mro__/__dict__/
+        # __annotations__: field discovery is impossible standalone
+        # without compiler support.  Degrade to kwargs-only models.
+        return {}
+    for _i in range(len(mro) - 1, -1, -1):
+        klass = mro[_i]
+        if getattr(klass, "__name__", "") in ("object", "BaseModel"):
+            continue
+        kdict = getattr(klass, "__dict__", {}) or {}
+        anns = kdict.get("__annotations__", {}) or {}
+        names = list(anns.keys())
+        for key in kdict:
+            if key not in names and isinstance(kdict[key], FieldInfo):
+                names.append(key)
+        for name in names:
+            if name.startswith("_"):
+                continue
+            ann = anns.get(name)
+            if ann is not None and "ClassVar" in str(ann):
+                continue
+            value = kdict.get(name, PydanticUndefined)
+            if isinstance(value, FieldInfo):
+                info = value
+            elif value is PydanticUndefined:
+                info = FieldInfo()
+            elif isinstance(value, property):
+                continue
+            elif callable(value) and name not in anns:
+                continue
+            else:
+                info = FieldInfo(default=value)
+            info.annotation = ann
+            fields[name] = info
+    return fields
+
+
+def _collect_markers(cls: Any, kind: Any) -> Any:
+    out = []
+    seen = []
+    try:
+        mro = list(cls.__mro__)
+    except Exception:
+        return out
+    for klass in mro:
+        if getattr(klass, "__name__", "") in ("object", "BaseModel"):
+            continue
+        kdict = getattr(klass, "__dict__", {}) or {}
+        for name in kdict:
+            if name in seen:
+                continue
+            value = kdict[name]
+            fn = value
+            if isinstance(value, (staticmethod, classmethod)):
+                fn = value.__func__
+            if isinstance(value, property):
+                fn = value.fget
+            marker = getattr(fn, "__pydantic_marker__", None)
+            if marker is not None and marker[0] == kind:
+                seen.append(name)
+                out.append([name, fn, marker[1], marker[2]])
+    return out
+
+
+def _coerce(value: Any, info: Any) -> Any:
+    if value is None or info is None:
+        return value
+    default = info.default
+    if default is PydanticUndefined or default is None:
+        return value
+    t = type(default)
+    if type(value) is t:
+        return value
+    try:
+        if t is bool:
+            if isinstance(value, str):
+                return value.lower() in ("1", "true", "yes", "on")
+            return bool(value)
+        if t is int:
+            return int(float(value)) if isinstance(value, str) else int(value)
+        if t is float:
+            return float(value)
+        if t is str:
+            return str(value)
+        if t is list:
+            return list(value)
+        if t is dict:
+            return dict(value)
+    except Exception:
+        return value
+    return value
+
+
+def _dump_value(value: Any, mode: Any, exclude_none: Any, by_alias: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode=mode, exclude_none=exclude_none,
+                                by_alias=by_alias)
+    if isinstance(value, dict):
+        return {str(k): _dump_value(value[k], mode, exclude_none, by_alias)
+                for k in value}
+    if isinstance(value, (list, tuple)):
+        return [_dump_value(v, mode, exclude_none, by_alias) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return [_dump_value(v, mode, exclude_none, by_alias) for v in value]
+    if mode == "json":
+        if isinstance(value, bytes):
+            return value.decode("utf-8", "replace")
+        if hasattr(value, "isoformat"):
+            return value.isoformat()
+        if value is not None and not isinstance(value, (str, int, float, bool)):
+            return str(value)
+    return value
+
+
+class BaseModel:
+    model_config = {}
+    model_fields = {}
+
+    def __init_subclass__(cls, **kwargs: Any):
+        try:
+            cls.model_fields = _collect_fields(cls)
+        except Exception:
+            cls.model_fields = {}
+
+    def __init__(self, **data: Any):
+        cls = type(self)
+        fields = _collect_fields(cls)
+        # model_validator(mode="before")
+        for entry in _collect_markers(cls, "model_validator"):
+            fn = entry[1]
+            if entry[3].get("mode") == "before":
+                result = fn(cls, data)
+                if isinstance(result, dict):
+                    data = result
+        errors = []
+        setattr(self, "__pydantic_extra__", {})
+        setattr(self, "__pydantic_fields_set__", set())
+        # field_validator(mode="before")
+        for entry in _collect_markers(cls, "field_validator"):
+            if entry[3].get("mode") == "before":
+                for fname in entry[2]:
+                    if fname in data:
+                        data[fname] = _call_validator(entry[1], cls, data[fname])
+        for name in fields:
+            info = fields[name]
+            keys = [name]
+            if info.validation_alias:
+                keys.insert(0, info.validation_alias)
+            if info.alias:
+                keys.insert(0, info.alias)
+            found = False
+            value = None
+            for k in keys:
+                if k in data:
+                    value = data[k]
+                    found = True
+                    break
+            if found:
+                self.__pydantic_fields_set__.add(name)
+            else:
+                value = info.get_default()
+                if value is PydanticUndefined:
+                    errors.append({"loc": (name,), "msg": "Field required",
+                                   "type": "missing"})
+                    value = None
+            value = _coerce(value, info)
+            setattr(self, name, value)
+        if errors:
+            raise ValidationError(errors, title=cls.__name__)
+        extra = {}
+        known = []
+        for name in fields:
+            known.append(name)
+            if fields[name].alias:
+                known.append(fields[name].alias)
+            if fields[name].validation_alias:
+                known.append(fields[name].validation_alias)
+        for k in data:
+            if k not in known:
+                extra[k] = data[k]
+                setattr(self, k, data[k])
+        setattr(self, "__pydantic_extra__", extra)
+        # field_validator(mode="after")
+        for entry in _collect_markers(cls, "field_validator"):
+            if entry[3].get("mode", "after") == "after":
+                for fname in entry[2]:
+                    if hasattr(self, fname):
+                        setattr(
+                            self, fname,
+                            _call_validator(entry[1], cls,
+                                            getattr(self, fname)))
+        # model_validator(mode="after"/"wrap")
+        for entry in _collect_markers(cls, "model_validator"):
+            mode = entry[3].get("mode", "after")
+            if mode == "after":
+                result = entry[1](self)
+                if result is not None and result is not self:
+                    # copy returned model's fields onto self
+                    for name in fields:
+                        if hasattr(result, name):
+                            setattr(self, name,
+                                               getattr(result, name))
+            elif mode == "wrap":
+                # Documented: handler is identity-ish reconstruction.
+                def handler(values, _cls=cls, _fields=fields):
+                    obj = object.__new__(_cls)
+                    for n in _fields:
+                        setattr(obj, n, getattr(self, n, None))
+                    return obj
+                result = entry[1](cls, data, handler)
+                if result is not None and result is not self:
+                    for name in fields:
+                        if hasattr(result, name):
+                            setattr(self, name,
+                                               getattr(result, name))
+
+    @classmethod
+    def model_construct(cls, _fields_set=None, **data):
+        obj = object.__new__(cls)
+        fields = _collect_fields(cls)
+        setattr(obj, "__pydantic_extra__", {})
+        setattr(obj, "__pydantic_fields_set__",
+                           set(_fields_set or data.keys()))
+        for name in fields:
+            if name in data:
+                setattr(obj, name, data[name])
+            else:
+                d = fields[name].get_default()
+                setattr(obj, name,
+                                   None if d is PydanticUndefined else d)
+        for k in data:
+            if k not in fields:
+                setattr(obj, k, data[k])
+        return obj
+
+    @classmethod
+    def model_validate(cls, obj, **kwargs: Any):
+        if type(obj) is cls:
+            return obj
+        if isinstance(obj, dict):
+            return cls(**obj)
+        data = {}
+        for name in _collect_fields(cls):
+            if hasattr(obj, name):
+                data[name] = getattr(obj, name)
+        return cls(**data)
+
+    @classmethod
+    def parse_obj(cls, obj):
+        return cls.model_validate(obj)
+
+    @classmethod
+    def model_validate_json(cls, data, **kwargs: Any):
+        if isinstance(data, bytes):
+            data = data.decode("utf-8")
+        return cls.model_validate(json.loads(data))
+
+    @classmethod
+    def parse_raw(cls, data, **kwargs: Any):
+        return cls.model_validate_json(data)
+
+    def model_dump(self, mode: Any = "python", exclude_none: Any = False,
+                   by_alias: Any = False, exclude: Any = None,
+                   include: Any = None, exclude_unset: Any = False,
+                   exclude_defaults: Any = False, **kwargs: Any):
+        cls = type(self)
+        fields = _collect_fields(cls)
+        serializers = {}
+        for entry in _collect_markers(cls, "field_serializer"):
+            for fname in entry[2]:
+                serializers[fname] = entry[1]
+        out = {}
+        if not fields:
+            data = getattr(self, "__dict__", {}) or {}
+            for k in data:
+                if k.startswith("__pydantic"):
+                    continue
+                if exclude is not None and k in exclude:
+                    continue
+                value = _dump_value(data[k], mode, exclude_none, by_alias)
+                if exclude_none and value is None:
+                    continue
+                out[k] = value
+            return out
+        for name in fields:
+            if include is not None and name not in include:
+                continue
+            if exclude is not None and name in exclude:
+                continue
+            if exclude_unset and name not in self.__pydantic_fields_set__:
+                continue
+            value = getattr(self, name, None)
+            if exclude_defaults:
+                d = fields[name].get_default()
+                if d is not PydanticUndefined and value == d:
+                    continue
+            if name in serializers:
+                value = serializers[name](self, value)
+            value = _dump_value(value, mode, exclude_none, by_alias)
+            if exclude_none and value is None:
+                continue
+            key = name
+            if by_alias:
+                key = (fields[name].serialization_alias or
+                       fields[name].alias or name)
+            out[key] = value
+        for entry in _collect_markers(cls, "computed_field"):
+            name = entry[0]
+            if exclude is not None and name in exclude:
+                continue
+            value = getattr(self, name)
+            value = _dump_value(value, mode, exclude_none, by_alias)
+            if exclude_none and value is None:
+                continue
+            out[name] = value
+        config = getattr(cls, "model_config", {}) or {}
+        if isinstance(config, dict) and config.get("extra") == "allow":
+            for k in self.__pydantic_extra__:
+                out[k] = _dump_value(self.__pydantic_extra__[k], mode,
+                                     exclude_none, by_alias)
+        return out
+
+    def dict(self, **kwargs: Any):
+        return self.model_dump(**kwargs)
+
+    def model_dump_json(self, **kwargs: Any):
+        kwargs["mode"] = "json"
+        return json.dumps(self.model_dump(**kwargs))
+
+    def json(self, **kwargs: Any):
+        return self.model_dump_json(**kwargs)
+
+    def model_copy(self, update=None, deep=False):
+        cls = type(self)
+        obj = object.__new__(cls)
+        fields = _collect_fields(cls)
+        setattr(obj, "__pydantic_extra__",
+                           dict(self.__pydantic_extra__))
+        setattr(obj, "__pydantic_fields_set__",
+                           set(self.__pydantic_fields_set__))
+        for name in fields:
+            value = getattr(self, name, None)
+            if deep:
+                value = _copy.deepcopy(value)
+            setattr(obj, name, value)
+        for k in self.__pydantic_extra__:
+            setattr(obj, k, self.__pydantic_extra__[k])
+        if update:
+            for k in update:
+                setattr(obj, k, update[k])
+                obj.__pydantic_fields_set__.add(k)
+        return obj
+
+    def copy(self, update=None, deep=False):
+        return self.model_copy(update=update, deep=deep)
+
+    def __repr__(self):
+        fields = _collect_fields(type(self))
+        parts = []
+        for name in fields:
+            if fields[name].repr:
+                parts.append(name + "=" + repr(getattr(self, name, None)))
+        return type(self).__name__ + "(" + ", ".join(parts) + ")"
+
+    def __eq__(self, other):
+        if type(other) is not type(self):
+            return NotImplemented
+        return self.model_dump() == other.model_dump()
+
+    def __ne__(self, other):
+        eq = self.__eq__(other)
+        return eq if eq is NotImplemented else not eq
+
+
+def _call_validator(fn, cls, value):
+    try:
+        return fn(cls, value)
+    except TypeError:
+        return fn(value)
+
+
+class RootModel(BaseModel):
+    root: object = None
+
+    def __init__(self, root: Any = None, **kwargs: Any):
+        if kwargs and root is None and "root" in kwargs:
+            root = kwargs.pop("root")
+        super().__init__(root=root)
+
+    def model_dump(self, mode: Any = "python", exclude_none: Any = False,
+                   by_alias: Any = False, **kwargs: Any):
+        return _dump_value(self.root, mode, exclude_none, by_alias)
+
+
+class TypeAdapter:
+    """Minimal: BaseModel delegation + basic builtin coercion, else identity."""
+
+    def __init__(self, type_, config=None):
+        self.type_ = type_
+
+    def validate_python(self, obj):
+        t = self.type_
+        if hasattr(t, '__mro__') and BaseModel in t.__mro__:
+            return t.model_validate(obj)
+        if t in (int, float, str, bool, list, dict):
+            try:
+                return t(obj)
+            except Exception:
+                raise ValidationError(
+                    [{"loc": (), "msg": "invalid", "type": "value_error"}])
+        return obj
+
+    def validate_json(self, data):
+        if isinstance(data, bytes):
+            data = data.decode("utf-8")
+        return self.validate_python(json.loads(data))
+
+    def dump_python(self, obj, mode="python"):
+        return _dump_value(obj, mode, False, False)
+
+    def dump_json(self, obj):
+        return json.dumps(self.dump_python(obj, mode="json")).encode("utf-8")
+
+    def json_schema(self, **kwargs: Any):
+        return {"type": "object"}
+
+
+def create_model(name, **field_definitions):
+    raise NotImplementedError(
+        "create_model needs dynamic class creation, unavailable standalone")
+
+
+# Common aliases/stubs (documented as plain types, no validation).
+SecretStr = str
+HttpUrl = str
+AnyUrl = str
+EmailStr = str
+constr = str
+conint = int
+confloat = float
+conlist = list
+
+__all__ = [
+    "BaseModel", "RootModel", "Field", "FieldInfo", "PrivateAttr",
+    "ValidationError", "model_validator", "field_validator",
+    "field_serializer", "model_serializer", "computed_field",
+    "ConfigDict", "TypeAdapter", "create_model", "PydanticUndefined",
+    "SecretStr", "HttpUrl", "AnyUrl", "EmailStr",
+]
+'''
+
+_A2WSGI = r'''
+# a2wsgi subset (embedded pyaot shim, standalone; runs on CPython).
+# WSGIMiddleware: ASGI -> WSGI (http + lifespan; websocket closed 1008).
+# ASGIMiddleware: WSGI -> ASGI reverse, via asyncio.run per request.
+import asyncio
+import io
+import sys
+
+
+class WSGIMiddleware:
+    def __init__(self, app, workers=None, send_queue_size=None):
+        self.app = app
+        self.workers = workers
+
+    async def __call__(self, scope, receive, send):
+        stype = scope.get("type")
+        if stype == "lifespan":
+            while True:
+                message = await receive()
+                if message.get("type") == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif message.get("type") == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        if stype == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        if stype != "http":
+            return
+        body = b""
+        while True:
+            message = await receive()
+            if message.get("type") == "http.request":
+                body += message.get("body", b"") or b""
+                if not message.get("more_body", False):
+                    break
+            elif message.get("type") == "http.disconnect":
+                break
+        environ = {
+            "REQUEST_METHOD": scope.get("method", "GET"),
+            "SCRIPT_NAME": scope.get("root_path", "") or "",
+            "PATH_INFO": scope.get("path", "/"),
+            "QUERY_STRING": (scope.get("query_string", b"") or b"").decode(
+                "utf-8", "replace"),
+            "SERVER_NAME": (scope.get("server") or ["localhost", 80])[0],
+            "SERVER_PORT": str((scope.get("server") or ["localhost", 80])[1]),
+            "SERVER_PROTOCOL": "HTTP/" + str(scope.get("http_version", "1.1")),
+            "wsgi.version": (1, 0),
+            "wsgi.url_scheme": scope.get("scheme", "http"),
+            "wsgi.input": io.BytesIO(body),
+            "wsgi.errors": sys.stderr,
+            "wsgi.multithread": False,
+            "wsgi.multiprocess": False,
+            "wsgi.run_once": False,
+            "REMOTE_ADDR": (scope.get("client") or ["", 0])[0],
+        }
+        for pair in scope.get("headers", []):
+            k = pair[0].decode("utf-8", "replace").upper().replace("-", "_")
+            v = pair[1].decode("utf-8", "replace")
+            if k == "CONTENT_TYPE":
+                environ["CONTENT_TYPE"] = v
+            elif k == "CONTENT_LENGTH":
+                environ["CONTENT_LENGTH"] = v
+            else:
+                environ["HTTP_" + k] = v
+        if "CONTENT_LENGTH" not in environ:
+            environ["CONTENT_LENGTH"] = str(len(body))
+        status_holder = {"status": "500 Internal Server Error",
+                         "headers": [], "exc": None}
+
+        def start_response(status, headers, exc_info=None):
+            status_holder["status"] = status
+            status_holder["headers"] = headers
+            status_holder["exc"] = exc_info
+            return lambda data: None
+
+        try:
+            result = self.app(environ, start_response)
+            chunks = []
+            for chunk in result:
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8")
+                chunks.append(chunk)
+            if hasattr(result, "close"):
+                result.close()
+        except Exception as e:
+            sys.stderr.write("a2wsgi error: " + repr(e) + "\n")
+            status_holder["status"] = "500 Internal Server Error"
+            status_holder["headers"] = [("Content-Type", "text/plain")]
+            chunks = [b"Internal Server Error"]
+        status_code = int(str(status_holder["status"]).split(" ")[0])
+        raw_headers = []
+        for pair in status_holder["headers"]:
+            raw_headers.append([str(pair[0]).lower().encode("utf-8"),
+                                str(pair[1]).encode("utf-8")])
+        await send({"type": "http.response.start", "status": status_code,
+                    "headers": raw_headers})
+        await send({"type": "http.response.body",
+                    "body": b"".join(chunks), "more_body": False})
+
+
+class ASGIMiddleware:
+    """Reverse adapter: expose an ASGI app as a WSGI callable."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def __call__(self, environ, start_response):
+        length = environ.get("CONTENT_LENGTH") or ""
+        body = b""
+        stream = environ.get("wsgi.input")
+        if stream is not None and str(length).isdigit() and int(length) > 0:
+            body = stream.read(int(length))
+        raw_headers = []
+        for key in environ:
+            if key.startswith("HTTP_"):
+                raw_headers.append([
+                    key[5:].replace("_", "-").lower().encode("utf-8"),
+                    str(environ[key]).encode("utf-8")])
+        if environ.get("CONTENT_TYPE"):
+            raw_headers.append([b"content-type",
+                                str(environ["CONTENT_TYPE"]).encode("utf-8")])
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": environ.get("REQUEST_METHOD", "GET"),
+            "scheme": environ.get("wsgi.url_scheme", "http"),
+            "path": environ.get("PATH_INFO", "/"),
+            "query_string": (environ.get("QUERY_STRING", "") or "").encode("utf-8"),
+            "root_path": environ.get("SCRIPT_NAME", ""),
+            "headers": raw_headers,
+            "client": [environ.get("REMOTE_ADDR", ""), 0],
+            "server": [environ.get("SERVER_NAME", "localhost"),
+                       int(environ.get("SERVER_PORT") or 80)],
+        }
+        out = {"status": 500, "headers": [], "chunks": []}
+        sent = {"request": False}
+
+        async def receive():
+            if not sent["request"]:
+                sent["request"] = True
+                return {"type": "http.request", "body": body,
+                        "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message.get("type") == "http.response.start":
+                out["status"] = int(message.get("status", 200))
+                out["headers"] = message.get("headers", [])
+            elif message.get("type") == "http.response.body":
+                out["chunks"].append(message.get("body", b"") or b"")
+
+        asyncio.run(self.app(scope, receive, send))
+        headers = []
+        for pair in out["headers"]:
+            headers.append((pair[0].decode("utf-8", "replace"),
+                            pair[1].decode("utf-8", "replace")))
+        start_response(str(out["status"]) + " OK", headers)
+        return out["chunks"]
+
+
+WSGItoASGI = WSGIMiddleware
+ASGItoWSGI = ASGIMiddleware
+
+__all__ = ["WSGIMiddleware", "ASGIMiddleware", "WSGItoASGI", "ASGItoWSGI"]
+'''
+
+_MARKITDOWN = r'''
+# markitdown subset (embedded pyaot shim, standalone; runs on CPython).
+#
+# No conversion is faked: convert()/convert_stream()/convert_url() raise
+# NotImplementedError standalone.  What IS real: the converter registry
+# (_converters entries with .converter/.priority, as g4f's subclass
+# expects), _convert() dispatch to registered converters (so a subclass
+# overriding convert_stream and calling _convert, like g4f's, works for
+# its own converters), StreamInfo/DocumentConverterResult plumbing, and
+# stored llm/exiftool options (_llm_client/_llm_model/_style_map/
+# _exiftool_path).  Built-in format converters are absent.
+import io
+import os
+import sys
+
+try:
+    from markitdown._base_converter import (
+        DocumentConverter, DocumentConverterResult, ConverterRegistration)
+    from markitdown._stream_info import StreamInfo
+    from markitdown._exceptions import (
+        MissingDependencyException, UnsupportedFormatException,
+        FailedConversionAttempt, FileConversionException)
+except Exception:
+    from markitdown_base_converter import (
+        DocumentConverter, DocumentConverterResult, ConverterRegistration)
+    from markitdown_stream_info import StreamInfo
+    from markitdown_exceptions import (
+        MissingDependencyException, UnsupportedFormatException,
+        FailedConversionAttempt, FileConversionException)
+
+__version__ = "0.1-pyaot-shim"
+
+
+class MarkItDown:
+    def __init__(self, enable_plugins=False, llm_client=None,
+                 llm_model=None, llm_prompt=None, style_map=None,
+                 exiftool_path=None, **kwargs):
+        self.enable_plugins = enable_plugins
+        self._llm_client = llm_client
+        self._llm_model = llm_model
+        self._llm_prompt = llm_prompt
+        self._style_map = style_map
+        self._exiftool_path = exiftool_path
+        self._converters = []
+        self._options = kwargs
+        if enable_plugins:
+            raise NotImplementedError(
+                "markitdown shim: plugins are not supported standalone")
+
+    def register_converter(self, converter, priority=0.0, **kwargs):
+        if "priority" in kwargs:
+            priority = kwargs["priority"]
+        self._converters.append(ConverterRegistration(converter, priority))
+
+    def _get_stream_info_guesses(self, file_stream=None, base_guess=None,
+                                 **kwargs):
+        # Minimal real guess: extension/mimetype from filename/url only.
+        guess = base_guess if base_guess is not None else StreamInfo()
+        name = guess.filename or guess.local_path or guess.url or ""
+        if name and not guess.extension:
+            ext = os.path.splitext(str(name).split("?")[0])[1].lower()
+            if ext:
+                guess = guess.copy_and_update(extension=ext)
+        return [guess]
+
+    def _convert(self, file_stream=None, stream_info_guesses=None,
+                 **kwargs):
+        """Dispatch to registered converters only (real, no faking)."""
+        if file_stream is None:
+            raise ValueError("_convert requires file_stream")
+        guesses = stream_info_guesses or [StreamInfo()]
+        failed = []
+        registrations = sorted(self._converters, key=lambda x: x.priority)
+        try:
+            cur_pos = file_stream.tell()
+        except Exception:
+            cur_pos = 0
+        for stream_info in guesses:
+            for registration in registrations:
+                converter = registration.converter
+                _kwargs = dict(kwargs)
+                if "llm_client" not in _kwargs and self._llm_client is not None:
+                    _kwargs["llm_client"] = self._llm_client
+                if "llm_model" not in _kwargs and self._llm_model is not None:
+                    _kwargs["llm_model"] = self._llm_model
+                if "style_map" not in _kwargs and self._style_map is not None:
+                    _kwargs["style_map"] = self._style_map
+                if ("exiftool_path" not in _kwargs and
+                        self._exiftool_path is not None):
+                    _kwargs["exiftool_path"] = self._exiftool_path
+                _kwargs["_parent_converters"] = self._converters
+                accepts = False
+                try:
+                    accepts = converter.accepts(file_stream, stream_info,
+                                                **_kwargs)
+                except NotImplementedError:
+                    accepts = False
+                if accepts:
+                    try:
+                        result = converter.convert(file_stream, stream_info,
+                                                   **_kwargs)
+                    except Exception:
+                        failed.append(FailedConversionAttempt(
+                            converter=converter, exc_info=sys.exc_info()))
+                        result = None
+                    try:
+                        file_stream.seek(cur_pos)
+                    except Exception:
+                        pass
+                    if result is not None:
+                        return result
+        if failed:
+            raise FileConversionException(attempts=failed)
+        raise UnsupportedFormatException(
+            "Could not convert stream to Markdown. No registered "
+            "converter accepted it (standalone shim has no built-in "
+            "format converters).")
+
+    def convert(self, source, stream_info=None, **kwargs):
+        raise NotImplementedError(
+            "MarkItDown.convert is not available in the standalone "
+            "pyaot shim (no built-in converters; use a subclass with "
+            "registered converters via _convert)")
+
+    def convert_stream(self, stream, stream_info=None, **kwargs):
+        raise NotImplementedError(
+            "MarkItDown.convert_stream is not available in the "
+            "standalone pyaot shim (no built-in converters)")
+
+    def convert_url(self, url, stream_info=None, **kwargs):
+        raise NotImplementedError(
+            "MarkItDown.convert_url is not available in the standalone "
+            "pyaot shim (no network fetch / built-in converters)")
+
+    def convert_local(self, path, stream_info=None, **kwargs):
+        raise NotImplementedError(
+            "MarkItDown.convert_local is not available in the "
+            "standalone pyaot shim")
+
+
+__all__ = [
+    "MarkItDown", "DocumentConverter", "DocumentConverterResult",
+    "StreamInfo", "MissingDependencyException",
+    "UnsupportedFormatException", "FailedConversionAttempt",
+    "FileConversionException",
+]
+'''
+
+_MARKITDOWN_BASE_CONVERTER = r'''
+# markitdown._base_converter subset (embedded pyaot shim, standalone).
+# Maps to module "markitdown._base_converter" when embedded.
+# No conversion is faked: base accepts()/convert() raise
+# NotImplementedError; subclasses provide real behaviour.
+
+
+class DocumentConverterResult:
+    def __init__(self, markdown=None, title=None, text_content=None):
+        if markdown is None:
+            markdown = text_content if text_content is not None else ""
+        self._markdown = markdown
+        self.title = title
+
+    @property
+    def markdown(self):
+        return self._markdown
+
+    @markdown.setter
+    def markdown(self, value):
+        self._markdown = value
+
+    @property
+    def text_content(self):
+        return self._markdown
+
+    @text_content.setter
+    def text_content(self, value):
+        self._markdown = value
+
+    def __str__(self):
+        return self._markdown or ""
+
+    def __repr__(self):
+        return ("DocumentConverterResult(title=" + repr(self.title) +
+                ", markdown=" + repr((self._markdown or "")[:60]) + ")")
+
+
+class ConverterRegistration:
+    def __init__(self, converter, priority=0.0):
+        self.converter = converter
+        self.priority = priority
+
+
+class DocumentConverter:
+    def accepts(self, file_stream, stream_info, **kwargs):
+        raise NotImplementedError(
+            "DocumentConverter.accepts not implemented in pyaot shim")
+
+    def convert(self, file_stream, stream_info, **kwargs):
+        raise NotImplementedError(
+            "DocumentConverter.convert not implemented in pyaot shim")
+
+
+__all__ = ["DocumentConverter", "DocumentConverterResult",
+           "ConverterRegistration"]
+'''
+
+_MARKITDOWN_STREAM_INFO = r'''
+# markitdown._stream_info subset (embedded pyaot shim, standalone).
+# Maps to module "markitdown._stream_info" when embedded.
+
+
+class StreamInfo:
+    def __init__(self, mimetype=None, extension=None, charset=None,
+                 filename=None, local_path=None, url=None):
+        self.mimetype = mimetype
+        self.extension = extension
+        self.charset = charset
+        self.filename = filename
+        self.local_path = local_path
+        self.url = url
+
+    def copy_and_update(self, **kwargs):
+        values = {
+            "mimetype": self.mimetype, "extension": self.extension,
+            "charset": self.charset, "filename": self.filename,
+            "local_path": self.local_path, "url": self.url,
+        }
+        for k in kwargs:
+            values[k] = kwargs[k]
+        return StreamInfo(**values)
+
+    def __eq__(self, other):
+        if not isinstance(other, StreamInfo):
+            return NotImplemented
+        return (self.mimetype == other.mimetype and
+                self.extension == other.extension and
+                self.charset == other.charset and
+                self.filename == other.filename and
+                self.local_path == other.local_path and
+                self.url == other.url)
+
+    def __ne__(self, other):
+        eq = self.__eq__(other)
+        return eq if eq is NotImplemented else not eq
+
+    def __repr__(self):
+        parts = []
+        for name in ("mimetype", "extension", "charset", "filename",
+                     "local_path", "url"):
+            value = getattr(self, name)
+            if value is not None:
+                parts.append(name + "=" + repr(value))
+        return "StreamInfo(" + ", ".join(parts) + ")"
+
+
+__all__ = ["StreamInfo"]
+'''
+
+_MARKITDOWN_EXCEPTIONS = r'''
+# markitdown._exceptions subset (embedded pyaot shim, standalone).
+# Maps to module "markitdown._exceptions" when embedded.
+
+
+class MissingDependencyException(Exception):
+    def __init__(self, message="Missing dependency"):
+        super().__init__(message)
+
+
+class UnsupportedFormatException(Exception):
+    def __init__(self, message="Unsupported format"):
+        super().__init__(message)
+
+
+class FailedConversionAttempt:
+    def __init__(self, converter=None, exc_info=None):
+        self.converter = converter
+        self.exc_info = exc_info
+
+    def __repr__(self):
+        return "FailedConversionAttempt(" + repr(self.converter) + ")"
+
+
+class FileConversionException(Exception):
+    def __init__(self, message=None, attempts=None):
+        self.attempts = attempts or []
+        if message is None:
+            message = ("File conversion failed after " +
+                       str(len(self.attempts)) + " attempt(s)")
+        super().__init__(message)
+
+
+__all__ = ["MissingDependencyException", "UnsupportedFormatException",
+           "FailedConversionAttempt", "FileConversionException"]
+'''
+
+_MARKITDOWN_CONVERTERS_LLM_CAPTION = r'''
+# markitdown.converters._llm_caption subset (embedded pyaot shim).
+# Maps to "markitdown.converters._llm_caption" when embedded.
+# No LLM call is faked standalone: llm_caption raises NotImplementedError.
+
+
+def llm_caption(file_stream, stream_info, client=None, model=None,
+                prompt=None, **kwargs):
+    raise NotImplementedError(
+        "llm_caption is not available in the standalone pyaot shim "
+        "(no LLM client transport)")
+
+
+__all__ = ["llm_caption"]
+'''
+
+_MARKITDOWN_CONVERTERS_EXIFTOOL = r'''
+# markitdown.converters._exiftool subset (embedded pyaot shim).
+# Maps to "markitdown.converters._exiftool" when embedded.
+# No metadata is faked standalone: exiftool_metadata raises
+# NotImplementedError (callers that need graceful degradation must
+# catch it; note g4f image/audio converters call it unconditionally).
+
+
+def exiftool_metadata(file_stream, exiftool_path=None, **kwargs):
+    raise NotImplementedError(
+        "exiftool_metadata is not available in the standalone pyaot shim "
+        "(no exiftool binary)")
+
+
+__all__ = ["exiftool_metadata"]
+'''
+
+_FASTAPI_MIDDLEWARE = r'''
+# fastapi.middleware package (pyaot shim).
+'''
+
+_MARKITDOWN_CONVERTERS = r'''
+# markitdown.converters package (pyaot shim stub).
+'''
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -21566,9 +31847,45 @@ SHIM_SOURCES = {
     "zipfile": _ZIPFILE,
     "difflib": _DIFFLIB,
     "_pyaot_httpcore": _HTTPCORE,
+    "ssl": _SSL,
     "aiohttp": _AIOHTTP,
     "aiohttp.web": _AIOHTTP_WEB,
     "requests": _REQUESTS,
     "requests.exceptions": _REQUESTS_EXCEPTIONS,
     "_pyaot_builtin_bases": _BUILTIN_BASES,
+    "_pyaot_webcore": _PYAOT_WEBCORE,
+    "starlette": _STARLETTE,
+    "starlette.applications": _STARLETTE_APPLICATIONS,
+    "starlette.background": _STARLETTE_BACKGROUND,
+    "starlette.datastructures": _STARLETTE_DATASTRUCTURES,
+    "starlette.exceptions": _STARLETTE_EXCEPTIONS,
+    "starlette.middleware": _STARLETTE_MIDDLEWARE,
+    "starlette.middleware.cors": _STARLETTE_MIDDLEWARE_CORS,
+    "starlette.requests": _STARLETTE_REQUESTS,
+    "starlette.responses": _STARLETTE_RESPONSES,
+    "starlette.routing": _STARLETTE_ROUTING,
+    "starlette.staticfiles": _STARLETTE_STATICFILES,
+    "starlette.status": _STARLETTE_STATUS,
+    "starlette.types": _STARLETTE_TYPES,
+    "starlette.websockets": _STARLETTE_WEBSOCKETS,
+    "fastapi": _FASTAPI,
+    "fastapi.encoders": _FASTAPI_ENCODERS,
+    "fastapi.exceptions": _FASTAPI_EXCEPTIONS,
+    "fastapi.middleware.cors": _FASTAPI_MIDDLEWARE_CORS,
+    "fastapi.responses": _FASTAPI_RESPONSES,
+    "fastapi.security": _FASTAPI_SECURITY,
+    "fastapi.staticfiles": _FASTAPI_STATICFILES,
+    "flask": _FLASK,
+    "uvicorn": _UVICORN,
+    "uvicorn.config": _UVICORN_CONFIG,
+    "pydantic": _PYDANTIC,
+    "a2wsgi": _A2WSGI,
+    "markitdown": _MARKITDOWN,
+    "markitdown._base_converter": _MARKITDOWN_BASE_CONVERTER,
+    "markitdown._stream_info": _MARKITDOWN_STREAM_INFO,
+    "markitdown._exceptions": _MARKITDOWN_EXCEPTIONS,
+    "markitdown.converters._llm_caption": _MARKITDOWN_CONVERTERS_LLM_CAPTION,
+    "markitdown.converters._exiftool": _MARKITDOWN_CONVERTERS_EXIFTOOL,
+    "fastapi.middleware": _FASTAPI_MIDDLEWARE,
+    "markitdown.converters": _MARKITDOWN_CONVERTERS,
 }

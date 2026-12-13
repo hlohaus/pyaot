@@ -154,7 +154,7 @@ CMATH_CONSTS = {
 SHIM_MODULES = {"math", "cmath", "typing", "__future__", "asyncio", "dataclasses",
                 "json", "os", "os.path", "time", "random", "uuid", "sys",
                 "base64", "re", "hashlib", "warnings", "_pyaot_io",
-                "_pyaot_import", "_pyaot_zlib"}
+                "_pyaot_import", "_pyaot_zlib", "_pyaot_ssl"}
 SHIM_FUNCS = {
     "json": {"dumps", "loads", "dump", "load"},
     "os": {"getenv", "getcwd", "listdir", "makedirs", "mkdir", "remove",
@@ -173,6 +173,18 @@ SHIM_FUNCS = {
                   "sock_getsockname", "sock_getpeername",
                   "sock_shutdown", "sock_settimeout", "sock_resolve",
                   "sock_gethostname", "poll"},
+    # Private native TLS primitives for the ssl shim (OpenSSL
+    # dlopen()ed at runtime; see py_ssl_* in C_RUNTIME).
+    "_pyaot_ssl": {"available", "version", "error", "error_kind",
+                   "ctx_new", "ctx_free", "ctx_load_verify",
+                   "ctx_set_default_verify", "ctx_set_verify",
+                   "ctx_load_cert_chain", "ctx_set_alpn",
+                   "ctx_set_min_max_proto", "ctx_set_options",
+                   "ctx_set_ciphers", "wrap", "read", "write",
+                   "shutdown", "close", "cipher", "cipher_bits",
+                   "tls_version", "selected_alpn",
+                   "peer_cert_subject", "peer_cert_issuer",
+                   "verify_result"},
     # Private native module registry for the importlib shim.
     "_pyaot_import": {"lookup", "info"},
     # Private native DEFLATE primitives for the zlib/gzip/zipfile
@@ -1415,6 +1427,7 @@ C_RUNTIME = r"""
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
+#include <dlfcn.h>
 #endif
 #if defined(_WIN32)
 /* ---- Windows (mingw / zig cc) POSIX compatibility ----
@@ -9967,7 +9980,8 @@ static PYAOT_UNUSED List *py_any_args1(PyAny *a) {
 }
 static PYAOT_UNUSED PyAny *py_any_function_meta(
         void *tramp, const char *name, const char *doc,
-        const char *module, const char *qualname) {
+        const char *module, const char *qualname,
+        const char *params_spec) {
     PyAny *a = py_any_new(PY_ANY_FUNCTION);
     a->p = tramp;
     a->s = py_strdup(name);
@@ -9982,6 +9996,25 @@ static PYAOT_UNUSED PyAny *py_any_function_meta(
     py_dict_set_sp(d, py_strdup("__qualname__"),
                    (void *)py_any_strval(py_strdup(
                        qualname ? qualname : name)));
+    /* Parameter metadata for frameworks that inject arguments by
+       name (FastAPI/Flask shims): one line per parameter,
+       "name<TAB>kind<TAB>annotation-source<TAB>default-source"
+       with kind in pos/kwonly/vararg/kwarg and empty fields for
+       missing annotation/default.  Evaluated marker defaults
+       (Depends(...), Query(...), ...) are attached separately
+       under "__pyaot_marker:<param>" by py_any_attrs_set. */
+    if (params_spec)
+        py_dict_set_sp(d, py_strdup("__pyaot_params__"),
+                       (void *)py_any_strval(
+                           py_strdup(params_spec)));
+    return a;
+}
+static PYAOT_UNUSED PyAny *py_any_attrs_set(PyAny *a,
+                                            const char *key,
+                                            PyAny *value) {
+    if (!a->attrs) a->attrs = py_dict_new();
+    py_dict_set_sp((Dict *)a->attrs, py_strdup(key),
+                   (void *)py_any_or_none(value));
     return a;
 }
 static PYAOT_UNUSED PyAny *py_any_function(void *tramp, const char *name) {
@@ -11340,6 +11373,626 @@ static PYAOT_UNUSED List *py_io_poll(List *read_fds, List *write_fds,
     py_list_append_p(out, wout);
     return out;
 }
+/* _pyaot_ssl: real TLS via OpenSSL dlopen()ed at runtime.
+   No link-time dependency on libssl: the library is loaded on
+   first use (libssl.so.3 / libssl.so / libssl.so.1.1, macOS
+   .dylib names) and every entry point is dlsym()ed.  If OpenSSL
+   is absent, available() returns 0 and operations fail with a
+   clear error string -- TLS is never faked.  Handles are small
+   integers indexing static tables (64 contexts, 256 sessions);
+   -1 (or "" / empty bytes) plus error()/error_kind() reports
+   failure to the Python ssl shim, which raises SSLError.
+   error_kind: 0 none, 1 generic, 2 certificate verification,
+   3 ragged EOF, 4 want-read, 5 want-write, 6 timeout. */
+typedef struct {
+    int tried;
+    int loaded;
+    const void *(*TLS_method)(void);
+    const void *(*TLS_client_method)(void);
+    const void *(*TLS_server_method)(void);
+    void *(*SSL_CTX_new)(const void *);
+    void (*SSL_CTX_free)(void *);
+    int (*SSL_CTX_set_default_verify_paths)(void *);
+    int (*SSL_CTX_load_verify_locations)(void *, const char *,
+                                         const char *);
+    void (*SSL_CTX_set_verify)(void *, int, void *);
+    int (*SSL_CTX_use_certificate_chain_file)(void *,
+                                              const char *);
+    int (*SSL_CTX_use_PrivateKey_file)(void *, const char *, int);
+    int (*SSL_CTX_check_private_key)(const void *);
+    void (*SSL_CTX_set_default_passwd_cb)(
+        void *, int (*)(char *, int, int, void *));
+    void (*SSL_CTX_set_default_passwd_cb_userdata)(void *, void *);
+    int (*SSL_CTX_set_alpn_protos)(void *, const unsigned char *,
+                                   unsigned int);
+    long (*SSL_CTX_ctrl)(void *, int, long, void *);
+    int (*SSL_CTX_set_cipher_list)(void *, const char *);
+    void (*SSL_CTX_set_alpn_select_cb)(
+        void *,
+        int (*)(void *, const unsigned char **, unsigned char *,
+                const unsigned char *, unsigned int, void *),
+        void *);
+    void *(*SSL_new)(void *);
+    int (*SSL_set_fd)(void *, int);
+    long (*SSL_ctrl)(void *, int, long, void *);
+    int (*SSL_set1_host)(void *, const char *);
+    int (*SSL_connect)(void *);
+    int (*SSL_accept)(void *);
+    int (*SSL_read)(void *, void *, int);
+    int (*SSL_write)(void *, const void *, int);
+    int (*SSL_shutdown)(void *);
+    void (*SSL_free)(void *);
+    int (*SSL_get_error)(const void *, int);
+    const void *(*SSL_get_current_cipher)(const void *);
+    const char *(*SSL_CIPHER_get_name)(const void *);
+    int (*SSL_CIPHER_get_bits)(const void *, int *);
+    const char *(*SSL_get_version)(const void *);
+    void (*SSL_get0_alpn_selected)(const void *,
+                                   const unsigned char **,
+                                   unsigned int *);
+    void *(*SSL_get1_peer_certificate)(const void *);
+    void *(*SSL_get_peer_certificate)(const void *);
+    long (*SSL_get_verify_result)(const void *);
+    void *(*X509_get_subject_name)(const void *);
+    void *(*X509_get_issuer_name)(const void *);
+    char *(*X509_NAME_oneline)(const void *, char *, int);
+    void (*X509_free)(void *);
+    unsigned long (*ERR_get_error)(void);
+    void (*ERR_error_string_n)(unsigned long, char *, size_t);
+    const char *(*OpenSSL_version)(int);
+} PyaotSslApi;
+static PyaotSslApi py_ssl_api;
+static char py_ssl_errbuf[512];
+static long long py_ssl_err_kind = 0;
+static void py_ssl_set_error(long long kind, const char *msg) {
+    py_ssl_err_kind = kind;
+    snprintf(py_ssl_errbuf, sizeof py_ssl_errbuf, "%s", msg);
+}
+/* Drain the OpenSSL error queue into py_ssl_errbuf. */
+static void py_ssl_capture(long long kind, const char *what) {
+    char detail[384];
+    detail[0] = '\0';
+    if (py_ssl_api.ERR_get_error && py_ssl_api.ERR_error_string_n) {
+        unsigned long code;
+        while ((code = py_ssl_api.ERR_get_error()) != 0) {
+            char one[256];
+            py_ssl_api.ERR_error_string_n(code, one, sizeof one);
+            if (!detail[0])
+                snprintf(detail, sizeof detail, "%s", one);
+        }
+    }
+    if (detail[0]) {
+        char buf[512];
+        snprintf(buf, sizeof buf, "%s: %s", what, detail);
+        py_ssl_set_error(kind, buf);
+    } else if (errno != 0) {
+        char buf[512];
+        snprintf(buf, sizeof buf, "%s: [Errno %d] %s", what,
+                 errno, strerror(errno));
+        py_ssl_set_error(
+            (errno == EAGAIN || errno == EWOULDBLOCK ||
+             errno == ETIMEDOUT) ? 6 : kind, buf);
+    } else {
+        py_ssl_set_error(kind, what);
+    }
+}
+static void *py_ssl_sym(void *ssl_h, void *crypto_h,
+                        const char *name) {
+    void *p = ssl_h ? dlsym(ssl_h, name) : NULL;
+    if (!p && crypto_h) p = dlsym(crypto_h, name);
+    return p;
+}
+static int py_ssl_load(void) {
+    if (py_ssl_api.tried) return py_ssl_api.loaded;
+    py_ssl_api.tried = 1;
+    static const char *ssl_names[] = {
+        "libssl.so.3", "libssl.so", "libssl.so.1.1",
+        "libssl.3.dylib", "libssl.dylib", NULL};
+    static const char *crypto_names[] = {
+        "libcrypto.so.3", "libcrypto.so", "libcrypto.so.1.1",
+        "libcrypto.3.dylib", "libcrypto.dylib", NULL};
+    void *ssl_h = NULL, *crypto_h = NULL;
+    for (int i = 0; ssl_names[i] && !ssl_h; i++)
+        ssl_h = dlopen(ssl_names[i], RTLD_NOW | RTLD_GLOBAL);
+    for (int i = 0; crypto_names[i] && !crypto_h; i++)
+        crypto_h = dlopen(crypto_names[i], RTLD_NOW | RTLD_GLOBAL);
+    if (!ssl_h) {
+        py_ssl_set_error(1, "OpenSSL libssl not found "
+                            "(tried libssl.so.3, libssl.so, "
+                            "libssl.so.1.1); TLS unavailable");
+        return 0;
+    }
+#define PY_SSL_SYM(field)                                              \
+    py_ssl_api.field = py_ssl_sym(ssl_h, crypto_h, #field)
+    PY_SSL_SYM(TLS_method);
+    PY_SSL_SYM(TLS_client_method);
+    PY_SSL_SYM(TLS_server_method);
+    PY_SSL_SYM(SSL_CTX_new);
+    PY_SSL_SYM(SSL_CTX_free);
+    PY_SSL_SYM(SSL_CTX_set_default_verify_paths);
+    PY_SSL_SYM(SSL_CTX_load_verify_locations);
+    PY_SSL_SYM(SSL_CTX_set_verify);
+    PY_SSL_SYM(SSL_CTX_use_certificate_chain_file);
+    PY_SSL_SYM(SSL_CTX_use_PrivateKey_file);
+    PY_SSL_SYM(SSL_CTX_check_private_key);
+    PY_SSL_SYM(SSL_CTX_set_default_passwd_cb);
+    PY_SSL_SYM(SSL_CTX_set_default_passwd_cb_userdata);
+    PY_SSL_SYM(SSL_CTX_set_alpn_protos);
+    PY_SSL_SYM(SSL_CTX_ctrl);
+    PY_SSL_SYM(SSL_CTX_set_cipher_list);
+    PY_SSL_SYM(SSL_CTX_set_alpn_select_cb);
+    PY_SSL_SYM(SSL_new);
+    PY_SSL_SYM(SSL_set_fd);
+    PY_SSL_SYM(SSL_ctrl);
+    PY_SSL_SYM(SSL_set1_host);
+    PY_SSL_SYM(SSL_connect);
+    PY_SSL_SYM(SSL_accept);
+    PY_SSL_SYM(SSL_read);
+    PY_SSL_SYM(SSL_write);
+    PY_SSL_SYM(SSL_shutdown);
+    PY_SSL_SYM(SSL_free);
+    PY_SSL_SYM(SSL_get_error);
+    PY_SSL_SYM(SSL_get_current_cipher);
+    PY_SSL_SYM(SSL_CIPHER_get_name);
+    PY_SSL_SYM(SSL_CIPHER_get_bits);
+    PY_SSL_SYM(SSL_get_version);
+    PY_SSL_SYM(SSL_get0_alpn_selected);
+    PY_SSL_SYM(SSL_get1_peer_certificate);
+    PY_SSL_SYM(SSL_get_peer_certificate);
+    PY_SSL_SYM(SSL_get_verify_result);
+    PY_SSL_SYM(X509_get_subject_name);
+    PY_SSL_SYM(X509_get_issuer_name);
+    PY_SSL_SYM(X509_NAME_oneline);
+    PY_SSL_SYM(X509_free);
+    PY_SSL_SYM(ERR_get_error);
+    PY_SSL_SYM(ERR_error_string_n);
+    PY_SSL_SYM(OpenSSL_version);
+#undef PY_SSL_SYM
+    if (!py_ssl_api.TLS_client_method || !py_ssl_api.SSL_CTX_new ||
+        !py_ssl_api.SSL_new || !py_ssl_api.SSL_connect ||
+        !py_ssl_api.SSL_accept || !py_ssl_api.SSL_read ||
+        !py_ssl_api.SSL_write || !py_ssl_api.SSL_free) {
+        py_ssl_set_error(1, "OpenSSL libssl is missing required "
+                            "symbols; TLS unavailable");
+        return 0;
+    }
+    py_ssl_api.loaded = 1;
+    py_ssl_errbuf[0] = '\0';
+    py_ssl_err_kind = 0;
+    return 1;
+}
+typedef struct {
+    void *ctx;
+    long long verify_mode;
+    char *password;
+    char *alpn_csv;
+} PyaotSslCtx;
+static PyaotSslCtx py_ssl_ctxs[64];
+static void *py_ssl_sessions[256];
+static PyaotSslCtx *py_ssl_ctx_at(long long h) {
+    if (h < 0 || h >= 64 || !py_ssl_ctxs[h].ctx) {
+        py_ssl_set_error(1, "invalid SSL context handle");
+        return NULL;
+    }
+    return &py_ssl_ctxs[h];
+}
+static void *py_ssl_at(long long h) {
+    if (h < 0 || h >= 256 || !py_ssl_sessions[h]) {
+        py_ssl_set_error(1, "invalid SSL session handle");
+        return NULL;
+    }
+    return py_ssl_sessions[h];
+}
+static int py_ssl_passwd_cb(char *buf, int size, int rwflag,
+                            void *userdata) {
+    (void)rwflag;
+    const char *password = (const char *)userdata;
+    if (!password) return 0;
+    int n = (int)strlen(password);
+    if (n > size) n = size;
+    memcpy(buf, password, (size_t)n);
+    return n;
+}
+/* Server ALPN selection: first server protocol the client offered.
+   userdata is the comma-separated protocol list. */
+static int py_ssl_alpn_select_cb(void *ssl,
+                                 const unsigned char **out,
+                                 unsigned char *outlen,
+                                 const unsigned char *in,
+                                 unsigned int inlen, void *arg) {
+    (void)ssl;
+    const char *csv = (const char *)arg;
+    if (!csv) return 3; /* SSL_TLSEXT_ERR_NOACK */
+    const char *p = csv;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t plen = comma ? (size_t)(comma - p) : strlen(p);
+        unsigned int i = 0;
+        while (i < inlen) {
+            unsigned int clen = in[i];
+            if (clen == plen && i + 1 + clen <= inlen &&
+                memcmp(in + i + 1, p, plen) == 0) {
+                *out = in + i + 1;
+                *outlen = (unsigned char)clen;
+                return 0; /* SSL_TLSEXT_ERR_OK */
+            }
+            i += 1 + clen;
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 3;
+}
+static PYAOT_UNUSED long long py_ssl_available(void) {
+    return py_ssl_load() ? 1 : 0;
+}
+static PYAOT_UNUSED char *py_ssl_version(void) {
+    if (!py_ssl_load() || !py_ssl_api.OpenSSL_version)
+        return py_strdup("");
+    const char *v = py_ssl_api.OpenSSL_version(0);
+    return py_strdup(v ? v : "");
+}
+static PYAOT_UNUSED char *py_ssl_error(void) {
+    return py_strdup(py_ssl_errbuf);
+}
+static PYAOT_UNUSED long long py_ssl_error_kind(void) {
+    return py_ssl_err_kind;
+}
+static PYAOT_UNUSED long long py_ssl_ctx_new(long long server) {
+    if (!py_ssl_load()) return -1;
+    for (long long i = 0; i < 64; i++) {
+        if (py_ssl_ctxs[i].ctx) continue;
+        /* server: 0 client, 1 server, 2 generic TLS_method */
+        const void *method = server == 1
+            ? py_ssl_api.TLS_server_method()
+            : server == 2 && py_ssl_api.TLS_method
+                ? py_ssl_api.TLS_method()
+                : py_ssl_api.TLS_client_method();
+        void *ctx = py_ssl_api.SSL_CTX_new(method);
+        if (!ctx) {
+            py_ssl_capture(1, "SSL_CTX_new failed");
+            return -1;
+        }
+        py_ssl_ctxs[i].ctx = ctx;
+        py_ssl_ctxs[i].verify_mode = 0;
+        py_ssl_ctxs[i].password = NULL;
+        py_ssl_ctxs[i].alpn_csv = NULL;
+        return i;
+    }
+    py_ssl_set_error(1, "too many SSL contexts (max 64)");
+    return -1;
+}
+static PYAOT_UNUSED void py_ssl_ctx_free(long long h) {
+    PyaotSslCtx *entry = py_ssl_ctx_at(h);
+    if (!entry) return;
+    py_ssl_api.SSL_CTX_free(entry->ctx);
+    free(entry->password);
+    free(entry->alpn_csv);
+    entry->ctx = NULL;
+    entry->password = NULL;
+    entry->alpn_csv = NULL;
+}
+static PYAOT_UNUSED long long py_ssl_ctx_load_verify(
+        long long h, const char *cafile, const char *capath) {
+    PyaotSslCtx *entry = py_ssl_ctx_at(h);
+    if (!entry) return -1;
+    int ok = py_ssl_api.SSL_CTX_load_verify_locations(
+        entry->ctx, cafile && *cafile ? cafile : NULL,
+        capath && *capath ? capath : NULL);
+    if (!ok) {
+        py_ssl_capture(1, "load_verify_locations failed");
+        return -1;
+    }
+    return 1;
+}
+static PYAOT_UNUSED long long py_ssl_ctx_set_default_verify(
+        long long h) {
+    PyaotSslCtx *entry = py_ssl_ctx_at(h);
+    if (!entry) return -1;
+    if (!py_ssl_api.SSL_CTX_set_default_verify_paths(entry->ctx)) {
+        py_ssl_capture(1, "set_default_verify_paths failed");
+        return -1;
+    }
+    return 1;
+}
+static PYAOT_UNUSED void py_ssl_ctx_set_verify(long long h,
+                                               long long mode) {
+    PyaotSslCtx *entry = py_ssl_ctx_at(h);
+    if (!entry) return;
+    entry->verify_mode = mode;
+    /* SSL_VERIFY_PEER=1, SSL_VERIFY_FAIL_IF_NO_PEER_CERT=2 */
+    py_ssl_api.SSL_CTX_set_verify(entry->ctx, (int)mode, NULL);
+}
+static PYAOT_UNUSED long long py_ssl_ctx_load_cert_chain(
+        long long h, const char *certfile, const char *keyfile,
+        const char *password) {
+    PyaotSslCtx *entry = py_ssl_ctx_at(h);
+    if (!entry) return -1;
+    free(entry->password);
+    entry->password = password && *password
+        ? py_strdup(password) : NULL;
+    if (py_ssl_api.SSL_CTX_set_default_passwd_cb) {
+        py_ssl_api.SSL_CTX_set_default_passwd_cb(
+            entry->ctx, py_ssl_passwd_cb);
+        py_ssl_api.SSL_CTX_set_default_passwd_cb_userdata(
+            entry->ctx, entry->password);
+    }
+    if (!py_ssl_api.SSL_CTX_use_certificate_chain_file(
+            entry->ctx, certfile)) {
+        py_ssl_capture(1, "load_cert_chain: certificate file");
+        return -1;
+    }
+    const char *key = keyfile && *keyfile ? keyfile : certfile;
+    /* SSL_FILETYPE_PEM = 1 */
+    if (!py_ssl_api.SSL_CTX_use_PrivateKey_file(entry->ctx, key, 1)) {
+        py_ssl_capture(1, "load_cert_chain: private key file");
+        return -1;
+    }
+    if (!py_ssl_api.SSL_CTX_check_private_key(entry->ctx)) {
+        py_ssl_capture(1, "load_cert_chain: key does not match "
+                          "certificate");
+        return -1;
+    }
+    return 1;
+}
+static PYAOT_UNUSED void py_ssl_ctx_set_alpn(long long h,
+                                             const char *csv) {
+    PyaotSslCtx *entry = py_ssl_ctx_at(h);
+    if (!entry) return;
+    free(entry->alpn_csv);
+    entry->alpn_csv = py_strdup(csv);
+    /* Client offer list: length-prefixed protocol names.
+       SSL_CTX_set_alpn_protos returns 0 on success. */
+    unsigned char wire[1024];
+    size_t used = 0;
+    const char *p = csv;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t plen = comma ? (size_t)(comma - p) : strlen(p);
+        if (plen == 0 || plen > 255 || used + 1 + plen > sizeof wire)
+            break;
+        wire[used++] = (unsigned char)plen;
+        memcpy(wire + used, p, plen);
+        used += plen;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    if (used && py_ssl_api.SSL_CTX_set_alpn_protos)
+        py_ssl_api.SSL_CTX_set_alpn_protos(
+            entry->ctx, wire, (unsigned int)used);
+    if (py_ssl_api.SSL_CTX_set_alpn_select_cb)
+        py_ssl_api.SSL_CTX_set_alpn_select_cb(
+            entry->ctx, py_ssl_alpn_select_cb, entry->alpn_csv);
+}
+static PYAOT_UNUSED long long py_ssl_wrap(long long ctx_h,
+                                          long long fd,
+                                          long long server_side,
+                                          const char *hostname,
+                                          long long check_hostname) {
+    PyaotSslCtx *entry = py_ssl_ctx_at(ctx_h);
+    if (!entry) return -1;
+    long long slot = -1;
+    for (long long i = 0; i < 256; i++)
+        if (!py_ssl_sessions[i]) { slot = i; break; }
+    if (slot < 0) {
+        py_ssl_set_error(1, "too many SSL sessions (max 256)");
+        return -1;
+    }
+    void *ssl = py_ssl_api.SSL_new(entry->ctx);
+    if (!ssl) {
+        py_ssl_capture(1, "SSL_new failed");
+        return -1;
+    }
+    if (!py_ssl_api.SSL_set_fd(ssl, (int)fd)) {
+        py_ssl_capture(1, "SSL_set_fd failed");
+        py_ssl_api.SSL_free(ssl);
+        return -1;
+    }
+    if (!server_side && hostname && *hostname) {
+        /* SNI: SSL_set_tlsext_host_name is a macro over SSL_ctrl
+           (SSL_CTRL_SET_TLSEXT_HOSTNAME=55, TLSEXT_NAMETYPE_
+           host_name=0), so call SSL_ctrl directly. */
+        if (py_ssl_api.SSL_ctrl)
+            py_ssl_api.SSL_ctrl(ssl, 55, 0, (void *)hostname);
+        if (check_hostname && py_ssl_api.SSL_set1_host)
+            py_ssl_api.SSL_set1_host(ssl, hostname);
+    }
+    errno = 0;
+    int ok = server_side ? py_ssl_api.SSL_accept(ssl)
+                         : py_ssl_api.SSL_connect(ssl);
+    if (ok != 1) {
+        long verify = py_ssl_api.SSL_get_verify_result
+            ? py_ssl_api.SSL_get_verify_result(ssl) : 0;
+        int saved_errno = errno;
+        py_ssl_capture(verify != 0 ? 2 : 1,
+                       server_side ? "TLS handshake failed (accept)"
+                                   : "TLS handshake failed");
+        if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK ||
+            saved_errno == ETIMEDOUT)
+            py_ssl_err_kind = 6;
+        py_ssl_api.SSL_free(ssl);
+        return -1;
+    }
+    py_ssl_sessions[slot] = ssl;
+    py_ssl_err_kind = 0;
+    py_ssl_errbuf[0] = '\0';
+    return slot;
+}
+/* Classify an SSL_read/SSL_write failure into error_kind.
+   Returns 1 for clean close_notify EOF. */
+static int py_ssl_classify(void *ssl, int ret, const char *what) {
+    int code = py_ssl_api.SSL_get_error
+        ? py_ssl_api.SSL_get_error(ssl, ret) : 1;
+    /* SSL_ERROR_ZERO_RETURN=6, WANT_READ=2, WANT_WRITE=3,
+       SYSCALL=5, SSL=1 */
+    if (code == 6) {
+        py_ssl_set_error(0, "");
+        return 1;
+    }
+    if (code == 2) {
+        py_ssl_set_error(4, "SSLWantReadError");
+        return 0;
+    }
+    if (code == 3) {
+        py_ssl_set_error(5, "SSLWantWriteError");
+        return 0;
+    }
+    if (code == 5 && ret == 0) {
+        py_ssl_set_error(3, "EOF occurred in violation of protocol");
+        return 0;
+    }
+    py_ssl_capture(1, what);
+    /* OpenSSL 3 reports a peer closing without close_notify as
+       an SSL error ("unexpected eof while reading") rather than
+       SSL_ERROR_SYSCALL; CPython surfaces that as SSLEOFError. */
+    if (strstr(py_ssl_errbuf, "unexpected eof"))
+        py_ssl_set_error(3, "EOF occurred in violation of protocol");
+    return 0;
+}
+static PYAOT_UNUSED PyBytes *py_ssl_read(long long h, long long n) {
+    void *ssl = py_ssl_at(h);
+    if (!ssl) return py_bytes_new(NULL, 0, 0);
+    if (n <= 0) n = 16384;
+    unsigned char *buf = (unsigned char *)malloc((size_t)n);
+    if (!buf) py_die("MemoryError");
+    errno = 0;
+    int r = py_ssl_api.SSL_read(ssl, buf, (int)n);
+    if (r > 0) {
+        PyBytes *out = py_bytes_new(buf, r, 0);
+        free(buf);
+        py_ssl_err_kind = 0;
+        return out;
+    }
+    free(buf);
+    if (py_ssl_classify(ssl, r, "SSL_read failed"))
+        py_ssl_err_kind = 0;
+    return py_bytes_new(NULL, 0, 0);
+}
+static PYAOT_UNUSED long long py_ssl_write(long long h,
+                                           PyBytes *data) {
+    void *ssl = py_ssl_at(h);
+    if (!ssl) return -1;
+    errno = 0;
+    int r = py_ssl_api.SSL_write(ssl, data->data, (int)data->len);
+    if (r > 0 || (r == 0 && data->len == 0)) {
+        py_ssl_err_kind = 0;
+        return r;
+    }
+    py_ssl_classify(ssl, r, "SSL_write failed");
+    return -1;
+}
+static PYAOT_UNUSED long long py_ssl_shutdown(long long h) {
+    void *ssl = py_ssl_at(h);
+    if (!ssl) return -1;
+    errno = 0;
+    int r = py_ssl_api.SSL_shutdown(ssl);
+    if (r < 0) py_ssl_classify(ssl, r, "SSL_shutdown failed");
+    return r;
+}
+static PYAOT_UNUSED void py_ssl_close(long long h) {
+    void *ssl = py_ssl_at(h);
+    if (!ssl) return;
+    py_ssl_api.SSL_free(ssl);
+    py_ssl_sessions[h] = NULL;
+}
+static PYAOT_UNUSED char *py_ssl_cipher(long long h) {
+    void *ssl = py_ssl_at(h);
+    if (!ssl || !py_ssl_api.SSL_get_current_cipher ||
+        !py_ssl_api.SSL_CIPHER_get_name)
+        return py_strdup("");
+    const void *cipher = py_ssl_api.SSL_get_current_cipher(ssl);
+    const char *name = cipher
+        ? py_ssl_api.SSL_CIPHER_get_name(cipher) : NULL;
+    return py_strdup(name ? name : "");
+}
+static PYAOT_UNUSED char *py_ssl_tls_version(long long h) {
+    void *ssl = py_ssl_at(h);
+    if (!ssl || !py_ssl_api.SSL_get_version)
+        return py_strdup("");
+    const char *v = py_ssl_api.SSL_get_version(ssl);
+    return py_strdup(v ? v : "");
+}
+static PYAOT_UNUSED char *py_ssl_selected_alpn(long long h) {
+    void *ssl = py_ssl_at(h);
+    if (!ssl || !py_ssl_api.SSL_get0_alpn_selected)
+        return py_strdup("");
+    const unsigned char *data = NULL;
+    unsigned int len = 0;
+    py_ssl_api.SSL_get0_alpn_selected(ssl, &data, &len);
+    if (!data || !len) return py_strdup("");
+    char *out = (char *)malloc((size_t)len + 1);
+    if (!out) py_die("MemoryError");
+    memcpy(out, data, len);
+    out[len] = '\0';
+    return out;
+}
+static char *py_ssl_peer_name(long long h, int issuer) {
+    void *ssl = py_ssl_at(h);
+    if (!ssl) return py_strdup("");
+    void *cert = NULL;
+    if (py_ssl_api.SSL_get1_peer_certificate)
+        cert = py_ssl_api.SSL_get1_peer_certificate(ssl);
+    else if (py_ssl_api.SSL_get_peer_certificate)
+        cert = py_ssl_api.SSL_get_peer_certificate(ssl);
+    if (!cert) return py_strdup("");
+    void *name = issuer
+        ? py_ssl_api.X509_get_issuer_name(cert)
+        : py_ssl_api.X509_get_subject_name(cert);
+    char buf[1024];
+    buf[0] = '\0';
+    if (name && py_ssl_api.X509_NAME_oneline)
+        py_ssl_api.X509_NAME_oneline(name, buf, sizeof buf);
+    if (py_ssl_api.X509_free) py_ssl_api.X509_free(cert);
+    return py_strdup(buf);
+}
+static PYAOT_UNUSED char *py_ssl_peer_cert_subject(long long h) {
+    return py_ssl_peer_name(h, 0);
+}
+static PYAOT_UNUSED char *py_ssl_peer_cert_issuer(long long h) {
+    return py_ssl_peer_name(h, 1);
+}
+static PYAOT_UNUSED long long py_ssl_verify_result(long long h) {
+    void *ssl = py_ssl_at(h);
+    if (!ssl || !py_ssl_api.SSL_get_verify_result) return -1;
+    return (long long)py_ssl_api.SSL_get_verify_result(ssl);
+}
+
+static PYAOT_UNUSED long long py_ssl_ctx_set_min_max_proto(
+        long long h, long long min_proto, long long max_proto) {
+    PyaotSslCtx *entry = py_ssl_ctx_at(h);
+    if (!entry || !py_ssl_api.SSL_CTX_ctrl) return -1;
+    /* SSL_CTRL_SET_MIN_PROTO_VERSION=123, MAX=124; 0 = default */
+    py_ssl_api.SSL_CTX_ctrl(entry->ctx, 123, (long)min_proto, NULL);
+    py_ssl_api.SSL_CTX_ctrl(entry->ctx, 124, (long)max_proto, NULL);
+    return 1;
+}
+static PYAOT_UNUSED long long py_ssl_ctx_set_options(
+        long long h, long long options) {
+    PyaotSslCtx *entry = py_ssl_ctx_at(h);
+    if (!entry || !py_ssl_api.SSL_CTX_ctrl) return -1;
+    /* SSL_CTRL_OPTIONS=32 */
+    py_ssl_api.SSL_CTX_ctrl(entry->ctx, 32, (long)options, NULL);
+    return 1;
+}
+static PYAOT_UNUSED long long py_ssl_ctx_set_ciphers(
+        long long h, const char *ciphers) {
+    PyaotSslCtx *entry = py_ssl_ctx_at(h);
+    if (!entry || !py_ssl_api.SSL_CTX_set_cipher_list) return -1;
+    if (!py_ssl_api.SSL_CTX_set_cipher_list(entry->ctx, ciphers)) {
+        py_ssl_capture(1, "set_ciphers failed");
+        return -1;
+    }
+    return 1;
+}
+static PYAOT_UNUSED long long py_ssl_cipher_bits(long long h) {
+    void *ssl = py_ssl_at(h);
+    if (!ssl || !py_ssl_api.SSL_get_current_cipher ||
+        !py_ssl_api.SSL_CIPHER_get_bits)
+        return 0;
+    const void *cipher = py_ssl_api.SSL_get_current_cipher(ssl);
+    if (!cipher) return 0;
+    return py_ssl_api.SSL_CIPHER_get_bits(cipher, NULL);
+}
 #else
 static PYAOT_UNUSED void py_posix_unsupported(void) {
     py_die("OSError: [Errno 38] Function not implemented "
@@ -11456,6 +12109,92 @@ static PYAOT_UNUSED char *py_sock_gethostname(void) {
 }
 static PYAOT_UNUSED List *py_io_poll(List *a, List *b, long long t) {
     (void)a; (void)b; (void)t; py_posix_unsupported(); return NULL;
+}
+/* _pyaot_ssl on Windows: no dlopen/OpenSSL path (documented
+   limit); available() is 0 and the ssl shim raises SSLError. */
+static PYAOT_UNUSED long long py_ssl_available(void) { return 0; }
+static PYAOT_UNUSED char *py_ssl_version(void) {
+    return py_strdup("");
+}
+static PYAOT_UNUSED char *py_ssl_error(void) {
+    return py_strdup("TLS via OpenSSL is not supported on "
+                     "Windows in pyaot standalone");
+}
+static PYAOT_UNUSED long long py_ssl_error_kind(void) { return 1; }
+static PYAOT_UNUSED long long py_ssl_ctx_new(long long s) {
+    (void)s; return -1;
+}
+static PYAOT_UNUSED void py_ssl_ctx_free(long long h) { (void)h; }
+static PYAOT_UNUSED long long py_ssl_ctx_load_verify(
+        long long h, const char *a, const char *b) {
+    (void)h; (void)a; (void)b; return -1;
+}
+static PYAOT_UNUSED long long py_ssl_ctx_set_default_verify(
+        long long h) {
+    (void)h; return -1;
+}
+static PYAOT_UNUSED void py_ssl_ctx_set_verify(long long h,
+                                               long long m) {
+    (void)h; (void)m;
+}
+static PYAOT_UNUSED long long py_ssl_ctx_load_cert_chain(
+        long long h, const char *a, const char *b, const char *c) {
+    (void)h; (void)a; (void)b; (void)c; return -1;
+}
+static PYAOT_UNUSED void py_ssl_ctx_set_alpn(long long h,
+                                             const char *c) {
+    (void)h; (void)c;
+}
+static PYAOT_UNUSED long long py_ssl_wrap(long long a, long long b,
+                                          long long c,
+                                          const char *d,
+                                          long long e) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; return -1;
+}
+static PYAOT_UNUSED PyBytes *py_ssl_read(long long h, long long n) {
+    (void)h; (void)n; return py_bytes_new(NULL, 0, 0);
+}
+static PYAOT_UNUSED long long py_ssl_write(long long h,
+                                           PyBytes *d) {
+    (void)h; (void)d; return -1;
+}
+static PYAOT_UNUSED long long py_ssl_shutdown(long long h) {
+    (void)h; return -1;
+}
+static PYAOT_UNUSED void py_ssl_close(long long h) { (void)h; }
+static PYAOT_UNUSED char *py_ssl_cipher(long long h) {
+    (void)h; return py_strdup("");
+}
+static PYAOT_UNUSED char *py_ssl_tls_version(long long h) {
+    (void)h; return py_strdup("");
+}
+static PYAOT_UNUSED char *py_ssl_selected_alpn(long long h) {
+    (void)h; return py_strdup("");
+}
+static PYAOT_UNUSED char *py_ssl_peer_cert_subject(long long h) {
+    (void)h; return py_strdup("");
+}
+static PYAOT_UNUSED char *py_ssl_peer_cert_issuer(long long h) {
+    (void)h; return py_strdup("");
+}
+static PYAOT_UNUSED long long py_ssl_verify_result(long long h) {
+    (void)h; return -1;
+}
+
+static PYAOT_UNUSED long long py_ssl_ctx_set_min_max_proto(
+        long long h, long long a, long long b) {
+    (void)h; (void)a; (void)b; return -1;
+}
+static PYAOT_UNUSED long long py_ssl_ctx_set_options(
+        long long h, long long o) {
+    (void)h; (void)o; return -1;
+}
+static PYAOT_UNUSED long long py_ssl_ctx_set_ciphers(
+        long long h, const char *c) {
+    (void)h; (void)c; return -1;
+}
+static PYAOT_UNUSED long long py_ssl_cipher_bits(long long h) {
+    (void)h; return 0;
 }
 #endif
 /* os.path, POSIX semantics (posixpath) */
@@ -24136,7 +24875,24 @@ class Compiler:
                 "xml.etree.ElementTree", "fnmatch",
                 "posixpath", "zlib", "gzip", "zipfile",
                 "difflib", "aiohttp", "aiohttp.web",
-                "requests", "requests.exceptions"):
+                "requests", "requests.exceptions", "ssl",
+                "starlette", "starlette.applications",
+                "starlette.background", "starlette.datastructures",
+                "starlette.exceptions", "starlette.middleware",
+                "starlette.middleware.cors", "starlette.requests",
+                "starlette.responses", "starlette.routing",
+                "starlette.staticfiles", "starlette.status",
+                "starlette.types", "starlette.websockets",
+                "fastapi", "fastapi.encoders", "fastapi.exceptions",
+                "fastapi.middleware", "fastapi.middleware.cors",
+                "fastapi.responses", "fastapi.security",
+                "fastapi.staticfiles", "flask", "uvicorn",
+                "uvicorn.config", "pydantic", "a2wsgi",
+                "markitdown", "markitdown._base_converter",
+                "markitdown._stream_info", "markitdown._exceptions",
+                "markitdown.converters",
+                "markitdown.converters._llm_caption",
+                "markitdown.converters._exiftool"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -28040,7 +28796,78 @@ class Compiler:
                         else:
                             pass
                 elif fn.kwarg:
-                    if kwarg_starred is not None:
+                    # Named parameters still bind from **kwargs
+                    # first (CPython semantics); only the rest
+                    # lands in the target's **kwargs dict.
+                    unassigned = [p for p in params + list(fn.kwonly)
+                                  if p not in assigned]
+                    if unassigned and isinstance(kw.value, ast.Name):
+                        import copy as _copy
+                        src = kw.value.id
+                        for param in unassigned:
+                            sub = ast.copy_location(ast.Subscript(
+                                value=ast.Name(id=src,
+                                               ctx=ast.Load()),
+                                slice=ast.Constant(value=param),
+                                ctx=ast.Load()), node)
+                            if param in fn.defaults:
+                                sub = ast.copy_location(ast.IfExp(
+                                    test=ast.Compare(
+                                        left=ast.Constant(
+                                            value=param),
+                                        ops=[ast.In()],
+                                        comparators=[ast.Name(
+                                            id=src, ctx=ast.Load())]),
+                                    body=sub,
+                                    orelse=_copy.deepcopy(
+                                        fn.defaults[param])), node)
+                            else:
+                                sub._pyaot_forward_check = (
+                                    "kwarg_required", src, param,
+                                    fn.name)
+                            assigned[param] = sub
+                        named = tuple(params + list(fn.kwonly))
+                        filtered = ast.copy_location(ast.DictComp(
+                            key=ast.Name(id="_pyaot_k",
+                                         ctx=ast.Load()),
+                            value=ast.Name(id="_pyaot_v",
+                                           ctx=ast.Load()),
+                            generators=[ast.comprehension(
+                                target=ast.Tuple(
+                                    elts=[ast.Name(
+                                              id="_pyaot_k",
+                                              ctx=ast.Store()),
+                                          ast.Name(
+                                              id="_pyaot_v",
+                                              ctx=ast.Store())],
+                                    ctx=ast.Store()),
+                                iter=ast.Call(
+                                    func=ast.Attribute(
+                                        value=ast.Name(
+                                            id=src, ctx=ast.Load()),
+                                        attr="items",
+                                        ctx=ast.Load()),
+                                    args=[], keywords=[]),
+                                ifs=[ast.Compare(
+                                    left=ast.Name(
+                                        id="_pyaot_k",
+                                        ctx=ast.Load()),
+                                    ops=[ast.NotIn()],
+                                    comparators=[ast.Tuple(
+                                        elts=[ast.Constant(
+                                                  value=n)
+                                              for n in named],
+                                        ctx=ast.Load())])],
+                                is_async=0)]), node)
+                        if kwarg_starred is not None:
+                            kwarg_starred = ast.copy_location(
+                                ast.Dict(
+                                    keys=[None, None],
+                                    values=[kwarg_starred, filtered]),
+                                node)
+                        else:
+                            kwarg_starred = filtered
+                    elif kwarg_starred is not None:
                         kwarg_starred = ast.copy_location(ast.Dict(
                             keys=[None, None],
                             values=[kwarg_starred, kw.value]), node)
@@ -28984,6 +29811,39 @@ class Compiler:
                 return make_tuple([make_list("int"),
                                    make_list("int")])
             return "void"
+        if mod == "_pyaot_ssl":
+            arity = {"available": (0, 0), "version": (0, 0),
+                     "error": (0, 0), "error_kind": (0, 0),
+                     "ctx_new": (1, 1), "ctx_free": (1, 1),
+                     "ctx_load_verify": (3, 3),
+                     "ctx_set_default_verify": (1, 1),
+                     "ctx_set_verify": (2, 2),
+                     "ctx_load_cert_chain": (4, 4),
+                     "ctx_set_alpn": (2, 2),
+                     "ctx_set_min_max_proto": (3, 3),
+                     "ctx_set_options": (2, 2),
+                     "ctx_set_ciphers": (2, 2),
+                     "wrap": (5, 5), "read": (2, 2),
+                     "write": (2, 2), "shutdown": (1, 1),
+                     "close": (1, 1), "cipher": (1, 1),
+                     "cipher_bits": (1, 1),
+                     "tls_version": (1, 1),
+                     "selected_alpn": (1, 1),
+                     "peer_cert_subject": (1, 1),
+                     "peer_cert_issuer": (1, 1),
+                     "verify_result": (1, 1)}[name]
+            self._shim_arg_types(mod, name, node, scope,
+                                 arity[0], arity[1], None)
+            if name in ("version", "error", "cipher",
+                        "tls_version", "selected_alpn",
+                        "peer_cert_subject", "peer_cert_issuer"):
+                return "str"
+            if name == "read":
+                return "bytes"
+            if name in ("ctx_free", "ctx_set_verify",
+                        "ctx_set_alpn", "close"):
+                return "void"
+            return "int"
         raise CompileError(f"{mod}.{name}() is not supported", node)
 
     def _re_check_repl(self, repl_node, scope, node, kind="str"):
@@ -32591,7 +33451,10 @@ class CodeGenerator:
         L.append("    int _handled = 0;")
         L.append("    PyAny *_r = py_hook_method_call(_obj, "
                  "\"__call__\", _args, _kwargs, &_handled);")
-        L.append("    return _handled ? _r : NULL;")
+        # A handled __call__ returning None must not look
+        # unhandled to py_any_call (NULL means not callable).
+        L.append("    return _handled ? (_r ? _r : py_any_none())"
+                 " : NULL;")
         L.append("}")
         # --- is-async (foreign callback wrapping) ---
         L.append("static PYAOT_UNUSED int py_hook_is_async"
@@ -39771,11 +40634,110 @@ class CodeGenerator:
         qualname = display_name
         if fn.owner_class:
             qualname = fn.owner_class + "." + display_name
-        return (f"py_any_function_meta((void *){tramp_name}, "
+        spec, markers = self._function_params_spec(fn)
+        code = (f"py_any_function_meta((void *){tramp_name}, "
                 f"{c_escape(display_name)}, "
                 f"{c_escape(doc) if doc is not None else 'NULL'}, "
                 f"{c_escape(module_name)}, "
-                f"{c_escape(qualname)})")
+                f"{c_escape(qualname)}, "
+                f"{c_escape(spec) if spec else 'NULL'})")
+        for param, expr_code in markers:
+            code = (f"py_any_attrs_set({code}, "
+                    f"{c_escape('__pyaot_marker:' + param)}, "
+                    f"{expr_code})")
+        return code
+
+    def _function_params_spec(self, fn):
+        """Static parameter metadata + evaluated marker defaults.
+
+        Returns (spec, [(param, C expr cast to Any)]).  The spec
+        is one line per parameter (see py_any_function_meta).
+        Marker defaults are default/annotation subexpressions of
+        the form Depends(...)/Query(...)/Header(...)/Form(...)/
+        Body(...)/File(...)/Cookie(...)/Path(...) -- the FastAPI
+        injection markers, which CPython evaluates at def time
+        but pyaot annotations do not evaluate at all.  They are
+        generated in the defining module's scope and only when
+        every name they reference is a module-level binding, so
+        closure variables are never captured wrongly; anything
+        else is skipped (the spec still records the source)."""
+        node = fn.node
+        if node is None or not hasattr(node, "args"):
+            return "", []
+        args = node.args
+        entries = []  # (name, kind, annotation node, default node)
+        positional = list(args.posonlyargs) + list(args.args)
+        defaults = {}
+        for a, d in zip(
+                positional[len(positional) - len(args.defaults):],
+                args.defaults):
+            defaults[a.arg] = d
+        for a in positional:
+            entries.append((a.arg, "pos", a.annotation,
+                            defaults.get(a.arg)))
+        if args.vararg is not None:
+            entries.append((args.vararg.arg, "vararg",
+                            args.vararg.annotation, None))
+        for a, d in zip(args.kwonlyargs, args.kw_defaults):
+            entries.append((a.arg, "kwonly", a.annotation, d))
+        if args.kwarg is not None:
+            entries.append((args.kwarg.arg, "kwarg",
+                            args.kwarg.annotation, None))
+        lines = []
+        markers = []
+        for name, kind, ann, default in entries:
+            ann_src = ast.unparse(ann) if ann is not None else ""
+            def_src = ast.unparse(default) \
+                if default is not None else ""
+            lines.append("\t".join(
+                [name, kind, ann_src.replace("\t", " "),
+                 def_src.replace("\t", " ")]))
+            marker = self._marker_expr(fn, ann, default)
+            if marker is not None:
+                markers.append((name, marker))
+        return "\n".join(lines), markers
+
+    _MARKER_NAMES = {"Depends", "Query", "Header", "Form", "Body",
+                     "File", "Cookie", "Path"}
+
+    def _marker_expr(self, fn, ann, default):
+        candidates = []
+        if isinstance(default, ast.Call):
+            candidates.append(default)
+        if ann is not None:
+            for sub in ast.walk(ann):
+                if isinstance(sub, ast.Call):
+                    candidates.append(sub)
+        for cand in candidates:
+            func = cand.func
+            fname = func.id if isinstance(func, ast.Name) else \
+                func.attr if isinstance(func, ast.Attribute) else None
+            if fname not in self._MARKER_NAMES:
+                continue
+            module = fn.module
+            if module is None:
+                return None
+            bound = set(module.module_vars) | set(module.functions) \
+                | set(module.classes) | set(module.imports) \
+                | set(module.from_imports)
+            names = {n.id for n in ast.walk(cand)
+                     if isinstance(n, ast.Name)}
+            if not names <= bound:
+                return None
+            try:
+                code, t = self.gen_expr(cand, Scope(module))
+                code = self.cast(code, t, "any")
+            except Exception:
+                return None
+            # The expression is spliced into contexts without a
+            # function scope (module lookup); generated temporaries
+            # (_kwargs123, ...) would be undeclared there.  Skip
+            # the evaluated marker then -- the params spec still
+            # records the marker source for the shim to parse.
+            if re.search(r"\b_[a-zA-Z]+\d+\b", code):
+                return None
+            return code
+        return None
 
     def gen_call(self, node, scope):
         c = self.c
@@ -41634,6 +42596,32 @@ class CodeGenerator:
             ("_pyaot_io", "sock_resolve"): ["str", "int"],
             ("_pyaot_io", "poll"):
                 [make_list("int"), make_list("int"), "int"],
+            ("_pyaot_ssl", "ctx_new"): ["int"],
+            ("_pyaot_ssl", "ctx_free"): ["int"],
+            ("_pyaot_ssl", "ctx_load_verify"):
+                ["int", "str", "str"],
+            ("_pyaot_ssl", "ctx_set_default_verify"): ["int"],
+            ("_pyaot_ssl", "ctx_set_verify"): ["int", "int"],
+            ("_pyaot_ssl", "ctx_load_cert_chain"):
+                ["int", "str", "str", "str"],
+            ("_pyaot_ssl", "ctx_set_alpn"): ["int", "str"],
+            ("_pyaot_ssl", "ctx_set_min_max_proto"):
+                ["int", "int", "int"],
+            ("_pyaot_ssl", "ctx_set_options"): ["int", "int"],
+            ("_pyaot_ssl", "ctx_set_ciphers"): ["int", "str"],
+            ("_pyaot_ssl", "wrap"):
+                ["int", "int", "int", "str", "int"],
+            ("_pyaot_ssl", "read"): ["int", "int"],
+            ("_pyaot_ssl", "write"): ["int", "bytes"],
+            ("_pyaot_ssl", "shutdown"): ["int"],
+            ("_pyaot_ssl", "close"): ["int"],
+            ("_pyaot_ssl", "cipher"): ["int"],
+            ("_pyaot_ssl", "cipher_bits"): ["int"],
+            ("_pyaot_ssl", "tls_version"): ["int"],
+            ("_pyaot_ssl", "selected_alpn"): ["int"],
+            ("_pyaot_ssl", "peer_cert_subject"): ["int"],
+            ("_pyaot_ssl", "peer_cert_issuer"): ["int"],
+            ("_pyaot_ssl", "verify_result"): ["int"],
         }
         _expected = _shim_arg_types.get((mod, name))
         if _expected is None and mod == "os.path":
@@ -41866,6 +42854,49 @@ class CodeGenerator:
                 call_codes[1] = f"py_bytes_from_cstr({codes[1]}, 0)"
             if name == "sock_settimeout":
                 call_codes[1] = self.cast(codes[1], types[1], "float")
+            return f"{fn}({', '.join(call_codes)})", rtype
+        if mod == "_pyaot_ssl":
+            fn = {"available": "py_ssl_available",
+                  "version": "py_ssl_version",
+                  "error": "py_ssl_error",
+                  "error_kind": "py_ssl_error_kind",
+                  "ctx_new": "py_ssl_ctx_new",
+                  "ctx_free": "py_ssl_ctx_free",
+                  "ctx_load_verify": "py_ssl_ctx_load_verify",
+                  "ctx_set_default_verify":
+                      "py_ssl_ctx_set_default_verify",
+                  "ctx_set_verify": "py_ssl_ctx_set_verify",
+                  "ctx_load_cert_chain":
+                      "py_ssl_ctx_load_cert_chain",
+                  "ctx_set_alpn": "py_ssl_ctx_set_alpn",
+                  "ctx_set_min_max_proto":
+                      "py_ssl_ctx_set_min_max_proto",
+                  "ctx_set_options": "py_ssl_ctx_set_options",
+                  "ctx_set_ciphers": "py_ssl_ctx_set_ciphers",
+                  "wrap": "py_ssl_wrap",
+                  "read": "py_ssl_read",
+                  "write": "py_ssl_write",
+                  "shutdown": "py_ssl_shutdown",
+                  "close": "py_ssl_close",
+                  "cipher": "py_ssl_cipher",
+                  "cipher_bits": "py_ssl_cipher_bits",
+                  "tls_version": "py_ssl_tls_version",
+                  "selected_alpn": "py_ssl_selected_alpn",
+                  "peer_cert_subject": "py_ssl_peer_cert_subject",
+                  "peer_cert_issuer": "py_ssl_peer_cert_issuer",
+                  "verify_result": "py_ssl_verify_result"}[name]
+            rtype = {"version": "str", "error": "str",
+                     "cipher": "str", "tls_version": "str",
+                     "selected_alpn": "str",
+                     "peer_cert_subject": "str",
+                     "peer_cert_issuer": "str",
+                     "read": "bytes",
+                     "ctx_free": "void", "ctx_set_verify": "void",
+                     "ctx_set_alpn": "void",
+                     "close": "void"}.get(name, "int")
+            call_codes = list(codes)
+            if name == "write" and types[1] == "str":
+                call_codes[1] = f"py_bytes_from_cstr({codes[1]}, 0)"
             return f"{fn}({', '.join(call_codes)})", rtype
         if mod == "os.path":
             if name == "join":
@@ -44899,6 +45930,8 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         # -pthread: the FFI runtime spawns the --prewarm-code
         # thread and parallel bundle-extraction workers.
         thread_flags = ["-pthread"] if ffi else []
+        # -ldl: the ssl shim dlopen()s OpenSSL at runtime.
+        dl_flags = ["-ldl"] if target_os(target) == "linux" else []
         # ld64 (macOS) spells section garbage collection -dead_strip.
         gc_flag = ("-Wl,-dead_strip" if target_os(target) == "darwin"
                    else "-Wl,--gc-sections")
@@ -44907,12 +45940,14 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
                *permissive, *thread_flags, *lto_flags,
                "-ffunction-sections", "-fdata-sections",
                *ffi_cflags, "-o", output_path, c_path, "-lm",
+               *dl_flags,
                gc_flag, *ffi_ldflags, *extra_ldflags]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
                    *permissive, *thread_flags,
                    *ffi_cflags, "-o", output_path, c_path, "-lm",
+               *dl_flags,
                    *ffi_ldflags, *extra_ldflags]
             result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
