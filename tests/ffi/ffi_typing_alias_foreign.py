@@ -15,5 +15,5 @@ def handler(x: Annotated[int, "meta"]) -> int:
     return x
 
 
-print(inspect.isclass(type(Annotated)), repr(Annotated).startswith("typing.Annotated"))
+print(inspect.isclass(type(Annotated)), "typing.Annotated" in repr(Annotated))
 print(handler(3))

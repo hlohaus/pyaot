@@ -891,7 +891,7 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     converters, `request`/`g`/`session`, `jsonify`/
     `redirect`/`abort`/`send_file`/`send_from_directory`,
     `render_template(_string)` subset, `url_for`,
-    `test_client`, WSGI app, sequential `run()`), `uvicorn`
+    `test_client`, WSGI app, concurrent `run()`), `uvicorn`
     (`run`/`Config`/`Server`, `"module:attr"` + factory,
     lifespan, TLS via `ssl_keyfile`/`ssl_certfile`),
     `pydantic` (`BaseModel` defaults/`Field`/validators/
@@ -901,8 +901,14 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     converter dispatch; built-in conversion raises
     `NotImplementedError`, never faked). Real HTTP serving
     (chunked request/response, WebSocket frames in the
-    Starlette/FastAPI path). Limits: **sequential serving —
-    one connection at a time, `Connection: close`**; no
+    Starlette/FastAPI path). Connections are served
+    concurrently, one asyncio-shim task each: a socket read or
+    write that would block suspends only that connection
+    (fd readiness), so slow clients, streaming responses and
+    WebSockets do not hold up others; the same goes for the
+    WSGI server and Flask `run()`. Limits: `Connection: close`
+    (no keep-alive); TLS connections are handled blocking once
+    their first bytes arrive; no
     pydantic annotation-driven validation (coercion only
     from a default value's type; model-annotated FastAPI
     parameters receive the parsed dict standalone);
@@ -1024,6 +1030,65 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `contextvars` `ContextVar`/`Context`/`Token`/
     `copy_context` over a single global current context (no
     per-thread/asyncio-task isolation); `bisect` with `key=`.
+  - `pickle` + `copyreg` (standalone; real modules under
+    `--ffi`): real pickle format, protocols 0-5
+    (`dump`/`dumps`/`load`/`loads`, `Pickler`/`Unpickler`,
+    `persistent_id`/`persistent_load`); dumps are
+    byte-identical to CPython for the tested corpus (scalars,
+    containers, `collections`/`datetime`/`Decimal`/`Fraction`/
+    `pathlib` values, user classes via global name,
+    `__reduce_ex__`/`__getstate__`). Limits: globals resolve
+    only in `__main__`/compiled modules and the shimmed
+    stdlib subset (local/nested classes raise
+    `PicklingError`), `dispatch_table` is recorded but not
+    consulted, recursive-container identity is not preserved
+    standalone (structure is), and `loads` of untrusted data
+    is unsafe exactly as in CPython. `copyreg` dispatch
+    registration is recorded; registered reducers for foreign
+    types are not invoked standalone.
+  - `ctypes` + `ctypes.util` (standalone via dlopen/libffi;
+    real module under `--ffi`): `CDLL`/`PyDLL`, scalar types,
+    `POINTER`, `Array` subclasses, `create_string_buffer`/
+    `create_unicode_buffer`, `Structure`/`Union` with natural
+    alignment/`_pack_`/bitfields/nested fields, `byref`,
+    `cast`, `sizeof`/`alignment`/`addressof`, `string_at`,
+    `memmove`/`memset`, errno, foreign calls with
+    `argtypes`/`restype`/`errcheck` including variadic
+    functions, and `CFUNCTYPE` callbacks through libffi
+    closures (libffi is dlopened at runtime; without it a
+    generated trampoline covers int/pointer/double calls with
+    at most 6 arguments). Limits: struct-by-value arguments/
+    returns and `c_longdouble` raise `NotImplementedError`,
+    `c_int * 3` array-type creation is not dispatched (use an
+    `Array` subclass or `create_string_buffer`), callbacks
+    need libffi and an exception in a callback propagates
+    through the C caller without cleanup, buffers leak (no
+    `__del__`), `WinDLL`/`OleDLL` raise `OSError`, attribute
+    names colliding with builtins (e.g. `libc.abs`) need
+    `libc["abs"]`, and `use_errno` is best-effort.
+  - `colorsys`, `exceptiongroup`, `email.errors`,
+    `sysconfig` (standalone; real modules under `--ffi`):
+    `colorsys` full rgb<->yiq/hls/hsv API with CPython
+    formulas; `exceptiongroup` `ExceptionGroup`/
+    `BaseExceptionGroup` with `split`/`subgroup`/`derive`
+    (limits: `except*` is a compiler feature not provided,
+    `BaseExceptionGroup(...)` keeps the base type standalone,
+    `format_exception` is plain rendering); `email.errors`
+    full defect/error hierarchy; `sysconfig` paths/config
+    vars describing the pyaot runtime (no CPython install
+    layout; `SOABI`/`EXT_SUFFIX` carry a `pyaot` tag because
+    CPython extension modules cannot load standalone).
+  - `pytest` (standalone stub; real package under `--ffi`
+    when installed): **not a test runner** — `main()` raises
+    `NotImplementedError` clearly. Implemented for code that
+    uses pytest outside a runner: `raises` (context manager
+    and callable form, `match=`), `approx`, `param`, `mark`
+    decorators (recorded, function unchanged), `fixture`
+    (recorded, function unchanged), `skip`/`xfail`/`fail`/
+    `exit`, `importorskip`, and `MonkeyPatch`
+    setattr/delattr/setenv/delenv/undo. `warns`,
+    `deprecated_call`, and `raises_group` raise
+    `NotImplementedError`.
   - `builtins` (standalone; real module under `--ffi`):
     constructor/function delegates (`print`, `len`, `int`,
     `sorted`, `isinstance`, `getattr`, …), the exception
@@ -1422,6 +1487,13 @@ site-packages are skipped (reported at build time; e.g.
 charset-normalizer's and idna's `bin/` entry points); package data
 files inside site-packages are included. Entry points declared in
 `.dist-info` are present for `importlib.metadata`, but no console
+`--bundle-sourceless` (or `PYAOT_BUNDLE_SOURCELESS=1`) ships
+bytecode only: each bundled `.py` becomes a sourceless
+`<module>.pyc` in its place, instead of the `.py` plus its
+`__pycache__` copy (the g4f bundle shrinks by about 8.5 MB
+compressed). Tracebacks then show no source lines and
+`inspect.getsource()` fails; the bytecode is the build
+interpreter's, so the runtime Python must be the same X.Y.
 scripts are created. `--bundle` cannot be combined with
 `--emit-c -` (the archive belongs to the built executable).
 
@@ -1489,7 +1561,8 @@ libpython is linked **statically** (`libpythonX.Y-pic.a` preferred,
 symbols from the executable) and the bundle archive additionally
 carries the **standard library** (under `__pyaot_stdlib__/`,
 including target-arch `lib-dynload` extension modules; test
-suites skipped). Because there is no interpreter yet at startup,
+suites, IDLE/tkinter, `pydoc_data`, `lib2to3`, `ensurepip` and
+other triplets' `_sysconfigdata` skipped). Because there is no interpreter yet at startup,
 the runtime extracts the archive in C (statically linked zlib,
 footer SHA-256 verified) to the same hash-keyed cache before
 `Py_Initialize`, then derives `sys.path`/`sys.prefix` from the
@@ -1729,34 +1802,26 @@ re-evaluated per parameter; a missing required key raises
 `KeyError`), `asyncio` subprocess `Process`/
 `create_subprocess_exec`/`create_subprocess_shell`,
 `wrap_future`/`run_coroutine_threadsafe`, and the `werkzeug`
-shim plus sound stubs for `headroom`, `gpt4all`,
-`langchain_community`, and `pydantic_ai` (unimplemented entry
-points raise `NotImplementedError` at runtime; nothing is
-faked). Stubs raising at runtime, and the documented dynamic
+shim. `headroom`, `gpt4all`, `langchain_community`, and
+`pydantic_ai` have no shim: standalone, importing them raises
+`ModuleNotFoundError`, so a program's `except ImportError`
+fallback runs (under `--ffi` the real packages are used). Stubs
+raising at runtime, and the documented dynamic
 approximations above, are the boundary: compiling is not the
 same as every provider working standalone (network, browser
 automation, and optional native dependencies still need their
 real packages, via `--ffi`/`--bundle`). `--ffi` sampled every
 6th file **44/44** compile (2026-12-12; a full `--ffi` recount
 is impractical because each entry point re-infers its whole
-dependency graph). Dependency `.py` files: 5,060 excluding g4f
-(5,306 total in the venv site-packages, 2026-12-14; the older
-5,058/5,304 count was the same venv earlier). Sampled every
-50th file (102 files) with `tools/recount.py --stub` standalone:
-**5/102 compile** (wall 40.4 s, jobs=2, 2026-12-14 after the
-`ast`/`tokenize`/`optparse`/`fractions`/`contextvars`/
-`linecache`/`calendar`/`bisect`/`numbers` shims): those walls
-(`ast` 31/102, `optparse` 4, `fractions`/`linecache`/
-`contextvars` 3 each, `calendar`/`tokenize`/`bisect`/`numbers`
-2 each in the previous sample) are gone — files they unblocked
-now hit the next wall, mostly native-extension imports with no
-`.py` source to compile. Top remaining blockers in the sample:
-`numpy._core._multiarray_umath` 28/102, `pytest` 9, `ctypes` 6,
-`pickle` 6, `colorsys`/`exceptiongroup`/`trio`/`email.errors`/
-`lxml.etree` 3 each, then `_thread`/`annotationlib`/
-`cryptography.hazmat.bindings._rust`/`torch`/`sysconfig`/
-`pydantic_core._pydantic_core` 2 each and 21 singletons.
-Compiling *all* g4f + deps files is not reached; the remaining
+dependency graph). Dependency `.py` files: sampled every 50th file in the venv
+site-packages (107 files) with `tools/recount.py --stub`
+standalone: **16/107 compile** (wall 55.2 s, jobs=2,
+2026-12-14 after the `pickle`/`ctypes`/`colorsys`/
+`exceptiongroup`/`email.errors`/`sysconfig`/`pytest`-stub
+shims; previous sample 5/102 before them). Top remaining
+blockers in the sample: `numpy` 30/107 (native extension),
+`lxml` 5, `errno`/`gpt4all`/`glob` 4 each, `_thread`/`azure`
+3 each, then singletons. Compiling *all* g4f + deps files is not reached; the remaining
 walls are compile time per entry point and the dynamic
 approximations documented above. No g4f speedup is claimed:
 g4f's real cost is network-bound provider calls.
@@ -2049,7 +2114,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto/werkzeug/headroom-stub/gpt4all-stub/langchain_community-stub/pydantic_ai-stub/keyword/itertools/textwrap/struct/locale/decimal/array/codecs/pprint/reprlib/yarl/starlette.middleware.base/enum/ast/token/tokenize/optparse/fractions/numbers/calendar/linecache/contextvars/bisect) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto/werkzeug/keyword/itertools/textwrap/struct/locale/decimal/array/codecs/pprint/reprlib/yarl/starlette.middleware.base/enum/ast/token/tokenize/optparse/fractions/numbers/calendar/linecache/contextvars/bisect/pickle/copyreg/ctypes/colorsys/exceptiongroup/email.errors/sysconfig/pytest-stub) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone `exec`/`eval`/`compile` compile and raise `NotImplementedError` at runtime (no Python runtime); `globals()`/`locals()`/`vars()` return an empty snapshot dict |
 | dynamic class creation `type(name, bases, dict)` | partial | runtime subclass of a native base in both modes (attrs/methods override, instantiation, isinstance/issubclass, classmethod cls); foreign base under `--ffi` makes a real CPython class; lambda namespace methods do not bind self |

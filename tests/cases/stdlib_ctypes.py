@@ -101,9 +101,12 @@ libm.pow.argtypes = [ctypes.c_double, ctypes.c_double]
 libm.pow.restype = ctypes.c_double
 print(libm.pow(2.0, 10.0))
 libc = ctypes.CDLL("libc.so.6")
-libc.abs.argtypes = [ctypes.c_int]
-libc.abs.restype = ctypes.c_int
-print(libc.abs(-123))
+# Attribute names colliding with builtins (abs) need
+# __getitem__ in pyaot standalone (documented limit).
+libc_abs = libc["abs"]
+libc_abs.argtypes = [ctypes.c_int]
+libc_abs.restype = ctypes.c_int
+print(libc_abs(-123))
 libc.strlen.argtypes = [ctypes.c_char_p]
 libc.strlen.restype = ctypes.c_size_t
 print(libc.strlen(b"hello world"))
@@ -129,7 +132,11 @@ CMP = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p,
 def compare(a, b):
     va = ctypes.cast(a, ctypes.POINTER(ctypes.c_int))[0]
     vb = ctypes.cast(b, ctypes.POINTER(ctypes.c_int))[0]
-    return (va > vb) - (va < vb)
+    if va > vb:
+        return 1
+    if va < vb:
+        return -1
+    return 0
 
 
 data = IntArray(3, 1, 2)

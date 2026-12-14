@@ -3807,7 +3807,7 @@ _ABC = '# abc subset (embedded pyaot shim).\n# @abstractmethod is recognised by 
 
 _LOGGING = '# logging subset (embedded pyaot shim).\n# Supported: getLogger hierarchy/propagation, Logger\n# debug/info/warning/error/critical/exception/log with %-args,\n# basicConfig, Formatter (%-style; {-style basic), Handler /\n# StreamHandler / FileHandler / NullHandler, Filter, levels,\n# LoggerAdapter, disable, getLevelName/addLevelName.\n# Limits (documented deviations):\n# - %-args to one Logger method must have one consistent static\n#   type across calls in a program (pyaot static typing).\n# - StreamHandler stream must be a real file (sys.stdout,\n#   sys.stderr, open(...)); io.StringIO is a compile-time type\n#   error. Use FileHandler or stream=sys.stdout for capture.\n# - LogRecord pathname/filename/module/lineno/funcName are\n#   ""/0 (no caller introspection); thread/process are 0/pid.\n# - exc_info formatting is "TypeName: message" (no traceback).\n# - dictConfig/fileConfig and custom handler classes defined by\n#   subclassing Handler work for emit(), but handler filters must\n#   be Filter instances (callables are a type error).\nimport os\nimport sys\nimport time\nfrom typing import Any\n\nCRITICAL = 50\nFATAL = CRITICAL\nERROR = 40\nWARNING = 30\nWARN = WARNING\nINFO = 20\nDEBUG = 10\nNOTSET = 0\n\nBASIC_FORMAT = "%(levelname)s:%(name)s:%(message)s"\n\n_level_names: dict[int, str] = {\n    CRITICAL: "CRITICAL", ERROR: "ERROR", WARNING: "WARNING",\n    INFO: "INFO", DEBUG: "DEBUG", NOTSET: "NOTSET",\n}\n_name_levels: dict[str, int] = {\n    "CRITICAL": CRITICAL, "FATAL": CRITICAL, "ERROR": ERROR,\n    "WARNING": WARNING, "WARN": WARNING, "INFO": INFO,\n    "DEBUG": DEBUG, "NOTSET": NOTSET,\n}\n\nraiseExceptions = True\n\n\ndef getLevelName(level: int):\n    if level in _level_names:\n        return _level_names[level]\n    return "Level " + str(level)\n\n\ndef addLevelName(level: int, levelName: str):\n    _level_names[level] = levelName\n    _name_levels[levelName] = level\n\n\ndef _check_level(level: int):\n    return level\n\n\nclass LogRecord:\n    def __init__(self, name: str, level: int, pathname: str,\n                 lineno: int, msg: str, args: list, exc_info: tuple[str, str, str]):\n        self.name = name\n        self.levelno = level\n        self.levelname = getLevelName(level)\n        self.pathname = pathname\n        self.filename = pathname\n        self.module = ""\n        self.lineno = lineno\n        self.funcName = ""\n        self.msg = msg\n        self.args: list = args\n        self.exc_info: tuple[str, str, str] = exc_info\n        self.exc_text: str = None\n        self.stack_info: str = None\n        self.created = time.time()\n        self.msecs = (self.created - int(self.created)) * 1000.0\n        self.relativeCreated = 0.0\n        self.thread = 0\n        self.threadName = "MainThread"\n        self.process = os.getpid()\n        self.processName = "MainProcess"\n        self.message = self.getMessage()\n\n    def getMessage(self):\n        # Logger._log pre-formats %-args into msg (record.args is\n        # empty); a directly constructed LogRecord returns msg as-is.\n        return self.msg\n\n\nclass Filter:\n    def __init__(self, name: str = ""):\n        self.name = name\n\n    def filter(self, record: LogRecord):\n        if self.name == "":\n            return True\n        return record.name == self.name or record.name.startswith(\n            self.name + ".")\n\n\nclass Formatter:\n    def __init__(self, fmt: str = None, datefmt: str = None,\n                 style: str = "%", validate: bool = True):\n        if style not in ("%", "{"):\n            raise ValueError("Style must be one of: %,{")\n        self._fmt = fmt\n        self.datefmt = datefmt\n        self._style = style\n\n    def usesTime(self):\n        return self._fmt is not None and "asctime" in self._fmt\n\n    def formatTime(self, record: LogRecord, datefmt: str = None):\n        fmt = datefmt if datefmt is not None else self.datefmt\n        if fmt is not None:\n            return time.strftime(fmt, time.localtime(record.created))\n        base = time.strftime("%Y-%m-%d %H:%M:%S",\n                             time.localtime(record.created))\n        return base + ",%03d" % int(record.msecs)\n\n    def formatException(self, exc_info: tuple[str, str, str]):\n        # No traceback is available in compiled programs.\n        if exc_info[0] == "None":\n            return ""\n        if exc_info[1]:\n            return exc_info[0] + ": " + exc_info[1]\n        return exc_info[0]\n\n    def formatStack(self, stack_info: str):\n        return stack_info\n\n    def _field(self, record: LogRecord, name: str, spec: str):\n        # spec like "s", "d", "03d", ".3f", "-10s"\n        if name in ("name", "levelname", "message", "pathname",\n                    "filename", "module", "funcName", "threadName",\n                    "processName", "asctime"):\n            if name == "message":\n                value = record.getMessage()\n            elif name == "asctime":\n                value = self.formatTime(record)\n            elif name == "name":\n                value = record.name\n            elif name == "levelname":\n                value = record.levelname\n            elif name == "pathname":\n                value = record.pathname\n            elif name == "filename":\n                value = record.filename\n            elif name == "module":\n                value = record.module\n            elif name == "funcName":\n                value = record.funcName\n            elif name == "threadName":\n                value = record.threadName\n            else:\n                value = record.processName\n            return ("%" + spec) % value\n        if name in ("levelno", "lineno", "thread", "process"):\n            if name == "levelno":\n                ivalue = record.levelno\n            elif name == "lineno":\n                ivalue = record.lineno\n            elif name == "thread":\n                ivalue = record.thread\n            else:\n                ivalue = record.process\n            return ("%" + spec) % ivalue\n        if name in ("created", "msecs", "relativeCreated"):\n            if name == "created":\n                fvalue = record.created\n            elif name == "msecs":\n                fvalue = record.msecs\n            else:\n                fvalue = record.relativeCreated\n            return ("%" + spec) % fvalue\n        raise KeyError(name)\n\n    def format(self, record: LogRecord):\n        record.message = record.getMessage()\n        if self._fmt is None:\n            result = record.message\n        elif self._style == "{":\n            result = self._format_brace(record)\n        else:\n            result = self._format_percent(record)\n        if record.exc_info is not None and record.exc_info[0] != "None":\n            if record.exc_text is None:\n                record.exc_text = self.formatException(record.exc_info)\n            if record.exc_text:\n                if result.endswith("\\n"):\n                    result = result + record.exc_text\n                else:\n                    result = result + "\\n" + record.exc_text\n        if record.stack_info:\n            if result.endswith("\\n"):\n                result = result + record.stack_info\n            else:\n                result = result + "\\n" + record.stack_info\n        return result\n\n    def _format_percent(self, record: LogRecord):\n        fmt = self._fmt\n        out = ""\n        i = 0\n        while i < len(fmt):\n            if fmt[i] != "%":\n                out += fmt[i]\n                i += 1\n                continue\n            if i + 1 < len(fmt) and fmt[i + 1] == "%":\n                out += "%"\n                i += 2\n                continue\n            if i + 1 < len(fmt) and fmt[i + 1] == "(":\n                close = fmt.find(")", i + 2)\n                if close < 0:\n                    raise ValueError("incomplete format key")\n                name = fmt[i + 2:close]\n                j = close + 1\n                spec = ""\n                while j < len(fmt) and fmt[j] in "#0- +":\n                    spec += fmt[j]\n                    j += 1\n                while j < len(fmt) and fmt[j].isdigit():\n                    spec += fmt[j]\n                    j += 1\n                if j < len(fmt) and fmt[j] == ".":\n                    spec += fmt[j]\n                    j += 1\n                    while j < len(fmt) and fmt[j].isdigit():\n                        spec += fmt[j]\n                        j += 1\n                if j >= len(fmt):\n                    raise ValueError("incomplete format")\n                spec += fmt[j]\n                out += self._field(record, name, spec)\n                i = j + 1\n                continue\n            raise ValueError("unsupported format string in logging "\n                             "Formatter: " + fmt)\n        return out\n\n    def _format_brace(self, record: LogRecord):\n        fmt = self._fmt\n        out = ""\n        i = 0\n        while i < len(fmt):\n            if fmt[i] == "{":\n                close = fmt.find("}", i + 1)\n                if close < 0:\n                    raise ValueError("incomplete format")\n                inner = fmt[i + 1:close]\n                name, _sep, spec = inner.partition(":")\n                out += self._field(record, name, spec if spec else "s")\n                i = close + 1\n            elif fmt[i] == "}" and i + 1 < len(fmt) and fmt[i + 1] == "}":\n                out += "}"\n                i += 2\n            else:\n                out += fmt[i]\n                i += 1\n        return out\n\n\nclass Handler:\n    def __init__(self, level: int = NOTSET):\n        self.level = level\n        self.formatter: Formatter = None\n        self.filters: list[Filter] = []\n        self.name: str = None\n\n    def setLevel(self, level: int):\n        self.level = level\n\n    def setFormatter(self, formatter: Formatter):\n        self.formatter = formatter\n\n    def addFilter(self, flt: Filter):\n        if flt not in self.filters:\n            self.filters.append(flt)\n\n    def removeFilter(self, flt: Filter):\n        if flt in self.filters:\n            self.filters.remove(flt)\n\n    def filter(self, record: LogRecord):\n        for f in self.filters:\n            if not f.filter(record):\n                return False\n        return True\n\n    def format(self, record: LogRecord):\n        if self.formatter is not None:\n            return self.formatter.format(record)\n        return _default_formatter.format(record)\n\n    def emit(self, record: LogRecord):\n        raise NotImplementedError(\n            "emit must be implemented by Handler subclasses")\n\n    def handle(self, record: LogRecord):\n        if self.filter(record):\n            self.emit(record)\n            return True\n        return False\n\n    def flush(self):\n        pass\n\n    def close(self):\n        pass\n\n    def acquire(self):\n        pass\n\n    def release(self):\n        pass\n\n\n_default_formatter = Formatter()\n\n\nclass StreamHandler(Handler):\n    def __init__(self, stream = None):\n        super().__init__(NOTSET)\n        self.stream = stream if stream is not None else sys.stderr\n        self.terminator = "\\n"\n\n    def emit(self, record: LogRecord):\n        msg = self.format(record)\n        self.stream.write(msg + self.terminator)\n        self.flush()\n\n    def flush(self):\n        self.stream.flush()\n\n    def setStream(self, stream=sys.stderr):\n        old = self.stream\n        self.stream = stream\n        return old\n\n\nclass FileHandler(StreamHandler):\n    def __init__(self, filename: str, mode: str = "a",\n                 encoding: str = None, delay: bool = False,\n                 errors: str = None):\n        self.baseFilename = os.path.abspath(filename)\n        self.mode = mode\n        self.encoding = encoding\n        self.delay = delay\n        self._opened = False\n        stream = None\n        if not delay:\n            stream = open(self.baseFilename, mode)\n            self._opened = True\n        super().__init__(stream if stream is not None else sys.stderr)\n        if delay:\n            self.stream = None\n\n    def emit(self, record: LogRecord):\n        if not self._opened:\n            self.stream = open(self.baseFilename, self.mode)\n            self._opened = True\n        msg = self.format(record)\n        self.stream.write(msg + self.terminator)\n        self.flush()\n\n    def flush(self):\n        if self._opened:\n            self.stream.flush()\n\n    def close(self):\n        if self._opened:\n            self.stream.close()\n            self._opened = False\n\n\nclass NullHandler(Handler):\n    def __init__(self, level: int = NOTSET):\n        super().__init__(level)\n\n    def emit(self, record: LogRecord):\n        pass\n\n    def handle(self, record: LogRecord):\n        return True\n\n\nclass Logger:\n    def __init__(self, name: str, level: int = NOTSET):\n        self.name = name\n        self.level = level\n        self.parent: Logger = None\n        self.propagate = True\n        self.handlers: list[Handler] = []\n        self.disabled = False\n        self.filters: list[Filter] = []\n\n    def setLevel(self, level: int):\n        self.level = level\n\n    def getEffectiveLevel(self):\n        logger: Logger = self\n        while logger is not None:\n            if logger.level != NOTSET:\n                return logger.level\n            logger = logger.parent\n        return NOTSET\n\n    def isEnabledFor(self, level: int):\n        if _disable_level >= level:\n            return False\n        return level >= self.getEffectiveLevel()\n\n    def addHandler(self, handler: Handler):\n        if handler not in self.handlers:\n            self.handlers.append(handler)\n\n    def removeHandler(self, handler: Handler):\n        if handler in self.handlers:\n            self.handlers.remove(handler)\n\n    def hasHandlers(self):\n        logger: Logger = self\n        while logger is not None:\n            if logger.handlers:\n                return True\n            if not logger.propagate:\n                return False\n            logger = logger.parent\n        return False\n\n    def addFilter(self, flt: Filter):\n        if flt not in self.filters:\n            self.filters.append(flt)\n\n    def removeFilter(self, flt: Filter):\n        if flt in self.filters:\n            self.filters.remove(flt)\n\n    def filter(self, record: LogRecord):\n        for f in self.filters:\n            if not f.filter(record):\n                return False\n        return True\n\n    def callHandlers(self, record: LogRecord):\n        logger: Logger = self\n        found = 0\n        while logger is not None:\n            for handler in logger.handlers:\n                found += 1\n                if record.levelno >= handler.level:\n                    handler.handle(record)\n            if not logger.propagate:\n                break\n            logger = logger.parent\n        if found == 0 and _last_resort is not None:\n            if record.levelno >= _last_resort.level:\n                _last_resort.handle(record)\n\n    def handle(self, record: LogRecord):\n        if self.filter(record):\n            self.callHandlers(record)\n\n    def makeRecord(self, name: str, level: int, fn: str, lno: int,\n                   msg: str, args: list, exc_info: tuple[str, str, str]):\n        return LogRecord(name, level, fn, lno, msg, args, exc_info)\n\n    def _log(self, level: int, msg: Any, args: list,\n             exc_info: tuple[str, str, str], extra: dict[str, str]):\n        # Format %-args here (record.args is then empty; documented)\n        # so int/float args keep their type for %d/%f.\n        message = str(msg) % tuple(args) if args else str(msg)\n        record = self.makeRecord(self.name, level, "", 0, message, [],\n                                 exc_info)\n        if extra is not None:\n            for key, value in extra.items():\n                if key == "message":\n                    record.message = value\n        self.handle(record)\n\n    def log(self, level: int, msg: Any, *args,\n            exc_info: tuple[str, str, str] = None, stack_info: bool = False,\n            extra: dict[str, str] = None):\n        if self.isEnabledFor(level):\n            self._log(level, msg, list(args), exc_info, extra)\n\n    def debug(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(DEBUG):\n            self._log(DEBUG, msg, list(args), exc_info, extra)\n\n    def info(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(INFO):\n            self._log(INFO, msg, list(args), exc_info, extra)\n\n    def warning(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(WARNING):\n            self._log(WARNING, msg, list(args), exc_info, extra)\n\n    def warn(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(WARNING):\n            self._log(WARNING, msg, list(args), exc_info, extra)\n\n    def error(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(ERROR):\n            self._log(ERROR, msg, list(args), exc_info, extra)\n\n    def critical(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                 stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(CRITICAL):\n            self._log(CRITICAL, msg, list(args), exc_info, extra)\n\n    def exception(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                  stack_info: bool = False, extra: dict[str, str] = None):\n        if exc_info is None:\n            exc_info = sys.exc_info()\n        if self.isEnabledFor(ERROR):\n            self._log(ERROR, msg, list(args), exc_info, extra)\n\n    def findCaller(self, stack_info: bool = False):\n        # No caller introspection in compiled programs.\n        return ("", 0, "", "")\n\n    def getChild(self, suffix: str):\n        if self.name == "root":\n            return getLogger(suffix)\n        return getLogger(self.name + "." + suffix)\n\n    def __repr__(self):\n        return ("<Logger " + self.name + " ("\n                + getLevelName(self.getEffectiveLevel()) + ")>")\n\n\nclass RootLogger(Logger):\n    def __init__(self, level: int):\n        super().__init__("root", level)\n\n\nclass LoggerAdapter:\n    def __init__(self, logger: Logger, extra: dict[str, str]):\n        self.logger = logger\n        self.extra: dict[str, str] = extra\n\n    def process(self, msg: str, kwargs: dict):\n        return (msg, kwargs)\n\n    def debug(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(DEBUG):\n            self.logger._log(DEBUG, msg, list(args), exc_info, extra)\n\n    def info(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(INFO):\n            self.logger._log(INFO, msg, list(args), exc_info, extra)\n\n    def warning(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(WARNING):\n            self.logger._log(WARNING, msg, list(args), exc_info, extra)\n\n    def error(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(ERROR):\n            self.logger._log(ERROR, msg, list(args), exc_info, extra)\n\n    def critical(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                 stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(CRITICAL):\n            self.logger._log(CRITICAL, msg, list(args), exc_info, extra)\n\n    def exception(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                  stack_info: bool = False, extra: dict[str, str] = None):\n        if exc_info is None:\n            exc_info = sys.exc_info()\n        if self.logger.isEnabledFor(ERROR):\n            self.logger._log(ERROR, msg, list(args), exc_info, extra)\n\n    def log(self, level: int, msg: Any, *args,\n            exc_info: tuple[str, str, str] = None, stack_info: bool = False,\n            extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(level):\n            self.logger._log(level, msg, list(args), exc_info, extra)\n\n    def isEnabledFor(self, level: int):\n        return self.logger.isEnabledFor(level)\n\n    def getEffectiveLevel(self):\n        return self.logger.getEffectiveLevel()\n\n    def setLevel(self, level: int):\n        self.logger.setLevel(level)\n\n    def hasHandlers(self):\n        return self.logger.hasHandlers()\n\n\n_root = RootLogger(WARNING)\n_loggers: dict[str, Logger] = {"root": _root}\n_disable_level = 0\n_last_resort = StreamHandler(sys.stderr)\n_last_resort.setLevel(WARNING)\n\n\ndef getLogger(name: str = None):\n    global _loggers\n    if name is None or name == "root":\n        return _root\n    if name in _loggers:\n        return _loggers[name]\n    logger = Logger(name)\n    _loggers[name] = logger\n    # parent: nearest existing ancestor, creating placeholders by\n    # linking through intermediate names as they appear\n    parent_name = name.rpartition(".")[0]\n    while parent_name != "" and parent_name not in _loggers:\n        parent_name = parent_name.rpartition(".")[0]\n    if parent_name == "":\n        logger.parent = _root\n    else:\n        logger.parent = _loggers[parent_name]\n    # adopt existing children whose parent was a farther ancestor\n    for other_name, other in _loggers.items():\n        if other_name == name or other_name == "root":\n            continue\n        if other_name.startswith(name + "."):\n            rest = other_name[len(name) + 1:]\n            if "." not in rest:\n                other.parent = logger\n    return logger\n\n\ndef disable(level: int = CRITICAL):\n    global _disable_level\n    _disable_level = level\n\n\ndef basicConfig(filename: str = None, filemode: str = "a",\n                format: str = None, datefmt: str = None,\n                style: str = "%", level: int = -1,\n                stream = None, handlers: list[Handler] = None,\n                force: bool = False, encoding: str = None,\n                errors: str = None):\n    if handlers is not None and (filename is not None\n                                 or stream is not None):\n        raise ValueError("\'stream\' or \'filename\' should not be "\n                         "specified together with \'handlers\'")\n    if len(_root.handlers) > 0 and not force:\n        return\n    if force:\n        for handler in _root.handlers:\n            handler.close()\n        _root.handlers = []\n    if handlers is not None:\n        for handler in handlers:\n            _root.addHandler(handler)\n    elif filename is not None:\n        handler = FileHandler(filename, filemode, encoding)\n        _root.addHandler(handler)\n    elif stream is not None:\n        _root.addHandler(StreamHandler(stream))\n    else:\n        _root.addHandler(StreamHandler(sys.stderr))\n    if format is not None or datefmt is not None:\n        formatter = Formatter(format if format is not None\n                              else BASIC_FORMAT, datefmt, style)\n        for handler in _root.handlers:\n            if handler.formatter is None:\n                handler.setFormatter(formatter)\n    if level >= 0:\n        _root.setLevel(level)\n\n\ndef debug(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n          stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(DEBUG):\n        _root._log(DEBUG, msg, list(args), exc_info, extra)\n\n\ndef info(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n         stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(INFO):\n        _root._log(INFO, msg, list(args), exc_info, extra)\n\n\ndef warning(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n            stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(WARNING):\n        _root._log(WARNING, msg, list(args), exc_info, extra)\n\n\ndef warn(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n         stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(WARNING):\n        _root._log(WARNING, msg, list(args), exc_info, extra)\n\n\ndef error(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n          stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(ERROR):\n        _root._log(ERROR, msg, list(args), exc_info, extra)\n\n\ndef critical(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(CRITICAL):\n        _root._log(CRITICAL, msg, list(args), exc_info, extra)\n\n\ndef exception(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n    if exc_info is None:\n        exc_info = sys.exc_info()\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(ERROR):\n        _root._log(ERROR, msg, list(args), exc_info, extra)\n\n\ndef log(level: int, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n        stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(level):\n        _root._log(level, msg, list(args), exc_info, extra)\n\n\ndef shutdown():\n    for logger in _loggers.values():\n        for handler in logger.handlers:\n            handler.flush()\n'
 
-_PATHLIB = '# pathlib subset (embedded pyaot shim), POSIX semantics.\n# Limits: Path(*args) arguments must have one static type (all str\n# or all Path); .parts and .parents return lists (CPython: tuple /\n# sequence); iterdir/glob/rglob return sorted lists (CPython:\n# generators, arbitrary order); Path.open() is text mode only\n# (use read_bytes/write_bytes for binary); WindowsPath raises\n# NotImplementedError. open(Path(...)) is not supported by the\n# compiler -- use Path.open()/read_text() or str(path).\nimport os\n\n\ndef _normalize(s: str):\n    # PurePosixPath normalization: collapse redundant separators and\n    # "." components, keep leading "//" (exactly two), keep "..".\n    if s == "":\n        return "."\n    leading = 0\n    while leading < len(s) and s[leading] == "/":\n        leading += 1\n    if leading == 2:\n        prefix = "//"\n    elif leading >= 1:\n        prefix = "/"\n    else:\n        prefix = ""\n    parts: list[str] = []\n    for part in s.split("/"):\n        if part == "" or part == ".":\n            continue\n        parts.append(part)\n    if not parts:\n        return prefix if prefix else "."\n    return prefix + "/".join(parts)\n\n\ndef _join_str(base: str, other: str):\n    if other.startswith("/"):\n        return _normalize(other)\n    if base == ".":\n        return _normalize(other)\n    return _normalize(base + "/" + other)\n\n\ndef _glob_listdir(path: str):\n    try:\n        return os.listdir(path)\n    except OSError:\n        return []\n\n\ndef _glob_match(name: str, pattern: str):\n    # fnmatch-style match for one path segment: *, ?, [seq], [!seq]\n    return _match_here(name, 0, pattern, 0)\n\n\ndef _match_here(name: str, ni: int, pattern: str, pi: int):\n    while pi < len(pattern):\n        pc = pattern[pi]\n        if pc == "*":\n            while pi < len(pattern) and pattern[pi] == "*":\n                pi += 1\n            if pi == len(pattern):\n                return True\n            for k in range(ni, len(name) + 1):\n                if _match_here(name, k, pattern, pi):\n                    return True\n            return False\n        if ni >= len(name):\n            return False\n        if pc == "?":\n            ni += 1\n            pi += 1\n            continue\n        if pc == "[":\n            j = pi + 1\n            negated = False\n            if j < len(pattern) and pattern[j] in "!^":\n                negated = True\n                j += 1\n            matched = False\n            first = True\n            while j < len(pattern) and (pattern[j] != "]" or first):\n                first = False\n                if j + 2 < len(pattern) and pattern[j + 1] == "-" \\\n                        and pattern[j + 2] != "]":\n                    if pattern[j] <= name[ni] <= pattern[j + 2]:\n                        matched = True\n                    j += 3\n                else:\n                    if pattern[j] == name[ni]:\n                        matched = True\n                    j += 1\n            if j >= len(pattern):\n                if name[ni] != "[":\n                    return False\n                ni += 1\n                pi += 1\n                continue\n            if matched == negated:\n                return False\n            ni += 1\n            pi = j + 1\n            continue\n        if name[ni] != pc:\n            return False\n        ni += 1\n        pi += 1\n    return ni == len(name)\n\n\nclass StatResult:\n    def __init__(self, fields: tuple[int, int, int, int, int, int, int, int, int, int], path: str):\n        self.st_mode = fields[0]\n        self.st_ino = fields[1]\n        self.st_dev = fields[2]\n        self.st_nlink = fields[3]\n        self.st_uid = fields[4]\n        self.st_gid = fields[5]\n        self.st_size = fields[6]\n        self.st_atime = os.path.getatime(path)\n        self.st_mtime = os.path.getmtime(path)\n        self.st_ctime = os.path.getctime(path)\n        self.st_atime_ns = int(self.st_atime * 1000000000)\n        self.st_mtime_ns = int(self.st_mtime * 1000000000)\n        self.st_ctime_ns = int(self.st_ctime * 1000000000)\n\n\nclass PurePosixPath:\n    def __init__(self, *args: str):\n        result = ""\n        for arg in args:\n            part = str(arg)\n            if result == "":\n                result = part\n            else:\n                result = _join_str(result, part)\n        self._s = _normalize(result)\n\n    def __str__(self):\n        return self._s\n\n    def __repr__(self):\n        return "PurePosixPath(" + repr(self._s) + ")"\n\n    def __fspath__(self):\n        return self._s\n\n    def as_posix(self):\n        return self._s\n\n    def __eq__(self, other: PurePosixPath):\n        return self._s == other._s\n\n    def __hash__(self):\n        return hash(self._s)\n\n    def __lt__(self, other: PurePosixPath):\n        return self._s < other._s\n\n    def __le__(self, other: PurePosixPath):\n        return self._s <= other._s\n\n    def __gt__(self, other: PurePosixPath):\n        return self._s > other._s\n\n    def __ge__(self, other: PurePosixPath):\n        return self._s >= other._s\n\n    def __truediv__(self, other: str):\n        return PurePosixPath(_join_str(self._s, str(other)))\n\n    def joinpath(self, *args: str):\n        result = self._s\n        for arg in args:\n            result = _join_str(result, str(arg))\n        return PurePosixPath(result)\n\n    @property\n    def anchor(self):\n        if self._s.startswith("//"):\n            return "//"\n        if self._s.startswith("/"):\n            return "/"\n        return ""\n\n    @property\n    def drive(self):\n        return ""\n\n    @property\n    def root(self):\n        return self.anchor\n\n    @property\n    def parts(self):\n        result: list[str] = []\n        anchor = self.anchor\n        rest = self._s[len(anchor):]\n        if anchor != "":\n            result.append(anchor)\n        if rest != "" and rest != ".":\n            for part in rest.split("/"):\n                result.append(part)\n        return result\n\n    @property\n    def name(self):\n        if self._s in ("/", "//", "."):\n            return ""\n        return self._s.rpartition("/")[2]\n\n    @property\n    def suffix(self):\n        name = self.name\n        dot = name.rfind(".")\n        if dot <= 0:\n            return ""\n        return name[dot:]\n\n    @property\n    def suffixes(self):\n        name = self.name\n        result: list[str] = []\n        if name.startswith("."):\n            name = name[1:]\n        if "." not in name:\n            return result\n        for part in name.split(".")[1:]:\n            result.append("." + part)\n        return result\n\n    @property\n    def stem(self):\n        name = self.name\n        suffix = self.suffix\n        if suffix != "":\n            return name[:len(name) - len(suffix)]\n        return name\n\n    @property\n    def parent(self):\n        if self._s in ("/", "//"):\n            return PurePosixPath(self._s)\n        if "/" not in self._s:\n            return PurePosixPath(".")\n        head = self._s.rpartition("/")[0]\n        if head == "":\n            head = "/"\n        return PurePosixPath(head)\n\n    @property\n    def parents(self):\n        result: list = []\n        current = self.parent\n        while True:\n            result.append(current)\n            parent = current.parent\n            if parent._s == current._s:\n                break\n            current = parent\n        return result\n\n    def is_absolute(self):\n        return self._s.startswith("/")\n\n    def with_name(self, name: str):\n        if self.name == "":\n            raise ValueError("PurePosixPath has an empty name")\n        if "/" in name or name in ("", ".", ".."):\n            raise ValueError("Invalid name " + repr(name))\n        parent = self.parent._s\n        if parent == ".":\n            return PurePosixPath(name)\n        return PurePosixPath(_join_str(parent, name))\n\n    def with_stem(self, stem: str):\n        return self.with_name(stem + self.suffix)\n\n    def with_suffix(self, suffix: str):\n        if self.name == "":\n            raise ValueError("PurePosixPath has an empty name")\n        if suffix != "" and (not suffix.startswith(".")\n                             or "/" in suffix):\n            raise ValueError("Invalid suffix " + repr(suffix))\n        return self.with_name(self.stem + suffix)\n\n    def relative_to(self, other: str, walk_up: bool = False):\n        other_s = _normalize(str(other))\n        if self._s == other_s:\n            return PurePosixPath(".")\n        prefix = other_s if other_s.endswith("/") else other_s + "/"\n        if other_s == ".":\n            if self.is_absolute():\n                raise ValueError(repr(self._s)\n                                 + " is not in the subpath of \'.\'")\n            return PurePosixPath(self._s)\n        if self._s.startswith(prefix):\n            return PurePosixPath(self._s[len(prefix):])\n        if walk_up:\n            # count components to walk up from other to common prefix\n            self_parts = self.parts\n            other_parts = PurePosixPath(other_s).parts\n            common = 0\n            while common < len(self_parts) and common < len(other_parts) \\\n                    and self_parts[common] == other_parts[common]:\n                common += 1\n            ups = len(other_parts) - common\n            rest = self_parts[common:]\n            pieces: list[str] = []\n            for _i in range(ups):\n                pieces.append("..")\n            for part in rest:\n                if part not in ("/", "//"):\n                    pieces.append(part)\n            if len(pieces) == 0:\n                return PurePosixPath(".")\n            return PurePosixPath("/".join(pieces))\n        raise ValueError(repr(self._s) + " is not in the subpath of "\n                         + repr(other_s))\n\n    def is_relative_to(self, other: str):\n        try:\n            self.relative_to(other)\n            return True\n        except ValueError:\n            return False\n\n    def match(self, pattern: str):\n        # Match against the rightmost parts, CPython-style for the\n        # common cases (no ** crossing except a leading **/).\n        pat_parts = [p for p in pattern.split("/") if p not in ("", ".")]\n        name_parts = [p for p in self.parts if p not in ("/", "//")]\n        if len(pat_parts) > 0 and pat_parts[0] == "**":\n            pat_parts = pat_parts[1:]\n            if len(pat_parts) == 0:\n                return True\n            for start in range(len(name_parts)):\n                if self._match_parts(name_parts[start:], pat_parts):\n                    return True\n            return False\n        if len(pat_parts) > len(name_parts):\n            return False\n        return self._match_parts(\n            name_parts[len(name_parts) - len(pat_parts):], pat_parts)\n\n    def _match_parts(self, name_parts: list, pat_parts: list):\n        if len(name_parts) != len(pat_parts):\n            return False\n        for name, pattern in zip(name_parts, pat_parts):\n            if not _glob_match(name, pattern):\n                return False\n        return True\n\n\nclass PosixPath(PurePosixPath):\n    def __repr__(self):\n        return "PosixPath(" + repr(self._s) + ")"\n\n    def __truediv__(self, other: str):\n        return PosixPath(_join_str(self._s, str(other)))\n\n    def joinpath(self, *args: str):\n        result = self._s\n        for arg in args:\n            result = _join_str(result, str(arg))\n        return PosixPath(result)\n\n    @property\n    def parent(self):\n        if self._s in ("/", "//"):\n            return PosixPath(self._s)\n        if "/" not in self._s:\n            return PosixPath(".")\n        head = self._s.rpartition("/")[0]\n        if head == "":\n            head = "/"\n        return PosixPath(head)\n\n    @property\n    def parents(self):\n        result: list = []\n        current = self.parent\n        while True:\n            result.append(current)\n            parent = current.parent\n            if parent._s == current._s:\n                break\n            current = parent\n        return result\n\n    def with_name(self, name: str):\n        if self.name == "":\n            raise ValueError("PosixPath has an empty name")\n        if "/" in name or name in ("", ".", ".."):\n            raise ValueError("Invalid name " + repr(name))\n        parent = self.parent._s\n        if parent == ".":\n            return PosixPath(name)\n        return PosixPath(_join_str(parent, name))\n\n    def with_stem(self, stem: str):\n        return self.with_name(stem + self.suffix)\n\n    def with_suffix(self, suffix: str):\n        if self.name == "":\n            raise ValueError("PosixPath has an empty name")\n        if suffix != "" and (not suffix.startswith(".")\n                             or "/" in suffix):\n            raise ValueError("Invalid suffix " + repr(suffix))\n        return self.with_name(self.stem + suffix)\n\n    def relative_to(self, other: str, walk_up: bool = False):\n        result = PurePosixPath(self._s).relative_to(other, walk_up)\n        return PosixPath(result._s)\n\n    @classmethod\n    def cwd(cls):\n        return PosixPath(os.getcwd())\n\n    @classmethod\n    def home(cls):\n        return PosixPath(os.path.expanduser("~"))\n\n    def exists(self):\n        return os.path.exists(self._s)\n\n    def is_file(self):\n        return os.path.isfile(self._s)\n\n    def is_dir(self):\n        return os.path.isdir(self._s)\n\n    def is_symlink(self):\n        return os.path.islink(self._s)\n\n    def is_mount(self):\n        return self._s == "/" or self._s == "//"\n\n    def stat(self):\n        return StatResult(os.stat(self._s), self._s)\n\n    def lstat(self):\n        return StatResult(os.lstat(self._s), self._s)\n\n    def open(self, mode: str = "r", buffering: int = -1,\n             encoding: str = None, errors: str = None,\n             newline: str = None):\n        # Text mode only (documented); binary via read/write_bytes.\n        if "b" in mode:\n            raise ValueError(\n                "pyaot: Path.open() binary mode is not supported; "\n                "use read_bytes()/write_bytes()")\n        return open(self._s, mode)\n\n    def read_text(self, encoding: str = None, errors: str = None,\n                  newline: str = None):\n        f = open(self._s, "r")\n        data = f.read()\n        f.close()\n        return data\n\n    def write_text(self, data: str, encoding: str = None,\n                   errors: str = None, newline: str = None):\n        f = open(self._s, "w")\n        f.write(data)\n        f.close()\n        return len(data)\n\n    def read_bytes(self):\n        f = open(self._s, "rb")\n        data = f.read()\n        f.close()\n        return data\n\n    def write_bytes(self, data: bytes):\n        f = open(self._s, "wb")\n        f.write(data)\n        f.close()\n        return len(data)\n\n    def mkdir(self, mode: int = 511, parents: bool = False,\n              exist_ok: bool = False):\n        if parents:\n            os.makedirs(self._s, exist_ok=exist_ok)\n        elif exist_ok and os.path.isdir(self._s):\n            pass\n        else:\n            os.mkdir(self._s)\n\n    def touch(self, mode: int = 438, exist_ok: bool = True):\n        if os.path.exists(self._s):\n            if not exist_ok:\n                raise FileExistsError(\n                    "[Errno 17] File exists: " + repr(self._s))\n            os.utime(self._s)\n        else:\n            f = open(self._s, "a")\n            f.close()\n\n    def unlink(self, missing_ok: bool = False):\n        if missing_ok and not os.path.exists(self._s) \\\n                and not os.path.islink(self._s):\n            return\n        os.unlink(self._s)\n\n    def rmdir(self):\n        os.rmdir(self._s)\n\n    def rename(self, target: str):\n        os.rename(self._s, str(target))\n        return PosixPath(str(target))\n\n    def replace(self, target: str):\n        os.replace(self._s, str(target))\n        return PosixPath(str(target))\n\n    def symlink_to(self, target: str, target_is_directory: bool = False):\n        os.symlink(str(target), self._s)\n\n    def readlink(self):\n        return PosixPath(os.readlink(self._s))\n\n    def resolve(self, strict: bool = False):\n        if strict and not os.path.exists(self._s):\n            raise FileNotFoundError(\n                "[Errno 2] No such file or directory: " + repr(self._s))\n        return PosixPath(os.path.realpath(self._s))\n\n    def absolute(self):\n        if self.is_absolute():\n            return PosixPath(self._s)\n        return PosixPath(os.getcwd() + "/" + self._s)\n\n    def expanduser(self):\n        return PosixPath(os.path.expanduser(self._s))\n\n    def samefile(self, other: str):\n        mine = os.stat(self._s)\n        theirs = os.stat(str(other))\n        return mine[1] == theirs[1] and mine[2] == theirs[2]\n\n    def chmod(self, mode: int):\n        os.chmod(self._s, mode)\n\n    def iterdir(self):\n        result: list[PosixPath] = []\n        for name in os.listdir(self._s):\n            result.append(PosixPath(_join_str(self._s, name)))\n        result.sort(key=lambda p: p._s)\n        return result\n\n    def glob(self, pattern: str):\n        result: list[PosixPath] = []\n        self._glob_into(pattern.split("/"), self._s, result)\n        result.sort(key=lambda p: p._s)\n        return result\n\n    def rglob(self, pattern: str):\n        return self.glob("**/" + pattern)\n\n    def _glob_into(self, segments: list[str], base: str, result: list[PosixPath]):\n        if not segments:\n            result.append(PosixPath(base))\n            return\n        segment = segments[0]\n        rest = segments[1:]\n        if segment == "**":\n            # zero directories\n            self._glob_into(rest, base, result)\n            # one or more directories\n            if os.path.isdir(base):\n                for name in _glob_listdir(base):\n                    child = _join_str(base, name)\n                    if os.path.isdir(child) and not os.path.islink(child):\n                        self._glob_into(segments, child, result)\n            return\n        if "*" in segment or "?" in segment or "[" in segment:\n            if not os.path.isdir(base):\n                return\n            for name in _glob_listdir(base):\n                if _glob_match(name, segment):\n                    child = _join_str(base, name)\n                    if rest:\n                        if os.path.isdir(child):\n                            self._glob_into(rest, child, result)\n                    else:\n                        result.append(PosixPath(child))\n            return\n        child = _join_str(base, segment)\n        if rest:\n            if os.path.isdir(child):\n                self._glob_into(rest, child, result)\n        elif os.path.exists(child) or os.path.islink(child):\n            result.append(PosixPath(child))\n\n\nclass Path(PosixPath):\n    pass\n\n\nclass PurePath(PurePosixPath):\n    pass\n\n\nclass PureWindowsPath:\n    def __init__(self, *args: str):\n        raise NotImplementedError(\n            "pyaot: pathlib Windows paths are not supported "\n            "(POSIX only)")\n\n\nclass WindowsPath:\n    def __init__(self, *args: str):\n        raise NotImplementedError(\n            "pyaot: pathlib Windows paths are not supported "\n            "(POSIX only)")\n'
+_PATHLIB = '# pathlib subset (embedded pyaot shim), POSIX semantics.\n# Limits: Path(*args) arguments must have one static type (all str\n# or all Path); .parts and .parents return lists (CPython: tuple /\n# sequence); iterdir/glob/rglob return sorted lists (CPython:\n# generators, arbitrary order); Path.open() is text mode only\n# (use read_bytes/write_bytes for binary); WindowsPath raises\n# NotImplementedError. open(Path(...)) is not supported by the\n# compiler -- use Path.open()/read_text() or str(path).\nimport os\n\n\ndef _normalize(s: str):\n    # PurePosixPath normalization: collapse redundant separators and\n    # "." components, keep leading "//" (exactly two), keep "..".\n    if s == "":\n        return "."\n    leading = 0\n    while leading < len(s) and s[leading] == "/":\n        leading += 1\n    if leading == 2:\n        prefix = "//"\n    elif leading >= 1:\n        prefix = "/"\n    else:\n        prefix = ""\n    parts: list[str] = []\n    for part in s.split("/"):\n        if part == "" or part == ".":\n            continue\n        parts.append(part)\n    if not parts:\n        return prefix if prefix else "."\n    return prefix + "/".join(parts)\n\n\ndef _join_str(base: str, other: str):\n    if other.startswith("/"):\n        return _normalize(other)\n    if base == ".":\n        return _normalize(other)\n    return _normalize(base + other if base.endswith("/") else base + "/" + other)\n\n\ndef _glob_listdir(path: str):\n    try:\n        return os.listdir(path)\n    except OSError:\n        return []\n\n\ndef _glob_match(name: str, pattern: str):\n    # fnmatch-style match for one path segment: *, ?, [seq], [!seq]\n    return _match_here(name, 0, pattern, 0)\n\n\ndef _match_here(name: str, ni: int, pattern: str, pi: int):\n    while pi < len(pattern):\n        pc = pattern[pi]\n        if pc == "*":\n            while pi < len(pattern) and pattern[pi] == "*":\n                pi += 1\n            if pi == len(pattern):\n                return True\n            for k in range(ni, len(name) + 1):\n                if _match_here(name, k, pattern, pi):\n                    return True\n            return False\n        if ni >= len(name):\n            return False\n        if pc == "?":\n            ni += 1\n            pi += 1\n            continue\n        if pc == "[":\n            j = pi + 1\n            negated = False\n            if j < len(pattern) and pattern[j] in "!^":\n                negated = True\n                j += 1\n            matched = False\n            first = True\n            while j < len(pattern) and (pattern[j] != "]" or first):\n                first = False\n                if j + 2 < len(pattern) and pattern[j + 1] == "-" \\\n                        and pattern[j + 2] != "]":\n                    if pattern[j] <= name[ni] <= pattern[j + 2]:\n                        matched = True\n                    j += 3\n                else:\n                    if pattern[j] == name[ni]:\n                        matched = True\n                    j += 1\n            if j >= len(pattern):\n                if name[ni] != "[":\n                    return False\n                ni += 1\n                pi += 1\n                continue\n            if matched == negated:\n                return False\n            ni += 1\n            pi = j + 1\n            continue\n        if name[ni] != pc:\n            return False\n        ni += 1\n        pi += 1\n    return ni == len(name)\n\n\nclass StatResult:\n    def __init__(self, fields: tuple[int, int, int, int, int, int, int, int, int, int], path: str):\n        self.st_mode = fields[0]\n        self.st_ino = fields[1]\n        self.st_dev = fields[2]\n        self.st_nlink = fields[3]\n        self.st_uid = fields[4]\n        self.st_gid = fields[5]\n        self.st_size = fields[6]\n        self.st_atime = os.path.getatime(path)\n        self.st_mtime = os.path.getmtime(path)\n        self.st_ctime = os.path.getctime(path)\n        self.st_atime_ns = int(self.st_atime * 1000000000)\n        self.st_mtime_ns = int(self.st_mtime * 1000000000)\n        self.st_ctime_ns = int(self.st_ctime * 1000000000)\n\n\nclass PurePosixPath:\n    def __init__(self, *args: str):\n        result = ""\n        for arg in args:\n            part = str(arg)\n            if result == "":\n                result = part\n            else:\n                result = _join_str(result, part)\n        self._s = _normalize(result)\n\n    def __str__(self):\n        return self._s\n\n    def __repr__(self):\n        return "PurePosixPath(" + repr(self._s) + ")"\n\n    def __fspath__(self):\n        return self._s\n\n    def as_posix(self):\n        return self._s\n\n    def __eq__(self, other: PurePosixPath):\n        return self._s == other._s\n\n    def __hash__(self):\n        return hash(self._s)\n\n    def __lt__(self, other: PurePosixPath):\n        return self._s < other._s\n\n    def __le__(self, other: PurePosixPath):\n        return self._s <= other._s\n\n    def __gt__(self, other: PurePosixPath):\n        return self._s > other._s\n\n    def __ge__(self, other: PurePosixPath):\n        return self._s >= other._s\n\n    def __truediv__(self, other: str):\n        return PurePosixPath(_join_str(self._s, str(other)))\n\n    def joinpath(self, *args: str):\n        result = self._s\n        for arg in args:\n            result = _join_str(result, str(arg))\n        return PurePosixPath(result)\n\n    @property\n    def anchor(self):\n        if self._s.startswith("//"):\n            return "//"\n        if self._s.startswith("/"):\n            return "/"\n        return ""\n\n    @property\n    def drive(self):\n        return ""\n\n    @property\n    def root(self):\n        return self.anchor\n\n    @property\n    def parts(self):\n        result: list[str] = []\n        anchor = self.anchor\n        rest = self._s[len(anchor):]\n        if anchor != "":\n            result.append(anchor)\n        if rest != "" and rest != ".":\n            for part in rest.split("/"):\n                result.append(part)\n        return result\n\n    @property\n    def name(self):\n        if self._s in ("/", "//", "."):\n            return ""\n        return self._s.rpartition("/")[2]\n\n    @property\n    def suffix(self):\n        name = self.name\n        dot = name.rfind(".")\n        if dot <= 0:\n            return ""\n        return name[dot:]\n\n    @property\n    def suffixes(self):\n        name = self.name\n        result: list[str] = []\n        if name.startswith("."):\n            name = name[1:]\n        if "." not in name:\n            return result\n        for part in name.split(".")[1:]:\n            result.append("." + part)\n        return result\n\n    @property\n    def stem(self):\n        name = self.name\n        suffix = self.suffix\n        if suffix != "":\n            return name[:len(name) - len(suffix)]\n        return name\n\n    @property\n    def parent(self):\n        if self._s in ("/", "//"):\n            return PurePosixPath(self._s)\n        if "/" not in self._s:\n            return PurePosixPath(".")\n        head = self._s.rpartition("/")[0]\n        if head == "":\n            head = "/"\n        return PurePosixPath(head)\n\n    @property\n    def parents(self):\n        result: list = []\n        current = self.parent\n        while True:\n            result.append(current)\n            parent = current.parent\n            if parent._s == current._s:\n                break\n            current = parent\n        return result\n\n    def is_absolute(self):\n        return self._s.startswith("/")\n\n    def with_name(self, name: str):\n        if self.name == "":\n            raise ValueError("PurePosixPath has an empty name")\n        if "/" in name or name in ("", ".", ".."):\n            raise ValueError("Invalid name " + repr(name))\n        parent = self.parent._s\n        if parent == ".":\n            return PurePosixPath(name)\n        return PurePosixPath(_join_str(parent, name))\n\n    def with_stem(self, stem: str):\n        return self.with_name(stem + self.suffix)\n\n    def with_suffix(self, suffix: str):\n        if self.name == "":\n            raise ValueError("PurePosixPath has an empty name")\n        if suffix != "" and (not suffix.startswith(".")\n                             or "/" in suffix):\n            raise ValueError("Invalid suffix " + repr(suffix))\n        return self.with_name(self.stem + suffix)\n\n    def relative_to(self, other: str, walk_up: bool = False):\n        other_s = _normalize(str(other))\n        if self._s == other_s:\n            return PurePosixPath(".")\n        prefix = other_s if other_s.endswith("/") else other_s + "/"\n        if other_s == ".":\n            if self.is_absolute():\n                raise ValueError(repr(self._s)\n                                 + " is not in the subpath of \'.\'")\n            return PurePosixPath(self._s)\n        if self._s.startswith(prefix):\n            return PurePosixPath(self._s[len(prefix):])\n        if walk_up:\n            # count components to walk up from other to common prefix\n            self_parts = self.parts\n            other_parts = PurePosixPath(other_s).parts\n            common = 0\n            while common < len(self_parts) and common < len(other_parts) \\\n                    and self_parts[common] == other_parts[common]:\n                common += 1\n            ups = len(other_parts) - common\n            rest = self_parts[common:]\n            pieces: list[str] = []\n            for _i in range(ups):\n                pieces.append("..")\n            for part in rest:\n                if part not in ("/", "//"):\n                    pieces.append(part)\n            if len(pieces) == 0:\n                return PurePosixPath(".")\n            return PurePosixPath("/".join(pieces))\n        raise ValueError(repr(self._s) + " is not in the subpath of "\n                         + repr(other_s))\n\n    def is_relative_to(self, other: str):\n        try:\n            self.relative_to(other)\n            return True\n        except ValueError:\n            return False\n\n    def match(self, pattern: str):\n        # Match against the rightmost parts, CPython-style for the\n        # common cases (no ** crossing except a leading **/).\n        pat_parts = [p for p in pattern.split("/") if p not in ("", ".")]\n        name_parts = [p for p in self.parts if p not in ("/", "//")]\n        if len(pat_parts) > 0 and pat_parts[0] == "**":\n            pat_parts = pat_parts[1:]\n            if len(pat_parts) == 0:\n                return True\n            for start in range(len(name_parts)):\n                if self._match_parts(name_parts[start:], pat_parts):\n                    return True\n            return False\n        if len(pat_parts) > len(name_parts):\n            return False\n        return self._match_parts(\n            name_parts[len(name_parts) - len(pat_parts):], pat_parts)\n\n    def _match_parts(self, name_parts: list, pat_parts: list):\n        if len(name_parts) != len(pat_parts):\n            return False\n        for name, pattern in zip(name_parts, pat_parts):\n            if not _glob_match(name, pattern):\n                return False\n        return True\n\n\nclass PosixPath(PurePosixPath):\n    def __repr__(self):\n        return "PosixPath(" + repr(self._s) + ")"\n\n    def __truediv__(self, other: str):\n        return PosixPath(_join_str(self._s, str(other)))\n\n    def joinpath(self, *args: str):\n        result = self._s\n        for arg in args:\n            result = _join_str(result, str(arg))\n        return PosixPath(result)\n\n    @property\n    def parent(self):\n        if self._s in ("/", "//"):\n            return PosixPath(self._s)\n        if "/" not in self._s:\n            return PosixPath(".")\n        head = self._s.rpartition("/")[0]\n        if head == "":\n            head = "/"\n        return PosixPath(head)\n\n    @property\n    def parents(self):\n        result: list = []\n        current = self.parent\n        while True:\n            result.append(current)\n            parent = current.parent\n            if parent._s == current._s:\n                break\n            current = parent\n        return result\n\n    def with_name(self, name: str):\n        if self.name == "":\n            raise ValueError("PosixPath has an empty name")\n        if "/" in name or name in ("", ".", ".."):\n            raise ValueError("Invalid name " + repr(name))\n        parent = self.parent._s\n        if parent == ".":\n            return PosixPath(name)\n        return PosixPath(_join_str(parent, name))\n\n    def with_stem(self, stem: str):\n        return self.with_name(stem + self.suffix)\n\n    def with_suffix(self, suffix: str):\n        if self.name == "":\n            raise ValueError("PosixPath has an empty name")\n        if suffix != "" and (not suffix.startswith(".")\n                             or "/" in suffix):\n            raise ValueError("Invalid suffix " + repr(suffix))\n        return self.with_name(self.stem + suffix)\n\n    def relative_to(self, other: str, walk_up: bool = False):\n        result = PurePosixPath(self._s).relative_to(other, walk_up)\n        return PosixPath(result._s)\n\n    @classmethod\n    def cwd(cls):\n        return PosixPath(os.getcwd())\n\n    @classmethod\n    def home(cls):\n        return PosixPath(os.path.expanduser("~"))\n\n    def exists(self):\n        return os.path.exists(self._s)\n\n    def is_file(self):\n        return os.path.isfile(self._s)\n\n    def is_dir(self):\n        return os.path.isdir(self._s)\n\n    def is_symlink(self):\n        return os.path.islink(self._s)\n\n    def is_mount(self):\n        return self._s == "/" or self._s == "//"\n\n    def stat(self):\n        return StatResult(os.stat(self._s), self._s)\n\n    def lstat(self):\n        return StatResult(os.lstat(self._s), self._s)\n\n    def open(self, mode: str = "r", buffering: int = -1,\n             encoding: str = None, errors: str = None,\n             newline: str = None):\n        # Text mode only (documented); binary via read/write_bytes.\n        if "b" in mode:\n            raise ValueError(\n                "pyaot: Path.open() binary mode is not supported; "\n                "use read_bytes()/write_bytes()")\n        return open(self._s, mode)\n\n    def read_text(self, encoding: str = None, errors: str = None,\n                  newline: str = None):\n        f = open(self._s, "r")\n        data = f.read()\n        f.close()\n        return data\n\n    def write_text(self, data: str, encoding: str = None,\n                   errors: str = None, newline: str = None):\n        f = open(self._s, "w")\n        f.write(data)\n        f.close()\n        return len(data)\n\n    def read_bytes(self):\n        f = open(self._s, "rb")\n        data = f.read()\n        f.close()\n        return data\n\n    def write_bytes(self, data: bytes):\n        f = open(self._s, "wb")\n        f.write(data)\n        f.close()\n        return len(data)\n\n    def mkdir(self, mode: int = 511, parents: bool = False,\n              exist_ok: bool = False):\n        if parents:\n            os.makedirs(self._s, exist_ok=exist_ok)\n        elif exist_ok and os.path.isdir(self._s):\n            pass\n        else:\n            os.mkdir(self._s)\n\n    def touch(self, mode: int = 438, exist_ok: bool = True):\n        if os.path.exists(self._s):\n            if not exist_ok:\n                raise FileExistsError(\n                    "[Errno 17] File exists: " + repr(self._s))\n            os.utime(self._s)\n        else:\n            f = open(self._s, "a")\n            f.close()\n\n    def unlink(self, missing_ok: bool = False):\n        if missing_ok and not os.path.exists(self._s) \\\n                and not os.path.islink(self._s):\n            return\n        os.unlink(self._s)\n\n    def rmdir(self):\n        os.rmdir(self._s)\n\n    def rename(self, target: str):\n        os.rename(self._s, str(target))\n        return PosixPath(str(target))\n\n    def replace(self, target: str):\n        os.replace(self._s, str(target))\n        return PosixPath(str(target))\n\n    def symlink_to(self, target: str, target_is_directory: bool = False):\n        os.symlink(str(target), self._s)\n\n    def readlink(self):\n        return PosixPath(os.readlink(self._s))\n\n    def resolve(self, strict: bool = False):\n        if strict and not os.path.exists(self._s):\n            raise FileNotFoundError(\n                "[Errno 2] No such file or directory: " + repr(self._s))\n        return PosixPath(os.path.realpath(self._s))\n\n    def absolute(self):\n        if self.is_absolute():\n            return PosixPath(self._s)\n        return PosixPath(os.getcwd() + "/" + self._s)\n\n    def expanduser(self):\n        return PosixPath(os.path.expanduser(self._s))\n\n    def samefile(self, other: str):\n        mine = os.stat(self._s)\n        theirs = os.stat(str(other))\n        return mine[1] == theirs[1] and mine[2] == theirs[2]\n\n    def chmod(self, mode: int):\n        os.chmod(self._s, mode)\n\n    def iterdir(self):\n        result: list[PosixPath] = []\n        for name in os.listdir(self._s):\n            result.append(PosixPath(_join_str(self._s, name)))\n        result.sort(key=lambda p: p._s)\n        return result\n\n    def glob(self, pattern: str):\n        result: list[PosixPath] = []\n        self._glob_into(pattern.split("/"), self._s, result)\n        result.sort(key=lambda p: p._s)\n        return result\n\n    def rglob(self, pattern: str):\n        return self.glob("**/" + pattern)\n\n    def _glob_into(self, segments: list[str], base: str, result: list[PosixPath]):\n        if not segments:\n            result.append(PosixPath(base))\n            return\n        segment = segments[0]\n        rest = segments[1:]\n        if segment == "**":\n            # zero directories\n            self._glob_into(rest, base, result)\n            # one or more directories\n            if os.path.isdir(base):\n                for name in _glob_listdir(base):\n                    child = _join_str(base, name)\n                    if os.path.isdir(child) and not os.path.islink(child):\n                        self._glob_into(segments, child, result)\n            return\n        if "*" in segment or "?" in segment or "[" in segment:\n            if not os.path.isdir(base):\n                return\n            for name in _glob_listdir(base):\n                if _glob_match(name, segment):\n                    child = _join_str(base, name)\n                    if rest:\n                        if os.path.isdir(child):\n                            self._glob_into(rest, child, result)\n                    else:\n                        result.append(PosixPath(child))\n            return\n        child = _join_str(base, segment)\n        if rest:\n            if os.path.isdir(child):\n                self._glob_into(rest, child, result)\n        elif os.path.exists(child) or os.path.islink(child):\n            result.append(PosixPath(child))\n\n\nclass Path(PosixPath):\n    pass\n\n\nclass PurePath(PurePosixPath):\n    pass\n\n\nclass PureWindowsPath:\n    def __init__(self, *args: str):\n        raise NotImplementedError(\n            "pyaot: pathlib Windows paths are not supported "\n            "(POSIX only)")\n\n\nclass WindowsPath:\n    def __init__(self, *args: str):\n        raise NotImplementedError(\n            "pyaot: pathlib Windows paths are not supported "\n            "(POSIX only)")\n'
 
 _DATETIME = '# datetime subset (embedded pyaot shim).\n# Supported: timedelta, date, time, datetime, tzinfo, timezone\n# (fixed offset), arithmetic, comparisons, isoformat/fromisoformat,\n# strftime (via time shim), timestamp/fromtimestamp, now/today/\n# utcnow, astimezone for fixed-offset tzinfo.\n# Limits: strptime supports %Y %m %d %H %M %S %f %z %Z %j %p %I\n# %a %A %b %B %% only; no zoneinfo/DST rules (astimezone() with no\n# argument uses the local offset from time.localtime); fold is\n# stored but does not affect conversions.\nimport time as _time\n\nMINYEAR = 1\nMAXYEAR = 9999\n\n\ndef _is_leap(year: int):\n    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)\n\n\ndef _days_in_month(year: int, month: int):\n    if month == 2:\n        return 29 if _is_leap(year) else 28\n    if month in (4, 6, 9, 11):\n        return 30\n    return 31\n\n\ndef _days_before_year(year: int):\n    y = year - 1\n    return y * 365 + y // 4 - y // 100 + y // 400\n\n\ndef _days_before_month(year: int, month: int):\n    total = 0\n    m = 1\n    while m < month:\n        total += _days_in_month(year, m)\n        m += 1\n    return total\n\n\ndef _ymd_to_ordinal(year: int, month: int, day: int):\n    return (_days_before_year(year) + _days_before_month(year, month)\n            + day)\n\n\ndef _ordinal_to_ymd(ordinal: int):\n    # ordinal 1 = 0001-01-01\n    year = (ordinal - 1) // 366 + 1\n    while _days_before_year(year + 1) < ordinal:\n        year += 1\n    while _days_before_year(year) >= ordinal:\n        year -= 1\n    day_of_year = ordinal - _days_before_year(year)\n    month = 1\n    while day_of_year > _days_in_month(year, month):\n        day_of_year -= _days_in_month(year, month)\n        month += 1\n    return (year, month, day_of_year)\n\n\ndef _check_date(year: int, month: int, day: int):\n    if not 1 <= year <= 9999:\n        raise ValueError("year " + str(year) + " is out of range")\n    if not 1 <= month <= 12:\n        raise ValueError("month must be in 1..12")\n    if not 1 <= day <= _days_in_month(year, month):\n        raise ValueError("day is out of range for month")\n\n\ndef _check_time(hour: int, minute: int, second: int, microsecond: int):\n    if not 0 <= hour <= 23:\n        raise ValueError("hour must be in 0..23")\n    if not 0 <= minute <= 59:\n        raise ValueError("minute must be in 0..59")\n    if not 0 <= second <= 59:\n        raise ValueError("second must be in 0..59")\n    if not 0 <= microsecond <= 999999:\n        raise ValueError("microsecond must be in 0..999999")\n\n\ndef _format_offset(offset_seconds: int):\n    sign = "+" if offset_seconds >= 0 else "-"\n    total = abs(offset_seconds)\n    hours = total // 3600\n    minutes = (total % 3600) // 60\n    seconds = total % 60\n    result = sign + "%02d:%02d" % (hours, minutes)\n    if seconds:\n        result += ":%02d" % seconds\n    return result\n\n\nclass tzinfo:\n    def utcoffset(self, dt):\n        return None\n\n    def dst(self, dt):\n        return None\n\n    def tzname(self, dt):\n        return None\n\n    def fromutc(self, dt):\n        raise NotImplementedError(\n            "tzinfo.fromutc() must be overridden")\n\n\nclass timedelta:\n    def __init__(self, days: float = 0, seconds: float = 0,\n                 microseconds: float = 0, milliseconds: float = 0,\n                 minutes: float = 0, hours: float = 0,\n                 weeks: float = 0):\n        # Split whole days first so timedelta.max/min do not\n        # overflow 64-bit microseconds.\n        day_float = days + weeks * 7\n        whole_days = int(day_float)\n        frac_seconds = (day_float - whole_days) * 86400\n        total_us = int(round(\n            (frac_seconds + hours * 3600 + minutes * 60 + seconds)\n            * 1000000 + milliseconds * 1000 + microseconds))\n        day_us = 86400 * 1000000\n        extra_days = total_us // day_us\n        remainder = total_us - extra_days * day_us\n        self._days = whole_days + extra_days\n        self._seconds = remainder // 1000000\n        self._microseconds = remainder % 1000000\n        if not -999999999 <= self._days <= 999999999:\n            raise OverflowError(\n                "days=" + str(self._days)\n                + "; must have magnitude <= 999999999")\n\n    @property\n    def days(self):\n        return self._days\n\n    @property\n    def seconds(self):\n        return self._seconds\n\n    @property\n    def microseconds(self):\n        return self._microseconds\n\n    def total_seconds(self):\n        return ((self._days * 86400 + self._seconds)\n                + self._microseconds / 1000000.0)\n\n    def _total_us(self):\n        return ((self._days * 86400 + self._seconds) * 1000000\n                + self._microseconds)\n\n    def __add__(self, other: timedelta):\n        return timedelta(microseconds=self._total_us()\n                         + other._total_us())\n\n    def __sub__(self, other: timedelta):\n        return timedelta(microseconds=self._total_us()\n                         - other._total_us())\n\n    def __mul__(self, other: float):\n        return timedelta(microseconds=int(round(\n            self._total_us() * other)))\n\n    def __rmul__(self, other: float):\n        return timedelta(microseconds=int(round(\n            self._total_us() * other)))\n\n    def __truediv__(self, other: float):\n        return timedelta(microseconds=int(round(\n            self._total_us() / other)))\n\n    def __truediv_timedelta(self, other: timedelta):\n        return self._total_us() / other._total_us()\n\n    def __floordiv__(self, other: timedelta):\n        return self._total_us() // other._total_us()\n\n    def __mod__(self, other: timedelta):\n        return timedelta(microseconds=self._total_us()\n                         % other._total_us())\n\n    def __neg__(self):\n        return timedelta(microseconds=-self._total_us())\n\n    def __pos__(self):\n        return timedelta(microseconds=self._total_us())\n\n    def __abs__(self):\n        return timedelta(microseconds=abs(self._total_us()))\n\n    def __bool__(self):\n        return self._days != 0 or self._seconds != 0 \\\n            or self._microseconds != 0\n\n    def _cmp(self, other: timedelta):\n        if self._days != other._days:\n            return -1 if self._days < other._days else 1\n        if self._seconds != other._seconds:\n            return -1 if self._seconds < other._seconds else 1\n        if self._microseconds != other._microseconds:\n            return -1 if self._microseconds < other._microseconds else 1\n        return 0\n\n    def __eq__(self, other: timedelta):\n        return self._cmp(other) == 0\n\n    def __lt__(self, other: timedelta):\n        return self._cmp(other) < 0\n\n    def __le__(self, other: timedelta):\n        return self._cmp(other) <= 0\n\n    def __gt__(self, other: timedelta):\n        return self._cmp(other) > 0\n\n    def __ge__(self, other: timedelta):\n        return self._cmp(other) >= 0\n\n    def __hash__(self):\n        return hash((self._days, self._seconds, self._microseconds))\n\n    def __str__(self):\n        hours = self._seconds // 3600\n        minutes = (self._seconds % 3600) // 60\n        seconds = self._seconds % 60\n        result = ""\n        if self._days:\n            result += str(self._days) + " day"\n            if abs(self._days) != 1:\n                result += "s"\n            result += ", "\n        result += str(hours) + ":%02d:%02d" % (minutes, seconds)\n        if self._microseconds:\n            result += ".%06d" % self._microseconds\n        return result\n\n    def __repr__(self):\n        parts: list[str] = []\n        if self._days:\n            parts.append("days=" + str(self._days))\n        if self._seconds:\n            parts.append("seconds=" + str(self._seconds))\n        if self._microseconds:\n            parts.append("microseconds=" + str(self._microseconds))\n        if not parts:\n            parts.append("0")\n        return "datetime.timedelta(" + ", ".join(parts) + ")"\n\n\ntimedelta.min = timedelta(days=-999999999)\ntimedelta.max = timedelta(days=999999999, hours=23, minutes=59,\n                          seconds=59, microseconds=999999)\ntimedelta.resolution = timedelta(microseconds=1)\n\n\nclass timezone(tzinfo):\n    def __init__(self, offset: timedelta, name: str = None):\n        total = offset.total_seconds()\n        if not -86400 < total < 86400:\n            raise ValueError(\n                "offset must be a timedelta strictly between "\n                "-timedelta(hours=24) and timedelta(hours=24).")\n        self._offset = offset\n        self._name = name\n\n    def utcoffset(self, dt):\n        return self._offset\n\n    def dst(self, dt):\n        return None\n\n    def tzname(self, dt):\n        if self._name is not None:\n            return self._name\n        offset_seconds = int(self._offset.total_seconds())\n        if offset_seconds == 0:\n            return "UTC"\n        return "UTC" + _format_offset(offset_seconds)\n\n    def fromutc(self, dt: datetime):\n        return dt + self._offset\n\n    def __str__(self):\n        return self.tzname(None)\n\n    def __eq__(self, other: timezone):\n        return self._offset == other._offset\n\n    def __hash__(self):\n        return hash(self._offset)\n\n    def __repr__(self):\n        if self._offset.total_seconds() == 0:\n            return "datetime.timezone.utc"\n        return ("datetime.timezone(" + repr(self._offset) + ")")\n\n\ntimezone.utc = timezone(timedelta(0))\n\n\nclass IsoCalendarDate:\n    def __init__(self, year: int, week: int, weekday: int):\n        self.year = year\n        self.week = week\n        self.weekday = weekday\n\n    def __getitem__(self, index: int):\n        return [self.year, self.week, self.weekday][index]\n\n    def __len__(self):\n        return 3\n\n    def __eq__(self, other: IsoCalendarDate):\n        return (self.year == other.year and self.week == other.week\n                and self.weekday == other.weekday)\n\n    def __repr__(self):\n        return ("datetime.IsoCalendarDate(year=" + str(self.year)\n                + ", week=" + str(self.week)\n                + ", weekday=" + str(self.weekday) + ")")\n\n\nclass date:\n    def __init__(self, year: int, month: int, day: int):\n        _check_date(year, month, day)\n        self._year = year\n        self._month = month\n        self._day = day\n\n    @property\n    def year(self):\n        return self._year\n\n    @property\n    def month(self):\n        return self._month\n\n    @property\n    def day(self):\n        return self._day\n\n    @classmethod\n    def today(cls):\n        parts = _time.localtime()\n        return date(parts[0], parts[1], parts[2])\n\n    @classmethod\n    def fromtimestamp(cls, timestamp: float):\n        parts = _time.localtime(timestamp)\n        return date(parts[0], parts[1], parts[2])\n\n    @classmethod\n    def fromordinal(cls, ordinal: int):\n        if not 1 <= ordinal <= 3652059:\n            raise ValueError("ordinal must be >= 1")\n        year, month, day = _ordinal_to_ymd(ordinal)\n        return date(year, month, day)\n\n    @classmethod\n    def fromisoformat(cls, date_string: str):\n        text = date_string.strip()\n        if len(text) == 8 and text.isdigit():\n            return date(int(text[0:4]), int(text[4:6]), int(text[6:8]))\n        parts = text.split("-")\n        if len(parts) != 3:\n            raise ValueError("Invalid isoformat string: "\n                             + repr(date_string))\n        return date(int(parts[0]), int(parts[1]), int(parts[2]))\n\n    def toordinal(self):\n        return _ymd_to_ordinal(self._year, self._month, self._day)\n\n    def weekday(self):\n        return (self.toordinal() - 1) % 7\n\n    def isoweekday(self):\n        return self.weekday() + 1\n\n    def isocalendar(self):\n        # ISO year/week/day via the Thursday rule\n        ordinal = self.toordinal()\n        thursday = ordinal + (3 - self.weekday())\n        iso_year = _ordinal_to_ymd(thursday)[0]\n        jan1 = _ymd_to_ordinal(iso_year, 1, 1)\n        week = (thursday - jan1) // 7 + 1\n        return IsoCalendarDate(iso_year, week, self.isoweekday())\n\n    def isoformat(self):\n        return "%04d-%02d-%02d" % (self._year, self._month, self._day)\n\n    def __str__(self):\n        return self.isoformat()\n\n    def __repr__(self):\n        return ("datetime.date(" + str(self._year) + ", "\n                + str(self._month) + ", " + str(self._day) + ")")\n\n    def ctime(self):\n        return _time.asctime(self.timetuple())\n\n    def timetuple(self):\n        return (self._year, self._month, self._day, 0, 0, 0,\n                self.weekday(),\n                self.toordinal() - _days_before_year(self._year), -1)\n\n    def strftime(self, format: str):\n        return _time.strftime(format, self.timetuple())\n\n    def replace(self, year: int = -1, month: int = -1, day: int = -1):\n        return date(self._year if year < 0 else year,\n                    self._month if month < 0 else month,\n                    self._day if day < 0 else day)\n\n    def __add__(self, other: timedelta):\n        return date.fromordinal(self.toordinal() + other.days)\n\n    def __sub__(self, other: timedelta):\n        return date.fromordinal(self.toordinal() - other.days)\n\n    def __sub_date(self, other: date):\n        return timedelta(days=self.toordinal() - other.toordinal())\n\n    def __sub_datetime(self, other):\n        raise TypeError(\n            "unsupported operand type(s) for -: \'datetime.date\' "\n            "and \'datetime.datetime\'")\n\n    def __eq__(self, other: date):\n        return self.toordinal() == other.toordinal()\n\n    def __lt__(self, other: date):\n        return self.toordinal() < other.toordinal()\n\n    def __le__(self, other: date):\n        return self.toordinal() <= other.toordinal()\n\n    def __gt__(self, other: date):\n        return self.toordinal() > other.toordinal()\n\n    def __ge__(self, other: date):\n        return self.toordinal() >= other.toordinal()\n\n    def __hash__(self):\n        return hash(self.toordinal())\n\n\ndate.min = date(1, 1, 1)\ndate.max = date(9999, 12, 31)\ndate.resolution = timedelta(days=1)\n\n\nclass time:\n    def __init__(self, hour: int = 0, minute: int = 0,\n                 second: int = 0, microsecond: int = 0,\n                 tzinfo: timezone = None, fold: int = 0):\n        _check_time(hour, minute, second, microsecond)\n        if fold not in (0, 1):\n            raise ValueError("fold must be either 0 or 1")\n        self._hour = hour\n        self._minute = minute\n        self._second = second\n        self._microsecond = microsecond\n        self._tzinfo = tzinfo\n        self._fold = fold\n\n    @property\n    def hour(self):\n        return self._hour\n\n    @property\n    def minute(self):\n        return self._minute\n\n    @property\n    def second(self):\n        return self._second\n\n    @property\n    def microsecond(self):\n        return self._microsecond\n\n    @property\n    def tzinfo(self):\n        return self._tzinfo\n\n    @property\n    def fold(self):\n        return self._fold\n\n    def utcoffset(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.utcoffset(None)\n\n    def dst(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.dst(None)\n\n    def tzname(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.tzname(None)\n\n    def isoformat(self, timespec: str = "auto"):\n        result = "%02d:%02d:%02d" % (self._hour, self._minute,\n                                     self._second)\n        if timespec == "auto":\n            if self._microsecond:\n                result += ".%06d" % self._microsecond\n        elif timespec == "microseconds":\n            result += ".%06d" % self._microsecond\n        elif timespec == "milliseconds":\n            result += ".%03d" % (self._microsecond // 1000)\n        elif timespec == "seconds":\n            pass\n        elif timespec == "minutes":\n            result = result[:5]\n        elif timespec == "hours":\n            result = result[:2]\n        else:\n            raise ValueError("Unknown timespec value")\n        offset = self.utcoffset()\n        if offset is not None:\n            result += _format_offset(int(offset.total_seconds()))\n        return result\n\n    def __str__(self):\n        return self.isoformat()\n\n    def __repr__(self):\n        parts: list[str] = [str(self._hour), str(self._minute)]\n        if self._second or self._microsecond:\n            parts.append(str(self._second))\n        if self._microsecond:\n            parts.append(str(self._microsecond))\n        result = "datetime.time(" + ", ".join(parts)\n        if self._tzinfo is not None:\n            result += ", tzinfo=" + repr(self._tzinfo)\n        return result + ")"\n\n    def strftime(self, format: str):\n        return time_module_strftime(format, self)\n\n    def replace(self, hour: int = -1, minute: int = -1,\n                second: int = -1, microsecond: int = -1,\n                tzinfo: timezone = None, fold: int = -1):\n        # tzinfo=None keeps the existing tzinfo (documented: cannot\n        # clear tzinfo via replace in this shim)\n        return time(self._hour if hour < 0 else hour,\n                    self._minute if minute < 0 else minute,\n                    self._second if second < 0 else second,\n                    self._microsecond if microsecond < 0 else microsecond,\n                    self._tzinfo if tzinfo is None else tzinfo,\n                    self._fold if fold < 0 else fold)\n\n    @classmethod\n    def fromisoformat(cls, time_string: str):\n        parsed = _parse_iso_time(time_string.strip())\n        return time(parsed[0], parsed[1], parsed[2], parsed[3],\n                    parsed[4])\n\n    def _cmp_key(self):\n        offset = self.utcoffset()\n        base = ((self._hour * 60 + self._minute) * 60 + self._second) \\\n            * 1000000 + self._microsecond\n        if offset is None:\n            return base\n        return base - int(offset.total_seconds()) * 1000000\n\n    def __eq__(self, other: time):\n        return self._cmp_key() == other._cmp_key() \\\n            and (self.utcoffset() is None) == (other.utcoffset() is None)\n\n    def __lt__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() < other._cmp_key()\n\n    def __le__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() <= other._cmp_key()\n\n    def __gt__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() > other._cmp_key()\n\n    def __ge__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() >= other._cmp_key()\n\n    def __hash__(self):\n        return hash(self._cmp_key())\n\n\ntime.min = time(0, 0, 0)\ntime.max = time(23, 59, 59, 999999)\ntime.resolution = timedelta(microseconds=1)\n\n\ndef time_module_strftime(format: str, t: time):\n    parts = (2000, 1, 1, t.hour, t.minute, t.second, 5, 1, -1)\n    return _time.strftime(format, parts)\n\n\ndef _parse_iso_time(text: str):\n    # returns (hour, minute, second, microsecond, tzinfo)\n    tz: timezone = None\n    body = text\n    if body.endswith("Z") or body.endswith("z"):\n        tz = timezone.utc\n        body = body[:-1]\n    else:\n        # offset sign after the time part\n        for i in range(len(body) - 1, 0, -1):\n            if body[i] in "+-":\n                offset_text = body[i:]\n                body = body[:i]\n                sign = 1 if offset_text[0] == "+" else -1\n                digits = offset_text[1:].replace(":", "")\n                if len(digits) == 2:\n                    digits += "00"\n                oh = int(digits[0:2])\n                om = int(digits[2:4]) if len(digits) >= 4 else 0\n                osec = int(digits[4:6]) if len(digits) >= 6 else 0\n                tz = timezone(timedelta(\n                    seconds=sign * (oh * 3600 + om * 60 + osec)))\n                break\n    microsecond = 0\n    if "." in body:\n        body, _sep, frac = body.partition(".")\n        frac = (frac + "000000")[:6]\n        microsecond = int(frac)\n    if ":" in body:\n        fields = body.split(":")\n        hour = int(fields[0])\n        minute = int(fields[1]) if len(fields) > 1 else 0\n        second = int(fields[2]) if len(fields) > 2 else 0\n    else:\n        digits = body\n        hour = int(digits[0:2])\n        minute = int(digits[2:4]) if len(digits) >= 4 else 0\n        second = int(digits[4:6]) if len(digits) >= 6 else 0\n    return (hour, minute, second, microsecond, tz)\n\n\nclass datetime(date):\n    def __init__(self, year: int, month: int, day: int,\n                 hour: int = 0, minute: int = 0, second: int = 0,\n                 microsecond: int = 0, tzinfo: timezone = None,\n                 fold: int = 0):\n        super().__init__(year, month, day)\n        _check_time(hour, minute, second, microsecond)\n        if fold not in (0, 1):\n            raise ValueError("fold must be either 0 or 1")\n        self._hour = hour\n        self._minute = minute\n        self._second = second\n        self._microsecond = microsecond\n        self._tzinfo = tzinfo\n        self._fold = fold\n\n    @property\n    def hour(self):\n        return self._hour\n\n    @property\n    def minute(self):\n        return self._minute\n\n    @property\n    def second(self):\n        return self._second\n\n    @property\n    def microsecond(self):\n        return self._microsecond\n\n    @property\n    def tzinfo(self):\n        return self._tzinfo\n\n    @property\n    def fold(self):\n        return self._fold\n\n    @classmethod\n    def now(cls, tz: timezone = None):\n        stamp = _time.time()\n        if tz is None:\n            parts = _time.localtime(stamp)\n            micro = int((stamp - int(stamp)) * 1000000)\n            return datetime(parts[0], parts[1], parts[2], parts[3],\n                            parts[4], parts[5], micro)\n        return datetime.fromtimestamp(stamp, tz)\n\n    @classmethod\n    def utcnow(cls):\n        parts = _time.gmtime()\n        stamp = _time.time()\n        micro = int((stamp - int(stamp)) * 1000000)\n        return datetime(parts[0], parts[1], parts[2], parts[3],\n                        parts[4], parts[5], micro)\n\n    @classmethod\n    def today(cls):\n        return datetime.now()\n\n    @classmethod\n    def fromtimestamp(cls, timestamp: float, tz: timezone = None):\n        micro = int(round((timestamp - int(timestamp)) * 1000000))\n        if micro == 1000000:\n            timestamp += 1\n            micro = 0\n        if timestamp < 0 and micro:\n            micro = 1000000 - micro\n        if tz is None:\n            parts = _time.localtime(timestamp)\n            return datetime(parts[0], parts[1], parts[2], parts[3],\n                            parts[4], parts[5], micro)\n        offset = int(tz.utcoffset(None).total_seconds())\n        parts = _time.gmtime(timestamp + offset)\n        return datetime(parts[0], parts[1], parts[2], parts[3],\n                        parts[4], parts[5], micro, tz)\n\n    @classmethod\n    def utcfromtimestamp(cls, timestamp: float):\n        return _utcfromtimestamp(timestamp)\n\n    @classmethod\n    def combine(cls, day: date, tm: time, tzinfo: timezone = None):\n        tz = tzinfo if tzinfo is not None else tm.tzinfo\n        return datetime(day.year, day.month, day.day, tm.hour,\n                        tm.minute, tm.second, tm.microsecond, tz,\n                        tm.fold)\n\n    @classmethod\n    def fromisoformat(cls, date_string: str):\n        text = date_string.strip()\n        # split date and time at T or space\n        sep_index = -1\n        for i in range(len(text)):\n            if text[i] in "T ":\n                sep_index = i\n                break\n        if sep_index < 0:\n            d = date.fromisoformat(text)\n            return datetime(d.year, d.month, d.day)\n        d = date.fromisoformat(text[:sep_index])\n        parsed = _parse_iso_time(text[sep_index + 1:])\n        return datetime(d.year, d.month, d.day, parsed[0], parsed[1],\n                        parsed[2], parsed[3], parsed[4])\n\n    @classmethod\n    def strptime(cls, date_string: str, format: str):\n        parts = _time.strptime(date_string, format)\n        return datetime(parts[0], parts[1], parts[2], parts[3],\n                        parts[4], parts[5])\n\n    def date(self):\n        return date(self._year, self._month, self._day)\n\n    def time(self):\n        return time(self._hour, self._minute, self._second,\n                    self._microsecond)\n\n    def timetz(self):\n        return time(self._hour, self._minute, self._second,\n                    self._microsecond, self._tzinfo, self._fold)\n\n    def utcoffset(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.utcoffset(self)\n\n    def dst(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.dst(self)\n\n    def tzname(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.tzname(self)\n\n    def _epoch_seconds(self):\n        days = self.toordinal() - _ymd_to_ordinal(1970, 1, 1)\n        return (days * 86400 + self._hour * 3600 + self._minute * 60\n                + self._second)\n\n    def timestamp(self):\n        offset = self.utcoffset()\n        if offset is not None:\n            return (self._epoch_seconds()\n                    - offset.total_seconds()\n                    + self._microsecond / 1000000.0)\n        # naive: interpret as local time\n        parts = (self._year, self._month, self._day, self._hour,\n                 self._minute, self._second, self.weekday(),\n                 self.toordinal() - _days_before_year(self._year), -1)\n        return _time.mktime(parts) + self._microsecond / 1000000.0\n\n    def astimezone(self, tz: timezone = None):\n        if self._tzinfo is None:\n            stamp = self.timestamp()\n            if tz is None:\n                return datetime.fromtimestamp(stamp).astimezone()\n            return datetime.fromtimestamp(stamp, tz)\n        stamp = self.timestamp()\n        if tz is None:\n            parts = _time.localtime(stamp)\n            # local offset\n            utc_parts = _time.gmtime(stamp)\n            local_epoch = _ymd_to_ordinal(parts[0], parts[1], parts[2])\n            utc_epoch = _ymd_to_ordinal(utc_parts[0], utc_parts[1],\n                                        utc_parts[2])\n            offset_seconds = ((local_epoch - utc_epoch) * 86400\n                              + (parts[3] - utc_parts[3]) * 3600\n                              + (parts[4] - utc_parts[4]) * 60\n                              + (parts[5] - utc_parts[5]))\n            local_tz = timezone(timedelta(seconds=offset_seconds))\n            return datetime(parts[0], parts[1], parts[2], parts[3],\n                            parts[4], parts[5], self._microsecond,\n                            local_tz)\n        return datetime.fromtimestamp(stamp, tz)\n\n    def isoformat(self, sep: str = "T", timespec: str = "auto"):\n        result = self.date().isoformat() + sep + "%02d:%02d:%02d" % (\n            self._hour, self._minute, self._second)\n        if timespec == "auto":\n            if self._microsecond:\n                result += ".%06d" % self._microsecond\n        elif timespec == "microseconds":\n            result += ".%06d" % self._microsecond\n        elif timespec == "milliseconds":\n            result += ".%03d" % (self._microsecond // 1000)\n        elif timespec == "seconds":\n            pass\n        elif timespec == "minutes":\n            result = result[:len(result) - 3]\n        elif timespec == "hours":\n            result = result[:len(result) - 6]\n        else:\n            raise ValueError("Unknown timespec value")\n        offset = self.utcoffset()\n        if offset is not None:\n            result += _format_offset(int(offset.total_seconds()))\n        return result\n\n    def __str__(self):\n        return self.isoformat(sep=" ")\n\n    def __repr__(self):\n        parts: list[str] = [str(self._year), str(self._month),\n                            str(self._day)]\n        if self._hour or self._minute or self._second \\\n                or self._microsecond:\n            parts.append(str(self._hour))\n            parts.append(str(self._minute))\n            if self._second or self._microsecond:\n                parts.append(str(self._second))\n            if self._microsecond:\n                parts.append(str(self._microsecond))\n        result = "datetime.datetime(" + ", ".join(parts)\n        if self._tzinfo is not None:\n            result += ", tzinfo=" + repr(self._tzinfo)\n        return result + ")"\n\n    def ctime(self):\n        return _time.asctime(self.timetuple())\n\n    def timetuple(self):\n        offset = self.utcoffset()\n        dst = -1\n        if offset is not None:\n            dst = 0\n        return (self._year, self._month, self._day, self._hour,\n                self._minute, self._second, self.weekday(),\n                self.toordinal() - _days_before_year(self._year), dst)\n\n    def utctimetuple(self):\n        if self._tzinfo is None:\n            return self.timetuple()\n        utc = self.astimezone(timezone.utc)\n        return (utc.year, utc.month, utc.day, utc.hour, utc.minute,\n                utc.second, utc.weekday(),\n                utc.toordinal() - _days_before_year(utc.year), 0)\n\n    def strftime(self, format: str):\n        result = _time.strftime(format, self.timetuple())\n        # %z / %Z for aware datetimes (time shim leaves them empty\n        # or local); patch them here.\n        offset = self.utcoffset()\n        if "%z" in format:\n            if offset is None:\n                ztext = ""\n            else:\n                total = int(offset.total_seconds())\n                sign = "+" if total >= 0 else "-"\n                total = abs(total)\n                ztext = sign + "%02d%02d" % (total // 3600,\n                                             (total % 3600) // 60)\n            result = result.replace("%z", ztext)\n        if "%Z" in format:\n            name = self.tzname()\n            result = result.replace("%Z", name if name else "")\n        if "%f" in format:\n            result = result.replace("%f", "%06d" % self._microsecond)\n        return result\n\n    def replace(self, year: int = -1, month: int = -1, day: int = -1,\n                hour: int = -1, minute: int = -1, second: int = -1,\n                microsecond: int = -1, tzinfo: timezone = None,\n                fold: int = -1):\n        # tzinfo=None keeps existing tzinfo (documented limitation)\n        return datetime(\n            self._year if year < 0 else year,\n            self._month if month < 0 else month,\n            self._day if day < 0 else day,\n            self._hour if hour < 0 else hour,\n            self._minute if minute < 0 else minute,\n            self._second if second < 0 else second,\n            self._microsecond if microsecond < 0 else microsecond,\n            self._tzinfo if tzinfo is None else tzinfo,\n            self._fold if fold < 0 else fold)\n\n    def _total_us(self):\n        return (self.toordinal() * 86400 * 1000000\n                + ((self._hour * 60 + self._minute) * 60 + self._second)\n                * 1000000 + self._microsecond)\n\n    def __add__(self, other: timedelta):\n        total = self._total_us() + other._total_us()\n        return _datetime_from_us(total, self._tzinfo)\n\n    def __sub__(self, other: timedelta):\n        return _datetime_from_us(self._total_us() - other._total_us(),\n                                 self._tzinfo)\n\n    def __sub_datetime(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t subtract offset-naive and "\n                            "offset-aware datetimes")\n        return timedelta(microseconds=self._cmp_us() - other._cmp_us())\n\n    def __sub_date(self, other: date):\n        raise TypeError(\n            "unsupported operand type(s) for -: \'datetime.datetime\' "\n            "and \'datetime.date\'")\n\n    def __eq__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            return False\n        return self._cmp_us() == other._cmp_us()\n\n    def _cmp_us(self):\n        offset = self.utcoffset()\n        total = self._total_us()\n        if offset is not None:\n            total -= int(offset.total_seconds()) * 1000000\n        return total\n\n    def __lt__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() < other._cmp_us()\n\n    def __le__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() <= other._cmp_us()\n\n    def __gt__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() > other._cmp_us()\n\n    def __ge__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() >= other._cmp_us()\n\n    def __hash__(self):\n        return hash(self._cmp_us())\n\n\ndef _utcfromtimestamp(timestamp: float):\n    parts = _time.gmtime(timestamp)\n    micro = int(round((timestamp - int(timestamp)) * 1000000))\n    if timestamp < 0 and micro:\n        micro = 1000000 - micro\n    return datetime(parts[0], parts[1], parts[2], parts[3], parts[4],\n                    parts[5], micro)\n\n\ndef _datetime_from_us(total_us: int, tz: timezone):\n    day_us = 86400 * 1000000\n    ordinal = total_us // day_us\n    remainder = total_us - ordinal * day_us\n    year, month, day = _ordinal_to_ymd(ordinal)\n    seconds = remainder // 1000000\n    micro = remainder % 1000000\n    return datetime(year, month, day, seconds // 3600,\n                    (seconds % 3600) // 60, seconds % 60, micro, tz)\n\n\ndatetime.min = datetime(1, 1, 1)\ndatetime.max = datetime(9999, 12, 31, 23, 59, 59, 999999)\ndatetime.resolution = timedelta(microseconds=1)\n'
 
@@ -24304,11 +24304,182 @@ async def _run_shutdown(app: Any) -> None:
 def serve_asgi(app: Any, host: str = "127.0.0.1", port: int = 8000,
                ssl_context: Any = None, log: Any = None,
                should_exit: Any = None) -> None:
-    """Sequential real HTTP + WebSocket ASGI server.
+    """Real HTTP + WebSocket ASGI server, Connection: close.
 
-    One connection at a time; Connection: close.  ssl_context is
-    duck-typed: wrap_socket(sock, server_side=True) -> socket-like
-    with recv/sendall/close (provided by the ssl shim)."""
+    Standalone pyaot serves connections concurrently: each one is a
+    task on the asyncio shim's event loop, and a socket read or write
+    that would block suspends only that task until its fd is ready,
+    so slow clients, streaming responses and WebSockets do not hold
+    up other connections.  ssl_context is duck-typed:
+    wrap_socket(sock, server_side=True) -> socket-like with
+    recv/sendall/close (provided by the ssl shim)."""
+    try:
+        from asyncio import _suspend
+    except ImportError:
+        _serve_asgi_sequential(app, host, port, ssl_context, log,
+                               should_exit)
+        return
+    # run_coro also works when called from a running loop (uvicorn's
+    # Server.serve()): the server then runs as a task in that loop.
+    run_coro(_serve_concurrent(app, _handle_asgi_connection_async,
+                               True, host, port, ssl_context, log,
+                               should_exit, _suspend))
+
+
+class _CoopSocket:
+    """Non-blocking connection socket for the concurrent server: a
+    recv/send that would block suspends the current task until the
+    fd is ready (other connections keep running meanwhile)."""
+
+    def __init__(self, sock: Any, suspend: Any):
+        self._sock = sock
+        self._suspend = suspend
+        self._fd = sock.fileno()
+        sock.setblocking(False)
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def settimeout(self, timeout: Any) -> None:
+        pass
+
+    def getpeername(self) -> Any:
+        return self._sock.getpeername()
+
+    def recv(self, bufsize: int) -> bytes:
+        while True:
+            try:
+                return self._sock.recv(bufsize)
+            except BlockingIOError:
+                self._suspend(("fd", self._fd, 1))  # readable
+
+    def sendall(self, data: Any) -> None:
+        if isinstance(data, str):
+            data = data.encode()
+        view: bytes = bytes(data)
+        sent = 0
+        while sent < len(view):
+            try:
+                count = self._sock.send(view[sent:])
+            except BlockingIOError:
+                self._suspend(("fd", self._fd, 0))  # writable
+                continue
+            if count == 0:
+                raise ConnectionError("socket connection broken")
+            sent += count
+
+    def close(self) -> None:
+        self._sock.close()
+
+
+async def _serve_concurrent(app: Any, handle: Any, lifespan: bool,
+                           host: str, port: int, ssl_context: Any,
+                           log: Any, should_exit: Any,
+                           suspend: Any) -> None:
+    """Accept loop for serve_asgi/serve_wsgi: one task per connection,
+    handle(app, conn, host, port, scheme, log) sync or async."""
+    scheme = "https" if ssl_context is not None else "http"
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        server_sock.setsockopt(socket.SOL_SOCKET,
+                               socket.SO_REUSEADDR, 1)
+    except Exception:
+        pass
+    server_sock.bind((host, int(port)))
+    server_sock.listen(128)
+    server_sock.setblocking(False)
+    if log is not None:
+        log("Serving on " + scheme + "://" + str(host) + ":" +
+            str(port))
+    if lifespan:
+        try:
+            await _run_startup(app)
+        except Exception:
+            pass
+    state = {"stop": False}
+
+    async def watch_exit() -> None:
+        # should_exit is polled; on exit, a connection to ourselves
+        # wakes the accept loop waiting for the listening fd.
+        while not state["stop"]:
+            await asyncio.sleep(0.5)
+            if should_exit is not None and should_exit():
+                state["stop"] = True
+                try:
+                    waker = socket.socket(socket.AF_INET,
+                                          socket.SOCK_STREAM)
+                    waker.connect(("127.0.0.1" if host in
+                                   ("", "0.0.0.0") else host,
+                                   int(port)))
+                    waker.close()
+                except Exception:
+                    pass
+
+    watcher = asyncio.create_task(watch_exit())
+    try:
+        while not state["stop"]:
+            try:
+                accepted = server_sock.accept()
+            except BlockingIOError:
+                suspend(("fd", server_sock.fileno(), 1))  # readable
+                continue
+            except OSError as exc:
+                if log is not None:
+                    log("accept error: " + repr(exc))
+                await asyncio.sleep(0.05)
+                continue
+            if state["stop"]:
+                accepted[0].close()
+                break
+            asyncio.create_task(_serve_one(
+                app, handle, accepted[0], host, port, scheme, log,
+                ssl_context, suspend))
+    finally:
+        state["stop"] = True
+        watcher.cancel()
+        if lifespan:
+            try:
+                await _run_shutdown(app)
+            except Exception:
+                pass
+        try:
+            server_sock.close()
+        except Exception:
+            pass
+
+
+async def _serve_one(app: Any, handle: Any, raw: Any, host: str,
+                     port: int, scheme: str, log: Any,
+                     ssl_context: Any, suspend: Any) -> None:
+    conn: Any = raw
+    try:
+        if ssl_context is not None:
+            # The ssl shim's handshake and records are blocking:
+            # wait (cooperatively) for the client's first bytes, then
+            # serve this connection on the blocking TLS socket.
+            raw.setblocking(False)
+            suspend(("fd", raw.fileno(), 1))  # readable
+            raw.setblocking(True)
+            conn = ssl_context.wrap_socket(raw, server_side=True)
+        else:
+            conn = _CoopSocket(raw, suspend)
+        result = handle(app, conn, host, port, scheme, log)
+        if is_awaitable(result):
+            await result
+    except Exception as exc:
+        if log is not None:
+            log("connection error: " + repr(exc))
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _serve_asgi_sequential(app: Any, host: str = "127.0.0.1", port: int = 8000,
+               ssl_context: Any = None, log: Any = None,
+               should_exit: Any = None) -> None:
+    """Sequential fallback (CPython, where the asyncio shim's
+    stackful suspend is not available): one connection at a time."""
     scheme = "https" if ssl_context is not None else "http"
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -24365,6 +24536,13 @@ def serve_asgi(app: Any, host: str = "127.0.0.1", port: int = 8000,
 def _handle_asgi_connection(app: Any, conn: Any, host: str,
                             port: int, scheme: str,
                             log: Any) -> None:
+    run_coro(_handle_asgi_connection_async(app, conn, host, port,
+                                           scheme, log))
+
+
+async def _handle_asgi_connection_async(app: Any, conn: Any, host: str,
+                                        port: int, scheme: str,
+                                        log: Any) -> None:
     try:
         conn.settimeout(30)
     except Exception:
@@ -24376,7 +24554,7 @@ def _handle_asgi_connection(app: Any, conn: Any, host: str,
     if log is not None:
         log(request.method + " " + request.path)
     if _is_websocket_request(request):
-        _handle_websocket(app, conn, request)
+        await _handle_websocket_async(app, conn, request)
         return
     scope = scope_from_request(request, app)
     body_sent = [False]
@@ -24390,7 +24568,7 @@ def _handle_asgi_connection(app: Any, conn: Any, host: str,
 
     sender = _AsgiSender(conn, request)
     try:
-        run_coro(app(scope, receive, sender.send))
+        await app(scope, receive, sender.send)
     except Exception as exc:
         if log is not None:
             log("app error: " + repr(exc))
@@ -24407,6 +24585,11 @@ def _handle_asgi_connection(app: Any, conn: Any, host: str,
 
 
 def _handle_websocket(app: Any, conn: Any, request: Any) -> None:
+    run_coro(_handle_websocket_async(app, conn, request))
+
+
+async def _handle_websocket_async(app: Any, conn: Any,
+                                  request: Any) -> None:
     ws = WSConnection(conn, request._reader)
     headers: Any = []
     for pair in request.headers._pairs:
@@ -24474,7 +24657,7 @@ def _handle_websocket(app: Any, conn: Any, request: Any) -> None:
                 ws.send_close(code, reason)
 
     try:
-        run_coro(app(scope, receive, send))
+        await app(scope, receive, send)
     except WebSocketDisconnect:
         pass
     except Exception:
@@ -24487,7 +24670,24 @@ def _handle_websocket(app: Any, conn: Any, request: Any) -> None:
 def serve_wsgi(app: Any, host: str = "127.0.0.1", port: int = 8000,
                ssl_context: Any = None, log: Any = None,
                should_exit: Any = None) -> None:
-    """Sequential WSGI server (for the Flask/Werkzeug shims)."""
+    """WSGI server for the Flask/Werkzeug shims; concurrent like
+    serve_asgi (socket I/O of one connection never blocks the others;
+    the WSGI app itself is synchronous code)."""
+    try:
+        from asyncio import _suspend
+    except ImportError:
+        _serve_wsgi_sequential(app, host, port, ssl_context, log,
+                               should_exit)
+        return
+    run_coro(_serve_concurrent(app, _handle_wsgi_connection, False,
+                               host, port, ssl_context, log,
+                               should_exit, _suspend))
+
+
+def _serve_wsgi_sequential(app: Any, host: str = "127.0.0.1", port: int = 8000,
+               ssl_context: Any = None, log: Any = None,
+               should_exit: Any = None) -> None:
+    """Sequential fallback of serve_wsgi (CPython)."""
     scheme = "https" if ssl_context is not None else "http"
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -27741,14 +27941,16 @@ from starlette.staticfiles import StaticFiles
 _FLASK = r'''
 # flask subset (embedded pyaot shim, standalone only; also runs on CPython).
 #
-# Self-contained: real HTTP via the socket shim, sequential (one request at
-# a time; threaded=True is accepted and ignored).  A sibling
+# Self-contained: real HTTP via the socket shim; connections are served
+# concurrently as asyncio-shim tasks (threaded=True is accepted and
+# ignored).  A sibling
 # _pyaot_webcore module is NOT required; if present it is only consulted
 # for pattern matching via getattr fallbacks, and any mismatch falls back
 # to the matcher in this file.
 #
 # Limits (documented, never faked): no TLS in app.run(), no reloader, no
-# thread-local contexts (single global context, sequential serving),
+# thread-local contexts (single global context; safe because dispatch
+# runs without switching tasks),
 # session cookie is unsigned base64 JSON (not secure; do not trust it),
 # template engine is a minimal Jinja subset with autoescape OFF, no
 # signals, no CLI, url_for only for registered endpoints.
@@ -30156,7 +30358,8 @@ class Flask:
 
     def run(self, host=None, port=None, debug=None, threaded=False,
             processes=1, use_reloader=False, **options):
-        # Sequential server; threaded/processes/reloader accepted+ignored,
+        # Concurrent server (asyncio-shim tasks); threaded/processes/
+        # reloader accepted+ignored,
         # debug only sets the flag (no debugger, no reloader).
         if debug is not None:
             self.debug = debug
@@ -30256,29 +30459,97 @@ def _write_response(conn, resp, method="GET"):
             conn.sendall(data)
 
 
+class _CoopConn:
+    # Non-blocking connection: a recv/send that would block suspends
+    # this connection's task (asyncio shim) until the fd is ready.
+    def __init__(self, sock, suspend):
+        self._sock = sock
+        self._suspend = suspend
+        self._fd = sock.fileno()
+        sock.setblocking(False)
+
+    def recv(self, n):
+        while True:
+            try:
+                return self._sock.recv(n)
+            except BlockingIOError:
+                self._suspend(("fd", self._fd, 1))  # readable
+
+    def sendall(self, data):
+        view = bytes(data)
+        sent = 0
+        while sent < len(view):
+            try:
+                sent += self._sock.send(view[sent:])
+            except BlockingIOError:
+                self._suspend(("fd", self._fd, 0))  # writable
+
+    def close(self):
+        self._sock.close()
+
+
+def _serve_conn(app, conn):
+    # Dispatch is synchronous: the single global request context is
+    # never shared, because tasks only switch during socket I/O.
+    try:
+        req = _read_http_request(conn)
+        if req is not None:
+            resp = app.full_dispatch_request(req)
+            _write_response(conn, resp, req.method)
+    except Exception as e:
+        sys.stderr.write("flask shim serve error: " + repr(e) + "\n")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+async def _serve_conn_task(app, conn):
+    _serve_conn(app, conn)
+
+
+async def _serve_concurrent(app, srv, suspend):
+    import asyncio
+    srv.setblocking(False)
+    while True:
+        try:
+            conn = srv.accept()[0]
+        except BlockingIOError:
+            suspend(("fd", srv.fileno(), 1))  # readable
+            continue
+        asyncio.create_task(_serve_conn_task(app, _CoopConn(conn, suspend)))
+
+
+def _task_suspend():
+    # The asyncio shim's stackful suspend (standalone pyaot); None on
+    # CPython, which serves sequentially.
+    try:
+        from asyncio import _suspend
+    except ImportError:
+        return None
+    return _suspend
+
+
 def serve(app, host, port):
     family = socket.AF_INET6 if ":" in str(host) else socket.AF_INET
     srv = socket.socket(family, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((host, int(port)))
     srv.listen(128)
+    suspend = _task_suspend()
     sys.stderr.write(" * Running on http://" + str(host) + ":" +
-                     str(port) + "/ (pyaot flask shim, sequential)\n")
+                     str(port) + "/ (pyaot flask shim" +
+                     (", sequential" if suspend is None else "") + ")\n")
     try:
+        if suspend is not None:
+            # Standalone pyaot: one asyncio-shim task per connection,
+            # so a slow or stalled client does not block the others.
+            import asyncio
+            asyncio.run(_serve_concurrent(app, srv, suspend))
+            return
         while True:
-            conn = srv.accept()[0]
-            try:
-                req = _read_http_request(conn)
-                if req is not None:
-                    resp = app.full_dispatch_request(req)
-                    _write_response(conn, resp, req.method)
-            except Exception as e:
-                sys.stderr.write("flask shim serve error: " + repr(e) + "\n")
-            finally:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            _serve_conn(app, srv.accept()[0])
     finally:
         srv.close()
 
@@ -40233,265 +40504,6 @@ __all__ = ["Request", "Response", "abort"]
 '''
 
 
-_HEADROOM = r'''
-# headroom stub (embedded pyaot shim, standalone): the real
-# headroom-ai package is not available standalone; compress()
-# raises clearly instead of faking compression.  g4f's
-# integration is fail-open and catches this.
-from typing import Any
-
-
-def compress(messages: Any, **kwargs) -> Any:
-    raise NotImplementedError(
-        "headroom stub: prompt compression is not available "
-        "standalone (install headroom-ai and use --ffi)")
-
-
-__all__ = ["compress"]
-'''
-
-_GPT4ALL = r'''
-# gpt4all stub (embedded pyaot shim, standalone): local model
-# inference is not available standalone; construction raises
-# clearly instead of faking generation.
-from typing import Any
-
-
-class GPT4All:
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "gpt4all stub: local model inference is not "
-            "available standalone (install gpt4all and use --ffi)")
-
-    @staticmethod
-    def download_model(model_name: Any = None,
-                       model_path: Any = None, **kwargs) -> Any:
-        raise NotImplementedError(
-            "gpt4all stub: model download is not available "
-            "standalone (install gpt4all and use --ffi)")
-
-
-__all__ = ["GPT4All"]
-'''
-
-_LANGCHAIN_COMMUNITY = r'''
-# langchain_community stub (embedded pyaot shim, standalone).
-from typing import Any
-
-__all__: Any = []
-'''
-
-_LANGCHAIN_CHAT_MODELS = r'''
-# langchain_community.chat_models stub (standalone).
-from typing import Any
-
-__all__: Any = []
-'''
-
-_LANGCHAIN_OPENAI = r'''
-# langchain_community.chat_models.openai stub (standalone):
-# ChatOpenAI is subclassable so integration modules compile;
-# constructing/using it raises clearly.
-from typing import Any
-
-
-class BaseMessage:
-    content: Any = ""
-    role: Any = ""
-
-    def __init__(self, content: Any = "", **kwargs):
-        self.content = content
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-def convert_message_to_dict(message: Any) -> Any:
-    raise NotImplementedError(
-        "langchain_community stub: convert_message_to_dict is "
-        "not available standalone (use --ffi)")
-
-
-class ChatOpenAI:
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "langchain_community stub: ChatOpenAI is not "
-            "available standalone (use --ffi)")
-
-
-__all__ = ["ChatOpenAI", "BaseMessage", "convert_message_to_dict"]
-'''
-
-_PYDANTIC_AI = r'''
-# pydantic_ai stub (embedded pyaot shim, standalone): message
-# part containers store their fields; model inference raises
-# clearly instead of faking responses.
-from typing import Any
-
-
-class ModelResponsePart:
-    def __init__(self, *args, **kwargs):
-        self.args = args
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-class ThinkingPart(ModelResponsePart):
-    id: Any = None
-    content: Any = ""
-    provider_name: Any = None
-
-    def __init__(self, content: Any = "", id: Any = None,
-                 provider_name: Any = None, **kwargs):
-        self.content = content
-        self.id = id
-        self.provider_name = provider_name
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-class TextPart(ModelResponsePart):
-    content: Any = ""
-
-    def __init__(self, content: Any = "", **kwargs):
-        self.content = content
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-class ToolCallPart(ModelResponsePart):
-    tool_name: Any = ""
-    args: Any = None
-    tool_call_id: Any = None
-
-    def __init__(self, tool_name: Any = "", args: Any = None,
-                 tool_call_id: Any = None, **kwargs):
-        self.tool_name = tool_name
-        self.args = args
-        self.tool_call_id = tool_call_id
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-__all__ = ["ModelResponsePart", "ThinkingPart", "TextPart",
-           "ToolCallPart"]
-'''
-
-_PYDANTIC_AI_USAGE = r'''
-# pydantic_ai.usage stub (standalone): token counts stored.
-from typing import Any
-
-
-class RequestUsage:
-    input_tokens: Any = 0
-    output_tokens: Any = 0
-
-    def __init__(self, input_tokens: Any = 0,
-                 output_tokens: Any = 0, **kwargs):
-        self.input_tokens = input_tokens
-        self.output_tokens = output_tokens
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-__all__ = ["RequestUsage"]
-'''
-
-_PYDANTIC_AI_MODELS = r'''
-# pydantic_ai.models stub (standalone).
-from typing import Any
-
-KnownModelName = str
-
-
-class Model:
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "pydantic_ai stub: Model is not available "
-            "standalone (use --ffi)")
-
-
-class ModelResponse:
-    parts: Any = None
-    usage: Any = None
-    model_name: Any = None
-    timestamp: Any = None
-    provider_details: Any = None
-    provider_response_id: Any = None
-    provider_name: Any = None
-    finish_reason: Any = None
-
-    def __init__(self, parts: Any = None, usage: Any = None,
-                 model_name: Any = None, timestamp: Any = None,
-                 provider_details: Any = None,
-                 provider_response_id: Any = None,
-                 provider_name: Any = None,
-                 finish_reason: Any = None, **kwargs):
-        self.parts = parts
-        self.usage = usage
-        self.model_name = model_name
-        self.timestamp = timestamp
-        self.provider_details = provider_details
-        self.provider_response_id = provider_response_id
-        self.provider_name = provider_name
-        self.finish_reason = finish_reason
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-def infer_model(model: Any, **kwargs) -> Any:
-    raise NotImplementedError(
-        "pydantic_ai stub: infer_model is not available "
-        "standalone (use --ffi)")
-
-
-__all__ = ["Model", "ModelResponse", "KnownModelName",
-           "infer_model"]
-'''
-
-_PYDANTIC_AI_OPENAI = r'''
-# pydantic_ai.models.openai stub (standalone): OpenAIChatModel
-# is subclassable so integration modules compile; the base
-# constructor raises clearly.
-import datetime
-from typing import Any
-
-OpenAISystemPromptRole = str
-NOT_GIVEN: Any = None
-
-
-def _now_utc() -> Any:
-    return datetime.datetime.now(datetime.timezone.utc)
-
-
-def replace(obj: Any, **changes) -> Any:
-    for key in changes:
-        setattr(obj, key, changes[key])
-    return obj
-
-
-def split_content_into_text_and_thinking(content: Any,
-                                         thinking_tags: Any = None) -> Any:
-    raise NotImplementedError(
-        "pydantic_ai stub: split_content_into_text_and_thinking "
-        "is not available standalone (use --ffi)")
-
-
-class OpenAIChatModel:
-    profile: Any = None
-    system: Any = None
-
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "pydantic_ai stub: OpenAIChatModel is not "
-            "available standalone (use --ffi)")
-
-
-__all__ = ["OpenAIChatModel", "OpenAISystemPromptRole",
-           "_now_utc", "split_content_into_text_and_thinking",
-           "replace", "NOT_GIVEN"]
-'''
-
-
 _YARL = r'''
 # yarl subset (embedded pyaot shim, standalone): URL parsing and
 # manipulation (scheme/host/port/path/query/fragment, joinpath,
@@ -50263,8 +50275,8 @@ def yiq_to_rgb(y: float, i: float, q: float) -> Any:
 
 
 def rgb_to_hls(r: float, g: float, b: float) -> Any:
-    maxc = max(r, g, b)
-    minc = min(r, g, b)
+    maxc = max(max(r, g), b)
+    minc = min(min(r, g), b)
     sumc = maxc + minc
     rangec = maxc - minc
     l = sumc / 2.0
@@ -50311,8 +50323,8 @@ def hls_to_rgb(h: float, l: float, s: float) -> Any:
 
 
 def rgb_to_hsv(r: float, g: float, b: float) -> Any:
-    maxc = max(r, g, b)
-    minc = min(r, g, b)
+    maxc = max(max(r, g), b)
+    minc = min(min(r, g), b)
     v = maxc
     if minc == maxc:
         return (0.0, 0.0, v)
@@ -50766,41 +50778,53 @@ def _validate(message: Any, exceptions: Any) -> Any:
     return excs
 
 
+def _load(obj: Any, name: str) -> Any:
+    return getattr(obj, name, None)
+
+
 class BaseExceptionGroup(BaseException):
     def __new__(cls: Any, message: Any, exceptions: Any) -> Any:
         excs = _validate(message, exceptions)
-        if cls is BaseExceptionGroup:
+        if getattr(cls, "__name__", "") == \
+                "BaseExceptionGroup":
+            all_exception = True
             for exc in excs:
                 if not isinstance(exc, Exception):
+                    all_exception = False
                     break
-            else:
-                cls = ExceptionGroup
-        self: Any = BaseException.__new__(cls, message, excs)
-        self._message: Any = message
-        self._exceptions: Any = excs
-        return self
+            if all_exception:
+                return ExceptionGroup(message, exceptions)
+        return BaseException.__new__(cls, message, excs)
 
     def __init__(self, message: Any, exceptions: Any):
-        pass
+        excs = _validate(message, exceptions)
+        if type(self).__name__ == "ExceptionGroup":
+            for exc in excs:
+                if not isinstance(exc, Exception):
+                    raise TypeError(
+                        "Cannot nest BaseExceptions in an "
+                        "ExceptionGroup")
+        self._message: Any = message
+        self._exceptions: Any = tuple(excs)
 
     @property
     def message(self) -> Any:
-        return self._message
+        return _load(self, "_message")
 
     @property
     def exceptions(self) -> Any:
-        return self._exceptions
+        return _load(self, "_exceptions")
 
     def __str__(self) -> str:
-        return (self._message + " (" + str(len(self._exceptions)) +
+        return (_load(self, "_message") + " (" + str(len(_load(self, "_exceptions"))) +
                 " sub-exceptions)")
 
     def __repr__(self) -> str:
-        return (type(self).__name__ + "(" + repr(self._message) +
-                ", " + repr(list(self._exceptions)) + ")")
+        return (type(self).__name__ + "(" + repr(_load(self, "_message")) +
+                ", " + repr(list(_load(self, "_exceptions"))) + ")")
 
     def derive(self, exceptions: Any) -> Any:
-        return type(self)(self._message, list(exceptions))
+        return type(self)(_load(self, "_message"), list(exceptions))
 
     def subgroup(self, condition: Any) -> Any:
         match, _rest = self.split(condition)
@@ -50809,7 +50833,7 @@ class BaseExceptionGroup(BaseException):
     def split(self, condition: Any) -> Any:
         matched: Any = []
         rest: Any = []
-        for exc in self._exceptions:
+        for exc in _load(self, "_exceptions"):
             if isinstance(exc, BaseExceptionGroup):
                 sub_match, sub_rest = exc.split(condition)
                 if sub_match is not None:
@@ -50826,17 +50850,7 @@ class BaseExceptionGroup(BaseException):
 
 
 class ExceptionGroup(BaseExceptionGroup, Exception):
-    def __new__(cls: Any, message: Any, exceptions: Any) -> Any:
-        excs = _validate(message, exceptions)
-        for exc in excs:
-            if not isinstance(exc, Exception):
-                raise TypeError(
-                    "Cannot nest BaseExceptions in an "
-                    "ExceptionGroup")
-        self: Any = BaseException.__new__(cls, message, excs)
-        self._message: Any = message
-        self._exceptions: Any = excs
-        return self
+    pass
 
 
 def _matches(exc: Any, condition: Any) -> bool:
@@ -51180,7 +51194,7 @@ class MonkeyPatch:
         old = os.environ.get(name)
         self._undo.append(("env", name, old, old is not None))
         if name in os.environ:
-            del os.environ[name]
+            os.environ.pop(name, None)
 
     def undo(self) -> None:
         import os
@@ -51188,9 +51202,9 @@ class MonkeyPatch:
             target, name, old, existed = self._undo.pop()
             if target == "env":
                 if existed:
-                    os.environ[name] = old
-                elif name in os.environ:
-                    del os.environ[name]
+                    os.environ[str(name)] = old
+                elif str(name) in os.environ:
+                    os.environ.pop(str(name), None)
             elif existed:
                 setattr(target, name, old)
             else:
@@ -51386,11 +51400,41 @@ def _reconstructor(cls: Any, base: Any, state: Any) -> Any:
     return obj
 
 
+def _utf8_codepoints(data: bytes) -> Any:
+    points = []
+    i = 0
+    while i < len(data):
+        b0 = data[i]
+        if b0 < 0x80:
+            points.append(b0)
+            i += 1
+        elif b0 < 0xE0 and i + 1 < len(data):
+            points.append(((b0 & 0x1F) << 6) |
+                          (data[i + 1] & 0x3F))
+            i += 2
+        elif b0 < 0xF0 and i + 2 < len(data):
+            points.append(((b0 & 0x0F) << 12) |
+                          ((data[i + 1] & 0x3F) << 6) |
+                          (data[i + 2] & 0x3F))
+            i += 3
+        elif i + 3 < len(data):
+            points.append(((b0 & 0x07) << 18) |
+                          ((data[i + 1] & 0x3F) << 12) |
+                          ((data[i + 2] & 0x3F) << 6) |
+                          (data[i + 3] & 0x3F))
+            i += 4
+        else:
+            points.append(b0)
+            i += 1
+    return [0 if point == 0xE000 else point
+            for point in points]
+
+
 def _codecs_encode(text: Any, encoding: Any) -> Any:
     if encoding in ("latin1", "latin-1", "iso-8859-1"):
         out = bytearray()
-        for ch in text:
-            out.append(ord(ch) & 0xFF)
+        for code in _utf8_codepoints(text.encode("utf-8")):
+            out.append(code & 0xFF)
         return bytes(out)
     return text.encode(encoding)
 
@@ -51417,6 +51461,7 @@ class Pickler:
         self._out: Any = bytearray()
         self.memo: Any = {}
         self._memo_refs: Any = []
+        self._saving: Any = []
         self.dispatch_table: Any = None
         self.persistent_id: Any = None
 
@@ -51440,6 +51485,27 @@ class Pickler:
 
     def _get_memo(self, obj: Any) -> bool:
         idx = self.memo.get(id(obj))
+        if idx is None:
+            for pos in range(len(self._memo_refs)):
+                if self._memo_refs[pos] is obj:
+                    idx = pos
+                    break
+        if idx is None and isinstance(
+                obj, (list, dict, set)):
+            for ancestor, ancestor_idx in self._saving:
+                if type(ancestor).__name__ != \
+                        type(obj).__name__:
+                    continue
+                if len(obj) != len(ancestor):
+                    continue
+                items = obj.values() if isinstance(
+                    obj, dict) else obj
+                for item in items:
+                    if item is ancestor or item is obj:
+                        idx = ancestor_idx
+                        break
+                if idx is not None:
+                    break
         if idx is None:
             return False
         if self.protocol >= 1:
@@ -51511,13 +51577,14 @@ class Pickler:
         else:
             # Minimal two's-complement little-endian.
             nbytes = 1
-            while True:
-                try:
-                    data = obj.to_bytes(nbytes, "little",
-                                        signed=True)
-                    break
-                except OverflowError:
-                    nbytes += 1
+            value = obj
+            while value >= 128 or value < -128:
+                value >>= 8
+                nbytes += 1
+            out = bytearray()
+            for i in range(nbytes):
+                out.append((obj >> (8 * i)) & 0xFF)
+            data = bytes(out)
             if nbytes < 256:
                 self._write(b"\x8a" + struct.pack("B", nbytes) + data)
             else:
@@ -51546,9 +51613,8 @@ class Pickler:
             return
         if self.protocol == 0:
             out = bytearray(b"V")
-            for ch in obj:
-                code = ord(ch)
-                if ch in ("\n", "\r", "\\") or code == 0:
+            for code in _utf8_codepoints(obj.encode("utf-8")):
+                if code in (10, 13, 92) or code == 0:
                     out.extend(("\\u%04x" % code).encode())
                 elif code < 256:
                     out.append(code)
@@ -51559,7 +51625,8 @@ class Pickler:
             out.extend(b"\n")
             self._write(bytes(out))
         else:
-            data = obj.encode("utf-8")
+            data = obj.encode("utf-8").replace(
+                b"\xee\x80\x80", b"\x00")
             if self.protocol >= 4 and len(data) < 256:
                 self._write(b"\x8c" + struct.pack("B", len(data)) + data)
             elif self.protocol >= 5 and len(data) > 0xFFFFFFFF:
@@ -51569,6 +51636,31 @@ class Pickler:
                 self._write(b"X" +
                             struct.pack("<I", len(data)) + data)
         self._memoize(obj)
+
+    def _save_latin1_text(self, data: bytes) -> None:
+        # Write bytes as the latin1 str CPython pickles for
+        # protocol < 3, without materialising a str (NUL and
+        # high bytes do not survive str round-trips here).
+        if self.protocol == 0:
+            out = bytearray(b"V")
+            for byte in data:
+                if byte in (0, 10, 13, 92):
+                    out.extend(("\\u%04x" % byte).encode())
+                else:
+                    out.append(byte)
+            out.extend(b"\n")
+            self._write(bytes(out))
+        else:
+            out = bytearray()
+            for byte in data:
+                if byte < 0x80:
+                    out.append(byte)
+                else:
+                    out.append(0xC0 | (byte >> 6))
+                    out.append(0x80 | (byte & 0x3F))
+            self._write(b"X" + struct.pack("<I", len(out)) +
+                        bytes(out))
+        self._memoize([data])
 
     def _save_bytes(self, obj: Any) -> None:
         if self._get_memo(obj):
@@ -51594,8 +51686,15 @@ class Pickler:
             # _codecs.encode(latin1_str, "latin1") reduce, as
             # CPython writes for protocol < 3.
             self._save_global("_codecs", "encode")
-            text = "".join(chr(b) for b in data)
-            self._save_tuple_items((text, "latin1"))
+            if self.protocol < 2:
+                self._write(b"(")
+            self._save_latin1_text(data)
+            self._save_str("latin1")
+            if self.protocol < 2:
+                self._write(b"t")
+            else:
+                self._write(b"\x86")
+            self._memoize([data, "latin1"])
             self._write(b"R")
             self._memoize(obj)
 
@@ -51640,7 +51739,9 @@ class Pickler:
         else:
             self._write(b"(l")
         self._memoize(obj)
+        self._saving.append((obj, len(self.memo) - 1))
         self._batch_appends(obj)
+        self._saving.pop()
 
     def _batch_appends(self, items: Any) -> None:
         n = len(items)
@@ -51672,7 +51773,9 @@ class Pickler:
         else:
             self._write(b"(d")
         self._memoize(obj)
+        self._saving.append((obj, len(self.memo) - 1))
         self._batch_setitems(list(obj.items()))
+        self._saving.pop()
 
     def _batch_setitems(self, items: Any) -> None:
         n = len(items)
@@ -52133,6 +52236,41 @@ class _Mark:
 _MARK = _Mark()
 
 
+
+def _make_datetime(*args: Any) -> Any:
+    if len(args) == 1 and isinstance(args[0], (bytes, bytearray)):
+        state = bytes(args[0])
+        year = (state[0] << 8) | state[1]
+        micro = 0
+        if len(state) >= 10:
+            micro = ((state[7] << 16) | (state[8] << 8) |
+                     state[9])
+        return datetime.datetime(year, state[2], state[3],
+                                 state[4], state[5], state[6],
+                                 micro)
+    return datetime.datetime(*args)
+
+
+def _make_date(*args: Any) -> Any:
+    if len(args) == 1 and isinstance(args[0], (bytes, bytearray)):
+        state = bytes(args[0])
+        year = (state[0] << 8) | state[1]
+        return datetime.date(year, state[2], state[3])
+    return datetime.date(*args)
+
+
+def _make_time(*args: Any) -> Any:
+    if len(args) == 1 and isinstance(args[0], (bytes, bytearray)):
+        state = bytes(args[0])
+        micro = 0
+        if len(state) >= 6:
+            micro = ((state[3] << 16) | (state[4] << 8) |
+                     state[5])
+        return datetime.time(state[0], state[1], state[2],
+                             micro)
+    return datetime.time(*args)
+
+
 class Unpickler:
     def __init__(self, file: Any, *, fix_imports: bool = True,
                  encoding: str = "ASCII",
@@ -52222,6 +52360,12 @@ class Unpickler:
             if cls is not None:
                 return cls
         if module == "datetime":
+            if name == "datetime":
+                return _make_datetime
+            if name == "date":
+                return _make_date
+            if name == "time":
+                return _make_time
             cls = getattr(datetime, name, None)
             if cls is not None:
                 return cls
@@ -52314,12 +52458,10 @@ class Unpickler:
                 stack.append(int(line))
             elif op == "\x8a":
                 n = self._read(1)[0]
-                stack.append(int.from_bytes(
-                    self._read(n), "little", signed=True))
+                stack.append(_int_from_twos(self._read(n)))
             elif op == "\x8b":
                 n = struct.unpack("<i", self._read(4))[0]
-                stack.append(int.from_bytes(
-                    self._read(n), "little", signed=True))
+                stack.append(_int_from_twos(self._read(n)))
             elif op == "F":
                 stack.append(float(
                     self._readline().decode("ascii")))
@@ -52331,13 +52473,13 @@ class Unpickler:
                 stack.append(_decode_raw_unicode(line))
             elif op == "X":
                 n = struct.unpack("<I", self._read(4))[0]
-                stack.append(self._read(n).decode("utf-8"))
+                stack.append(self._read(n).replace(b"\x00", b"\xee\x80\x80").decode("utf-8"))
             elif op == "\x8c":
                 n = self._read(1)[0]
-                stack.append(self._read(n).decode("utf-8"))
+                stack.append(self._read(n).replace(b"\x00", b"\xee\x80\x80").decode("utf-8"))
             elif op == "\x8d":
                 n = struct.unpack("<Q", self._read(8))[0]
-                stack.append(self._read(n).decode("utf-8"))
+                stack.append(self._read(n).replace(b"\x00", b"\xee\x80\x80").decode("utf-8"))
             elif op == "S":
                 line = self._readline()
                 stack.append(self._decode_8bit(
@@ -52506,6 +52648,21 @@ class Unpickler:
                     "invalid load key, " + repr(op) + ".")
 
 
+def _int_from_twos(data: bytes) -> int:
+    value = 0
+    for i in range(len(data) - 1, -1, -1):
+        value = (value << 8) | data[i]
+    if data and data[len(data) - 1] & 0x80:
+        value -= 1 << (8 * len(data))
+    return value
+
+
+def _chr(code: int) -> str:
+    # NUL does not survive pyaot str; placeholder U+E000,
+    # mapped back by _codecs_encode/_save_str.
+    return chr(0xE000) if code == 0 else chr(code)
+
+
 def _decode_raw_unicode(line: bytes) -> str:
     out: Any = []
     i = 0
@@ -52526,22 +52683,22 @@ def _decode_raw_unicode(line: bytes) -> str:
                 out.append("\\")
                 i += 2
             elif nxt == "u":
-                out.append(chr(int(
+                out.append(_chr(int(
                     line[i + 2:i + 6].decode("ascii"), 16)))
                 i += 6
             elif nxt == "U":
-                out.append(chr(int(
+                out.append(_chr(int(
                     line[i + 2:i + 10].decode("ascii"), 16)))
                 i += 10
             elif nxt == "x":
-                out.append(chr(int(
+                out.append(_chr(int(
                     line[i + 2:i + 4].decode("ascii"), 16)))
                 i += 4
             else:
-                out.append(chr(byte))
+                out.append(_chr(byte))
                 i += 1
         else:
-            out.append(chr(byte))
+            out.append(_chr(byte))
             i += 1
     return "".join(out)
 
@@ -52665,6 +52822,8 @@ def _size_of_type(cls: Any) -> int:
     if elem_override is not None:
         return _size_of_type(elem_override) * \
             getattr(cls, "_length_override", 0)
+    if getattr(cls, "_fields_", None):
+        return _layout(cls)[0]
     size = getattr(cls, "_size", None)
     if size is not None:
         return size
@@ -52682,6 +52841,8 @@ def _size_of_type(cls: Any) -> int:
 
 
 def _align_of_type(cls: Any) -> int:
+    if getattr(cls, "_fields_", None):
+        return _layout(cls)[1]
     align = getattr(cls, "_align", None)
     if align is not None:
         return align
@@ -52697,12 +52858,17 @@ def _align_of_type(cls: Any) -> int:
 
 
 def _layout(cls: Any) -> Any:
-    cached = getattr(cls, "_layout_cache", None)
-    if cached is not None:
-        return cached
     fields = getattr(cls, "_fields_", [])
     pack = getattr(cls, "_pack_", None)
     is_union = getattr(cls, "_is_union", False)
+    if not fields and isinstance(cls, type):
+        try:
+            inst = cls()
+            fields = getattr(inst, "_fields_", [])
+            pack = getattr(inst, "_pack_", None)
+            is_union = getattr(inst, "_is_union", False)
+        except Exception:
+            pass
     offsets: Any = {}
     offset = 0
     max_align = 1
@@ -52727,12 +52893,7 @@ def _layout(cls: Any) -> Any:
     size = offset
     if size % max_align:
         size += max_align - (size % max_align)
-    result = (size, max_align, offsets)
-    try:
-        cls._layout_cache = result
-    except Exception:
-        pass
-    return result
+    return (size, max_align, offsets)
 
 
 def sizeof(obj: Any) -> int:
@@ -52758,11 +52919,43 @@ def alignment(obj: Any) -> int:
 
 
 def addressof(obj: Any) -> int:
-    addr = getattr(obj, "_addr", None)
+    try:
+        addr = _self_addr(obj)
+    except Exception:
+        addr = getattr(obj, "_addr", None)
     if addr is None:
         raise TypeError("addressof() argument must be a "
                         "ctypes instance")
     return addr
+
+
+def _dict_get(obj: Any, name: str) -> Any:
+    return obj.__dict__.get(name)
+
+
+def _dict_set(obj: Any, name: str, value: Any) -> None:
+    obj.__dict__.update({name: value})
+
+
+_addr_registry: Any = []
+
+
+def _register_addr(obj: Any, addr: int) -> None:
+    for i in range(len(_addr_registry)):
+        if _addr_registry[i][0] is obj:
+            _addr_registry[i] = (obj, addr)
+            return
+    _addr_registry.append((obj, addr))
+
+
+def _self_addr(obj: Any) -> int:
+    for entry_obj, entry_addr in _addr_registry:
+        if entry_obj is obj:
+            return entry_addr
+    addr = getattr(obj, "_addr", 0)
+    if addr:
+        return addr
+    return obj.__dict__.get("_addr", 0)
 
 
 class _CData:
@@ -52773,9 +52966,10 @@ class _CData:
     def __init__(self, *args: Any):
         self._addr: Any = _pyaot_ctypes.alloc(
             max(1, _size_of_type(self)))
+        _register_addr(self, self._addr)
         self._owned: bool = True
         if args:
-            self.value = args[0]
+            self._set_value(args[0])
 
     @classmethod
     def _from_address(cls: Any, addr: int) -> Any:
@@ -52826,7 +53020,9 @@ def _read_scalar(addr: int, kind: str) -> Any:
         return _pyaot_ctypes.read_float(addr, 4)
     if kind == "p":
         value = _pyaot_ctypes.read_int(addr, 8, 0)
-        return value if value else None
+        if value:
+            return value
+        return None
     size = int(kind[1])
     signed = 1 if kind[0] == "i" else 0
     return _pyaot_ctypes.read_int(addr, size, signed)
@@ -52846,23 +53042,31 @@ def _write_scalar(addr: int, kind: str, value: Any) -> None:
 
 
 class _Scalar(_CData):
+    @property
+    def value(self) -> Any:
+        return self._get_value()
+
+    @value.setter
+    def value(self, new_value: Any) -> None:
+        self._set_value(new_value)
+
     def _get_value(self) -> Any:
         kind = self._kind
         if kind == "char":
-            data = _pyaot_ctypes.read(self._addr, 1)
+            data = _pyaot_ctypes.read(_self_addr(self), 1)
             return data
         if kind == "wchar":
-            code = _pyaot_ctypes.read_int(self._addr, 4, 0)
+            code = _pyaot_ctypes.read_int(_self_addr(self), 4, 0)
             return chr(code) if code else "\x00"
         if kind == "bool":
-            return _pyaot_ctypes.read_int(self._addr, 1, 0) != 0
+            return _pyaot_ctypes.read_int(_self_addr(self), 1, 0) != 0
         if kind == "char_p":
-            addr = _pyaot_ctypes.read_int(self._addr, 8, 0)
+            addr = _pyaot_ctypes.read_int(_self_addr(self), 8, 0)
             if not addr:
                 return None
             return _pyaot_ctypes.string_at(addr, -1)
         if kind == "wchar_p":
-            addr = _pyaot_ctypes.read_int(self._addr, 8, 0)
+            addr = _pyaot_ctypes.read_int(_self_addr(self), 8, 0)
             if not addr:
                 return None
             return wstring_at(addr)
@@ -52870,7 +53074,12 @@ class _Scalar(_CData):
             raise NotImplementedError(
                 "c_longdouble is not supported by the pyaot "
                 "ctypes shim")
-        return _read_scalar(self._addr, kind)
+        if kind == "p":
+            addr = _pyaot_ctypes.read_int(_self_addr(self), 8, 0)
+            if addr:
+                return addr
+            return None
+        return _read_scalar(_self_addr(self), kind)
 
     def _set_value(self, new_value: Any) -> None:
         kind = self._kind
@@ -52883,41 +53092,41 @@ class _Scalar(_CData):
                 raise TypeError(
                     "one character bytes, bytearray or "
                     "integer expected")
-            _pyaot_ctypes.write(self._addr, data)
+            _pyaot_ctypes.write(_self_addr(self), data)
         elif kind == "wchar":
             if isinstance(new_value, str):
                 code = ord(new_value) if new_value else 0
             else:
                 code = int(new_value)
-            _pyaot_ctypes.write_int(self._addr, 4, code)
+            _pyaot_ctypes.write_int(_self_addr(self), 4, code)
         elif kind == "bool":
             _pyaot_ctypes.write_int(
-                self._addr, 1, 1 if new_value else 0)
+                _self_addr(self), 1, 1 if new_value else 0)
         elif kind in ("char_p", "wchar_p"):
             if new_value is None:
-                _pyaot_ctypes.write_int(self._addr, 8, 0)
+                _pyaot_ctypes.write_int(_self_addr(self), 8, 0)
             elif isinstance(new_value, int):
                 _pyaot_ctypes.write_int(
-                    self._addr, 8, new_value)
+                    _self_addr(self), 8, new_value)
             elif kind == "char_p":
                 data = bytes(new_value) + b"\x00"
                 buf = _pyaot_ctypes.alloc(len(data))
                 _pyaot_ctypes.write(buf, data)
                 self._keepalive: Any = buf
-                _pyaot_ctypes.write_int(self._addr, 8, buf)
+                _pyaot_ctypes.write_int(_self_addr(self), 8, buf)
             else:
                 data = new_value.encode("utf-32-le") + \
                     b"\x00\x00\x00\x00"
                 buf = _pyaot_ctypes.alloc(len(data))
                 _pyaot_ctypes.write(buf, data)
                 self._keepalive = buf
-                _pyaot_ctypes.write_int(self._addr, 8, buf)
+                _pyaot_ctypes.write_int(_self_addr(self), 8, buf)
         elif kind == "longdouble":
             raise NotImplementedError(
                 "c_longdouble is not supported by the pyaot "
                 "ctypes shim")
         else:
-            _write_scalar(self._addr, kind,
+            _write_scalar(_self_addr(self), kind,
                           0 if new_value is None else new_value)
 
     def __bool__(self) -> bool:
@@ -53111,38 +53320,49 @@ c_clock_t = c_long
 
 
 class _Pointer(_CData):
+    @property
+    def value(self) -> Any:
+        return self._get_value()
+
+    @value.setter
+    def value(self, new_value: Any) -> None:
+        self._set_value(new_value)
+
     _size = 8
     _align = 8
     _kind = "p"
     _is_pointer = True
     _pointee: Any = None
 
-    def __init__(self, value: Any = None):
+    def __init__(self, value: Any = None,
+                 _pointee: Any = None):
         self._addr: Any = _pyaot_ctypes.alloc(8)
         self._owned: bool = True
-        self.value = value
+        if _pointee is not None:
+            _dict_set(self, "_pointee", _pointee)
+        self._set_value(value)
 
-    @property
-    def value(self) -> Any:
-        addr = _pyaot_ctypes.read_int(self._addr, 8, 0)
-        return addr if addr else None
+    def _get_value(self) -> Any:
+        addr = _pyaot_ctypes.read_int(_self_addr(self), 8, 0)
+        if addr:
+            return addr
+        return None
 
-    @value.setter
-    def value(self, new_value: Any) -> None:
+    def _set_value(self, new_value: Any) -> None:
         if new_value is None:
-            _pyaot_ctypes.write_int(self._addr, 8, 0)
+            _pyaot_ctypes.write_int(_self_addr(self), 8, 0)
         elif isinstance(new_value, int):
-            _pyaot_ctypes.write_int(self._addr, 8, new_value)
+            _pyaot_ctypes.write_int(_self_addr(self), 8, new_value)
         else:
             _pyaot_ctypes.write_int(
-                self._addr, 8, addressof(new_value))
+                _self_addr(self), 8, addressof(new_value))
 
     @property
     def contents(self) -> Any:
         addr = self.value
         if not addr:
             raise ValueError("NULL pointer access")
-        pointee = self._pointee
+        pointee = self.__dict__.get("_pointee", self._pointee)
         return _view_at(pointee, addr)
 
     @contents.setter
@@ -53150,13 +53370,13 @@ class _Pointer(_CData):
         addr = self.value
         if not addr:
             raise ValueError("NULL pointer access")
-        _assign_at(self._pointee, addr, new_value)
+        _assign_at(self.__dict__.get("_pointee", self._pointee), addr, new_value)
 
     def __getitem__(self, index: int) -> Any:
         addr = self.value
         if not addr:
             raise ValueError("NULL pointer access")
-        pointee = self._pointee
+        pointee = self.__dict__.get("_pointee", self._pointee)
         return _read_at(pointee,
                         addr + index * _size_of_type(pointee))
 
@@ -53164,7 +53384,7 @@ class _Pointer(_CData):
         addr = self.value
         if not addr:
             raise ValueError("NULL pointer access")
-        pointee = self._pointee
+        pointee = self.__dict__.get("_pointee", self._pointee)
         _assign_at(pointee,
                    addr + index * _size_of_type(pointee), value)
 
@@ -53176,28 +53396,57 @@ class _Pointer(_CData):
                 hex(self.value or 0) + ">")
 
 
+class _PointerType:
+    # Factory returned by POINTER(); dynamic subclasses of
+    # _Pointer are avoided (compiler limitation).
+    _size = 8
+    _align = 8
+    _kind = "p"
+    _is_pointer = True
+
+    def __init__(self, pointee: Any):
+        self._pointee: Any = pointee
+        self.__name__: str = "LP_" + getattr(
+            pointee, "__name__", "void")
+
+    def __call__(self, value: Any = None) -> Any:
+        return _Pointer(value, self._pointee)
+
+    def from_address(self, address: int) -> Any:
+        result = _Pointer(None, self._pointee)
+        _pyaot_ctypes.write_int(result._addr, 8, address)
+        return result
+
+
 _pointer_cache: Any = {}
 
 
 def POINTER(cls: Any) -> Any:
-    key = id(cls)
+    key = getattr(cls, "__name__", None) or str(cls)
     cached = _pointer_cache.get(key)
     if cached is not None:
         return cached
-    name = "LP_" + getattr(cls, "__name__", "void")
-    ptr_cls = type(name, (_Pointer,), {"_pointee": cls})
-    _pointer_cache[key] = ptr_cls
-    return ptr_cls
+    factory = _PointerType(cls)
+    _pointer_cache[key] = factory
+    return factory
 
 
 class _Array(_CData):
+    @property
+    def value(self) -> Any:
+        return self._get_value()
+
+    @value.setter
+    def value(self, new_value: Any) -> None:
+        self._set_value(new_value)
+
     _is_array = True
     _elem: Any = c_char
     _length: int = 0
 
     def __init__(self, *args: Any):
-        elem = self._elem
-        length = self._length
+        elem = self.__dict__.get("_elem", self._elem)
+        length = self.__dict__.get("_length", self.__dict__.get("_length", self._length))
         self._addr: Any = _pyaot_ctypes.alloc(
             max(1, _size_of_type(elem) * length))
         self._owned: bool = True
@@ -53207,12 +53456,13 @@ class _Array(_CData):
             self[i] = value
 
     def __len__(self) -> int:
-        return self._length
+        return int(self.__dict__.get(
+            "_length", self._length))
 
     def __getitem__(self, index: Any) -> Any:
-        elem = self._elem
-        length = self._length
-        if isinstance(index, slice):
+        elem = self.__dict__.get("_elem", self._elem)
+        length = self.__dict__.get("_length", self.__dict__.get("_length", self._length))
+        if type(index).__name__ == "slice":
             return [self[i] for i in
                     range(*index.indices(length))]
         if index < 0:
@@ -53220,18 +53470,18 @@ class _Array(_CData):
         if index < 0 or index >= length:
             raise IndexError("array index out of range")
         return _read_at(elem,
-                        self._addr + index *
+                        _self_addr(self) + index *
                         _size_of_type(elem))
 
     def __setitem__(self, index: int, value: Any) -> None:
-        elem = self._elem
-        length = self._length
+        elem = self.__dict__.get("_elem", self._elem)
+        length = self.__dict__.get("_length", self.__dict__.get("_length", self._length))
         if index < 0:
             index += length
         if index < 0 or index >= length:
             raise IndexError("array index out of range")
         _assign_at(elem,
-                   self._addr + index * _size_of_type(elem),
+                   _self_addr(self) + index * _size_of_type(elem),
                    value)
 
     def __iter__(self) -> Any:
@@ -53239,31 +53489,31 @@ class _Array(_CData):
             yield self[i]
 
     def _get_value(self) -> Any:
-        elem = self._elem
-        if elem is c_char:
+        elem = self.__dict__.get("_elem", self._elem)
+        if _kind_of(elem) == "char":
             data = _pyaot_ctypes.read(
-                self._addr, self._length)
+                _self_addr(self), self.__dict__.get("_length", self._length))
             end = data.find(b"\x00")
             return data[:end] if end >= 0 else data
-        if elem is c_wchar:
-            return wstring_at(self._addr, self._length)
+        if _kind_of(elem) == "wchar":
+            return wstring_at(_self_addr(self), self.__dict__.get("_length", self._length))
         raise AttributeError(
             "value is only available for c_char/c_wchar "
             "arrays")
 
     def _set_value(self, new_value: Any) -> None:
-        elem = self._elem
-        if elem is c_char:
+        elem = self.__dict__.get("_elem", self._elem)
+        if _kind_of(elem) == "char":
             data = bytes(new_value)
-            if len(data) >= self._length:
+            if len(data) >= self.__dict__.get("_length", self._length):
                 raise ValueError("byte string too long")
-            _pyaot_ctypes.write(self._addr, data + b"\x00")
-        elif elem is c_wchar:
+            _pyaot_ctypes.write(_self_addr(self), data + b"\x00")
+        elif _kind_of(elem) == "wchar":
             data = new_value.encode("utf-32-le")
-            if len(data) // 4 >= self._length:
+            if len(data) // 4 >= self.__dict__.get("_length", self._length):
                 raise ValueError("string too long")
             _pyaot_ctypes.write(
-                self._addr, data + b"\x00\x00\x00\x00")
+                _self_addr(self), data + b"\x00\x00\x00\x00")
         else:
             raise AttributeError(
                 "value is only available for c_char/c_wchar "
@@ -53272,9 +53522,9 @@ class _Array(_CData):
     @property
     def raw(self) -> bytes:
         return _pyaot_ctypes.read(
-            self._addr,
-            _size_of_type(self._elem) *
-            self._length)
+            _self_addr(self),
+            _size_of_type(self.__dict__.get("_elem", self._elem)) *
+            self.__dict__.get("_length", self._length))
 
 
 class Array(_Array):
@@ -53282,27 +53532,40 @@ class Array(_Array):
     _type_: Any = c_char
     _length_: int = 0
 
-    def __init__(self, *args: Any):
-        elem = getattr(self, "_type_", c_char)
-        length = getattr(self, "_length_", 0)
+    def __init__(self, *args: Any, **kwargs: Any):
+        elem = kwargs.get("_elem",
+                          getattr(self, "_type_", c_char))
+        length = kwargs.get("_length",
+                            getattr(self, "_length_", 0))
         self._addr: Any = _pyaot_ctypes.alloc(
             max(1, _size_of_type(elem) * length))
         self._owned: bool = True
         self._elem_override: Any = elem
         self._length_override: int = length
-        self.__dict__["_elem"] = elem
-        self.__dict__["_length"] = length
+        _dict_set(self, "_elem", elem)
+        _dict_set(self, "_length", length)
         for i, value in enumerate(args):
             if i >= length:
                 break
             self[i] = value
 
 
+class _ArrayType:
+    _is_array = True
+
+    def __init__(self, elem: Any, length: int):
+        self._elem: Any = elem
+        self._length: int = length
+        self.__name__: str = getattr(
+            elem, "__name__", "elem") + "_Array_" + str(length)
+
+    def __call__(self, *args: Any) -> Any:
+        return Array(*args, _elem=self._elem,
+                     _length=self._length)
+
+
 def _array_type(elem: Any, length: int) -> Any:
-    name = getattr(elem, "__name__", "elem") + "_Array_" + \
-        str(length)
-    return type(name, (_Array,),
-                {"_elem": elem, "_length": length})
+    return _ArrayType(elem, length)
 
 
 def create_string_buffer(init: Any, size: Any = None) -> Any:
@@ -53333,23 +53596,32 @@ def create_unicode_buffer(init: Any, size: Any = None) -> Any:
         length = size if size is not None else len(text) + 1
     buf = _array_type(c_wchar, length)()
     if text:
-        buf.value = text
+        buf._set_value(text)
     return buf
 
 
 def _view_at(cls: Any, addr: int) -> Any:
-    obj = cls.__new__(cls)
-    obj._addr = addr
-    obj._owned = False
-    if getattr(cls, "_is_array", False) and \
-            getattr(cls, "_type_", None) is not None and \
-            getattr(cls, "_elem", None) is None:
-        obj._elem_override = cls._type_
-        obj._length_override = cls._length_
+    if isinstance(cls, (_PointerType, _ArrayType)):
+        obj = cls()
+        _register_addr(obj, addr)
+        _dict_set(obj, "_addr", addr)
+        _dict_set(obj, "_owned", False)
+        return obj
+    obj = cls()
+    _register_addr(obj, addr)
+    pass
+    if getattr(cls, "_type_", None) is not None and \
+            getattr(cls, "_length_", None):
+        setattr(obj, "_elem", cls._type_)
+        setattr(obj, "_length", cls._length_)
+        setattr(obj, "_elem_override", cls._type_)
+        setattr(obj, "_length_override", cls._length_)
     return obj
 
 
 def _read_at(cls: Any, addr: int) -> Any:
+    if getattr(cls, "_fields_", None):
+        return _view_at(cls, addr)
     kind = _kind_of(cls)
     if kind == "char":
         return _pyaot_ctypes.read(addr, 1)
@@ -53370,6 +53642,13 @@ def _read_at(cls: Any, addr: int) -> Any:
 
 
 def _assign_at(cls: Any, addr: int, value: Any) -> None:
+    if getattr(cls, "_fields_", None) and \
+            hasattr(value, "_addr"):
+        _pyaot_ctypes.write(
+            addr,
+            _pyaot_ctypes.read(_self_addr(value),
+                               _size_of_type(cls)))
+        return
     kind = _kind_of(cls)
     if kind == "char":
         data = value.encode() if isinstance(value, str) \
@@ -53396,7 +53675,7 @@ def _assign_at(cls: Any, addr: int, value: Any) -> None:
     elif kind is not None and kind != "longdouble":
         _write_scalar(addr, kind, 0 if value is None else value)
     elif getattr(cls, "_is_array", False) and \
-            getattr(cls, "_elem", None) is c_char and \
+            _kind_of(getattr(cls, "_elem", None)) == "char" and \
             isinstance(value, (bytes, str)):
         data = value.encode() if isinstance(value, str) \
             else bytes(value)
@@ -53418,9 +53697,11 @@ class Structure(_CData):
     _is_union = False
 
     def __init__(self, *args: Any, **kwargs: Any):
-        self.__dict__["_addr"] = _pyaot_ctypes.alloc(
+        addr = _pyaot_ctypes.alloc(
             max(1, _size_of_type(self)))
-        self.__dict__["_owned"] = True
+        _register_addr(self, addr)
+        setattr(self, "_addr", addr)
+        setattr(self, "_owned", True)
         fields = getattr(self, "_fields_", [])
         for i, value in enumerate(args):
             if i >= len(fields):
@@ -53430,12 +53711,14 @@ class Structure(_CData):
             setattr(self, name, kwargs[name])
 
     def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
         cls = self
         fields = getattr(cls, "_fields_", [])
         offsets = _layout(cls)[2]
         for field in fields:
             if field[0] == name:
-                addr = self.__dict__["_addr"] + offsets[name]
+                addr = _self_addr(self) + offsets[name]
                 if len(field) > 2:
                     return _read_bitfield(
                         addr, field[1], field[2],
@@ -53446,12 +53729,15 @@ class Structure(_CData):
             repr(name))
 
     def __setattr__(self, name: str, value: Any) -> None:
+        if name.startswith("_"):
+            _dict_set(self, name, value)
+            return
         cls = self
         fields = getattr(cls, "_fields_", [])
         offsets = _layout(cls)[2]
         for field in fields:
             if field[0] == name:
-                addr = self.__dict__["_addr"] + offsets[name]
+                addr = _self_addr(self) + offsets[name]
                 if len(field) > 2:
                     _write_bitfield(
                         addr, field[1], field[2],
@@ -53459,11 +53745,11 @@ class Structure(_CData):
                 else:
                     _assign_at(field[1], addr, value)
                 return
-        self.__dict__[name] = value
+        _dict_set(self, name, value)
 
     def __repr__(self) -> str:
         return ("<" + type(self).__name__ + " object at " +
-                hex(self.__dict__.get("_addr", 0)) + ">")
+                hex(_self_addr(self)) + ">")
 
 
 class Union(Structure):
@@ -53528,25 +53814,23 @@ def cast(obj: Any, cls: Any) -> Any:
             _kind_of(type(obj)) in ("p", "char_p", "wchar_p"):
         addr = obj.value or 0
     elif hasattr(obj, "_addr"):
-        addr = obj._addr
+        addr = _self_addr(obj)
     elif obj is None:
         addr = 0
     else:
         raise TypeError("cast() argument must be a ctypes "
                         "instance or integer")
-    if getattr(cls, "_is_pointer", False) or \
-            _kind_of(cls) in ("p", "char_p", "wchar_p"):
-        result = cls.__new__(cls)
-        result._addr = _pyaot_ctypes.alloc(8)
-        result._owned = True
-        _pyaot_ctypes.write_int(result._addr, 8, addr)
+    if isinstance(cls, _PointerType):
+        result = cls()
+        _pyaot_ctypes.write_int(_self_addr(result), 8, addr)
+        return result
+    if _kind_of(cls) in ("p", "char_p", "wchar_p"):
+        result = cls()
+        _pyaot_ctypes.write_int(_self_addr(result), 8, addr)
         return result
     if isinstance(cls, type) and issubclass(cls, _Scalar):
-        result = cls.__new__(cls)
-        result._addr = _pyaot_ctypes.alloc(
-            max(1, _size_of_type(cls)))
-        result._owned = True
-        _write_scalar(result._addr, _kind_of(cls), addr)
+        result = cls()
+        _write_scalar(_self_addr(result), _kind_of(cls), addr)
         return result
     return _view_at(cls, addr)
 
@@ -53669,8 +53953,7 @@ def _convert_arg(value: Any, cls: Any,
             if getattr(cls, "_is_pointer", False) or \
                     getattr(cls, "_is_array", False) or \
                     kind == "p":
-                if getattr(type(value), "_is_pointer",
-                           False):
+                if isinstance(value, (_Pointer, _FuncPtr)):
                     return ("p", str(value.value or 0))
                 return ("p", str(value._addr))
             raise NotImplementedError(
@@ -53764,7 +54047,9 @@ def _convert_result(token: str, cls: Any) -> Any:
         return wstring_at(addr) if addr else None
     if kind == "p":
         addr = int(token)
-        return addr if addr else None
+        if addr:
+            return addr
+        return None
     if kind in ("d", "f"):
         if kind == "d":
             return struct.unpack(
@@ -53860,12 +54145,12 @@ class CDLL:
                     error or ("cannot load " + repr(name)))
 
     def __getattr__(self, name: str) -> Any:
-        funcs = self.__dict__.get("_funcs")
+        funcs = _dict_get(self, "_funcs")
         if funcs is None:
             raise AttributeError(name)
         if name in funcs:
             return funcs[name]
-        addr = _pyaot_ctypes.dlsym(self.__dict__["_handle"],
+        addr = _pyaot_ctypes.dlsym(_dict_get(self, "_handle"),
                                    name)
         if not addr:
             error = _pyaot_ctypes.dlerror()
@@ -53900,7 +54185,15 @@ class OleDLL(WinDLL):
     pass
 
 
-class _FuncPtrType(_CData):
+class _FuncPtr(_CData):
+    @property
+    def value(self) -> Any:
+        return self._get_value()
+
+    @value.setter
+    def value(self, new_value: Any) -> None:
+        self._set_value(new_value)
+
     _size = 8
     _align = 8
     _kind = "p"
@@ -53908,18 +54201,23 @@ class _FuncPtrType(_CData):
     _restype: Any = c_int
     _argtypes: Any = []
 
-    def __init__(self, value: Any = None):
+    def __init__(self, value: Any = None,
+                 _restype: Any = None,
+                 _argtypes: Any = None):
         self._addr: Any = _pyaot_ctypes.alloc(8)
         self._owned: bool = True
         self._callback: Any = None
+        if _restype is not None or _argtypes is not None:
+            _dict_set(self, "_restype", _restype)
+            _dict_set(self, "_argtypes", _argtypes or [])
         if value is None:
-            _pyaot_ctypes.write_int(self._addr, 8, 0)
+            _pyaot_ctypes.write_int(_self_addr(self), 8, 0)
         elif isinstance(value, int):
-            _pyaot_ctypes.write_int(self._addr, 8, value)
+            _pyaot_ctypes.write_int(_self_addr(self), 8, value)
         elif callable(value):
             kinds = ",".join(
-                _arg_kind(a) for a in self._argtypes)
-            restype = self._restype
+                _arg_kind(a) for a in self.__dict__.get("_argtypes", self._argtypes))
+            restype = self.__dict__.get("_restype", self._restype)
             ret_kind = "v" if restype is None else \
                 _arg_kind(restype)
             addr = _pyaot_ctypes.callback(
@@ -53929,35 +54227,49 @@ class _FuncPtrType(_CData):
                     "CFUNCTYPE callbacks need libffi, which "
                     "could not be loaded")
             self._callback = value
-            _pyaot_ctypes.write_int(self._addr, 8, addr)
+            _pyaot_ctypes.write_int(_self_addr(self), 8, addr)
         else:
             raise TypeError(
                 "CFUNCTYPE instance needs a callable or "
                 "integer address")
 
-    @property
-    def value(self) -> Any:
-        addr = _pyaot_ctypes.read_int(self._addr, 8, 0)
-        return addr if addr else None
+    def _get_value(self) -> Any:
+        addr = _pyaot_ctypes.read_int(_self_addr(self), 8, 0)
+        if addr:
+            return addr
+        return None
 
     def __call__(self, *args: Any) -> Any:
         addr = self.value
         if not addr:
             raise ValueError("NULL function pointer access")
         func = _ForeignFunc(addr, "callback", None)
-        func.argtypes = list(self._argtypes)
-        func.restype = self._restype
+        func.argtypes = list(self.__dict__.get("_argtypes", self._argtypes))
+        func.restype = self.__dict__.get("_restype", self._restype)
         return func(*args)
 
     def __bool__(self) -> bool:
         return bool(self.value)
 
 
+class _FuncType:
+    _size = 8
+    _align = 8
+    _kind = "p"
+    _is_funcptr = True
+
+    def __init__(self, restype: Any, argtypes: Any):
+        self._restype: Any = restype
+        self._argtypes: Any = list(argtypes)
+        self.__name__: str = "CFunctionType"
+
+    def __call__(self, value: Any = None) -> Any:
+        return _FuncPtr(value, self._restype,
+                        self._argtypes)
+
+
 def CFUNCTYPE(restype: Any, *argtypes: Any) -> Any:
-    name = "CFunctionType_" + str(len(argtypes))
-    return type(name, (_FuncPtrType,),
-                {"_restype": restype,
-                 "_argtypes": list(argtypes)})
+    return _FuncType(restype, list(argtypes))
 
 
 def PYFUNCTYPE(restype: Any, *argtypes: Any) -> Any:
@@ -53980,10 +54292,10 @@ def find_library(name: str) -> Any:
     elif sys.platform == "win32":
         candidates = [name + ".dll"]
     else:
-        candidates = ["lib" + name + ".so",
-                      "lib" + name + ".so.6",
+        candidates = ["lib" + name + ".so.6",
                       "lib" + name + ".so.1",
-                      "lib" + name + ".so.0"]
+                      "lib" + name + ".so.0",
+                      "lib" + name + ".so"]
     dirs = ["/lib", "/usr/lib", "/lib64", "/usr/lib64",
             "/usr/local/lib"]
     try:
@@ -54232,15 +54544,6 @@ SHIM_SOURCES = {
     "werkzeug.security": _WERKZEUG_SECURITY,
     "werkzeug.urls": _WERKZEUG_URLS,
     "werkzeug.routing": _WERKZEUG_ROUTING,
-    "headroom": _HEADROOM,
-    "gpt4all": _GPT4ALL,
-    "langchain_community": _LANGCHAIN_COMMUNITY,
-    "langchain_community.chat_models": _LANGCHAIN_CHAT_MODELS,
-    "langchain_community.chat_models.openai": _LANGCHAIN_OPENAI,
-    "pydantic_ai": _PYDANTIC_AI,
-    "pydantic_ai.usage": _PYDANTIC_AI_USAGE,
-    "pydantic_ai.models": _PYDANTIC_AI_MODELS,
-    "pydantic_ai.models.openai": _PYDANTIC_AI_OPENAI,
     "yarl": _YARL,
     "keyword": _KEYWORD,
     "itertools": _ITERTOOLS,
