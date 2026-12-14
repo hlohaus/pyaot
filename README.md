@@ -891,7 +891,7 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     converters, `request`/`g`/`session`, `jsonify`/
     `redirect`/`abort`/`send_file`/`send_from_directory`,
     `render_template(_string)` subset, `url_for`,
-    `test_client`, WSGI app, sequential `run()`), `uvicorn`
+    `test_client`, WSGI app, concurrent `run()`), `uvicorn`
     (`run`/`Config`/`Server`, `"module:attr"` + factory,
     lifespan, TLS via `ssl_keyfile`/`ssl_certfile`),
     `pydantic` (`BaseModel` defaults/`Field`/validators/
@@ -901,8 +901,14 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     converter dispatch; built-in conversion raises
     `NotImplementedError`, never faked). Real HTTP serving
     (chunked request/response, WebSocket frames in the
-    Starlette/FastAPI path). Limits: **sequential serving —
-    one connection at a time, `Connection: close`**; no
+    Starlette/FastAPI path). Connections are served
+    concurrently, one asyncio-shim task each: a socket read or
+    write that would block suspends only that connection
+    (fd readiness), so slow clients, streaming responses and
+    WebSockets do not hold up others; the same goes for the
+    WSGI server and Flask `run()`. Limits: `Connection: close`
+    (no keep-alive); TLS connections are handled blocking once
+    their first bytes arrive; no
     pydantic annotation-driven validation (coercion only
     from a default value's type; model-annotated FastAPI
     parameters receive the parsed dict standalone);
@@ -1351,6 +1357,13 @@ site-packages are skipped (reported at build time; e.g.
 charset-normalizer's and idna's `bin/` entry points); package data
 files inside site-packages are included. Entry points declared in
 `.dist-info` are present for `importlib.metadata`, but no console
+`--bundle-sourceless` (or `PYAOT_BUNDLE_SOURCELESS=1`) ships
+bytecode only: each bundled `.py` becomes a sourceless
+`<module>.pyc` in its place, instead of the `.py` plus its
+`__pycache__` copy (the g4f bundle shrinks by about 8.5 MB
+compressed). Tracebacks then show no source lines and
+`inspect.getsource()` fails; the bytecode is the build
+interpreter's, so the runtime Python must be the same X.Y.
 scripts are created. `--bundle` cannot be combined with
 `--emit-c -` (the archive belongs to the built executable).
 
@@ -1418,7 +1431,8 @@ libpython is linked **statically** (`libpythonX.Y-pic.a` preferred,
 symbols from the executable) and the bundle archive additionally
 carries the **standard library** (under `__pyaot_stdlib__/`,
 including target-arch `lib-dynload` extension modules; test
-suites skipped). Because there is no interpreter yet at startup,
+suites, IDLE/tkinter, `pydoc_data`, `lib2to3`, `ensurepip` and
+other triplets' `_sysconfigdata` skipped). Because there is no interpreter yet at startup,
 the runtime extracts the archive in C (statically linked zlib,
 footer SHA-256 verified) to the same hash-keyed cache before
 `Py_Initialize`, then derives `sys.path`/`sys.prefix` from the
@@ -1658,10 +1672,11 @@ re-evaluated per parameter; a missing required key raises
 `KeyError`), `asyncio` subprocess `Process`/
 `create_subprocess_exec`/`create_subprocess_shell`,
 `wrap_future`/`run_coroutine_threadsafe`, and the `werkzeug`
-shim plus sound stubs for `headroom`, `gpt4all`,
-`langchain_community`, and `pydantic_ai` (unimplemented entry
-points raise `NotImplementedError` at runtime; nothing is
-faked). Stubs raising at runtime, and the documented dynamic
+shim. `headroom`, `gpt4all`, `langchain_community`, and
+`pydantic_ai` have no shim: standalone, importing them raises
+`ModuleNotFoundError`, so a program's `except ImportError`
+fallback runs (under `--ffi` the real packages are used). Stubs
+raising at runtime, and the documented dynamic
 approximations above, are the boundary: compiling is not the
 same as every provider working standalone (network, browser
 automation, and optional native dependencies still need their
@@ -1980,7 +1995,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto/werkzeug/headroom-stub/gpt4all-stub/langchain_community-stub/pydantic_ai-stub/keyword/itertools/textwrap/struct/locale/decimal/array/codecs/pprint/reprlib/yarl/starlette.middleware.base) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto/werkzeug/keyword/itertools/textwrap/struct/locale/decimal/array/codecs/pprint/reprlib/yarl/starlette.middleware.base) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone `exec`/`eval`/`compile` compile and raise `NotImplementedError` at runtime (no Python runtime); `globals()`/`locals()`/`vars()` return an empty snapshot dict |
 | dynamic class creation `type(name, bases, dict)` | partial | runtime subclass of a native base in both modes (attrs/methods override, instantiation, isinstance/issubclass, classmethod cls); foreign base under `--ffi` makes a real CPython class; lambda namespace methods do not bind self |

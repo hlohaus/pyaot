@@ -24210,11 +24210,182 @@ async def _run_shutdown(app: Any) -> None:
 def serve_asgi(app: Any, host: str = "127.0.0.1", port: int = 8000,
                ssl_context: Any = None, log: Any = None,
                should_exit: Any = None) -> None:
-    """Sequential real HTTP + WebSocket ASGI server.
+    """Real HTTP + WebSocket ASGI server, Connection: close.
 
-    One connection at a time; Connection: close.  ssl_context is
-    duck-typed: wrap_socket(sock, server_side=True) -> socket-like
-    with recv/sendall/close (provided by the ssl shim)."""
+    Standalone pyaot serves connections concurrently: each one is a
+    task on the asyncio shim's event loop, and a socket read or write
+    that would block suspends only that task until its fd is ready,
+    so slow clients, streaming responses and WebSockets do not hold
+    up other connections.  ssl_context is duck-typed:
+    wrap_socket(sock, server_side=True) -> socket-like with
+    recv/sendall/close (provided by the ssl shim)."""
+    try:
+        from asyncio import _suspend
+    except ImportError:
+        _serve_asgi_sequential(app, host, port, ssl_context, log,
+                               should_exit)
+        return
+    # run_coro also works when called from a running loop (uvicorn's
+    # Server.serve()): the server then runs as a task in that loop.
+    run_coro(_serve_concurrent(app, _handle_asgi_connection_async,
+                               True, host, port, ssl_context, log,
+                               should_exit, _suspend))
+
+
+class _CoopSocket:
+    """Non-blocking connection socket for the concurrent server: a
+    recv/send that would block suspends the current task until the
+    fd is ready (other connections keep running meanwhile)."""
+
+    def __init__(self, sock: Any, suspend: Any):
+        self._sock = sock
+        self._suspend = suspend
+        self._fd = sock.fileno()
+        sock.setblocking(False)
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def settimeout(self, timeout: Any) -> None:
+        pass
+
+    def getpeername(self) -> Any:
+        return self._sock.getpeername()
+
+    def recv(self, bufsize: int) -> bytes:
+        while True:
+            try:
+                return self._sock.recv(bufsize)
+            except BlockingIOError:
+                self._suspend(("fd", self._fd, 1))  # readable
+
+    def sendall(self, data: Any) -> None:
+        if isinstance(data, str):
+            data = data.encode()
+        view: bytes = bytes(data)
+        sent = 0
+        while sent < len(view):
+            try:
+                count = self._sock.send(view[sent:])
+            except BlockingIOError:
+                self._suspend(("fd", self._fd, 0))  # writable
+                continue
+            if count == 0:
+                raise ConnectionError("socket connection broken")
+            sent += count
+
+    def close(self) -> None:
+        self._sock.close()
+
+
+async def _serve_concurrent(app: Any, handle: Any, lifespan: bool,
+                           host: str, port: int, ssl_context: Any,
+                           log: Any, should_exit: Any,
+                           suspend: Any) -> None:
+    """Accept loop for serve_asgi/serve_wsgi: one task per connection,
+    handle(app, conn, host, port, scheme, log) sync or async."""
+    scheme = "https" if ssl_context is not None else "http"
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        server_sock.setsockopt(socket.SOL_SOCKET,
+                               socket.SO_REUSEADDR, 1)
+    except Exception:
+        pass
+    server_sock.bind((host, int(port)))
+    server_sock.listen(128)
+    server_sock.setblocking(False)
+    if log is not None:
+        log("Serving on " + scheme + "://" + str(host) + ":" +
+            str(port))
+    if lifespan:
+        try:
+            await _run_startup(app)
+        except Exception:
+            pass
+    state = {"stop": False}
+
+    async def watch_exit() -> None:
+        # should_exit is polled; on exit, a connection to ourselves
+        # wakes the accept loop waiting for the listening fd.
+        while not state["stop"]:
+            await asyncio.sleep(0.5)
+            if should_exit is not None and should_exit():
+                state["stop"] = True
+                try:
+                    waker = socket.socket(socket.AF_INET,
+                                          socket.SOCK_STREAM)
+                    waker.connect(("127.0.0.1" if host in
+                                   ("", "0.0.0.0") else host,
+                                   int(port)))
+                    waker.close()
+                except Exception:
+                    pass
+
+    watcher = asyncio.create_task(watch_exit())
+    try:
+        while not state["stop"]:
+            try:
+                accepted = server_sock.accept()
+            except BlockingIOError:
+                suspend(("fd", server_sock.fileno(), 1))  # readable
+                continue
+            except OSError as exc:
+                if log is not None:
+                    log("accept error: " + repr(exc))
+                await asyncio.sleep(0.05)
+                continue
+            if state["stop"]:
+                accepted[0].close()
+                break
+            asyncio.create_task(_serve_one(
+                app, handle, accepted[0], host, port, scheme, log,
+                ssl_context, suspend))
+    finally:
+        state["stop"] = True
+        watcher.cancel()
+        if lifespan:
+            try:
+                await _run_shutdown(app)
+            except Exception:
+                pass
+        try:
+            server_sock.close()
+        except Exception:
+            pass
+
+
+async def _serve_one(app: Any, handle: Any, raw: Any, host: str,
+                     port: int, scheme: str, log: Any,
+                     ssl_context: Any, suspend: Any) -> None:
+    conn: Any = raw
+    try:
+        if ssl_context is not None:
+            # The ssl shim's handshake and records are blocking:
+            # wait (cooperatively) for the client's first bytes, then
+            # serve this connection on the blocking TLS socket.
+            raw.setblocking(False)
+            suspend(("fd", raw.fileno(), 1))  # readable
+            raw.setblocking(True)
+            conn = ssl_context.wrap_socket(raw, server_side=True)
+        else:
+            conn = _CoopSocket(raw, suspend)
+        result = handle(app, conn, host, port, scheme, log)
+        if is_awaitable(result):
+            await result
+    except Exception as exc:
+        if log is not None:
+            log("connection error: " + repr(exc))
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _serve_asgi_sequential(app: Any, host: str = "127.0.0.1", port: int = 8000,
+               ssl_context: Any = None, log: Any = None,
+               should_exit: Any = None) -> None:
+    """Sequential fallback (CPython, where the asyncio shim's
+    stackful suspend is not available): one connection at a time."""
     scheme = "https" if ssl_context is not None else "http"
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -24271,6 +24442,13 @@ def serve_asgi(app: Any, host: str = "127.0.0.1", port: int = 8000,
 def _handle_asgi_connection(app: Any, conn: Any, host: str,
                             port: int, scheme: str,
                             log: Any) -> None:
+    run_coro(_handle_asgi_connection_async(app, conn, host, port,
+                                           scheme, log))
+
+
+async def _handle_asgi_connection_async(app: Any, conn: Any, host: str,
+                                        port: int, scheme: str,
+                                        log: Any) -> None:
     try:
         conn.settimeout(30)
     except Exception:
@@ -24282,7 +24460,7 @@ def _handle_asgi_connection(app: Any, conn: Any, host: str,
     if log is not None:
         log(request.method + " " + request.path)
     if _is_websocket_request(request):
-        _handle_websocket(app, conn, request)
+        await _handle_websocket_async(app, conn, request)
         return
     scope = scope_from_request(request, app)
     body_sent = [False]
@@ -24296,7 +24474,7 @@ def _handle_asgi_connection(app: Any, conn: Any, host: str,
 
     sender = _AsgiSender(conn, request)
     try:
-        run_coro(app(scope, receive, sender.send))
+        await app(scope, receive, sender.send)
     except Exception as exc:
         if log is not None:
             log("app error: " + repr(exc))
@@ -24313,6 +24491,11 @@ def _handle_asgi_connection(app: Any, conn: Any, host: str,
 
 
 def _handle_websocket(app: Any, conn: Any, request: Any) -> None:
+    run_coro(_handle_websocket_async(app, conn, request))
+
+
+async def _handle_websocket_async(app: Any, conn: Any,
+                                  request: Any) -> None:
     ws = WSConnection(conn, request._reader)
     headers: Any = []
     for pair in request.headers._pairs:
@@ -24380,7 +24563,7 @@ def _handle_websocket(app: Any, conn: Any, request: Any) -> None:
                 ws.send_close(code, reason)
 
     try:
-        run_coro(app(scope, receive, send))
+        await app(scope, receive, send)
     except WebSocketDisconnect:
         pass
     except Exception:
@@ -24393,7 +24576,24 @@ def _handle_websocket(app: Any, conn: Any, request: Any) -> None:
 def serve_wsgi(app: Any, host: str = "127.0.0.1", port: int = 8000,
                ssl_context: Any = None, log: Any = None,
                should_exit: Any = None) -> None:
-    """Sequential WSGI server (for the Flask/Werkzeug shims)."""
+    """WSGI server for the Flask/Werkzeug shims; concurrent like
+    serve_asgi (socket I/O of one connection never blocks the others;
+    the WSGI app itself is synchronous code)."""
+    try:
+        from asyncio import _suspend
+    except ImportError:
+        _serve_wsgi_sequential(app, host, port, ssl_context, log,
+                               should_exit)
+        return
+    run_coro(_serve_concurrent(app, _handle_wsgi_connection, False,
+                               host, port, ssl_context, log,
+                               should_exit, _suspend))
+
+
+def _serve_wsgi_sequential(app: Any, host: str = "127.0.0.1", port: int = 8000,
+               ssl_context: Any = None, log: Any = None,
+               should_exit: Any = None) -> None:
+    """Sequential fallback of serve_wsgi (CPython)."""
     scheme = "https" if ssl_context is not None else "http"
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -27647,14 +27847,16 @@ from starlette.staticfiles import StaticFiles
 _FLASK = r'''
 # flask subset (embedded pyaot shim, standalone only; also runs on CPython).
 #
-# Self-contained: real HTTP via the socket shim, sequential (one request at
-# a time; threaded=True is accepted and ignored).  A sibling
+# Self-contained: real HTTP via the socket shim; connections are served
+# concurrently as asyncio-shim tasks (threaded=True is accepted and
+# ignored).  A sibling
 # _pyaot_webcore module is NOT required; if present it is only consulted
 # for pattern matching via getattr fallbacks, and any mismatch falls back
 # to the matcher in this file.
 #
 # Limits (documented, never faked): no TLS in app.run(), no reloader, no
-# thread-local contexts (single global context, sequential serving),
+# thread-local contexts (single global context; safe because dispatch
+# runs without switching tasks),
 # session cookie is unsigned base64 JSON (not secure; do not trust it),
 # template engine is a minimal Jinja subset with autoescape OFF, no
 # signals, no CLI, url_for only for registered endpoints.
@@ -30062,7 +30264,8 @@ class Flask:
 
     def run(self, host=None, port=None, debug=None, threaded=False,
             processes=1, use_reloader=False, **options):
-        # Sequential server; threaded/processes/reloader accepted+ignored,
+        # Concurrent server (asyncio-shim tasks); threaded/processes/
+        # reloader accepted+ignored,
         # debug only sets the flag (no debugger, no reloader).
         if debug is not None:
             self.debug = debug
@@ -30162,29 +30365,97 @@ def _write_response(conn, resp, method="GET"):
             conn.sendall(data)
 
 
+class _CoopConn:
+    # Non-blocking connection: a recv/send that would block suspends
+    # this connection's task (asyncio shim) until the fd is ready.
+    def __init__(self, sock, suspend):
+        self._sock = sock
+        self._suspend = suspend
+        self._fd = sock.fileno()
+        sock.setblocking(False)
+
+    def recv(self, n):
+        while True:
+            try:
+                return self._sock.recv(n)
+            except BlockingIOError:
+                self._suspend(("fd", self._fd, 1))  # readable
+
+    def sendall(self, data):
+        view = bytes(data)
+        sent = 0
+        while sent < len(view):
+            try:
+                sent += self._sock.send(view[sent:])
+            except BlockingIOError:
+                self._suspend(("fd", self._fd, 0))  # writable
+
+    def close(self):
+        self._sock.close()
+
+
+def _serve_conn(app, conn):
+    # Dispatch is synchronous: the single global request context is
+    # never shared, because tasks only switch during socket I/O.
+    try:
+        req = _read_http_request(conn)
+        if req is not None:
+            resp = app.full_dispatch_request(req)
+            _write_response(conn, resp, req.method)
+    except Exception as e:
+        sys.stderr.write("flask shim serve error: " + repr(e) + "\n")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+async def _serve_conn_task(app, conn):
+    _serve_conn(app, conn)
+
+
+async def _serve_concurrent(app, srv, suspend):
+    import asyncio
+    srv.setblocking(False)
+    while True:
+        try:
+            conn = srv.accept()[0]
+        except BlockingIOError:
+            suspend(("fd", srv.fileno(), 1))  # readable
+            continue
+        asyncio.create_task(_serve_conn_task(app, _CoopConn(conn, suspend)))
+
+
+def _task_suspend():
+    # The asyncio shim's stackful suspend (standalone pyaot); None on
+    # CPython, which serves sequentially.
+    try:
+        from asyncio import _suspend
+    except ImportError:
+        return None
+    return _suspend
+
+
 def serve(app, host, port):
     family = socket.AF_INET6 if ":" in str(host) else socket.AF_INET
     srv = socket.socket(family, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((host, int(port)))
     srv.listen(128)
+    suspend = _task_suspend()
     sys.stderr.write(" * Running on http://" + str(host) + ":" +
-                     str(port) + "/ (pyaot flask shim, sequential)\n")
+                     str(port) + "/ (pyaot flask shim" +
+                     (", sequential" if suspend is None else "") + ")\n")
     try:
+        if suspend is not None:
+            # Standalone pyaot: one asyncio-shim task per connection,
+            # so a slow or stalled client does not block the others.
+            import asyncio
+            asyncio.run(_serve_concurrent(app, srv, suspend))
+            return
         while True:
-            conn = srv.accept()[0]
-            try:
-                req = _read_http_request(conn)
-                if req is not None:
-                    resp = app.full_dispatch_request(req)
-                    _write_response(conn, resp, req.method)
-            except Exception as e:
-                sys.stderr.write("flask shim serve error: " + repr(e) + "\n")
-            finally:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            _serve_conn(app, srv.accept()[0])
     finally:
         srv.close()
 
@@ -40139,265 +40410,6 @@ __all__ = ["Request", "Response", "abort"]
 '''
 
 
-_HEADROOM = r'''
-# headroom stub (embedded pyaot shim, standalone): the real
-# headroom-ai package is not available standalone; compress()
-# raises clearly instead of faking compression.  g4f's
-# integration is fail-open and catches this.
-from typing import Any
-
-
-def compress(messages: Any, **kwargs) -> Any:
-    raise NotImplementedError(
-        "headroom stub: prompt compression is not available "
-        "standalone (install headroom-ai and use --ffi)")
-
-
-__all__ = ["compress"]
-'''
-
-_GPT4ALL = r'''
-# gpt4all stub (embedded pyaot shim, standalone): local model
-# inference is not available standalone; construction raises
-# clearly instead of faking generation.
-from typing import Any
-
-
-class GPT4All:
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "gpt4all stub: local model inference is not "
-            "available standalone (install gpt4all and use --ffi)")
-
-    @staticmethod
-    def download_model(model_name: Any = None,
-                       model_path: Any = None, **kwargs) -> Any:
-        raise NotImplementedError(
-            "gpt4all stub: model download is not available "
-            "standalone (install gpt4all and use --ffi)")
-
-
-__all__ = ["GPT4All"]
-'''
-
-_LANGCHAIN_COMMUNITY = r'''
-# langchain_community stub (embedded pyaot shim, standalone).
-from typing import Any
-
-__all__: Any = []
-'''
-
-_LANGCHAIN_CHAT_MODELS = r'''
-# langchain_community.chat_models stub (standalone).
-from typing import Any
-
-__all__: Any = []
-'''
-
-_LANGCHAIN_OPENAI = r'''
-# langchain_community.chat_models.openai stub (standalone):
-# ChatOpenAI is subclassable so integration modules compile;
-# constructing/using it raises clearly.
-from typing import Any
-
-
-class BaseMessage:
-    content: Any = ""
-    role: Any = ""
-
-    def __init__(self, content: Any = "", **kwargs):
-        self.content = content
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-def convert_message_to_dict(message: Any) -> Any:
-    raise NotImplementedError(
-        "langchain_community stub: convert_message_to_dict is "
-        "not available standalone (use --ffi)")
-
-
-class ChatOpenAI:
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "langchain_community stub: ChatOpenAI is not "
-            "available standalone (use --ffi)")
-
-
-__all__ = ["ChatOpenAI", "BaseMessage", "convert_message_to_dict"]
-'''
-
-_PYDANTIC_AI = r'''
-# pydantic_ai stub (embedded pyaot shim, standalone): message
-# part containers store their fields; model inference raises
-# clearly instead of faking responses.
-from typing import Any
-
-
-class ModelResponsePart:
-    def __init__(self, *args, **kwargs):
-        self.args = args
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-class ThinkingPart(ModelResponsePart):
-    id: Any = None
-    content: Any = ""
-    provider_name: Any = None
-
-    def __init__(self, content: Any = "", id: Any = None,
-                 provider_name: Any = None, **kwargs):
-        self.content = content
-        self.id = id
-        self.provider_name = provider_name
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-class TextPart(ModelResponsePart):
-    content: Any = ""
-
-    def __init__(self, content: Any = "", **kwargs):
-        self.content = content
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-class ToolCallPart(ModelResponsePart):
-    tool_name: Any = ""
-    args: Any = None
-    tool_call_id: Any = None
-
-    def __init__(self, tool_name: Any = "", args: Any = None,
-                 tool_call_id: Any = None, **kwargs):
-        self.tool_name = tool_name
-        self.args = args
-        self.tool_call_id = tool_call_id
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-__all__ = ["ModelResponsePart", "ThinkingPart", "TextPart",
-           "ToolCallPart"]
-'''
-
-_PYDANTIC_AI_USAGE = r'''
-# pydantic_ai.usage stub (standalone): token counts stored.
-from typing import Any
-
-
-class RequestUsage:
-    input_tokens: Any = 0
-    output_tokens: Any = 0
-
-    def __init__(self, input_tokens: Any = 0,
-                 output_tokens: Any = 0, **kwargs):
-        self.input_tokens = input_tokens
-        self.output_tokens = output_tokens
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-__all__ = ["RequestUsage"]
-'''
-
-_PYDANTIC_AI_MODELS = r'''
-# pydantic_ai.models stub (standalone).
-from typing import Any
-
-KnownModelName = str
-
-
-class Model:
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "pydantic_ai stub: Model is not available "
-            "standalone (use --ffi)")
-
-
-class ModelResponse:
-    parts: Any = None
-    usage: Any = None
-    model_name: Any = None
-    timestamp: Any = None
-    provider_details: Any = None
-    provider_response_id: Any = None
-    provider_name: Any = None
-    finish_reason: Any = None
-
-    def __init__(self, parts: Any = None, usage: Any = None,
-                 model_name: Any = None, timestamp: Any = None,
-                 provider_details: Any = None,
-                 provider_response_id: Any = None,
-                 provider_name: Any = None,
-                 finish_reason: Any = None, **kwargs):
-        self.parts = parts
-        self.usage = usage
-        self.model_name = model_name
-        self.timestamp = timestamp
-        self.provider_details = provider_details
-        self.provider_response_id = provider_response_id
-        self.provider_name = provider_name
-        self.finish_reason = finish_reason
-        for key in kwargs:
-            setattr(self, key, kwargs[key])
-
-
-def infer_model(model: Any, **kwargs) -> Any:
-    raise NotImplementedError(
-        "pydantic_ai stub: infer_model is not available "
-        "standalone (use --ffi)")
-
-
-__all__ = ["Model", "ModelResponse", "KnownModelName",
-           "infer_model"]
-'''
-
-_PYDANTIC_AI_OPENAI = r'''
-# pydantic_ai.models.openai stub (standalone): OpenAIChatModel
-# is subclassable so integration modules compile; the base
-# constructor raises clearly.
-import datetime
-from typing import Any
-
-OpenAISystemPromptRole = str
-NOT_GIVEN: Any = None
-
-
-def _now_utc() -> Any:
-    return datetime.datetime.now(datetime.timezone.utc)
-
-
-def replace(obj: Any, **changes) -> Any:
-    for key in changes:
-        setattr(obj, key, changes[key])
-    return obj
-
-
-def split_content_into_text_and_thinking(content: Any,
-                                         thinking_tags: Any = None) -> Any:
-    raise NotImplementedError(
-        "pydantic_ai stub: split_content_into_text_and_thinking "
-        "is not available standalone (use --ffi)")
-
-
-class OpenAIChatModel:
-    profile: Any = None
-    system: Any = None
-
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "pydantic_ai stub: OpenAIChatModel is not "
-            "available standalone (use --ffi)")
-
-
-__all__ = ["OpenAIChatModel", "OpenAISystemPromptRole",
-           "_now_utc", "split_content_into_text_and_thinking",
-           "replace", "NOT_GIVEN"]
-'''
-
-
 _YARL = r'''
 # yarl subset (embedded pyaot shim, standalone): URL parsing and
 # manipulation (scheme/host/port/path/query/fragment, joinpath,
@@ -43282,15 +43294,6 @@ SHIM_SOURCES = {
     "werkzeug.security": _WERKZEUG_SECURITY,
     "werkzeug.urls": _WERKZEUG_URLS,
     "werkzeug.routing": _WERKZEUG_ROUTING,
-    "headroom": _HEADROOM,
-    "gpt4all": _GPT4ALL,
-    "langchain_community": _LANGCHAIN_COMMUNITY,
-    "langchain_community.chat_models": _LANGCHAIN_CHAT_MODELS,
-    "langchain_community.chat_models.openai": _LANGCHAIN_OPENAI,
-    "pydantic_ai": _PYDANTIC_AI,
-    "pydantic_ai.usage": _PYDANTIC_AI_USAGE,
-    "pydantic_ai.models": _PYDANTIC_AI_MODELS,
-    "pydantic_ai.models.openai": _PYDANTIC_AI_OPENAI,
     "yarl": _YARL,
     "keyword": _KEYWORD,
     "itertools": _ITERTOOLS,
