@@ -22412,6 +22412,9 @@ def run_coro(coro: Any) -> Any:
     # asyncio.run(any_coro) does not drive an Any-typed coroutine
     # in standalone pyaot; wrapping it in an async def that awaits
     # it does (verified).  Under CPython this is equivalent.
+    fn = getattr(asyncio, "_run_sync", None)
+    if fn is not None:
+        return fn(_drive(coro))
     return asyncio.run(_drive(coro))
 
 
@@ -31432,7 +31435,11 @@ class ASGIMiddleware:
             elif message.get("type") == "http.response.body":
                 out["chunks"].append(message.get("body", b"") or b"")
 
-        asyncio.run(self.app(scope, receive, send))
+        _run_sync = getattr(asyncio, "_run_sync", None)
+        if _run_sync is not None:
+            _run_sync(self.app(scope, receive, send))
+        else:
+            asyncio.run(self.app(scope, receive, send))
         headers = []
         for pair in out["headers"]:
             headers.append((pair[0].decode("utf-8", "replace"),
@@ -33441,42 +33448,45 @@ _ASYNCIO = r'''
 # asyncio subset (embedded pyaot shim, standalone only; under
 # --ffi the real stdlib module is used).
 #
-# Native async in pyaot is sequential: awaiting drives the
-# coroutine immediately on the current stack.  This shim keeps
-# that model and does not fake concurrency:
-# - create_task/ensure_future return a lazy Task: the coroutine
-#   runs when the task is awaited (or via gather/wait), not in
-#   the background.  cancel() before that await raises
-#   CancelledError at the await and the coroutine never runs;
-#   cancel() after it started cannot preempt it.
-# - wait_for cannot preempt a running coroutine: a timeout
-#   <= 0 raises TimeoutError immediately, otherwise the
-#   coroutine runs to completion and TimeoutError is raised
-#   afterwards if it took longer than the timeout.  Note
-#   asyncio.sleep() is a no-op awaitable in pyaot (compiler
-#   lowering), so wait_for(sleep(n), t) does not time out.
-# - Lock/Event/Condition/Semaphore/Queue implement their
-#   uncontended semantics; an acquire/wait/get that would
-#   block raises RuntimeError instead of deadlocking.
-# - get_running_loop()/get_event_loop() always return the
-#   single shim loop (there is no running-loop tracking in
-#   the sequential model); Loop.call_soon/call_later queue
-#   callbacks that run at run_until_complete boundaries, not
-#   between awaits.  run_in_executor/to_thread run the
-#   callable immediately in this thread.
-# - open_connection/start_server are real TCP over the socket
-#   shim; serving is sequential (one connection at a time).
-# asyncio.run()/asyncio.sleep() call sites are lowered by the
-# compiler (native coroutine driving / no-op awaitable); the
-# run()/sleep() definitions here cover use as values.
+# Real single-threaded event loop, like CPython's: tasks are
+# native coroutines stepped by the scheduler; a task suspends
+# at shim suspension points (sleep timers, awaiting an
+# unfinished Future/Task, lock/event/queue waits, socket fd
+# readiness) via _pyaot_asyncio.suspend, and the scheduler
+# resumes other ready tasks, fires call_soon/call_later
+# callbacks, and polls fds with a timeout to the next timer.
+# Cancellation is delivered as CancelledError at the task's
+# current suspension point (or before its first step, in which
+# case the body never runs); cancelling the running task
+# delivers at its next suspension point.
+#
+# Limits (documented, never faked):
+# - run_in_executor/to_thread run the callable immediately in
+#   this thread (no thread pool); a blocking callable blocks
+#   the loop, exactly as a blocking call in a task would.
+# - open_connection/start_server are real nonblocking TCP;
+#   ssl= is not supported there (use the ssl shim directly).
+# - No subprocess transports, signal handlers on the loop,
+#   or debug mode.  TaskGroup raises the first child exception
+#   instead of an ExceptionGroup.
+# - Awaiting a suspension point outside a running task (no
+#   event loop) raises RuntimeError instead of deadlocking;
+#   run_until_complete with only never-completing futures
+#   raises RuntimeError (CPython would block forever).
 import socket as _socket
+import sys as _sys
 import time as _time
 from typing import Any
 
+import _pyaot_asyncio
+import _pyaot_io
+
 __all__ = ["run", "sleep", "create_task", "ensure_future",
-           "gather", "wait", "wait_for", "shield",
+           "gather", "wait", "wait_for", "shield", "timeout",
+           "timeout_at", "TaskGroup",
            "get_running_loop", "get_event_loop",
            "new_event_loop", "set_event_loop",
+           "get_event_loop_policy", "set_event_loop_policy",
            "AbstractEventLoop", "Future", "Task",
            "CancelledError", "TimeoutError",
            "InvalidStateError", "IncompleteReadError",
@@ -33530,29 +33540,31 @@ class QueueFull(Exception):
     pass
 
 
+def _suspend(wait: Any) -> Any:
+    task: Any = current_task()
+    if task is not None and task._must_cancel:
+        task._must_cancel = False
+        raise CancelledError()
+    return _pyaot_asyncio.suspend(wait)
+
+
+def _without(items: list, item: Any) -> list:
+    # Identity removal: list.remove() equality on Task/Future
+    # instances is not identity in pyaot.
+    kept: list = []
+    for entry in items:
+        if entry is not item:
+            kept.append(entry)
+    return kept
+
+
 async def sleep(delay: float, result: Any = None) -> Any:
+    if delay <= 0:
+        _suspend(("yield",))
+        return result
+    loop: Any = get_running_loop()
+    _suspend(("timer", loop.time() + delay))
     return result
-
-
-async def _drive(coro: Any) -> Any:
-    return await coro
-
-
-def run(coro: Any, debug: Any = None) -> Any:
-    # Direct asyncio.run(...) call sites are compiler-lowered;
-    # reaching here means run was used as a value.  Drive the
-    # coroutine through its __await__ iterator; the sequential
-    # model has no separate loop thread.
-    task: Any = Task(coro)
-    it: Any = task._wait().__await__()
-    send_val: Any = None
-    while True:
-        try:
-            it.send(send_val)
-        except StopIteration:
-            break
-        send_val = None
-    return task.result()
 
 
 def iscoroutine(obj: Any) -> bool:
@@ -33568,13 +33580,40 @@ def isasyncgenfunction(obj: Any) -> bool:
     return False
 
 
+class _Handle:
+    def __init__(self, callback: Any, args: Any,
+                 loop: Any, when: Any = None):
+        self._callback = callback
+        self._args = args
+        self._loop = loop
+        self._when = when
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+    def when(self) -> Any:
+        return self._when
+
+    def _run(self) -> None:
+        if not self._cancelled:
+            self._callback(*self._args)
+
+
 class Future:
     def __init__(self, loop: Any = None):
+        self._loop: Any = loop if loop is not None \
+            else get_event_loop()
         self._done = False
         self._cancelled = False
         self._result: Any = None
         self._exc: Any = None
         self._callbacks: list = []
+        self._waiters: list = []
+        self._exc_retrieved = False
 
     def done(self) -> bool:
         return self._done
@@ -33587,8 +33626,9 @@ class Future:
             return False
         self._done = True
         self._cancelled = True
-        self._exc = CancelledError()
-        self._run_callbacks()
+        self._exc = CancelledError(msg) if msg is not None \
+            else CancelledError()
+        self._finish_callbacks()
         return True
 
     def set_result(self, result: Any) -> None:
@@ -33596,18 +33636,29 @@ class Future:
             raise InvalidStateError("invalid state")
         self._done = True
         self._result = result
-        self._run_callbacks()
+        self._finish_callbacks()
 
     def set_exception(self, exc: Any) -> None:
         if self._done:
             raise InvalidStateError("invalid state")
         self._done = True
         self._exc = exc
-        self._run_callbacks()
+        self._finish_callbacks()
+
+    def _finish_callbacks(self) -> None:
+        callbacks: list = self._callbacks
+        self._callbacks = []
+        waiters: list = self._waiters
+        self._waiters = []
+        for cb in callbacks:
+            self._loop.call_soon(cb, self)
+        for task in waiters:
+            task._schedule_wake(0, None)
 
     def result(self) -> Any:
         if not self._done:
             raise InvalidStateError("result is not ready")
+        self._exc_retrieved = True
         if self._cancelled:
             raise CancelledError()
         if self._exc is not None:
@@ -33617,6 +33668,7 @@ class Future:
     def exception(self) -> Any:
         if not self._done:
             raise InvalidStateError("exception is not ready")
+        self._exc_retrieved = True
         if self._cancelled:
             raise CancelledError()
         return self._exc
@@ -33624,11 +33676,9 @@ class Future:
     def add_done_callback(self, callback: Any,
                           context: Any = None) -> None:
         if self._done:
-            callback(self)
+            self._loop.call_soon(callback, self)
         else:
-            callbacks: list = list(self._callbacks)
-            callbacks.append(callback)
-            self._callbacks = callbacks
+            self._callbacks.append(callback)
 
     def remove_done_callback(self, callback: Any) -> int:
         kept: list = []
@@ -33641,24 +33691,16 @@ class Future:
         self._callbacks = kept
         return removed
 
-    def _run_callbacks(self) -> None:
-        callbacks: list = self._callbacks
-        self._callbacks = []
-        for cb in callbacks:
-            cb(self)
-
     async def _wait(self) -> Any:
         if not self._done:
-            raise RuntimeError(
-                "pyaot: awaiting an unfinished Future would "
-                "deadlock in the sequential asyncio model")
+            _suspend(self)
         return self.result()
 
     def __await__(self) -> Any:
         return self._wait().__await__()
 
     def get_loop(self) -> Any:
-        return get_event_loop()
+        return self._loop
 
     def __repr__(self) -> str:
         state = "done" if self._done else "pending"
@@ -33667,30 +33709,60 @@ class Future:
         return "<Future " + state + ">"
 
 
+_task_counter = [0]
+
+
 class Task(Future):
     def __init__(self, coro: Any, loop: Any = None,
                  name: Any = None, context: Any = None):
         super().__init__(loop)
         self._coro = coro
+        if name is None:
+            _task_counter[0] += 1
+            name = "Task-" + str(_task_counter[0])
         self._name = name
         self._started = False
+        self._waiting: Any = None
+        self._scheduled = False
+        self._cancel_pending = False
+        self._cancel_msg: Any = None
+        self._must_cancel = False
+        self._cancelling = 0
+        self._loop._register_task(self)
+        self._schedule_wake(2, None)
 
     def cancel(self, msg: Any = None) -> bool:
-        if self._done or self._cancelled:
+        if self._done:
             return False
-        self._cancelled = True
+        self._cancelling += 1
+        if self is self._loop._current:
+            self._must_cancel = True
+            return True
+        if self._waiting is not None:
+            self._loop._unregister_wait(self)
+            self._waiting = None
+            self._schedule_wake(
+                1, CancelledError(msg) if msg is not None
+                else CancelledError())
+        elif not self._cancel_pending:
+            self._cancel_pending = True
+            self._cancel_msg = msg
+            if not self._scheduled:
+                self._schedule_wake(0, None)
         return True
 
     def cancelling(self) -> int:
-        return 1 if self._cancelled and not self._done else 0
+        return self._cancelling
 
     def uncancel(self) -> int:
-        self._cancelled = False
-        return 0
+        if self._cancelling > 0:
+            self._cancelling -= 1
+        if self._cancelling == 0:
+            self._must_cancel = False
+        return self._cancelling
 
     def get_name(self) -> Any:
-        return self._name if self._name is not None \
-            else "Task-1"
+        return self._name
 
     def set_name(self, name: Any) -> None:
         self._name = name
@@ -33698,106 +33770,352 @@ class Task(Future):
     def get_coro(self) -> Any:
         return self._coro
 
-    async def _wait(self) -> Any:
-        if self._done:
-            return self.result()
-        if self._cancelled:
-            self._done = True
-            self._exc = CancelledError()
-            self._run_callbacks()
-            raise CancelledError()
-        self._started = True
-        try:
-            self._result = await self._coro
-        except BaseException as exc:
-            self._done = True
-            self._exc = exc
-            if isinstance(exc, CancelledError):
-                self._cancelled = True
-            self._run_callbacks()
-            raise
-        self._done = True
-        self._run_callbacks()
-        return self._result
+    def _schedule_wake(self, mode: int, value: Any) -> None:
+        if self._done or self._scheduled:
+            return
+        self._scheduled = True
+        self._loop.call_soon(self._step, mode, value)
 
-    def __await__(self) -> Any:
-        return self._wait().__await__()
+    def _step(self, mode: int, value: Any) -> None:
+        self._scheduled = False
+        if self._done:
+            return
+        if self._cancel_pending:
+            self._cancel_pending = False
+            mode = 1
+            value = CancelledError(self._cancel_msg) \
+                if self._cancel_msg is not None \
+                else CancelledError()
+            self._cancel_msg = None
+        self._waiting = None
+        prev_current: Any = self._loop._current
+        self._loop._current = self
+        self._started = True
+        status: int = 2
+        val: Any = None
+        try:
+            status, val = _pyaot_asyncio.step(
+                self._coro, mode, value)
+        finally:
+            self._loop._current = prev_current
+        if status == 1:
+            self._waiting = val
+            self._loop._register_wait(self, val)
+        elif status == 0:
+            self._done = True
+            self._result = val
+            self._loop._unregister_task(self)
+            self._finish_callbacks()
+        else:
+            self._done = True
+            self._exc = val
+            if isinstance(val, CancelledError):
+                self._cancelled = True
+            self._loop._unregister_task(self)
+            self._finish_callbacks()
 
     def __repr__(self) -> str:
         state = "done" if self._done else "pending"
         if self._cancelled:
             state = "cancelled"
-        return "<Task " + state + ">"
+        return "<Task " + state + " name=" + \
+            repr(self._name) + ">"
 
 
-def create_task(coro: Any, name: Any = None,
-                context: Any = None) -> Any:
-    return Task(coro, name=name)
+async def _wrap_awaitable(aw: Any) -> Any:
+    return await aw
 
 
 def ensure_future(coro_or_future: Any,
                   loop: Any = None) -> Any:
     if isinstance(coro_or_future, Future):
         return coro_or_future
-    return Task(coro_or_future)
+    if loop is None:
+        loop = get_event_loop()
+    factory: Any = loop._task_factory
+    if factory is not None:
+        return factory(loop, coro_or_future)
+    if iscoroutine(coro_or_future):
+        return Task(coro_or_future, loop=loop)
+    return Task(_wrap_awaitable(coro_or_future), loop=loop)
+
+
+def create_task(coro: Any, name: Any = None,
+                context: Any = None) -> Any:
+    loop: Any = get_running_loop()
+    factory: Any = loop._task_factory
+    if factory is not None:
+        return factory(loop, coro)
+    return Task(coro, loop=loop, name=name)
 
 
 def current_task(loop: Any = None) -> Any:
-    return None
+    if loop is None:
+        loop = _current_loop
+    if loop is None:
+        return None
+    return loop._current
 
 
 def all_tasks(loop: Any = None) -> Any:
-    return set()
+    if loop is None:
+        loop = get_event_loop()
+    return set(loop._tasks)
 
 
-async def gather(*aws: list[Any],
-                 return_exceptions: bool = False) -> Any:
-    results: list = []
+class _GatherFuture(Future):
+    def __init__(self, children: list,
+                 return_exceptions: bool, loop: Any):
+        super().__init__(loop)
+        self._children = children
+        self._return_exceptions = return_exceptions
+        self._results: list[Any] = []
+        for _i in range(len(children)):
+            self._results.append(None)
+        self._remaining = len(children)
+        for index in range(len(children)):
+            child: Any = children[index]
+            child.add_done_callback(
+                lambda fut, i=index: self._child_done(i, fut))
+
+    def _child_done(self, index: int, fut: Any) -> None:
+        if self._done:
+            return
+        if fut.cancelled():
+            if not self._return_exceptions:
+                self.set_exception(CancelledError())
+                return
+            self._results[index] = CancelledError()
+        else:
+            exc: Any = fut.exception()
+            if exc is not None:
+                if not self._return_exceptions:
+                    self.set_exception(exc)
+                    return
+                self._results[index] = exc
+            else:
+                self._results[index] = fut.result()
+        self._remaining -= 1
+        if self._remaining == 0:
+            self.set_result(list(self._results))
+
+    def cancel(self, msg: Any = None) -> bool:
+        if self._done:
+            return False
+        for child in self._children:
+            child.cancel()
+        return super().cancel(msg)
+
+
+def gather(*aws: list[Any],
+           return_exceptions: bool = False) -> Any:
+    loop: Any = get_event_loop()
+    children: list = []
     for aw in aws:
-        try:
-            results.append(await aw)
-        except BaseException as exc:
-            if not return_exceptions:
-                raise
-            results.append(exc)
-    return results
+        children.append(ensure_future(aw, loop=loop))
+    if not children:
+        fut: Any = Future(loop)
+        fut.set_result([])
+        return fut
+    return _GatherFuture(children, return_exceptions, loop)
 
 
 async def wait_for(aw: Any, timeout: Any) -> Any:
-    if timeout is not None and timeout <= 0:
+    loop: Any = get_running_loop()
+    task: Any = ensure_future(aw, loop=loop)
+    if timeout is None:
+        return await task
+    if timeout <= 0:
+        task.cancel()
+        try:
+            await task
+        except CancelledError:
+            raise TimeoutError()
         raise TimeoutError()
-    start = _time.monotonic()
-    result: Any = await aw
-    if timeout is not None and \
-            _time.monotonic() - start > timeout:
-        raise TimeoutError()
-    return result
+    state: dict = {"timed_out": False}
+
+    def _on_timeout() -> None:
+        state["timed_out"] = True
+        task.cancel()
+
+    handle: Any = loop.call_later(timeout, _on_timeout)
+    try:
+        return await task
+    except CancelledError:
+        if state["timed_out"]:
+            raise TimeoutError()
+        task.cancel()
+        raise
+    finally:
+        handle.cancel()
 
 
-async def shield(aw: Any) -> Any:
-    return await aw
+def shield(aw: Any) -> Any:
+    loop: Any = get_event_loop()
+    inner: Any = ensure_future(aw, loop=loop)
+    outer: Any = Future(loop)
+
+    def _done(fut: Any) -> None:
+        if outer.done():
+            return
+        if fut.cancelled():
+            outer.cancel()
+        else:
+            exc: Any = fut.exception()
+            if exc is not None:
+                outer.set_exception(exc)
+            else:
+                outer.set_result(fut.result())
+
+    inner.add_done_callback(_done)
+    return outer
 
 
 async def wait(fs: Any, timeout: Any = None,
                return_when: str = "ALL_COMPLETED") -> Any:
+    loop: Any = get_running_loop()
+    tasks: list = []
+    for item in fs:
+        tasks.append(ensure_future(item, loop=loop))
+    if not tasks:
+        raise ValueError("Set of Tasks/Futures is empty.")
+    waiter: Any = Future(loop)
+    state: dict = {"handle": None}
+
+    def _check() -> None:
+        if waiter.done():
+            return
+        done_count = 0
+        for task in tasks:
+            if task.done():
+                done_count += 1
+                if return_when == "FIRST_COMPLETED":
+                    waiter.set_result(None)
+                    return
+                if return_when == "FIRST_EXCEPTION" and \
+                        not task.cancelled() and \
+                        task.exception() is not None:
+                    waiter.set_result(None)
+                    return
+        if done_count == len(tasks):
+            waiter.set_result(None)
+
+    def _on_done(fut: Any) -> None:
+        _check()
+
+    for task in tasks:
+        task.add_done_callback(_on_done)
+    if timeout is not None:
+        state["handle"] = loop.call_later(
+            timeout,
+            lambda: waiter.set_result(None)
+            if not waiter.done() else None)
+    try:
+        _check()
+        await waiter
+    finally:
+        if state["handle"] is not None:
+            state["handle"].cancel()
+        for task in tasks:
+            task.remove_done_callback(_on_done)
     done: list = []
     pending: list = []
-    for item in fs:
-        task: Any = ensure_future(item)
-        try:
-            await task
-        except BaseException:
-            if return_when == "FIRST_EXCEPTION":
-                done.append(task)
-                break
-            raise
-        done.append(task)
-        if return_when == "FIRST_COMPLETED":
-            break
-    for item in fs:
-        if item not in done:
-            pending.append(item)
+    for task in tasks:
+        if task.done():
+            done.append(task)
+        else:
+            pending.append(task)
     return (set(done), set(pending))
+
+
+class _Timeout:
+    def __init__(self, when: Any):
+        self._when = when
+        self._handle: Any = None
+        self._expired = False
+        self._task: Any = None
+
+    async def __aenter__(self) -> Any:
+        loop: Any = get_running_loop()
+        self._task = current_task(loop)
+        if self._when is not None:
+            delay = self._when - loop.time()
+            if delay <= 0:
+                self._expired = True
+                if self._task is not None:
+                    self._task.cancel()
+            else:
+                self._handle = loop.call_later(
+                    delay, self._on_timeout)
+        return self
+
+    def _on_timeout(self) -> None:
+        self._expired = True
+        if self._task is not None:
+            self._task.cancel()
+
+    async def __aexit__(self, exc_type: Any, exc: Any,
+                        tb: Any) -> bool:
+        if self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
+        if self._expired and \
+                isinstance(exc, CancelledError):
+            raise TimeoutError()
+        return False
+
+    def expired(self) -> bool:
+        return self._expired
+
+    def reschedule(self, when: Any) -> None:
+        loop: Any = get_running_loop()
+        if self._handle is not None:
+            self._handle.cancel()
+        self._when = when
+        if when is not None:
+            self._handle = loop.call_at(
+                when, self._on_timeout)
+
+
+def timeout(delay: Any) -> Any:
+    if delay is None:
+        return _Timeout(None)
+    loop: Any = get_running_loop()
+    return _Timeout(loop.time() + delay)
+
+
+def timeout_at(when: Any) -> Any:
+    return _Timeout(when)
+
+
+class TaskGroup:
+    def __init__(self):
+        self._tasks: list = []
+        self._entered = False
+
+    async def __aenter__(self) -> Any:
+        self._entered = True
+        return self
+
+    def create_task(self, coro: Any, name: Any = None,
+                    context: Any = None) -> Any:
+        task: Any = create_task(coro, name=name)
+        self._tasks.append(task)
+        return task
+
+    async def __aexit__(self, exc_type: Any, exc: Any,
+                        tb: Any) -> bool:
+        if exc is not None:
+            for task in self._tasks:
+                task.cancel()
+        results: Any = await gather(
+            *self._tasks, return_exceptions=True)
+        if exc is None:
+            for result in results:
+                if isinstance(result, BaseException) and \
+                        not isinstance(result, CancelledError):
+                    raise result
+        return False
 
 
 async def to_thread(func: Any, *args: list[Any],
@@ -33805,25 +34123,49 @@ async def to_thread(func: Any, *args: list[Any],
     return func(*args, **kwargs)
 
 
+def _wake_waiters(waiters: list) -> None:
+    for fut in waiters:
+        if not fut.done():
+            fut.set_result(True)
+
+
 class Lock:
     def __init__(self):
         self._locked = False
+        self._waiters: list = []
 
     def locked(self) -> bool:
         return self._locked
 
     async def acquire(self) -> bool:
-        if self._locked:
-            raise RuntimeError(
-                "pyaot: asyncio.Lock.acquire() would "
-                "deadlock in the sequential model")
-        self._locked = True
+        if not self._locked and not self._waiters:
+            self._locked = True
+            return True
+        fut: Any = Future()
+        self._waiters.append(fut)
+        try:
+            await fut
+        except CancelledError:
+            if fut.done() and not fut.cancelled():
+                # Ownership was transferred to us; pass it on.
+                self._wake_next()
+            else:
+                self._waiters = _without(self._waiters, fut)
+            raise
         return True
+
+    def _wake_next(self) -> None:
+        while self._waiters:
+            fut: Any = self._waiters.pop(0)
+            if not fut.done():
+                fut.set_result(True)
+                return
+        self._locked = False
 
     def release(self) -> None:
         if not self._locked:
             raise RuntimeError("lock is not acquired")
-        self._locked = False
+        self._wake_next()
 
     async def __aenter__(self) -> Any:
         await self.acquire()
@@ -33838,27 +34180,37 @@ class Lock:
 class Event:
     def __init__(self):
         self._flag = False
+        self._waiters: list = []
 
     def is_set(self) -> bool:
         return self._flag
 
     def set(self) -> None:
         self._flag = True
+        waiters: list = self._waiters
+        self._waiters = []
+        _wake_waiters(waiters)
 
     def clear(self) -> None:
         self._flag = False
 
     async def wait(self) -> bool:
-        if not self._flag:
-            raise RuntimeError(
-                "pyaot: asyncio.Event.wait() would "
-                "deadlock in the sequential model")
+        if self._flag:
+            return True
+        fut: Any = Future()
+        self._waiters.append(fut)
+        try:
+            await fut
+        except CancelledError:
+            self._waiters = _without(self._waiters, fut)
+            raise
         return True
 
 
 class Condition:
     def __init__(self, lock: Any = None):
         self._lock = lock if lock is not None else Lock()
+        self._waiters: list = []
 
     def locked(self) -> bool:
         return self._lock.locked()
@@ -33870,15 +34222,33 @@ class Condition:
         self._lock.release()
 
     async def wait(self) -> bool:
-        raise RuntimeError(
-            "pyaot: asyncio.Condition.wait() would "
-            "deadlock in the sequential model")
+        fut: Any = Future()
+        self._waiters.append(fut)
+        self._lock.release()
+        try:
+            await fut
+        finally:
+            self._waiters = _without(self._waiters, fut)
+            await self._lock.acquire()
+        return True
+
+    async def wait_for(self, predicate: Any) -> bool:
+        while not predicate():
+            await self.wait()
+        return True
 
     def notify(self, n: int = 1) -> None:
-        pass
+        if not self._lock.locked():
+            raise RuntimeError("cannot notify on un-acquired lock")
+        count = 0
+        while self._waiters and count < n:
+            fut: Any = self._waiters.pop(0)
+            if not fut.done():
+                fut.set_result(True)
+                count += 1
 
     def notify_all(self) -> None:
-        pass
+        self.notify(len(self._waiters))
 
     async def __aenter__(self) -> Any:
         await self.acquire()
@@ -33896,19 +34266,33 @@ class Semaphore:
             raise ValueError(
                 "semaphore initial value must be >= 0")
         self._value = value
+        self._waiters: list = []
 
     def locked(self) -> bool:
         return self._value == 0
 
     async def acquire(self) -> bool:
-        if self._value == 0:
-            raise RuntimeError(
-                "pyaot: asyncio.Semaphore.acquire() would "
-                "deadlock in the sequential model")
-        self._value -= 1
+        if self._value > 0 and not self._waiters:
+            self._value -= 1
+            return True
+        fut: Any = Future()
+        self._waiters.append(fut)
+        try:
+            await fut
+        except CancelledError:
+            if fut.done() and not fut.cancelled():
+                self.release()
+            else:
+                self._waiters = _without(self._waiters, fut)
+            raise
         return True
 
     def release(self) -> None:
+        while self._waiters:
+            fut: Any = self._waiters.pop(0)
+            if not fut.done():
+                fut.set_result(True)
+                return
         self._value += 1
 
     async def __aenter__(self) -> Any:
@@ -33927,16 +34311,21 @@ class BoundedSemaphore(Semaphore):
         self._initial = value
 
     def release(self) -> None:
-        if self._value + 1 > self._initial:
+        if not self._waiters and \
+                self._value + 1 > self._initial:
             raise ValueError(
                 "BoundedSemaphore released too many times")
-        self._value += 1
+        super().release()
 
 
 class Queue:
     def __init__(self, maxsize: int = 0):
         self._maxsize = maxsize
         self._items: list = []
+        self._getters: list = []
+        self._putters: list = []
+        self._unfinished = 0
+        self._join_waiters: list = []
 
     def qsize(self) -> int:
         return len(self._items)
@@ -33948,52 +34337,99 @@ class Queue:
         return self._maxsize > 0 and \
             len(self._items) >= self._maxsize
 
-    def put_nowait(self, item: Any) -> None:
-        if self.full():
-            raise QueueFull()
-        items: list = list(self._items)
-        items.append(item)
-        self._items = items
-
-    def get_nowait(self) -> Any:
-        if self.empty():
-            raise QueueEmpty()
+    def _get_item(self) -> Any:
         item: Any = self._items[0]
         self._items = self._items[1:]
         return item
 
-    async def put(self, item: Any) -> None:
-        self.put_nowait(item)
+    def _put_item(self, item: Any) -> None:
+        self._items.append(item)
+        self._unfinished += 1
 
-    async def get(self) -> Any:
-        if self.empty():
-            raise RuntimeError(
-                "pyaot: asyncio.Queue.get() on an empty "
-                "queue would deadlock in the sequential "
-                "model")
-        return self.get_nowait()
+    def _wake_getter(self) -> None:
+        while self._getters and self._items:
+            fut: Any = self._getters.pop(0)
+            if not fut.done():
+                fut.set_result(True)
+                return
 
-    def task_done(self) -> None:
-        pass
+    def _wake_putter(self) -> None:
+        while self._putters and not self.full():
+            fut: Any = self._putters.pop(0)
+            if not fut.done():
+                fut.set_result(True)
+                return
 
-    async def join(self) -> None:
-        pass
-
-
-class PriorityQueue(Queue):
     def put_nowait(self, item: Any) -> None:
         if self.full():
             raise QueueFull()
-        items: list = list(self._items)
-        items.append(item)
-        items.sort()
-        self._items = items
+        self._put_item(item)
+        self._wake_getter()
 
-
-class LifoQueue(Queue):
     def get_nowait(self) -> Any:
         if self.empty():
             raise QueueEmpty()
+        item: Any = self._get_item()
+        self._wake_putter()
+        return item
+
+    async def put(self, item: Any) -> None:
+        while self.full():
+            fut: Any = Future()
+            self._putters.append(fut)
+            try:
+                await fut
+            except CancelledError:
+                self._putters = _without(self._putters, fut)
+                if fut.done() and not fut.cancelled():
+                    self._wake_putter()
+                raise
+        self.put_nowait(item)
+
+    async def get(self) -> Any:
+        while self.empty():
+            fut: Any = Future()
+            self._getters.append(fut)
+            try:
+                await fut
+            except CancelledError:
+                self._getters = _without(self._getters, fut)
+                if fut.done() and not fut.cancelled():
+                    self._wake_getter()
+                raise
+        return self.get_nowait()
+
+    def task_done(self) -> None:
+        if self._unfinished <= 0:
+            raise ValueError("task_done() called too many times")
+        self._unfinished -= 1
+        if self._unfinished == 0:
+            waiters: list = self._join_waiters
+            self._join_waiters = []
+            _wake_waiters(waiters)
+
+    async def join(self) -> None:
+        if self._unfinished == 0:
+            return
+        fut: Any = Future()
+        self._join_waiters.append(fut)
+        try:
+            await fut
+        except CancelledError:
+            self._join_waiters = _without(
+                self._join_waiters, fut)
+            raise
+
+
+class PriorityQueue(Queue):
+    def _put_item(self, item: Any) -> None:
+        self._items.append(item)
+        self._items.sort()
+        self._unfinished += 1
+
+
+class LifoQueue(Queue):
+    def _get_item(self) -> Any:
         item: Any = self._items[-1]
         self._items = self._items[:-1]
         return item
@@ -34005,37 +34441,39 @@ class StreamReader:
         self._buf = b""
         self._eof = False
 
-    def _fill(self, want: int) -> None:
-        while len(self._buf) < want and not self._eof:
-            data: Any = self._sock.recv(65536)
-            if not data:
-                self._eof = True
+    async def _fill_some(self) -> None:
+        while True:
+            try:
+                data: Any = self._sock.recv(65536)
                 break
+            except BlockingIOError:
+                _suspend(("fd", self._sock.fileno(), 1))
+        if not data:
+            self._eof = True
+        else:
             self._buf = self._buf + data
 
     def at_eof(self) -> bool:
         return self._eof and len(self._buf) == 0
 
     async def read(self, n: int = -1) -> bytes:
+        if n == 0:
+            return b""
         if n < 0:
-            self._fill(1 << 62)
+            while not self._eof:
+                await self._fill_some()
             data = self._buf
             self._buf = b""
             return data
-        if n == 0:
-            return b""
-        self._fill(n)
+        if not self._buf and not self._eof:
+            await self._fill_some()
         data = self._buf[:n]
         self._buf = self._buf[n:]
         return data
 
     async def readline(self) -> bytes:
         while b"\n" not in self._buf and not self._eof:
-            data: Any = self._sock.recv(65536)
-            if not data:
-                self._eof = True
-                break
-            self._buf = self._buf + data
+            await self._fill_some()
         idx = self._buf.find(b"\n")
         if idx < 0:
             data = self._buf
@@ -34046,18 +34484,19 @@ class StreamReader:
         return data
 
     async def readexactly(self, n: int) -> bytes:
-        data: bytes = await self.read(n)
-        if len(data) < n:
+        while len(self._buf) < n and not self._eof:
+            await self._fill_some()
+        if len(self._buf) < n:
+            data = self._buf
+            self._buf = b""
             raise IncompleteReadError(data, n)
+        data = self._buf[:n]
+        self._buf = self._buf[n:]
         return data
 
     async def readuntil(self, separator: bytes = b"\n") -> bytes:
         while separator not in self._buf and not self._eof:
-            data: Any = self._sock.recv(65536)
-            if not data:
-                self._eof = True
-                break
-            self._buf = self._buf + data
+            await self._fill_some()
         idx = self._buf.find(separator)
         if idx < 0:
             data = self._buf
@@ -34081,26 +34520,57 @@ class StreamWriter:
         self._sock = sock
         self._reader = reader
         self._closing = False
+        self._buffer = b""
+        self._closed = False
+
+    def _flush(self) -> None:
+        while self._buffer:
+            try:
+                sent: int = self._sock.send(self._buffer)
+            except BlockingIOError:
+                return
+            if sent == 0:
+                raise ConnectionError(
+                    "socket connection broken")
+            self._buffer = self._buffer[sent:]
 
     def write(self, data: bytes) -> None:
-        self._sock.sendall(data)
+        if self._closing:
+            raise ConnectionError("write after close")
+        self._buffer = self._buffer + bytes(data)
+        self._flush()
 
     def writelines(self, data: Any) -> None:
         for chunk in data:
             self.write(chunk)
 
     async def drain(self) -> None:
-        pass
+        while self._buffer:
+            self._flush()
+            if self._buffer:
+                _suspend(("fd", self._sock.fileno(), 0))
 
     def close(self) -> None:
         self._closing = True
         try:
-            self._sock.close()
+            self._flush()
         except Exception:
             pass
+        if not self._buffer and not self._closed:
+            self._closed = True
+            try:
+                self._sock.close()
+            except Exception:
+                pass
 
     async def wait_closed(self) -> None:
-        pass
+        await self.drain()
+        if not self._closed:
+            self._closed = True
+            try:
+                self._sock.close()
+            except Exception:
+                pass
 
     def is_closing(self) -> bool:
         return self._closing
@@ -34126,6 +34596,7 @@ class StreamWriter:
 
     def write_eof(self) -> None:
         try:
+            self._flush()
             self._sock.shutdown(_socket.SHUT_WR)
         except Exception:
             pass
@@ -34139,7 +34610,21 @@ async def open_connection(host: Any = None,
         raise NotImplementedError(
             "pyaot: asyncio.open_connection(ssl=...) is "
             "not supported; use the ssl shim directly")
-    sock: Any = _socket.create_connection((str(host), int(port)))
+    sock: Any = _socket.socket(_socket.AF_INET,
+                                _socket.SOCK_STREAM)
+    sock.setblocking(False)
+    err: int = sock.connect_ex((str(host), int(port)))
+    if err not in (0, 115, 36):  # EINPROGRESS / EALREADY
+        sock.close()
+        raise OSError("[Errno " + str(err) + "] connect failed")
+    if err != 0:
+        _suspend(("fd", sock.fileno(), 0))
+        so_error: int = _pyaot_io.sock_getsockopt_int(
+            sock.fileno(), _socket.SOL_SOCKET, 4)  # SO_ERROR
+        if so_error != 0:
+            sock.close()
+            raise OSError("[Errno " + str(so_error) +
+                          "] connect failed")
     reader: Any = StreamReader(sock)
     writer: Any = StreamWriter(sock, reader)
     return (reader, writer)
@@ -34150,44 +34635,70 @@ class Server:
         self._sock = sock
         self._callback = callback
         self._closing = False
+        self._accept_task: Any = None
+        self._serve_waiter: Any = None
 
     @property
     def sockets(self) -> Any:
         return [self._sock]
 
+    def _start(self) -> None:
+        if self._accept_task is None and not self._closing:
+            self._accept_task = create_task(
+                self._accept_loop())
+
+    async def _accept_loop(self) -> None:
+        while not self._closing:
+            try:
+                accepted: Any = self._sock.accept()
+            except BlockingIOError:
+                _suspend(("fd", self._sock.fileno(), 1))
+                continue
+            except OSError:
+                if self._closing:
+                    break
+                raise
+            conn: Any = accepted[0]
+            conn.setblocking(False)
+            reader: Any = StreamReader(conn)
+            writer: Any = StreamWriter(conn, reader)
+            result: Any = self._callback(reader, writer)
+            if hasattr(result, "__await__"):
+                create_task(result)
+
     def close(self) -> None:
         self._closing = True
+        if self._accept_task is not None:
+            self._accept_task.cancel()
         try:
             self._sock.close()
         except Exception:
             pass
+        if self._serve_waiter is not None and \
+                not self._serve_waiter.done():
+            self._serve_waiter.set_result(None)
 
     async def wait_closed(self) -> None:
-        pass
+        if self._accept_task is not None:
+            try:
+                await self._accept_task
+            except CancelledError:
+                pass
 
     def is_serving(self) -> bool:
         return not self._closing
 
     async def serve_forever(self) -> None:
-        while not self._closing:
-            conn: Any = None
-            addr: Any = None
-            try:
-                accepted: Any = self._sock.accept()
-                conn = accepted[0]
-                addr = accepted[1]
-            except Exception:
-                if self._closing:
-                    break
-                raise
-            reader: Any = StreamReader(conn)
-            writer: Any = StreamWriter(conn, reader)
-            result: Any = self._callback(reader, writer)
-            if hasattr(result, "__await__"):
-                await result
+        self._start()
+        self._serve_waiter = Future()
+        try:
+            await self._serve_waiter
+        except CancelledError:
+            self.close()
+            raise
 
     async def start_serving(self) -> None:
-        await self.serve_forever()
+        self._start()
 
 
 async def start_server(client_connected_cb: Any,
@@ -34200,7 +34711,10 @@ async def start_server(client_connected_cb: Any,
     sock.bind((str(host) if host else "127.0.0.1",
                int(port) if port else 0))
     sock.listen(128)
-    return Server(sock, client_connected_cb)
+    sock.setblocking(False)
+    server: Any = Server(sock, client_connected_cb)
+    server._start()
+    return server
 
 
 class AbstractEventLoop:
@@ -34209,99 +34723,354 @@ class AbstractEventLoop:
 
 class _Loop(AbstractEventLoop):
     def __init__(self):
-        self._callbacks: list = []
-        self._closed = False
+        self._ready: list = []
+        self._timers: list = []
+        self._seq = 0
+        self._tasks: list = []
+        self._current: Any = None
         self._running = False
+        self._closed = False
+        self._stopping = False
+        self._fd_read_waiters: dict[int, list] = {}
+        self._fd_write_waiters: dict[int, list] = {}
+        self._readers: dict[int, Any] = {}
+        self._writers: dict[int, Any] = {}
+        self._task_factory: Any = None
+        self._exception_handler: Any = None
+        self._debug = False
+        self.slow_callback_duration = 0.1
 
     def time(self) -> float:
         return _time.monotonic()
 
     def is_running(self) -> bool:
-        return True
+        return self._running
 
     def is_closed(self) -> bool:
         return self._closed
 
     def close(self) -> None:
+        if self._running:
+            raise RuntimeError(
+                "Cannot close a running event loop")
         self._closed = True
 
     def create_future(self) -> Any:
-        return Future()
+        return Future(self)
 
     def create_task(self, coro: Any, name: Any = None,
                     context: Any = None) -> Any:
-        return Task(coro, name=name)
+        if self._task_factory is not None:
+            return self._task_factory(self, coro)
+        return Task(coro, loop=self, name=name)
+
+    def set_task_factory(self, factory: Any) -> None:
+        self._task_factory = factory
+
+    def get_task_factory(self) -> Any:
+        return self._task_factory
 
     def call_soon(self, callback: Any,
                   *args: list[Any]) -> Any:
-        callbacks: list = list(self._callbacks)
-        callbacks.append((0.0, callback, args))
-        self._callbacks = callbacks
-        return _Handle(callback)
+        handle: Any = _Handle(callback, args, self)
+        self._ready.append(handle)
+        return handle
+
+    def call_soon_threadsafe(self, callback: Any,
+                             *args: list[Any]) -> Any:
+        return self.call_soon(callback, *args)
 
     def call_later(self, delay: float, callback: Any,
                    *args: list[Any]) -> Any:
-        callbacks: list = list(self._callbacks)
-        callbacks.append(
-            (_time.monotonic() + delay, callback, args))
-        self._callbacks = callbacks
-        return _Handle(callback)
+        when = self.time() + delay
+        return self.call_at(when, callback, *args)
 
     def call_at(self, when: float, callback: Any,
                 *args: list[Any]) -> Any:
-        callbacks: list = list(self._callbacks)
-        callbacks.append((when, callback, args))
-        self._callbacks = callbacks
-        return _Handle(callback)
+        handle: Any = _Handle(callback, args, self, when)
+        self._seq += 1
+        entry: Any = (when, self._seq, handle)
+        index = 0
+        while index < len(self._timers) and \
+                self._timers[index][0] <= when:
+            index += 1
+        self._timers.insert(index, entry)
+        return handle
 
-    def _run_due_callbacks(self) -> None:
-        now = _time.monotonic()
-        due: list = []
-        kept: list = []
-        for entry in self._callbacks:
-            if entry[0] <= now:
-                due.append(entry)
+    def _register_task(self, task: Any) -> None:
+        self._tasks.append(task)
+
+    def _unregister_task(self, task: Any) -> None:
+        self._tasks = _without(self._tasks, task)
+
+    def _register_wait(self, task: Any, wait: Any) -> None:
+        if isinstance(wait, Future):
+            if wait.done():
+                task._schedule_wake(0, None)
             else:
-                kept.append(entry)
-        self._callbacks = kept
-        for entry in due:
-            entry[1](*entry[2])
+                wait._waiters.append(task)
+            return
+        kind: Any = wait[0]
+        if kind == "yield":
+            task._schedule_wake(0, None)
+        elif kind == "timer":
+            self.call_at(wait[1], task._schedule_wake, 0, None)
+        elif kind == "fd":
+            table: Any = self._fd_read_waiters if wait[2] \
+                else self._fd_write_waiters
+            waiters: Any = table.get(int(wait[1]))
+            if waiters is None:
+                waiters = []
+                table[int(wait[1])] = waiters
+            waiters.append(task)
+            table[int(wait[1])] = waiters
+        else:
+            raise RuntimeError(
+                "pyaot: unknown asyncio wait " + repr(wait))
+
+    def _unregister_wait(self, task: Any) -> None:
+        wait: Any = task._waiting
+        if isinstance(wait, Future):
+            wait._waiters = _without(wait._waiters, task)
+        elif isinstance(wait, tuple) and wait[0] == "fd":
+            table: Any = self._fd_read_waiters if wait[2] \
+                else self._fd_write_waiters
+            waiters: Any = table.get(int(wait[1]))
+            if waiters is not None:
+                table[int(wait[1])] = _without(waiters, task)
+        # Timer/yield wakes are already scheduled handles;
+        # _step ignores them once the task is done, and a
+        # cancel wake queued first wins via _scheduled.
+
+    def add_reader(self, fd: int, callback: Any,
+                   *args: list[Any]) -> None:
+        self._readers[fd] = _Handle(callback, args, self)
+
+    def remove_reader(self, fd: int) -> bool:
+        if fd in self._readers:
+            del self._readers[fd]
+            return True
+        return False
+
+    def add_writer(self, fd: int, callback: Any,
+                   *args: list[Any]) -> None:
+        self._writers[fd] = _Handle(callback, args, self)
+
+    def remove_writer(self, fd: int) -> bool:
+        if fd in self._writers:
+            del self._writers[fd]
+            return True
+        return False
+
+    def _poll_once(self, timeout_ms: int) -> None:
+        read_fds: list[int] = []
+        write_fds: list[int] = []
+        for fd in self._fd_read_waiters:
+            if self._fd_read_waiters[fd]:
+                read_fds.append(int(fd))
+        for fd in self._fd_write_waiters:
+            if self._fd_write_waiters[fd]:
+                write_fds.append(int(fd))
+        for fd in self._readers:
+            if fd not in read_fds:
+                read_fds.append(int(fd))
+        for fd in self._writers:
+            if fd not in write_fds:
+                write_fds.append(int(fd))
+        ready_read, ready_write = _pyaot_io.poll(
+            read_fds, write_fds, timeout_ms)
+        for ready_fd in ready_read:
+            rfd: int = int(ready_fd)
+            waiters: Any = self._fd_read_waiters.pop(rfd, [])
+            for task in waiters:
+                task._waiting = None
+                task._schedule_wake(0, None)
+            handle: Any = self._readers.get(rfd)
+            if handle is not None:
+                self.call_soon(handle._run)
+        for ready_fd in ready_write:
+            wfd: int = int(ready_fd)
+            waiters = self._fd_write_waiters.pop(wfd, [])
+            for task in waiters:
+                task._waiting = None
+                task._schedule_wake(0, None)
+            handle = self._writers.get(wfd)
+            if handle is not None:
+                self.call_soon(handle._run)
+
+    def _run_iteration(self) -> None:
+        now = self.time()
+        while self._timers and self._timers[0][0] <= now:
+            entry: Any = self._timers.pop(0)
+            if not entry[2].cancelled():
+                self._ready.append(entry[2])
+        if not self._ready:
+            timeout_ms = -1
+            if self._timers:
+                delay = self._timers[0][0] - self.time()
+                timeout_ms = int(delay * 1000)
+                if timeout_ms < 0:
+                    timeout_ms = 0
+            self._poll_once(timeout_ms)
+            now = self.time()
+            while self._timers and self._timers[0][0] <= now:
+                entry = self._timers.pop(0)
+                if not entry[2].cancelled():
+                    self._ready.append(entry[2])
+        ntodo = len(self._ready)
+        for _i in range(ntodo):
+            handle: Any = self._ready.pop(0)
+            handle._run()
+
+    def _has_work(self) -> bool:
+        if self._ready:
+            return True
+        for entry in self._timers:
+            if not entry[2].cancelled():
+                return True
+        for fd in self._fd_read_waiters:
+            if self._fd_read_waiters[fd]:
+                return True
+        for fd in self._fd_write_waiters:
+            if self._fd_write_waiters[fd]:
+                return True
+        if self._readers or self._writers:
+            return True
+        return False
+
+    def _run_until(self, future: Any) -> None:
+        # Reentrant: a nested _run_until from inside a task
+        # (shim-internal _run_sync) steps other tasks too.
+        while not future.done():
+            if self._stopping:
+                self._stopping = False
+                raise RuntimeError("Event loop stopped before "
+                                   "Future completed.")
+            if not self._has_work():
+                raise RuntimeError(
+                    "pyaot: event loop deadlock: future never "
+                    "completes and no tasks, timers, or I/O "
+                    "are pending")
+            self._run_iteration()
 
     def run_until_complete(self, future: Any) -> Any:
-        self._run_due_callbacks()
-        task: Any = ensure_future(future)
-        result: Any = run(task._wait())
-        self._run_due_callbacks()
-        return result
+        if self._closed:
+            raise RuntimeError("Event loop is closed")
+        if self._running:
+            raise RuntimeError(
+                "This event loop is already running")
+        task: Any = ensure_future(future, loop=self)
+        self._running = True
+        prev_loop: Any = _current_loop
+        set_event_loop(self)
+        try:
+            self._run_until(task)
+        finally:
+            self._running = False
+            set_event_loop(prev_loop)
+        return task.result()
 
     def run_forever(self) -> None:
-        raise RuntimeError(
-            "pyaot: Loop.run_forever() is not supported "
-            "in the sequential asyncio model")
+        if self._closed:
+            raise RuntimeError("Event loop is closed")
+        if self._running:
+            raise RuntimeError(
+                "This event loop is already running")
+        self._running = True
+        prev_loop: Any = _current_loop
+        set_event_loop(self)
+        try:
+            while not self._stopping:
+                self._run_iteration()
+            self._stopping = False
+        finally:
+            self._running = False
+            set_event_loop(prev_loop)
 
     def stop(self) -> None:
-        pass
+        self._stopping = True
 
     async def run_in_executor(self, executor: Any,
                               func: Any,
                               *args: list[Any]) -> Any:
         return func(*args)
 
+    async def sock_connect(self, sock: Any,
+                           address: Any) -> None:
+        sock.setblocking(False)
+        err: int = sock.connect_ex(address)
+        if err not in (0, 115, 36):
+            raise OSError("[Errno " + str(err) +
+                          "] connect failed")
+        if err != 0:
+            _suspend(("fd", sock.fileno(), 0))
+            so_error: int = _pyaot_io.sock_getsockopt_int(
+                sock.fileno(), _socket.SOL_SOCKET, 4)
+            if so_error != 0:
+                raise OSError("[Errno " + str(so_error) +
+                              "] connect failed")
+
+    async def sock_accept(self, sock: Any) -> Any:
+        sock.setblocking(False)
+        while True:
+            try:
+                accepted: Any = sock.accept()
+                accepted[0].setblocking(False)
+                return accepted
+            except BlockingIOError:
+                _suspend(("fd", sock.fileno(), 1))
+
+    async def sock_recv(self, sock: Any, n: int) -> bytes:
+        while True:
+            try:
+                return sock.recv(n)
+            except BlockingIOError:
+                _suspend(("fd", sock.fileno(), 1))
+
+    async def sock_sendall(self, sock: Any,
+                           data: bytes) -> None:
+        view: bytes = bytes(data)
+        while view:
+            try:
+                sent: int = sock.send(view)
+            except BlockingIOError:
+                _suspend(("fd", sock.fileno(), 0))
+                continue
+            view = view[sent:]
+
+    async def create_server(self, protocol_factory: Any,
+                            host: Any = None,
+                            port: Any = None,
+                            **kwargs: dict[str, Any]) -> Any:
+        raise NotImplementedError(
+            "pyaot: loop.create_server (protocol API) is not "
+            "supported; use asyncio.start_server")
+
     def set_exception_handler(self, handler: Any) -> None:
-        pass
+        self._exception_handler = handler
 
     def get_exception_handler(self) -> Any:
-        return None
+        return self._exception_handler
 
     def default_exception_handler(self,
-                                  context: Any) -> None:
-        pass
+                                  context: dict) -> None:
+        message: Any = context.get("message", "exception")
+        exc: Any = context.get("exception")
+        _sys.stderr.write("asyncio: " + str(message) + "\n")
+        if exc is not None:
+            _sys.stderr.write(repr(exc) + "\n")
+
+    def call_exception_handler(self, context: dict) -> None:
+        if self._exception_handler is not None:
+            self._exception_handler(self, context)
+        else:
+            self.default_exception_handler(context)
 
     def get_debug(self) -> bool:
-        return False
+        return self._debug
 
     def set_debug(self, enabled: bool) -> None:
-        pass
+        self._debug = enabled
 
     async def shutdown_asyncgens(self) -> None:
         pass
@@ -34310,27 +35079,20 @@ class _Loop(AbstractEventLoop):
         pass
 
 
-class _Handle:
-    def __init__(self, callback: Any):
-        self._callback = callback
-        self._cancelled = False
-
-    def cancel(self) -> None:
-        self._cancelled = True
-
-    def cancelled(self) -> bool:
-        return self._cancelled
-
-
-_loop: Any = _Loop()
+_current_loop: Any = None
 
 
 def get_running_loop() -> Any:
-    return _loop
+    if _current_loop is not None and _current_loop._running:
+        return _current_loop
+    raise RuntimeError("no running event loop")
 
 
 def get_event_loop() -> Any:
-    return _loop
+    global _current_loop
+    if _current_loop is None:
+        _current_loop = _Loop()
+    return _current_loop
 
 
 def new_event_loop() -> Any:
@@ -34338,24 +35100,88 @@ def new_event_loop() -> Any:
 
 
 def set_event_loop(loop: Any) -> None:
-    global _loop
-    if loop is not None:
-        _loop = loop
+    global _current_loop
+    _current_loop = loop
+
+
+class _Policy:
+    def get_event_loop(self) -> Any:
+        return get_event_loop()
+
+    def new_event_loop(self) -> Any:
+        return new_event_loop()
+
+    def set_event_loop(self, loop: Any) -> None:
+        set_event_loop(loop)
 
 
 def get_event_loop_policy() -> Any:
     return _Policy()
 
 
-class _Policy:
-    def get_event_loop(self) -> Any:
-        return _loop
+def set_event_loop_policy(policy: Any) -> None:
+    pass
 
-    def new_event_loop(self) -> Any:
-        return _Loop()
 
-    def set_event_loop(self, loop: Any) -> None:
-        set_event_loop(loop)
+def _cancel_all_tasks(loop: Any) -> None:
+    pending: list = list(loop._tasks)
+    for task in pending:
+        task.cancel()
+    if pending:
+        waiter: Any = gather(*pending,
+                             return_exceptions=True)
+        loop._run_until(waiter)
+        for task in pending:
+            if not task.cancelled():
+                exc: Any = task.exception()
+                if exc is not None and \
+                        not isinstance(exc, CancelledError):
+                    loop.call_exception_handler({
+                        "message": "unhandled exception "
+                                   "during asyncio.run() "
+                                   "shutdown",
+                        "exception": exc})
+
+
+def run(coro: Any, debug: Any = None) -> Any:
+    if _current_loop is not None and _current_loop._running:
+        raise RuntimeError(
+            "asyncio.run() cannot be called from a running "
+            "event loop")
+    loop: Any = _Loop()
+    prev_loop: Any = _current_loop
+    set_event_loop(loop)
+    if debug is not None:
+        loop.set_debug(debug)
+    main_task: Any = ensure_future(coro, loop=loop)
+    loop._running = True
+    try:
+        loop._run_until(main_task)
+        result: Any = main_task.result()
+        _cancel_all_tasks(loop)
+        return result
+    finally:
+        try:
+            if loop._running:
+                _cancel_all_tasks(loop)
+        except Exception:
+            pass
+        loop._running = False
+        loop.close()
+        set_event_loop(prev_loop)
+
+
+def _run_sync(coro: Any) -> Any:
+    # Shim-internal: drive a coroutine to completion from sync
+    # code, reentering the scheduler if a loop is already
+    # running (webcore/a2wsgi request handling inside a task).
+    # Public asyncio.run() still raises in that case, like
+    # CPython.
+    if _current_loop is not None and _current_loop._running:
+        task: Any = ensure_future(coro, loop=_current_loop)
+        _current_loop._run_until(task)
+        return task.result()
+    return run(coro)
 '''
 
 _BUILTINS = r'''
@@ -35204,23 +36030,51 @@ from typing import Any
 
 
 def _cancel_all_tasks(loop: Any) -> None:
-    pass
+    import asyncio as _asyncio
+    fn = getattr(_asyncio, "_cancel_all_tasks", None)
+    if fn is not None:
+        fn(loop)
 
 
 class Runner:
     def __init__(self, *, debug: Any = None):
+        self._debug = debug
+        self._loop: Any = None
         self._closed = False
 
     def run(self, coro: Any, *, context: Any = None) -> Any:
         import asyncio as _asyncio
-        return _asyncio.run(coro)
+        if self._closed:
+            raise RuntimeError("Runner is closed")
+        if self._loop is None:
+            self._loop = _asyncio.new_event_loop()
+            if self._debug is not None:
+                self._loop.set_debug(self._debug)
+        prev: Any = None
+        try:
+            prev = _asyncio.get_event_loop()
+        except Exception:
+            prev = None
+        _asyncio.set_event_loop(self._loop)
+        try:
+            return self._loop.run_until_complete(coro)
+        finally:
+            _asyncio.set_event_loop(prev)
 
     def close(self) -> None:
+        if self._closed:
+            return
         self._closed = True
+        if self._loop is not None:
+            _cancel_all_tasks(self._loop)
+            self._loop.close()
+            self._loop = None
 
     def get_loop(self) -> Any:
         import asyncio as _asyncio
-        return _asyncio.get_event_loop()
+        if self._loop is None:
+            self._loop = _asyncio.new_event_loop()
+        return self._loop
 
     def __enter__(self) -> Any:
         return self
@@ -35229,6 +36083,2327 @@ class Runner:
                  tb: Any) -> bool:
         self.close()
         return False
+'''
+
+_CRYPTOGRAPHY = r'''
+# cryptography subset (embedded pyaot shim, standalone;
+# real package under --ffi).  RSA/AES/AEAD/Fernet/KDF over
+# OpenSSL EVP; see _pyaot_cryptocore.
+__version__ = "51.0.1+pyaot"
+'''
+
+_CRYPTOGRAPHY_HAZMAT = r'''
+# cryptography.hazmat package (pyaot shim).
+'''
+
+_CRYPTOGRAPHY_PRIMITIVES = r'''
+# cryptography.hazmat.primitives package (pyaot shim).
+'''
+
+_CRYPTOGRAPHY_ASYMMETRIC = r'''
+# cryptography.hazmat.primitives.asymmetric package
+# (pyaot shim).
+'''
+
+_CRYPTOGRAPHY_KDF = r'''
+# cryptography.hazmat.primitives.kdf package (pyaot shim).
+'''
+
+_CRYPTO = r'''
+# Crypto (pycryptodome) subset (embedded pyaot shim,
+# standalone; real package under --ffi).
+__version__ = "4.7.0+pyaot"
+'''
+
+_CRYPTO_UTIL = r'''
+# Crypto.Util package (pyaot shim).
+'''
+
+_PYAOT_CRYPTOCORE = r'''
+# _pyaot_cryptocore: shared core for the cryptography / Crypto
+# shims (embedded pyaot shim, standalone only; under --ffi the
+# real packages are used).
+#
+# Real cryptography via OpenSSL EVP dlopen()ed at runtime by
+# the native _pyaot_crypto layer (libcrypto.so.3 / .so /
+# .so.1.1, macOS .dylib) -- no link-time dependency, and a
+# clear error if libcrypto is absent.  Crypto is never faked.
+# RSA keys are held as DER bytes (PKCS8 private / SPKI public)
+# and parsed by OpenSSL per operation.
+import _pyaot_crypto
+import _pyaot_ssl
+
+
+def available() -> bool:
+    return _pyaot_crypto.available() == 1
+
+
+def _check(out: bytes, err: str) -> bytes:
+    if err:
+        raise ValueError(err)
+    return out
+
+
+def cipher(key: bytes, iv: bytes, data: bytes, mode: int,
+           encrypt: bool, aad: bytes) -> bytes:
+    out, err = _pyaot_crypto.cipher(key, iv, data, mode,
+                                    1 if encrypt else 0, aad)
+    return _check(out, err)
+
+
+def rsa_generate(bits: int, e: int) -> bytes:
+    out, err = _pyaot_crypto.rsa_generate(bits, e)
+    return _check(out, err)
+
+
+def key_convert(der: bytes, priv: bool, kind: int,
+                password: bytes) -> bytes:
+    out, err = _pyaot_crypto.key_convert(
+        der, 1 if priv else 0, kind, password)
+    return _check(out, err)
+
+
+def key_load(data: bytes, password: bytes, priv: bool):
+    der, base, err = _pyaot_crypto.key_load(
+        data, password, 1 if priv else 0)
+    if err:
+        raise ValueError(err)
+    return der, base
+
+
+def rsa_crypt(der: bytes, priv: bool, data: bytes, padding: int,
+              hash_name: str, mgf_hash: str, label: bytes,
+              encrypt: bool) -> bytes:
+    out, err = _pyaot_crypto.rsa_crypt(
+        der, 1 if priv else 0, data, padding, hash_name,
+        mgf_hash, label, 1 if encrypt else 0)
+    return _check(out, err)
+
+
+def rsa_sign(der: bytes, data: bytes, padding: int,
+             hash_name: str, mgf_hash: str,
+             salt_len: int) -> bytes:
+    out, err = _pyaot_crypto.rsa_sign(der, data, padding,
+                                      hash_name, mgf_hash,
+                                      salt_len)
+    return _check(out, err)
+
+
+def rsa_verify(der: bytes, priv: bool, sig: bytes, data: bytes,
+               padding: int, hash_name: str, mgf_hash: str,
+               salt_len: int) -> bool:
+    result = _pyaot_crypto.rsa_verify(
+        der, 1 if priv else 0, sig, data, padding, hash_name,
+        mgf_hash, salt_len)
+    if result < 0:
+        raise ValueError(_pyaot_ssl.error() or "RSA verify failed")
+    return result == 1
+
+
+def rsa_numbers(der: bytes, priv: bool):
+    n, e, d, p, q, dmp1, dmq1, iqmp, err = \
+        _pyaot_crypto.rsa_numbers(der, 1 if priv else 0)
+    if err:
+        raise ValueError(err)
+    return [int.from_bytes(n, "big"), int.from_bytes(e, "big"),
+            int.from_bytes(d, "big"), int.from_bytes(p, "big"),
+            int.from_bytes(q, "big"),
+            int.from_bytes(dmp1, "big"),
+            int.from_bytes(dmq1, "big"),
+            int.from_bytes(iqmp, "big")]
+
+
+def pbkdf2(password: bytes, salt: bytes, iterations: int,
+           hash_name: str, dklen: int) -> bytes:
+    out, err = _pyaot_crypto.pbkdf2(password, salt, iterations,
+                                    hash_name, dklen)
+    return _check(out, err)
+
+
+def pad_pkcs7(data: bytes, block_size: int) -> bytes:
+    pad_len = block_size - (len(data) % block_size)
+    return data + bytes([pad_len]) * pad_len
+
+
+def unpad_pkcs7(data: bytes, block_size: int) -> bytes:
+    if not data or len(data) % block_size != 0:
+        raise ValueError("Invalid padding bytes.")
+    pad_len = data[-1]
+    if pad_len < 1 or pad_len > block_size:
+        raise ValueError("Invalid padding bytes.")
+    for i in range(pad_len):
+        if data[len(data) - 1 - i] != pad_len:
+            raise ValueError("Invalid padding bytes.")
+    return data[:len(data) - pad_len]
+
+
+# --- minimal DER encoding for RSA key construction ---------
+
+def _der_len(n: int) -> bytes:
+    if n < 128:
+        return bytes([n])
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([128 + len(raw)]) + raw
+
+
+def _der_tlv(tag: int, body: bytes) -> bytes:
+    return bytes([tag]) + _der_len(len(body)) + body
+
+
+def _der_int(value: int) -> bytes:
+    if value == 0:
+        raw = b"\x00"
+    else:
+        raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+        if raw[0] >= 128:
+            raw = b"\x00" + raw
+    return _der_tlv(2, raw)
+
+
+_RSA_OID = bytes([6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1])
+_RSA_ALG = _der_tlv(48, _RSA_OID + bytes([5, 0]))
+
+
+def rsa_public_pkcs1(n: int, e: int) -> bytes:
+    return _der_tlv(48, _der_int(n) + _der_int(e))
+
+
+def rsa_public_spki(n: int, e: int) -> bytes:
+    bits = _der_tlv(3, b"\x00" + rsa_public_pkcs1(n, e))
+    return _der_tlv(48, _RSA_ALG + bits)
+
+
+def rsa_private_pkcs1(nums) -> bytes:
+    body = _der_int(0)
+    for value in nums:
+        body = body + _der_int(value)
+    return _der_tlv(48, body)
+
+
+def rsa_private_pkcs8(nums) -> bytes:
+    octet = _der_tlv(4, rsa_private_pkcs1(nums))
+    return _der_tlv(48, _der_int(0) + _RSA_ALG + octet)
+'''
+
+_CRYPTOGRAPHY_EXCEPTIONS = r'''
+# cryptography.exceptions subset (embedded pyaot shim).
+class InvalidSignature(Exception):
+    pass
+
+
+class InvalidTag(Exception):
+    pass
+
+
+class InvalidKey(Exception):
+    pass
+
+
+class AlreadyFinalized(Exception):
+    pass
+
+
+class NotYetFinalized(Exception):
+    pass
+
+
+class UnsupportedAlgorithm(Exception):
+    pass
+
+
+class InternalError(Exception):
+    pass
+'''
+
+_CRYPTOGRAPHY_HASHES = r'''
+# cryptography.hazmat.primitives.hashes subset (embedded
+# pyaot shim, standalone; real package under --ffi).
+import hashlib
+from typing import Any
+
+from cryptography.exceptions import AlreadyFinalized
+
+
+class HashAlgorithm:
+    name = ""
+    digest_size = 0
+    block_size = 64
+
+
+class MD5(HashAlgorithm):
+    name = "md5"
+    digest_size = 16
+
+
+class SHA1(HashAlgorithm):
+    name = "sha1"
+    digest_size = 20
+
+
+class SHA224(HashAlgorithm):
+    name = "sha224"
+    digest_size = 28
+
+
+class SHA256(HashAlgorithm):
+    name = "sha256"
+    digest_size = 32
+
+
+class SHA384(HashAlgorithm):
+    name = "sha384"
+    digest_size = 48
+    block_size = 128
+
+
+class SHA512(HashAlgorithm):
+    name = "sha512"
+    digest_size = 64
+    block_size = 128
+
+
+class SHA512_224(HashAlgorithm):
+    name = "sha512_224"
+    digest_size = 28
+    block_size = 128
+
+
+class SHA512_256(HashAlgorithm):
+    name = "sha512_256"
+    digest_size = 32
+    block_size = 128
+
+
+class SHA3_224(HashAlgorithm):
+    name = "sha3_224"
+    digest_size = 28
+    block_size = 144
+
+
+class SHA3_256(HashAlgorithm):
+    name = "sha3_256"
+    digest_size = 32
+    block_size = 136
+
+
+class SHA3_384(HashAlgorithm):
+    name = "sha3_384"
+    digest_size = 48
+    block_size = 104
+
+
+class SHA3_512(HashAlgorithm):
+    name = "sha3_512"
+    digest_size = 64
+    block_size = 72
+
+
+class BLAKE2b(HashAlgorithm):
+    name = "blake2b"
+    block_size = 128
+
+    def __init__(self, digest_size: int = 64):
+        self.digest_size = digest_size
+
+
+class BLAKE2s(HashAlgorithm):
+    name = "blake2s"
+    block_size = 64
+
+    def __init__(self, digest_size: int = 32):
+        self.digest_size = digest_size
+
+
+_SUPPORTED = ("md5", "sha1", "sha224", "sha256", "sha384",
+              "sha512")
+
+
+class Hash:
+    def __init__(self, algorithm: Any, backend: Any = None):
+        self.algorithm = algorithm
+        self._data = b""
+        self._finalized = False
+        if algorithm.name not in _SUPPORTED:
+            raise ValueError(
+                "pyaot cryptography shim: hash algorithm "
+                + algorithm.name + " is not supported standalone "
+                "(md5/sha1/sha224/sha256/sha384/sha512)")
+
+    def update(self, data: bytes) -> None:
+        if self._finalized:
+            raise AlreadyFinalized("Context was already finalized.")
+        self._data = self._data + bytes(data)
+
+    def finalize(self) -> bytes:
+        if self._finalized:
+            raise AlreadyFinalized("Context was already finalized.")
+        self._finalized = True
+        name = self.algorithm.name
+        if name == "md5":
+            return hashlib.md5(self._data).digest()
+        if name == "sha1":
+            return hashlib.sha1(self._data).digest()
+        if name == "sha224":
+            return hashlib.sha224(self._data).digest()
+        if name == "sha384":
+            return hashlib.sha384(self._data).digest()
+        if name == "sha512":
+            return hashlib.sha512(self._data).digest()
+        return hashlib.sha256(self._data).digest()
+
+    def copy(self):
+        other = Hash(self.algorithm)
+        other._data = self._data
+        return other
+'''
+
+_CRYPTOGRAPHY_ASYM_PADDING = r'''
+# cryptography.hazmat.primitives.asymmetric.padding subset
+# (embedded pyaot shim, standalone; real package under --ffi).
+from typing import Any
+
+
+class AsymmetricPadding:
+    pass
+
+
+class PKCS1v15(AsymmetricPadding):
+    pass
+
+
+class MGF1:
+    def __init__(self, algorithm: Any):
+        self.algorithm = algorithm
+
+
+class OAEP(AsymmetricPadding):
+    def __init__(self, mgf: Any, algorithm: Any, label: Any):
+        self.mgf = mgf
+        self.algorithm = algorithm
+        self.label = label
+
+
+class PSS(AsymmetricPadding):
+    MAX_LENGTH = -2
+    DIGEST_LENGTH = -1
+    AUTO = -2
+
+    def __init__(self, mgf: Any, salt_length: int):
+        self.mgf = mgf
+        self.salt_length = salt_length
+'''
+
+_CRYPTOGRAPHY_RSA = r'''
+# cryptography.hazmat.primitives.asymmetric.rsa subset
+# (embedded pyaot shim, standalone; real package under --ffi).
+#
+# Real RSA via OpenSSL EVP (see _pyaot_cryptocore): key
+# generation, PKCS1v15/OAEP encrypt+decrypt, PKCS1v15/PSS
+# sign+verify, public/private numbers, PEM/DER serialization
+# through the serialization shim.  Keys are held as DER bytes.
+from typing import Any
+
+import _pyaot_cryptocore as _core
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+
+def _padding_params(pad: Any, for_sign: bool):
+    if isinstance(pad, padding.PKCS1v15):
+        return 1, "", -1
+    if isinstance(pad, padding.OAEP):
+        return 4, pad.mgf.algorithm.name, -1
+    if isinstance(pad, padding.PSS):
+        salt = pad.salt_length
+        if salt == padding.PSS.MAX_LENGTH:
+            # OpenSSL -2 = max salt length for signing; for
+            # verify it also accepts any salt length.
+            salt = -2
+        return 6, pad.mgf.algorithm.name, salt
+    raise TypeError("pyaot cryptography shim: unsupported "
+                    "padding " + type(pad).__name__)
+
+
+class RSAPublicNumbers:
+    def __init__(self, e: int, n: int):
+        self.e = e
+        self.n = n
+
+    def public_key(self, backend: Any = None):
+        der = _core.rsa_public_spki(self.n, self.e)
+        return RSAPublicKey(der)
+
+
+class RSAPrivateNumbers:
+    def __init__(self, p: int, q: int, d: int, dmp1: int,
+                 dmq1: int, iqmp: int,
+                 public_numbers: Any):
+        self.p = p
+        self.q = q
+        self.d = d
+        self.dmp1 = dmp1
+        self.dmq1 = dmq1
+        self.iqmp = iqmp
+        self.public_numbers = public_numbers
+
+    def private_key(self, backend: Any = None):
+        nums = [self.public_numbers.n, self.public_numbers.e,
+                self.d, self.p, self.q, self.dmp1, self.dmq1,
+                self.iqmp]
+        return RSAPrivateKey(_core.rsa_private_pkcs8(nums))
+
+
+class RSAPublicKey:
+    def __init__(self, der: bytes):
+        self._der = der
+
+    @property
+    def key_size(self) -> int:
+        return self.public_numbers().n.bit_length()
+
+    def public_numbers(self):
+        nums = _core.rsa_numbers(self._der, False)
+        return RSAPublicNumbers(nums[1], nums[0])
+
+    def public_bytes(self, encoding: Any, format: Any) -> bytes:
+        kind = -1
+        if format == serialization.PublicFormat.SubjectPublicKeyInfo:
+            kind = 4 if encoding == serialization.Encoding.PEM else 5
+        elif format == serialization.PublicFormat.PKCS1:
+            kind = 6 if encoding == serialization.Encoding.PEM else 7
+        if kind < 0:
+            raise ValueError("pyaot cryptography shim: unsupported "
+                             "public key encoding/format")
+        return _core.key_convert(self._der, False, kind, b"")
+
+    def encrypt(self, plaintext: bytes, pad: Any) -> bytes:
+        pad_id, mgf_hash, _salt = _padding_params(pad, False)
+        hash_name = ""
+        label = b""
+        if isinstance(pad, padding.OAEP):
+            hash_name = pad.algorithm.name
+            label = pad.label if pad.label else b""
+        return _core.rsa_crypt(self._der, False, bytes(plaintext),
+                               pad_id, hash_name, mgf_hash, label,
+                               True)
+
+    def verify(self, signature: bytes, data: bytes, pad: Any,
+               algorithm: Any) -> None:
+        pad_id, mgf_hash, salt = _padding_params(pad, False)
+        ok = _core.rsa_verify(self._der, False, bytes(signature),
+                              bytes(data), pad_id,
+                              algorithm.name, mgf_hash, salt)
+        if not ok:
+            raise InvalidSignature("Signature verification failed")
+
+
+class RSAPrivateKey:
+    def __init__(self, der: bytes):
+        self._der = der
+
+    @property
+    def key_size(self) -> int:
+        return self.public_key().public_numbers().n.bit_length()
+
+    def public_key(self):
+        return RSAPublicKey(
+            _core.key_convert(self._der, True, 5, b""))
+
+    def private_numbers(self):
+        nums = _core.rsa_numbers(self._der, True)
+        return RSAPrivateNumbers(
+            nums[3], nums[4], nums[2], nums[5], nums[6], nums[7],
+            RSAPublicNumbers(nums[1], nums[0]))
+
+    def private_bytes(self, encoding: Any, format: Any,
+                      encryption_algorithm: Any) -> bytes:
+        password = b""
+        if isinstance(encryption_algorithm,
+                      serialization.BestAvailableEncryption):
+            password = encryption_algorithm.password
+        elif not isinstance(encryption_algorithm,
+                            serialization.NoEncryption):
+            raise ValueError("pyaot cryptography shim: unsupported "
+                             "key encryption algorithm")
+        kind = -1
+        if format == serialization.PrivateFormat.PKCS8:
+            kind = 0 if encoding == serialization.Encoding.PEM else 1
+        elif format == serialization.PrivateFormat.TraditionalOpenSSL:
+            kind = 2 if encoding == serialization.Encoding.PEM else 3
+        if kind < 0:
+            raise ValueError("pyaot cryptography shim: unsupported "
+                             "private key encoding/format")
+        if password and kind in (1, 3):
+            raise ValueError(
+                "pyaot cryptography shim: encrypted DER private "
+                "keys are not supported standalone; use PEM")
+        return _core.key_convert(self._der, True, kind, password)
+
+    def decrypt(self, ciphertext: bytes, pad: Any) -> bytes:
+        pad_id, mgf_hash, _salt = _padding_params(pad, False)
+        hash_name = ""
+        label = b""
+        if isinstance(pad, padding.OAEP):
+            hash_name = pad.algorithm.name
+            label = pad.label if pad.label else b""
+        return _core.rsa_crypt(self._der, True, bytes(ciphertext),
+                               pad_id, hash_name, mgf_hash, label,
+                               False)
+
+    def sign(self, data: bytes, pad: Any,
+             algorithm: Any) -> bytes:
+        pad_id, mgf_hash, salt = _padding_params(pad, True)
+        return _core.rsa_sign(self._der, bytes(data), pad_id,
+                              algorithm.name, mgf_hash, salt)
+
+
+def generate_private_key(public_exponent: int, key_size: int,
+                         backend: Any = None):
+    if public_exponent < 3 or public_exponent % 2 == 0:
+        raise ValueError("public_exponent must be odd and >= 3")
+    if key_size < 512:
+        raise ValueError("key_size must be at least 512 bits")
+    return RSAPrivateKey(_core.rsa_generate(key_size,
+                                            public_exponent))
+'''
+
+_CRYPTOGRAPHY_ASYM_UTILS = r'''
+# cryptography.hazmat.primitives.asymmetric.utils subset
+# (embedded pyaot shim, standalone; real package under --ffi).
+from typing import Any
+
+import _pyaot_cryptocore as _core
+
+
+class Prehashed:
+    def __init__(self, algorithm: Any):
+        self.algorithm = algorithm
+
+
+def encode_dss_signature(r: int, s: int) -> bytes:
+    body = _core._der_int(r) + _core._der_int(s)
+    return _core._der_tlv(48, body)
+
+
+def decode_dss_signature(data: bytes):
+    # Minimal DER SEQUENCE of two INTEGERs.
+    pos = 0
+    if data[pos] != 48:
+        raise ValueError("Invalid DSS signature")
+    pos += 1
+    _length, pos = _read_len(data, pos)
+    values = []
+    for _i in range(2):
+        if data[pos] != 2:
+            raise ValueError("Invalid DSS signature")
+        pos += 1
+        length, pos = _read_len(data, pos)
+        values.append(int.from_bytes(data[pos:pos + length],
+                                     "big"))
+        pos += length
+    return values[0], values[1]
+
+
+def _read_len(data: bytes, pos: int):
+    first = data[pos]
+    pos += 1
+    if first < 128:
+        return first, pos
+    count = first - 128
+    return int.from_bytes(data[pos:pos + count], "big"), \
+        pos + count
+'''
+
+_CRYPTOGRAPHY_SERIALIZATION = r'''
+# cryptography.hazmat.primitives.serialization subset
+# (embedded pyaot shim, standalone; real package under --ffi).
+# RSA keys only; other key types raise UnsupportedAlgorithm.
+from typing import Any
+
+import _pyaot_cryptocore as _core
+from cryptography.exceptions import UnsupportedAlgorithm
+
+
+class Encoding:
+    PEM = 1
+    DER = 2
+    OpenSSH = 3
+    Raw = 4
+    X962 = 5
+
+
+class PrivateFormat:
+    PKCS8 = 1
+    TraditionalOpenSSL = 2
+    Raw = 3
+    OpenSSH = 4
+    PKCS12 = 5
+
+
+class PublicFormat:
+    SubjectPublicKeyInfo = 1
+    PKCS1 = 2
+    OpenSSH = 3
+    Raw = 4
+    CompressedPoint = 5
+    UncompressedPoint = 6
+
+
+class NoEncryption:
+    pass
+
+
+class BestAvailableEncryption:
+    def __init__(self, password: bytes):
+        self.password = bytes(password)
+
+
+def load_pem_private_key(data: bytes, password: Any = None,
+                         backend: Any = None,
+                         unsafe_skip_rsa_key_validation: bool = False):
+    return _load_private(data, password)
+
+
+def load_der_private_key(data: bytes, password: Any = None,
+                         backend: Any = None,
+                         unsafe_skip_rsa_key_validation: bool = False):
+    return _load_private(data, password)
+
+
+def _load_private(data: bytes, password: Any):
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    pw = bytes(password) if password else b""
+    der, base = _core.key_load(bytes(data), pw, True)
+    if base != 6:
+        raise UnsupportedAlgorithm(
+            "pyaot cryptography shim: only RSA private keys are "
+            "supported standalone (key type id " + str(base) + ")")
+    return rsa.RSAPrivateKey(der)
+
+
+def load_pem_public_key(data: bytes, backend: Any = None):
+    return _load_public(data)
+
+
+def load_der_public_key(data: bytes, backend: Any = None):
+    return _load_public(data)
+
+
+def _load_public(data: bytes):
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    der, base = _core.key_load(bytes(data), b"", False)
+    if base != 6:
+        raise UnsupportedAlgorithm(
+            "pyaot cryptography shim: only RSA public keys are "
+            "supported standalone (key type id " + str(base) + ")")
+    return rsa.RSAPublicKey(der)
+
+
+def load_ssh_private_key(data: bytes, password: Any = None,
+                         backend: Any = None):
+    raise UnsupportedAlgorithm(
+        "pyaot cryptography shim: OpenSSH key format is not "
+        "supported standalone")
+
+
+def load_ssh_public_key(data: bytes, backend: Any = None):
+    raise UnsupportedAlgorithm(
+        "pyaot cryptography shim: OpenSSH key format is not "
+        "supported standalone")
+'''
+
+_CRYPTOGRAPHY_CIPHERS_ALGORITHMS = r'''
+# cryptography.hazmat.primitives.ciphers.algorithms subset
+# (embedded pyaot shim, standalone; real package under --ffi).
+class CipherAlgorithm:
+    name = ""
+    key_size = 0
+    block_size = 128
+
+
+class AES(CipherAlgorithm):
+    name = "aes"
+
+    def __init__(self, key: bytes):
+        if len(key) not in (16, 24, 32):
+            raise ValueError("Invalid key size (" +
+                             str(len(key) * 8) +
+                             ") for AES.")
+        self.key = bytes(key)
+        self.key_size = len(key) * 8
+
+
+AES128 = AES
+AES192 = AES
+AES256 = AES
+
+
+class TripleDES(CipherAlgorithm):
+    name = "3des"
+
+    def __init__(self, key: bytes):
+        if len(key) != 24:
+            raise ValueError(
+                "pyaot cryptography shim: TripleDES requires a "
+                "24-byte key standalone")
+        self.key = bytes(key)
+        self.key_size = 192
+        self.block_size = 64
+
+
+class ChaCha20(CipherAlgorithm):
+    name = "chacha20"
+
+    def __init__(self, key: bytes, nonce: bytes):
+        raise ValueError(
+            "pyaot cryptography shim: ChaCha20 (non-AEAD) is "
+            "not supported standalone; use ChaCha20Poly1305")
+
+
+class ARC4(CipherAlgorithm):
+    name = "arc4"
+
+    def __init__(self, key: bytes):
+        raise ValueError(
+            "pyaot cryptography shim: ARC4 is not supported "
+            "standalone")
+
+
+class Camellia(CipherAlgorithm):
+    name = "camellia"
+
+    def __init__(self, key: bytes):
+        raise ValueError(
+            "pyaot cryptography shim: Camellia is not supported "
+            "standalone")
+'''
+
+_CRYPTOGRAPHY_CIPHERS_MODES = r'''
+# cryptography.hazmat.primitives.ciphers.modes subset
+# (embedded pyaot shim, standalone; real package under --ffi).
+class Mode:
+    name = ""
+    mode_id = -1
+    initialization_vector = b""
+
+
+class ECB(Mode):
+    name = "ECB"
+    mode_id = 0
+
+
+class CBC(Mode):
+    name = "CBC"
+    mode_id = 1
+
+    def __init__(self, initialization_vector: bytes):
+        self.initialization_vector = bytes(initialization_vector)
+
+
+class CTR(Mode):
+    name = "CTR"
+    mode_id = 2
+
+    def __init__(self, initialization_vector: bytes):
+        self.initialization_vector = bytes(initialization_vector)
+
+
+class CFB(Mode):
+    name = "CFB"
+    mode_id = 3
+
+    def __init__(self, initialization_vector: bytes):
+        self.initialization_vector = bytes(initialization_vector)
+
+
+class CFB8(Mode):
+    name = "CFB8"
+
+    def __init__(self, initialization_vector: bytes):
+        raise ValueError(
+            "pyaot cryptography shim: CFB8 is not supported "
+            "standalone")
+
+
+class OFB(Mode):
+    name = "OFB"
+    mode_id = 4
+
+    def __init__(self, initialization_vector: bytes):
+        self.initialization_vector = bytes(initialization_vector)
+
+
+class GCM(Mode):
+    name = "GCM"
+    mode_id = 5
+
+    def __init__(self, initialization_vector: bytes,
+                 tag: bytes = None, min_tag_length: int = 16):
+        self.initialization_vector = bytes(initialization_vector)
+        self.tag = bytes(tag) if tag else b""
+        self.min_tag_length = min_tag_length
+'''
+
+_CRYPTOGRAPHY_CIPHERS = r'''
+# cryptography.hazmat.primitives.ciphers subset (embedded
+# pyaot shim, standalone; real package under --ffi).
+#
+# Cipher contexts buffer input and run the real OpenSSL EVP
+# operation on finalize() (documented deviation: update()
+# returns b"" until finalize, unlike incremental real
+# cryptography; the concatenated output is identical).
+# Padding is the caller's job, exactly like real cryptography.
+from typing import Any
+
+import _pyaot_cryptocore as _core
+from cryptography.exceptions import (AlreadyFinalized,
+                                     InvalidTag,
+                                     NotYetFinalized)
+from cryptography.hazmat.primitives.ciphers import algorithms
+from cryptography.hazmat.primitives.ciphers import modes
+
+
+class _CipherContext:
+    def __init__(self, algorithm: Any, mode: Any, encrypt: bool):
+        self._algorithm = algorithm
+        self._mode = mode
+        self._encrypt = encrypt
+        self._data = b""
+        self._aad = b""
+        self._finalized = False
+        self.tag = b""
+
+    def update(self, data: bytes) -> bytes:
+        if self._finalized:
+            raise AlreadyFinalized("Context was already finalized.")
+        self._data = self._data + bytes(data)
+        return b""
+
+    def update_into(self, data: bytes, buf: Any) -> int:
+        out = self.update(data)
+        return 0
+
+    def authenticate_additional_data(self, data: bytes) -> None:
+        if self._finalized:
+            raise AlreadyFinalized("Context was already finalized.")
+        self._aad = self._aad + bytes(data)
+
+    def finalize(self) -> bytes:
+        if self._finalized:
+            raise AlreadyFinalized("Context was already finalized.")
+        self._finalized = True
+        mode = self._mode
+        mode_id = mode.mode_id
+        if isinstance(self._algorithm, algorithms.TripleDES):
+            if mode_id != 1:
+                raise ValueError(
+                    "pyaot cryptography shim: TripleDES only "
+                    "supports CBC standalone")
+            mode_id = 7
+        iv = mode.initialization_vector
+        data = self._data
+        if mode_id == 5 and not self._encrypt:
+            # GCM decrypt: tag comes from the mode object.
+            if not mode.tag:
+                raise ValueError("Authentication tag must be "
+                                 "provided when decrypting.")
+            data = data + mode.tag
+        try:
+            out = _core.cipher(self._algorithm.key, iv, data,
+                               mode_id, self._encrypt, self._aad)
+        except ValueError as exc:
+            if mode_id == 5 and not self._encrypt:
+                raise InvalidTag(str(exc))
+            raise
+        if mode_id == 5 and self._encrypt:
+            self.tag = out[len(out) - 16:]
+            return out[:len(out) - 16]
+        return out
+
+    def finalize_with_tag(self, tag: bytes) -> bytes:
+        if self._mode.mode_id != 5:
+            raise ValueError("finalize_with_tag is only for GCM")
+        self._mode.tag = bytes(tag)
+        return self.finalize()
+
+
+class Cipher:
+    def __init__(self, algorithm: Any, mode: Any,
+                 backend: Any = None):
+        self.algorithm = algorithm
+        self.mode = mode
+
+    def encryptor(self):
+        return _CipherContext(self.algorithm, self.mode, True)
+
+    def decryptor(self):
+        return _CipherContext(self.algorithm, self.mode, False)
+'''
+
+_CRYPTOGRAPHY_AEAD = r'''
+# cryptography.hazmat.primitives.ciphers.aead subset
+# (embedded pyaot shim, standalone; real package under --ffi).
+# AESGCM and ChaCha20Poly1305 via OpenSSL EVP; ciphertext
+# includes the 16-byte tag appended, like real cryptography.
+import os
+from typing import Any
+
+import _pyaot_cryptocore as _core
+from cryptography.exceptions import InvalidTag
+
+
+class AESGCM:
+    def __init__(self, key: bytes):
+        if len(key) not in (16, 24, 32):
+            raise ValueError("AESGCM key must be 128, 192, or "
+                             "256 bits.")
+        self._key = bytes(key)
+
+    @staticmethod
+    def generate_key(bit_length: int) -> bytes:
+        if bit_length not in (128, 192, 256):
+            raise ValueError("bit_length must be 128, 192, or 256")
+        return os.urandom(bit_length // 8)
+
+    def encrypt(self, nonce: bytes, data: bytes,
+                associated_data: Any) -> bytes:
+        aad = bytes(associated_data) if associated_data else b""
+        return _core.cipher(self._key, bytes(nonce), bytes(data),
+                            5, True, aad)
+
+    def decrypt(self, nonce: bytes, data: bytes,
+                associated_data: Any) -> bytes:
+        aad = bytes(associated_data) if associated_data else b""
+        try:
+            return _core.cipher(self._key, bytes(nonce),
+                                bytes(data), 5, False, aad)
+        except ValueError as exc:
+            raise InvalidTag(str(exc))
+
+
+class ChaCha20Poly1305:
+    def __init__(self, key: bytes):
+        if len(key) != 32:
+            raise ValueError("ChaCha20Poly1305 key must be 256 "
+                             "bits.")
+        self._key = bytes(key)
+
+    @staticmethod
+    def generate_key() -> bytes:
+        return os.urandom(32)
+
+    def encrypt(self, nonce: bytes, data: bytes,
+                associated_data: Any) -> bytes:
+        aad = bytes(associated_data) if associated_data else b""
+        return _core.cipher(self._key, bytes(nonce), bytes(data),
+                            6, True, aad)
+
+    def decrypt(self, nonce: bytes, data: bytes,
+                associated_data: Any) -> bytes:
+        aad = bytes(associated_data) if associated_data else b""
+        try:
+            return _core.cipher(self._key, bytes(nonce),
+                                bytes(data), 6, False, aad)
+        except ValueError as exc:
+            raise InvalidTag(str(exc))
+
+
+class AESCCM:
+    def __init__(self, key: bytes, tag_length: int = 16):
+        raise ValueError(
+            "pyaot cryptography shim: AESCCM is not supported "
+            "standalone")
+
+
+class AESSIV:
+    def __init__(self, key: bytes):
+        raise ValueError(
+            "pyaot cryptography shim: AESSIV is not supported "
+            "standalone")
+
+
+class AESOCB3:
+    def __init__(self, key: bytes):
+        raise ValueError(
+            "pyaot cryptography shim: AESOCB3 is not supported "
+            "standalone")
+'''
+
+_CRYPTOGRAPHY_KDF_PBKDF2 = r'''
+# cryptography.hazmat.primitives.kdf.pbkdf2 subset (embedded
+# pyaot shim, standalone; real package under --ffi).
+from typing import Any
+
+import _pyaot_cryptocore as _core
+from cryptography.exceptions import (AlreadyFinalized,
+                                     InvalidKey)
+
+
+class PBKDF2HMAC:
+    def __init__(self, algorithm: Any, length: int, salt: bytes,
+                 iterations: int, backend: Any = None):
+        self._algorithm = algorithm
+        self._length = length
+        self._salt = bytes(salt)
+        self._iterations = iterations
+        self._used = False
+
+    def derive(self, key_material: bytes) -> bytes:
+        if self._used:
+            raise AlreadyFinalized(
+                "PBKDF2HMAC instances can only be used once")
+        self._used = True
+        return _core.pbkdf2(bytes(key_material), self._salt,
+                            self._iterations,
+                            self._algorithm.name, self._length)
+
+    def verify(self, key_material: bytes,
+               expected_key: bytes) -> None:
+        derived = self.derive(key_material)
+        if derived != bytes(expected_key):
+            raise InvalidKey("Keys do not match.")
+'''
+
+_CRYPTOGRAPHY_KDF_HKDF = r'''
+# cryptography.hazmat.primitives.kdf.hkdf subset (embedded
+# pyaot shim, standalone; real package under --ffi).
+# RFC 5869 HKDF over the hmac/hashlib shims.
+import hashlib
+import hmac
+from typing import Any
+
+from cryptography.exceptions import (AlreadyFinalized,
+                                     InvalidKey)
+
+
+def _hkdf(algorithm: Any, length: int, salt: Any, info: Any,
+           key_material: bytes) -> bytes:
+    hash_len = algorithm.digest_size
+    if salt:
+        prk = hmac.new(bytes(salt), bytes(key_material),
+                       algorithm.name).digest()
+    else:
+        prk = hmac.new(bytes(hash_len), bytes(key_material),
+                       algorithm.name).digest()
+    info_bytes = bytes(info) if info else b""
+    okm = b""
+    block = b""
+    counter = 1
+    while len(okm) < length:
+        block = hmac.new(prk, block + info_bytes +
+                         bytes([counter]),
+                         algorithm.name).digest()
+        okm = okm + block
+        counter += 1
+    return okm[:length]
+
+
+class HKDF:
+    def __init__(self, algorithm: Any, length: int, salt: Any,
+                 info: Any, backend: Any = None):
+        self._algorithm = algorithm
+        self._length = length
+        self._salt = salt
+        self._info = info
+        self._used = False
+
+    def derive(self, key_material: bytes) -> bytes:
+        if self._used:
+            raise AlreadyFinalized(
+                "HKDF instances can only be used once")
+        self._used = True
+        return _hkdf(self._algorithm, self._length, self._salt,
+                     self._info, key_material)
+
+    def verify(self, key_material: bytes,
+               expected_key: bytes) -> None:
+        if self.derive(key_material) != bytes(expected_key):
+            raise InvalidKey("Keys do not match.")
+
+
+class HKDFExpand:
+    def __init__(self, algorithm: Any, length: int, info: Any,
+                 backend: Any = None):
+        self._algorithm = algorithm
+        self._length = length
+        self._info = info
+        self._used = False
+
+    def derive(self, key_material: bytes) -> bytes:
+        if self._used:
+            raise AlreadyFinalized(
+                "HKDFExpand instances can only be used once")
+        self._used = True
+        # Expand only: key_material is the PRK.
+        info_bytes = bytes(self._info) if self._info else b""
+        okm = b""
+        block = b""
+        counter = 1
+        while len(okm) < self._length:
+            block = hmac.new(bytes(key_material),
+                             block + info_bytes + bytes([counter]),
+                             self._algorithm.name).digest()
+            okm = okm + block
+            counter += 1
+        return okm[:self._length]
+
+    def verify(self, key_material: bytes,
+               expected_key: bytes) -> None:
+        if self.derive(key_material) != bytes(expected_key):
+            raise InvalidKey("Keys do not match.")
+'''
+
+_CRYPTOGRAPHY_KDF_SCRYPT = r'''
+# cryptography.hazmat.primitives.kdf.scrypt subset (embedded
+# pyaot shim, standalone; real package under --ffi).
+# RFC 7914 scrypt: PBKDF2-HMAC-SHA256 via OpenSSL, ROMix with
+# the Salsa20/8 core in Python (correct, not fast).
+from typing import Any
+
+import _pyaot_cryptocore as _core
+from cryptography.exceptions import (AlreadyFinalized,
+                                     InvalidKey)
+
+
+def _salsa208(block: bytes) -> bytes:
+    words = []
+    for i in range(16):
+        words.append(int.from_bytes(block[i * 4:i * 4 + 4],
+                                    "little"))
+    x = list(words)
+
+    def rotl(v: int, n: int) -> int:
+        return ((v << n) | (v >> (32 - n))) & 0xffffffff
+
+    for _round in range(4):
+        x[4] ^= rotl((x[0] + x[12]) & 0xffffffff, 7)
+        x[8] ^= rotl((x[4] + x[0]) & 0xffffffff, 9)
+        x[12] ^= rotl((x[8] + x[4]) & 0xffffffff, 13)
+        x[0] ^= rotl((x[12] + x[8]) & 0xffffffff, 18)
+        x[9] ^= rotl((x[5] + x[1]) & 0xffffffff, 7)
+        x[13] ^= rotl((x[9] + x[5]) & 0xffffffff, 9)
+        x[1] ^= rotl((x[13] + x[9]) & 0xffffffff, 13)
+        x[5] ^= rotl((x[1] + x[13]) & 0xffffffff, 18)
+        x[14] ^= rotl((x[10] + x[6]) & 0xffffffff, 7)
+        x[2] ^= rotl((x[14] + x[10]) & 0xffffffff, 9)
+        x[6] ^= rotl((x[2] + x[14]) & 0xffffffff, 13)
+        x[10] ^= rotl((x[6] + x[2]) & 0xffffffff, 18)
+        x[3] ^= rotl((x[15] + x[11]) & 0xffffffff, 7)
+        x[7] ^= rotl((x[3] + x[15]) & 0xffffffff, 9)
+        x[11] ^= rotl((x[7] + x[3]) & 0xffffffff, 13)
+        x[15] ^= rotl((x[11] + x[7]) & 0xffffffff, 18)
+        x[1] ^= rotl((x[0] + x[3]) & 0xffffffff, 7)
+        x[2] ^= rotl((x[1] + x[0]) & 0xffffffff, 9)
+        x[3] ^= rotl((x[2] + x[1]) & 0xffffffff, 13)
+        x[0] ^= rotl((x[3] + x[2]) & 0xffffffff, 18)
+        x[6] ^= rotl((x[5] + x[4]) & 0xffffffff, 7)
+        x[7] ^= rotl((x[6] + x[5]) & 0xffffffff, 9)
+        x[4] ^= rotl((x[7] + x[6]) & 0xffffffff, 13)
+        x[5] ^= rotl((x[4] + x[7]) & 0xffffffff, 18)
+        x[11] ^= rotl((x[10] + x[9]) & 0xffffffff, 7)
+        x[8] ^= rotl((x[11] + x[10]) & 0xffffffff, 9)
+        x[9] ^= rotl((x[8] + x[11]) & 0xffffffff, 13)
+        x[10] ^= rotl((x[9] + x[8]) & 0xffffffff, 18)
+        x[12] ^= rotl((x[15] + x[14]) & 0xffffffff, 7)
+        x[13] ^= rotl((x[12] + x[15]) & 0xffffffff, 9)
+        x[14] ^= rotl((x[13] + x[12]) & 0xffffffff, 13)
+        x[15] ^= rotl((x[14] + x[13]) & 0xffffffff, 18)
+    out = b""
+    for i in range(16):
+        out = out + ((x[i] + words[i]) & 0xffffffff).to_bytes(
+            4, "little")
+    return out
+
+
+def _block_mix(block: bytes, r: int) -> bytes:
+    x = block[(2 * r - 1) * 64:2 * r * 64]
+    y = []
+    for i in range(2 * r):
+        chunk = block[i * 64:(i + 1) * 64]
+        mixed = bytes([chunk[j] ^ x[j] for j in range(64)])
+        x = _salsa208(mixed)
+        y.append(x)
+    out = b""
+    for i in range(0, 2 * r, 2):
+        out = out + y[i]
+    for i in range(1, 2 * r, 2):
+        out = out + y[i]
+    return out
+
+
+def _integerify(block: bytes, r: int) -> int:
+    start = (2 * r - 1) * 64
+    return int.from_bytes(block[start:start + 64], "little")
+
+
+def _romix(block: bytes, n: int, r: int) -> bytes:
+    v = []
+    x = block
+    for _i in range(n):
+        v.append(x)
+        x = _block_mix(x, r)
+    for _i in range(n):
+        j = _integerify(x, r) % n
+        mixed = bytes([x[k] ^ v[j][k] for k in range(len(x))])
+        x = _block_mix(mixed, r)
+    return x
+
+
+class Scrypt:
+    def __init__(self, salt: bytes, length: int, n: int, r: int,
+                 p: int, backend: Any = None):
+        self._salt = bytes(salt)
+        self._length = length
+        self._n = n
+        self._r = r
+        self._p = p
+        self._used = False
+
+    def derive(self, key_material: bytes) -> bytes:
+        if self._used:
+            raise AlreadyFinalized(
+                "Scrypt instances can only be used once")
+        self._used = True
+        block_size = 128 * self._r
+        initial = _core.pbkdf2(bytes(key_material), self._salt,
+                               1, "sha256",
+                               self._p * block_size)
+        mixed = b""
+        for i in range(self._p):
+            chunk = initial[i * block_size:(i + 1) * block_size]
+            mixed = mixed + _romix(chunk, self._n, self._r)
+        return _core.pbkdf2(bytes(key_material), mixed, 1,
+                            "sha256", self._length)
+
+    def verify(self, key_material: bytes,
+               expected_key: bytes) -> None:
+        if self.derive(key_material) != bytes(expected_key):
+            raise InvalidKey("Keys do not match.")
+'''
+
+_CRYPTOGRAPHY_HMAC = r'''
+# cryptography.hazmat.primitives.hmac subset (embedded pyaot
+# shim, standalone; real package under --ffi).
+import hmac
+from typing import Any
+
+from cryptography.exceptions import (AlreadyFinalized,
+                                     InvalidSignature)
+
+
+class HMAC:
+    def __init__(self, key: bytes, algorithm: Any,
+                 backend: Any = None):
+        self._key = bytes(key)
+        self.algorithm = algorithm
+        self._data = b""
+        self._finalized = False
+
+    def update(self, data: bytes) -> None:
+        if self._finalized:
+            raise AlreadyFinalized("Context was already finalized.")
+        self._data = self._data + bytes(data)
+
+    def finalize(self) -> bytes:
+        if self._finalized:
+            raise AlreadyFinalized("Context was already finalized.")
+        self._finalized = True
+        return hmac.new(self._key, self._data,
+                        self.algorithm.name).digest()
+
+    def verify(self, signature: bytes) -> None:
+        expected = self.finalize()
+        if not hmac.compare_digest(expected, bytes(signature)):
+            raise InvalidSignature("Signature did not match digest.")
+
+    def copy(self):
+        other = HMAC(self._key, self.algorithm)
+        other._data = self._data
+        return other
+'''
+
+_CRYPTOGRAPHY_SYMPADDING = r'''
+# cryptography.hazmat.primitives.padding subset (embedded
+# pyaot shim, standalone; real package under --ffi).
+from cryptography.exceptions import AlreadyFinalized
+
+
+class _Padder:
+    def __init__(self, block_size: int):
+        self._block_size = block_size
+        self._data = b""
+        self._finalized = False
+
+    def update(self, data: bytes) -> bytes:
+        if self._finalized:
+            raise AlreadyFinalized("Context was already finalized.")
+        self._data = self._data + bytes(data)
+        return b""
+
+    def finalize(self) -> bytes:
+        if self._finalized:
+            raise AlreadyFinalized("Context was already finalized.")
+        self._finalized = True
+        block = self._block_size // 8
+        pad_len = block - (len(self._data) % block)
+        return self._data + self._pad_bytes(pad_len)
+
+    def _pad_bytes(self, pad_len: int) -> bytes:
+        return bytes([pad_len]) * pad_len
+
+
+class _Unpadder:
+    def __init__(self, block_size: int):
+        self._block_size = block_size
+        self._data = b""
+        self._finalized = False
+
+    def update(self, data: bytes) -> bytes:
+        if self._finalized:
+            raise AlreadyFinalized("Context was already finalized.")
+        self._data = self._data + bytes(data)
+        return b""
+
+    def finalize(self) -> bytes:
+        if self._finalized:
+            raise AlreadyFinalized("Context was already finalized.")
+        self._finalized = True
+        block = self._block_size // 8
+        data = self._data
+        if not data or len(data) % block != 0:
+            raise ValueError("Invalid padding bytes.")
+        pad_len = data[-1]
+        if pad_len < 1 or pad_len > block:
+            raise ValueError("Invalid padding bytes.")
+        self._check(data, pad_len)
+        return data[:len(data) - pad_len]
+
+    def _check(self, data: bytes, pad_len: int) -> None:
+        for i in range(pad_len):
+            if data[len(data) - 1 - i] != pad_len:
+                raise ValueError("Invalid padding bytes.")
+
+
+class PKCS7:
+    def __init__(self, block_size: int):
+        if block_size % 8 != 0 or block_size < 8 or \
+                block_size > 2040:
+            raise ValueError("block_size must be a multiple of 8")
+        self.block_size = block_size
+
+    def padder(self):
+        return _Padder(self.block_size)
+
+    def unpadder(self):
+        return _Unpadder(self.block_size)
+
+
+class _ANSIX923Padder(_Padder):
+    def _pad_bytes(self, pad_len: int) -> bytes:
+        return bytes(pad_len - 1) + bytes([pad_len])
+
+
+class _ANSIX923Unpadder(_Unpadder):
+    def _check(self, data: bytes, pad_len: int) -> None:
+        for i in range(1, pad_len):
+            if data[len(data) - 1 - i] != 0:
+                raise ValueError("Invalid padding bytes.")
+
+
+class ANSIX923:
+    def __init__(self, block_size: int):
+        if block_size % 8 != 0 or block_size < 8 or \
+                block_size > 2040:
+            raise ValueError("block_size must be a multiple of 8")
+        self.block_size = block_size
+
+    def padder(self):
+        return _ANSIX923Padder(self.block_size)
+
+    def unpadder(self):
+        return _ANSIX923Unpadder(self.block_size)
+'''
+
+_CRYPTOGRAPHY_FERNET = r'''
+# cryptography.fernet subset (embedded pyaot shim, standalone;
+# real package under --ffi).  Real Fernet wire format:
+# 0x80 || timestamp(8) || IV(16) || AES-128-CBC ciphertext ||
+# HMAC-SHA256, urlsafe-base64 encoded.
+import base64
+import hmac
+import os
+import time
+from typing import Any
+
+import _pyaot_cryptocore as _core
+
+
+class InvalidToken(Exception):
+    pass
+
+
+class Fernet:
+    def __init__(self, key: bytes, backend: Any = None):
+        decoded = base64.urlsafe_b64decode(bytes(key))
+        if len(decoded) != 32:
+            raise ValueError(
+                "Fernet key must be 32 url-safe base64-encoded "
+                "bytes.")
+        self._signing_key = decoded[:16]
+        self._encryption_key = decoded[16:]
+
+    @classmethod
+    def generate_key(cls) -> bytes:
+        return base64.urlsafe_b64encode(os.urandom(32))
+
+    def encrypt(self, data: bytes) -> bytes:
+        return self.encrypt_at_time(data, int(time.time()))
+
+    def encrypt_at_time(self, data: bytes,
+                        current_time: int) -> bytes:
+        iv = os.urandom(16)
+        padded = _core.pad_pkcs7(bytes(data), 16)
+        ciphertext = _core.cipher(self._encryption_key, iv,
+                                  padded, 1, True, b"")
+        basic = (bytes([128]) +
+                 current_time.to_bytes(8, "big") + iv + ciphertext)
+        signature = hmac.new(self._signing_key, basic,
+                             "sha256").digest()
+        return base64.urlsafe_b64encode(basic + signature)
+
+    def decrypt(self, token: bytes, ttl: Any = None) -> bytes:
+        return self._decrypt(token, ttl, int(time.time()))
+
+    def decrypt_at_time(self, token: bytes, ttl: Any,
+                        current_time: int) -> bytes:
+        if ttl is None:
+            raise ValueError(
+                "decrypt_at_time() can only be used with a "
+                "non-None ttl")
+        return self._decrypt(token, ttl, current_time)
+
+    def _decrypt(self, token: bytes, ttl: Any,
+                 current_time: int) -> bytes:
+        try:
+            decoded = base64.urlsafe_b64decode(bytes(token))
+        except Exception:
+            raise InvalidToken()
+        if len(decoded) < 1 + 8 + 16 + 16 + 32:
+            raise InvalidToken()
+        if decoded[0] != 128:
+            raise InvalidToken()
+        timestamp = int.from_bytes(decoded[1:9], "big")
+        if ttl is not None:
+            if timestamp + ttl < current_time:
+                raise InvalidToken()
+            if current_time + 60 < timestamp:
+                raise InvalidToken()
+        basic = decoded[:len(decoded) - 32]
+        signature = decoded[len(decoded) - 32:]
+        expected = hmac.new(self._signing_key, basic,
+                            "sha256").digest()
+        if not hmac.compare_digest(expected, signature):
+            raise InvalidToken()
+        iv = decoded[9:25]
+        ciphertext = decoded[25:len(decoded) - 32]
+        try:
+            padded = _core.cipher(self._encryption_key, iv,
+                                  ciphertext, 1, False, b"")
+            return _core.unpad_pkcs7(padded, 16)
+        except ValueError:
+            raise InvalidToken()
+
+    def extract_timestamp(self, token: bytes) -> int:
+        try:
+            decoded = base64.urlsafe_b64decode(bytes(token))
+        except Exception:
+            raise InvalidToken()
+        if len(decoded) < 9 or decoded[0] != 128:
+            raise InvalidToken()
+        return int.from_bytes(decoded[1:9], "big")
+
+    def rotate(self, msg: bytes) -> bytes:
+        return self.encrypt(self.decrypt(msg))
+
+
+class MultiFernet:
+    def __init__(self, fernets: Any):
+        self._fernets = list(fernets)
+        if not self._fernets:
+            raise ValueError("MultiFernet requires at least one "
+                             "Fernet instance")
+
+    def encrypt(self, msg: bytes) -> bytes:
+        return self._fernets[0].encrypt(msg)
+
+    def encrypt_at_time(self, msg: bytes,
+                        current_time: int) -> bytes:
+        return self._fernets[0].encrypt_at_time(msg, current_time)
+
+    def decrypt(self, msg: bytes, ttl: Any = None) -> bytes:
+        for fernet in self._fernets:
+            try:
+                return fernet.decrypt(msg, ttl)
+            except InvalidToken:
+                continue
+        raise InvalidToken()
+
+    def decrypt_at_time(self, msg: bytes, ttl: Any,
+                        current_time: int) -> bytes:
+        for fernet in self._fernets:
+            try:
+                return fernet.decrypt_at_time(msg, ttl,
+                                              current_time)
+            except InvalidToken:
+                continue
+        raise InvalidToken()
+
+    def rotate(self, msg: bytes) -> bytes:
+        timestamp = self._fernets[0].extract_timestamp(msg)
+        plaintext = self.decrypt(msg)
+        return self._fernets[0].encrypt_at_time(plaintext,
+                                                timestamp)
+'''
+
+_CRYPTO_CIPHER = r'''
+# Crypto.Cipher subset (embedded pyaot shim, standalone;
+# real pycryptodome under --ffi).
+#
+# AES (ECB/CBC/CTR/CFB/OFB/GCM), DES3-CBC and
+# ChaCha20_Poly1305 via OpenSSL EVP; PKCS1_OAEP and
+# PKCS1_v1_5 over RSA keys from Crypto.PublicKey.  Like
+# pycryptodome, no padding is applied implicitly (except
+# OAEP/PKCS1v15 themselves); GCM/ChaCha tags are handled
+# through digest()/verify() or encrypt_and_digest().
+import os
+from typing import Any
+
+import _pyaot_cryptocore as _core
+
+
+class _BlockCipher:
+    block_size = 16
+    MODE_ECB = 1
+    MODE_CBC = 2
+    MODE_CFB = 3
+    MODE_OFB = 5
+    MODE_CTR = 6
+    MODE_GCM = 11
+    MODE_EAX = 9
+    MODE_CCM = 8
+    MODE_SIV = 10
+    MODE_OCB = 12
+
+    def __init__(self, key: bytes, mode: int, iv: bytes,
+                 nonce: bytes, mac_len: int):
+        self._key = bytes(key)
+        self._mode = mode
+        self._iv = bytes(iv) if iv else b""
+        self._nonce = bytes(nonce) if nonce else b""
+        self._mac_len = mac_len
+        self._aad = b""
+        self._tag = b""
+        self.IV = self._iv
+        self.nonce = self._nonce
+
+    def _effective_iv(self) -> bytes:
+        if self._mode == 5:
+            return self._nonce
+        return self._iv
+
+    def update(self, data: bytes) -> None:
+        self._aad = self._aad + bytes(data)
+
+    def encrypt(self, data: bytes) -> bytes:
+        out = _core.cipher(self._key, self._effective_iv(),
+                           bytes(data), self._mode, True,
+                           self._aad)
+        if self._mode == 5:
+            self._tag = out[len(out) - 16:]
+            return out[:len(out) - 16]
+        return out
+
+    def decrypt(self, data: bytes) -> bytes:
+        payload = bytes(data)
+        if self._mode == 5:
+            # pycryptodome decrypt() without verify accepts
+            # the ciphertext only; use a zero tag internally
+            # is wrong, so require decrypt_and_verify for
+            # authentication and decrypt via tag if set.
+            if self._tag:
+                payload = payload + self._tag
+            else:
+                raise ValueError(
+                    "pyaot Crypto shim: GCM decrypt requires "
+                    "decrypt_and_verify() standalone")
+        try:
+            return _core.cipher(self._key, self._effective_iv(),
+                                payload, self._mode, False,
+                                self._aad)
+        except ValueError as exc:
+            raise ValueError("MAC check failed") from exc
+
+    def digest(self) -> bytes:
+        return self._tag
+
+    def verify(self, mac_tag: bytes) -> None:
+        self._tag = bytes(mac_tag)
+
+    def encrypt_and_digest(self, data: bytes):
+        ciphertext = self.encrypt(data)
+        return ciphertext, self._tag
+
+    def decrypt_and_verify(self, data: bytes, mac_tag: bytes):
+        self._tag = bytes(mac_tag)
+        return self.decrypt(data)
+
+
+class AES:
+    block_size = 16
+    key_size = (16, 24, 32)
+    MODE_ECB = 1
+    MODE_CBC = 2
+    MODE_CFB = 3
+    MODE_OFB = 5
+    MODE_CTR = 6
+    MODE_GCM = 11
+    MODE_EAX = 9
+    MODE_CCM = 8
+    MODE_SIV = 10
+    MODE_OCB = 12
+
+    @staticmethod
+    def new(key: bytes, mode: int, iv: Any = None,
+            nonce: Any = None, mac_len: int = 16,
+            **kwargs: Any):
+        mode_map = {1: 0, 2: 1, 6: 2, 3: 3, 5: 4, 11: 5}
+        if mode not in mode_map:
+            raise ValueError(
+                "pyaot Crypto shim: AES mode " + str(mode) +
+                " is not supported standalone")
+        if len(key) not in (16, 24, 32):
+            raise ValueError("Incorrect AES key length")
+        iv_bytes = bytes(iv) if iv else b""
+        nonce_bytes = bytes(nonce) if nonce else b""
+        core_mode = mode_map[mode]
+        if core_mode in (1, 2, 3, 4) and not iv_bytes:
+            iv_bytes = os.urandom(16)
+        if core_mode == 5 and not nonce_bytes:
+            nonce_bytes = os.urandom(16)
+        return _BlockCipher(key, core_mode, iv_bytes, nonce_bytes,
+                            mac_len)
+
+
+class DES3:
+    block_size = 8
+    key_size = (16, 24)
+    MODE_ECB = 1
+    MODE_CBC = 2
+    MODE_CFB = 3
+    MODE_OFB = 5
+    MODE_CTR = 6
+
+    @staticmethod
+    def new(key: bytes, mode: int, iv: Any = None,
+            **kwargs: Any):
+        if mode != 2:
+            raise ValueError(
+                "pyaot Crypto shim: DES3 only supports CBC "
+                "standalone")
+        if len(key) != 24:
+            raise ValueError(
+                "pyaot Crypto shim: DES3 requires a 24-byte key "
+                "standalone")
+        iv_bytes = bytes(iv) if iv else os.urandom(8)
+        return _BlockCipher(key, 7, iv_bytes, b"", 16)
+
+
+class _ChaChaCipher:
+    def __init__(self, key: bytes, nonce: bytes):
+        self._key = bytes(key)
+        self._nonce = bytes(nonce)
+        self.nonce = self._nonce
+        self._aad = b""
+        self._tag = b""
+
+    def update(self, data: bytes) -> None:
+        self._aad = self._aad + bytes(data)
+
+    def encrypt(self, data: bytes) -> bytes:
+        out = _core.cipher(self._key, self._nonce, bytes(data),
+                           6, True, self._aad)
+        self._tag = out[len(out) - 16:]
+        return out[:len(out) - 16]
+
+    def decrypt(self, data: bytes) -> bytes:
+        if not self._tag:
+            raise ValueError(
+                "pyaot Crypto shim: ChaCha20_Poly1305 decrypt "
+                "requires decrypt_and_verify() standalone")
+        try:
+            return _core.cipher(self._key, self._nonce,
+                                bytes(data) + self._tag, 6,
+                                False, self._aad)
+        except ValueError as exc:
+            raise ValueError("MAC check failed") from exc
+
+    def digest(self) -> bytes:
+        return self._tag
+
+    def verify(self, mac_tag: bytes) -> None:
+        self._tag = bytes(mac_tag)
+
+    def encrypt_and_digest(self, data: bytes):
+        ciphertext = self.encrypt(data)
+        return ciphertext, self._tag
+
+    def decrypt_and_verify(self, data: bytes, mac_tag: bytes):
+        self._tag = bytes(mac_tag)
+        return self.decrypt(data)
+
+
+class ChaCha20_Poly1305:
+    @staticmethod
+    def new(key: bytes = None, nonce: Any = None,
+            **kwargs: Any):
+        if key is None or len(key) != 32:
+            raise ValueError("ChaCha20_Poly1305 key must be 32 "
+                             "bytes")
+        nonce_bytes = bytes(nonce) if nonce else os.urandom(12)
+        return _ChaChaCipher(key, nonce_bytes)
+
+
+class _OAEP:
+    def __init__(self, key: Any, hash_name: str, label: bytes):
+        self._key = key
+        self._hash_name = hash_name
+        self._label = label
+
+    def encrypt(self, message: bytes) -> bytes:
+        return _core.rsa_crypt(self._key._public_der(), False,
+                               bytes(message), 4,
+                               self._hash_name, self._hash_name,
+                               self._label, True)
+
+    def decrypt(self, ciphertext: bytes) -> bytes:
+        if not self._key.has_private():
+            raise ValueError("This is not a private key")
+        return _core.rsa_crypt(self._key._der, True,
+                               bytes(ciphertext), 4,
+                               self._hash_name, self._hash_name,
+                               self._label, False)
+
+
+class PKCS1_OAEP:
+    @staticmethod
+    def new(key: Any, hashAlgo: Any = None, mgf: Any = None,
+            label: bytes = b"", **kwargs: Any):
+        hash_name = "sha1"
+        if hashAlgo is not None:
+            hash_name = hashAlgo.name.replace("-", "").lower()
+        return _OAEP(key, hash_name, bytes(label) if label
+                     else b"")
+
+
+class _PKCS1v15:
+    def __init__(self, key: Any):
+        self._key = key
+
+    def encrypt(self, message: bytes) -> bytes:
+        return _core.rsa_crypt(self._key._public_der(), False,
+                               bytes(message), 1, "", "", b"",
+                               True)
+
+    def decrypt(self, ciphertext: bytes,
+                sentinel: Any = None) -> bytes:
+        if not self._key.has_private():
+            raise ValueError("This is not a private key")
+        try:
+            return _core.rsa_crypt(self._key._der, True,
+                                   bytes(ciphertext), 1, "", "",
+                                   b"", False)
+        except ValueError:
+            if sentinel is not None:
+                return sentinel
+            raise
+
+
+class PKCS1_v1_5:
+    @staticmethod
+    def new(key: Any, **kwargs: Any):
+        return _PKCS1v15(key)
+'''
+
+_CRYPTO_UTIL_PADDING = r'''
+# Crypto.Util.Padding subset (embedded pyaot shim).
+def pad(data_to_pad: bytes, block_size: int,
+        style: str = "pkcs7") -> bytes:
+    data = bytes(data_to_pad)
+    if style == "pkcs7":
+        pad_len = block_size - (len(data) % block_size)
+        return data + bytes([pad_len]) * pad_len
+    if style == "iso7816":
+        pad_len = block_size - (len(data) % block_size)
+        return data + b"\x80" + bytes(pad_len - 1)
+    if style == "x923":
+        pad_len = block_size - (len(data) % block_size)
+        return data + bytes(pad_len - 1) + bytes([pad_len])
+    raise ValueError("Unknown padding style")
+
+
+def unpad(padded_data: bytes, block_size: int,
+          style: str = "pkcs7") -> bytes:
+    data = bytes(padded_data)
+    if not data or len(data) % block_size != 0:
+        raise ValueError("Data is not padded")
+    if style == "pkcs7":
+        pad_len = data[-1]
+        if pad_len < 1 or pad_len > block_size:
+            raise ValueError("Padding is incorrect.")
+        for i in range(pad_len):
+            if data[len(data) - 1 - i] != pad_len:
+                raise ValueError("Padding is incorrect.")
+        return data[:len(data) - pad_len]
+    if style == "x923":
+        pad_len = data[-1]
+        if pad_len < 1 or pad_len > block_size:
+            raise ValueError("Padding is incorrect.")
+        for i in range(1, pad_len):
+            if data[len(data) - 1 - i] != 0:
+                raise ValueError("Padding is incorrect.")
+        return data[:len(data) - pad_len]
+    if style == "iso7816":
+        pos = len(data) - 1
+        while pos >= 0 and data[pos] == 0:
+            pos -= 1
+        if pos < 0 or data[pos] != 128:
+            raise ValueError("Padding is incorrect.")
+        return data[:pos]
+    raise ValueError("Unknown padding style")
+'''
+
+_CRYPTO_PUBLICKEY = r'''
+# Crypto.PublicKey subset (embedded pyaot shim, standalone;
+# real pycryptodome under --ffi).  RSA only.
+from typing import Any
+
+import _pyaot_cryptocore as _core
+
+
+class RsaKey:
+    def __init__(self, der: bytes, priv: bool):
+        self._der = der
+        self._priv = priv
+
+    def has_private(self) -> bool:
+        return self._priv
+
+    def _public_der(self) -> bytes:
+        if self._priv:
+            return _core.key_convert(self._der, True, 5, b"")
+        return self._der
+
+    def publickey(self):
+        return RsaKey(self._public_der(), False)
+
+    def export_key(self, format: str = "PEM",
+                   passphrase: Any = None,
+                   pkcs: int = 1, **kwargs: Any) -> bytes:
+        password = b""
+        if passphrase:
+            password = bytes(passphrase) \
+                if isinstance(passphrase, bytes) \
+                else passphrase.encode()
+        if self._priv:
+            if pkcs == 8:
+                kind = 0 if format == "PEM" else 1
+            else:
+                kind = 2 if format == "PEM" else 3
+            if format == "OpenSSH":
+                raise ValueError(
+                    "pyaot Crypto shim: OpenSSH export is not "
+                    "supported standalone")
+            if password and format == "DER":
+                raise ValueError(
+                    "pyaot Crypto shim: encrypted DER export is "
+                    "not supported standalone; use PEM")
+            return _core.key_convert(self._der, True, kind,
+                                     password)
+        if format == "OpenSSH":
+            raise ValueError(
+                "pyaot Crypto shim: OpenSSH export is not "
+                "supported standalone")
+        kind = 4 if format == "PEM" else 5
+        return _core.key_convert(self._der, False, kind, b"")
+
+    def size_in_bits(self) -> int:
+        return self.n.bit_length()
+
+    def size_in_bytes(self) -> int:
+        return (self.size_in_bits() + 7) // 8
+
+    @property
+    def n(self) -> int:
+        return _core.rsa_numbers(self._der, self._priv)[0]
+
+    @property
+    def e(self) -> int:
+        return _core.rsa_numbers(self._der, self._priv)[1]
+
+    @property
+    def d(self) -> int:
+        if not self._priv:
+            raise AttributeError("No private exponent")
+        return _core.rsa_numbers(self._der, True)[2]
+
+    @property
+    def p(self) -> int:
+        if not self._priv:
+            raise AttributeError("No private component")
+        return _core.rsa_numbers(self._der, True)[3]
+
+    @property
+    def q(self) -> int:
+        if not self._priv:
+            raise AttributeError("No private component")
+        return _core.rsa_numbers(self._der, True)[4]
+
+
+class RSA:
+    @staticmethod
+    def generate(bits: int, randfunc: Any = None, e: int = 65537):
+        return RsaKey(_core.rsa_generate(bits, e), True)
+
+    @staticmethod
+    def import_key(extern_key: Any, passphrase: Any = None):
+        data = bytes(extern_key) \
+            if isinstance(extern_key, (bytes, bytearray)) \
+            else extern_key.encode()
+        password = b""
+        if passphrase:
+            password = bytes(passphrase) \
+                if isinstance(passphrase, bytes) \
+                else passphrase.encode()
+        # Try private first, then public.
+        try:
+            der, base = _core.key_load(data, password, True)
+            if base != 6:
+                raise ValueError("Not an RSA key")
+            return RsaKey(der, True)
+        except ValueError:
+            pass
+        der, base = _core.key_load(data, b"", False)
+        if base != 6:
+            raise ValueError("Not an RSA key")
+        return RsaKey(der, False)
+
+    @staticmethod
+    def construct(rsa_components: Any, consistency_check: bool = True):
+        nums = list(rsa_components)
+        if len(nums) == 2:
+            return RsaKey(_core.rsa_public_spki(nums[0], nums[1]),
+                          False)
+        if len(nums) >= 5:
+            n, e, d, p, q = nums[0], nums[1], nums[2], nums[3], \
+                nums[4]
+            dmp1 = d % (p - 1)
+            dmq1 = d % (q - 1)
+            iqmp = pow(q, -1, p)
+            return RsaKey(_core.rsa_private_pkcs8(
+                [n, e, d, p, q, dmp1, dmq1, iqmp]), True)
+        raise ValueError("Invalid RSA components")
+'''
+
+_CRYPTO_SIGNATURE = r'''
+# Crypto.Signature subset (embedded pyaot shim, standalone;
+# real pycryptodome under --ffi).
+from typing import Any
+
+import _pyaot_cryptocore as _core
+
+
+def _hash_name(hash_obj: Any) -> str:
+    name = hash_obj.name.replace("-", "").lower()
+    if name == "sha512224":
+        name = "sha512_224"
+    return name
+
+
+class _Pkcs1v15Signer:
+    def __init__(self, key: Any):
+        self._key = key
+
+    def sign(self, msg_hash: Any) -> bytes:
+        if not self._key.has_private():
+            raise ValueError("This is not a private key")
+        # msg_hash is a hash object over the message; sign the
+        # precomputed digest by re-signing its source data if
+        # available, else use DigestInfo via raw RSA on the
+        # digest is not possible through EVP, so the Hash shim
+        # keeps the source bytes.
+        data = msg_hash._source_data()
+        return _core.rsa_sign(self._key._der, data, 1,
+                              _hash_name(msg_hash), "", -1)
+
+    def verify(self, msg_hash: Any, signature: bytes) -> None:
+        data = msg_hash._source_data()
+        ok = _core.rsa_verify(self._key._public_der(), False,
+                              bytes(signature), data, 1,
+                              _hash_name(msg_hash), "", -1)
+        if not ok:
+            raise ValueError("Invalid signature")
+
+
+class pkcs1_15:
+    @staticmethod
+    def new(key: Any):
+        return _Pkcs1v15Signer(key)
+
+
+class _PssSigner:
+    def __init__(self, key: Any, salt_bytes: Any):
+        self._key = key
+        self._salt_bytes = salt_bytes
+
+    def sign(self, msg_hash: Any) -> bytes:
+        if not self._key.has_private():
+            raise ValueError("This is not a private key")
+        salt = self._salt_bytes
+        if salt is None:
+            salt = msg_hash.digest_size
+        return _core.rsa_sign(self._key._der,
+                              msg_hash._source_data(), 6,
+                              _hash_name(msg_hash),
+                              _hash_name(msg_hash), salt)
+
+    def verify(self, msg_hash: Any, signature: bytes) -> None:
+        salt = self._salt_bytes
+        if salt is None:
+            salt = -2
+        ok = _core.rsa_verify(self._key._public_der(), False,
+                              bytes(signature),
+                              msg_hash._source_data(), 6,
+                              _hash_name(msg_hash),
+                              _hash_name(msg_hash), salt)
+        if not ok:
+            raise ValueError("Invalid signature")
+
+
+class pss:
+    @staticmethod
+    def new(key: Any, mask_func: Any = None,
+            salt_bytes: Any = None, **kwargs: Any):
+        return _PssSigner(key, salt_bytes)
+'''
+
+_CRYPTO_HASH = r'''
+# Crypto.Hash subset (embedded pyaot shim, standalone; real
+# pycryptodome under --ffi).  Hash objects keep their source
+# data so Crypto.Signature can sign through OpenSSL EVP.
+import hashlib
+from typing import Any
+
+
+class _Hash:
+    name = ""
+    digest_size = 0
+    block_size = 64
+
+    def __init__(self, data: Any = None):
+        self._data = bytes(data) if data else b""
+
+    def update(self, data: bytes):
+        self._data = self._data + bytes(data)
+        return self
+
+    def digest(self) -> bytes:
+        if self.name == "md5":
+            return hashlib.md5(self._data).digest()
+        if self.name == "sha1":
+            return hashlib.sha1(self._data).digest()
+        if self.name == "sha224":
+            return hashlib.sha224(self._data).digest()
+        if self.name == "sha384":
+            return hashlib.sha384(self._data).digest()
+        if self.name == "sha512":
+            return hashlib.sha512(self._data).digest()
+        return hashlib.sha256(self._data).digest()
+
+    def hexdigest(self) -> str:
+        return self.digest().hex()
+
+    def copy(self):
+        other = _Hash(self._data)
+        other.name = self.name
+        other.digest_size = self.digest_size
+        other.block_size = self.block_size
+        return other
+
+    def _source_data(self) -> bytes:
+        return self._data
+
+
+class MD5(_Hash):
+    name = "md5"
+    digest_size = 16
+
+    def __init__(self, data: Any = None):
+        self._data = bytes(data) if data else b""
+        self.name = "md5"
+        self.digest_size = 16
+
+    @staticmethod
+    def new(data: Any = None):
+        return MD5(data)
+
+
+class SHA1(_Hash):
+    name = "sha1"
+    digest_size = 20
+
+    def __init__(self, data: Any = None):
+        self._data = bytes(data) if data else b""
+        self.name = "sha1"
+        self.digest_size = 20
+
+    @staticmethod
+    def new(data: Any = None):
+        return SHA1(data)
+
+
+class SHA224(_Hash):
+    name = "sha224"
+    digest_size = 28
+
+    def __init__(self, data: Any = None):
+        self._data = bytes(data) if data else b""
+        self.name = "sha224"
+        self.digest_size = 28
+
+    @staticmethod
+    def new(data: Any = None):
+        return SHA224(data)
+
+
+class SHA256(_Hash):
+    name = "sha256"
+    digest_size = 32
+
+    def __init__(self, data: Any = None):
+        self._data = bytes(data) if data else b""
+        self.name = "sha256"
+        self.digest_size = 32
+
+    @staticmethod
+    def new(data: Any = None):
+        return SHA256(data)
+
+
+class SHA384(_Hash):
+    name = "sha384"
+    digest_size = 48
+
+    def __init__(self, data: Any = None):
+        self._data = bytes(data) if data else b""
+        self.name = "sha384"
+        self.digest_size = 48
+    block_size = 128
+
+    @staticmethod
+    def new(data: Any = None):
+        return SHA384(data)
+
+
+class SHA512(_Hash):
+    name = "sha512"
+    digest_size = 64
+
+    def __init__(self, data: Any = None):
+        self._data = bytes(data) if data else b""
+        self.name = "sha512"
+        self.digest_size = 64
+    block_size = 128
+
+    @staticmethod
+    def new(data: Any = None):
+        return SHA512(data)
+'''
+
+_CRYPTO_RANDOM = r'''
+# Crypto.Random subset (embedded pyaot shim).
+import os
+
+
+def get_random_bytes(n: int) -> bytes:
+    return os.urandom(n)
+
+
+class _RandomFile:
+    def read(self, n: int) -> bytes:
+        return os.urandom(n)
+
+    def close(self) -> None:
+        pass
+
+
+def new():
+    return _RandomFile()
+'''
+
+_TYPING_EXTENSIONS = r'''
+# typing_extensions subset (embedded pyaot shim, standalone;
+# real package under --ffi).  Annotation constructs only;
+# TypedDict subclasses are dict-backed by the compiler.
+from typing import Any
+
+
+class TypedDict:
+    pass
+
+
+class NamedTuple:
+    pass
+
+
+class Protocol:
+    pass
+
+
+class NotRequired:
+    pass
+
+
+class Required:
+    pass
+
+
+class Self:
+    pass
+
+
+class TypeAlias:
+    pass
+
+
+def assert_never(arg: Any) -> Any:
+    raise AssertionError("Expected code to be unreachable")
+
+
+def assert_type(val: Any, typ: Any) -> Any:
+    return val
+
+
+def reveal_type(obj: Any) -> Any:
+    return obj
+
+
+def get_args(tp: Any) -> Any:
+    return ()
+
+
+def get_origin(tp: Any) -> Any:
+    return None
 '''
 
 SHIM_SOURCES = {
@@ -35341,4 +38516,35 @@ SHIM_SOURCES = {
     "asyncio.runners": _ASYNCIO_RUNNERS,
     "builtins": _BUILTINS,
     "signal": _SIGNAL,
+    "cryptography": _CRYPTOGRAPHY,
+    "cryptography.hazmat": _CRYPTOGRAPHY_HAZMAT,
+    "cryptography.hazmat.primitives": _CRYPTOGRAPHY_PRIMITIVES,
+    "cryptography.hazmat.primitives.asymmetric": _CRYPTOGRAPHY_ASYMMETRIC,
+    "cryptography.hazmat.primitives.kdf": _CRYPTOGRAPHY_KDF,
+    "Crypto": _CRYPTO,
+    "Crypto.Util": _CRYPTO_UTIL,
+    "_pyaot_cryptocore": _PYAOT_CRYPTOCORE,
+    "cryptography.exceptions": _CRYPTOGRAPHY_EXCEPTIONS,
+    "cryptography.hazmat.primitives.hashes": _CRYPTOGRAPHY_HASHES,
+    "cryptography.hazmat.primitives.asymmetric.padding": _CRYPTOGRAPHY_ASYM_PADDING,
+    "cryptography.hazmat.primitives.asymmetric.rsa": _CRYPTOGRAPHY_RSA,
+    "cryptography.hazmat.primitives.asymmetric.utils": _CRYPTOGRAPHY_ASYM_UTILS,
+    "cryptography.hazmat.primitives.serialization": _CRYPTOGRAPHY_SERIALIZATION,
+    "cryptography.hazmat.primitives.ciphers.algorithms": _CRYPTOGRAPHY_CIPHERS_ALGORITHMS,
+    "cryptography.hazmat.primitives.ciphers.modes": _CRYPTOGRAPHY_CIPHERS_MODES,
+    "cryptography.hazmat.primitives.ciphers": _CRYPTOGRAPHY_CIPHERS,
+    "cryptography.hazmat.primitives.ciphers.aead": _CRYPTOGRAPHY_AEAD,
+    "cryptography.hazmat.primitives.kdf.pbkdf2": _CRYPTOGRAPHY_KDF_PBKDF2,
+    "cryptography.hazmat.primitives.kdf.hkdf": _CRYPTOGRAPHY_KDF_HKDF,
+    "cryptography.hazmat.primitives.kdf.scrypt": _CRYPTOGRAPHY_KDF_SCRYPT,
+    "cryptography.hazmat.primitives.hmac": _CRYPTOGRAPHY_HMAC,
+    "cryptography.hazmat.primitives.padding": _CRYPTOGRAPHY_SYMPADDING,
+    "cryptography.fernet": _CRYPTOGRAPHY_FERNET,
+    "Crypto.Cipher": _CRYPTO_CIPHER,
+    "Crypto.Util.Padding": _CRYPTO_UTIL_PADDING,
+    "Crypto.PublicKey": _CRYPTO_PUBLICKEY,
+    "Crypto.Signature": _CRYPTO_SIGNATURE,
+    "Crypto.Hash": _CRYPTO_HASH,
+    "Crypto.Random": _CRYPTO_RANDOM,
+    "typing_extensions": _TYPING_EXTENSIONS,
 }

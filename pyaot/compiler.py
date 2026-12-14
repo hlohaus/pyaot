@@ -155,7 +155,8 @@ SHIM_MODULES = {"math", "cmath", "typing", "__future__", "dataclasses",
                 "json", "os", "os.path", "time", "random", "uuid", "sys",
                 "base64", "re", "hashlib", "warnings", "_pyaot_io",
                 "_pyaot_import", "_pyaot_zlib", "_pyaot_ssl",
-                "_pyaot_signal"}
+                "_pyaot_crypto",
+                "_pyaot_signal", "_pyaot_asyncio"}
 SHIM_FUNCS = {
     "json": {"dumps", "loads", "dump", "load"},
     "os": {"getenv", "getcwd", "listdir", "makedirs", "mkdir", "remove",
@@ -173,7 +174,8 @@ SHIM_FUNCS = {
                   "sock_recv", "sock_setsockopt_int",
                   "sock_getsockname", "sock_getpeername",
                   "sock_shutdown", "sock_settimeout", "sock_resolve",
-                  "sock_gethostname", "poll"},
+                  "sock_gethostname", "poll",
+                  "sock_getsockopt_int"},
     # Private native TLS primitives for the ssl shim (OpenSSL
     # dlopen()ed at runtime; see py_ssl_* in C_RUNTIME).
     "_pyaot_ssl": {"available", "version", "error", "error_kind",
@@ -186,6 +188,12 @@ SHIM_FUNCS = {
                    "tls_version", "selected_alpn",
                    "peer_cert_subject", "peer_cert_issuer",
                    "verify_result"},
+    # Private native crypto primitives for the cryptography /
+    # Crypto shims (OpenSSL EVP dlopen()ed; see py_crypto_*).
+    "_pyaot_crypto": {"available", "cipher", "rsa_generate",
+                      "key_convert", "key_load", "rsa_crypt",
+                      "rsa_sign", "rsa_verify", "rsa_numbers",
+                      "pbkdf2"},
     # Private native module registry for the importlib shim.
     "_pyaot_import": {"lookup", "info"},
     # Private native DEFLATE primitives for the zlib/gzip/zipfile
@@ -194,6 +202,9 @@ SHIM_FUNCS = {
     # Private native signal registration for the signal shim.
     "_pyaot_signal": {"set_handler", "set_default",
                       "set_ignore"},
+    # Private native coroutine suspend/step primitives for the
+    # asyncio shim event loop (see py_asyncio_*).
+    "_pyaot_asyncio": {"suspend", "step"},
     "os.path": {"join", "basename", "dirname", "splitext", "split",
                 "exists", "isfile", "isdir", "abspath", "expanduser",
                 "normpath", "getsize", "getmtime", "getatime",
@@ -2740,6 +2751,13 @@ static PYAOT_UNUSED double py_mod_d(double a, double b) {
     if (r != 0.0 && ((r < 0) != (b < 0))) r += b;
     return r;
 }
+static PYAOT_UNUSED char *py_strndup(const char *s, size_t n) {
+    char *r = (char *)malloc(n + 1);
+    if (!r) py_die("MemoryError");
+    memcpy(r, s, n);
+    r[n] = '\0';
+    return r;
+}
 static PYAOT_UNUSED char *py_strdup(const char *s) {
     size_t n = strlen(s) + 1;
     char *p = (char *)malloc(n);
@@ -3307,11 +3325,14 @@ static PYAOT_UNUSED List *py_list_copy(List *a) {
    Kinds: 0 = list/range iterator, 1 = generator, 2 = async
    generator, 3 = coroutine (async def call), 4 = awaitable step
    (__anext__/asend/athrow/aclose of an async generator, or
-   asyncio.sleep()).  Native async is sequential: awaiting drives
-   the awaited coroutine/async-generator step to its next yield or
-   completion in the current thread; there is no event loop and no
-   concurrency for native code (foreign coroutines under --ffi run
-   on the embedded CPython loop as before). */
+   asyncio.sleep()).  Awaiting drives the awaited coroutine/
+   async-generator step in the current thread; the asyncio shim
+   event loop (standalone) steps tasks concurrently by
+   suspending a task coroutine at shim suspension points
+   (_pyaot_asyncio.suspend: sleep timers, futures, locks,
+   queues, fd readiness) and resuming another task, exactly
+   like CPython's single-threaded loop.  Foreign coroutines
+   under --ffi run on the embedded CPython loop as before. */
 /* Context switching: ucontext on POSIX, fibers on Windows.  A
    py_ctx_t is the saved context of one stack; py_ctx_swap saves the
    current one into `from` and resumes `to`. */
@@ -3373,6 +3394,20 @@ struct PyGen {
        coroutines from inside uvicorn's loop instead of calling
        asyncio.run() there (RuntimeError). */
     void *pending_await;
+    /* Suspended at an asyncio-shim suspension point
+       (_pyaot_asyncio.suspend): pending_wait is the PyAny* wait
+       descriptor handed to the scheduler; on resume
+       wait_result / wait_exc_* carry the outcome back into
+       suspend(), which returns or raises it.  Propagated
+       through nested coroutine awaits exactly like
+       pending_await. */
+    void *pending_wait;
+    void *wait_result;
+    int wait_has_exc;
+    const char *wait_exc_msg;
+    void *wait_exc_obj;
+    ListEntry wait_exc_value;
+    int wait_has_value;
     void *await_result;
     int await_has_exc;
     const char *await_exc_msg;
@@ -3501,12 +3536,15 @@ static void py_gen_free_stack(PyGen *g) {
 }
 /* Resume a suspended/unstarted generator.  Returns 1 if it yielded,
    0 if it finished (return value in ret_value, or has_exc set). */
+static PyGen *py_running_coro = NULL;
 static int py_gen_resume(PyGen *g) {
     if (g->state == 3) return 0;
     if (g->state == 2)
         py_die("ValueError: generator already executing");
     py_ctx_t caller_ctx;
     jmp_buf *prev_handler = py_handler;
+    PyGen *prev_running = py_running_coro;
+    py_running_coro = g;
     g->caller = &caller_ctx;
     int first = g->state == 0;
     g->state = 2;
@@ -3518,6 +3556,7 @@ static int py_gen_resume(PyGen *g) {
     }
     py_ctx_swap(&caller_ctx, &g->ctx);
     py_handler = prev_handler;
+    py_running_coro = prev_running;
     g->caller = NULL;
     if (g->state == 3) {
         py_gen_free_stack(g);
@@ -3566,6 +3605,34 @@ static PYAOT_UNUSED int py_gen_propagate_pending(PyGen *outer,
     }
     if (py_foreign_await_hook) {
         py_foreign_await_hook(inner);
+        return 1;
+    }
+    return 0;
+}
+/* Inner coroutine suspended at an asyncio suspension point:
+   hand the wait descriptor to the outer coroutine's resumer by
+   suspending the outer coroutine the same way, then deliver
+   the outcome back into the inner one.  Returns 1 if
+   propagated; 0 means the resumer is the scheduler itself
+   (or sync code, which must not suspend). */
+static PYAOT_UNUSED int py_gen_propagate_wait(PyGen *outer,
+                                              PyGen *inner) {
+    if (!inner->pending_wait) return 0;
+    if (outer && outer->caller) {
+        outer->pending_wait = inner->pending_wait;
+        inner->pending_wait = NULL;
+        py_gen_suspend(outer);
+        inner->wait_result = outer->wait_result;
+        inner->wait_has_exc = outer->wait_has_exc;
+        inner->wait_exc_msg = outer->wait_exc_msg;
+        inner->wait_exc_obj = outer->wait_exc_obj;
+        inner->wait_exc_value = outer->wait_exc_value;
+        inner->wait_has_value = outer->wait_has_value;
+        outer->wait_result = NULL;
+        outer->wait_has_exc = 0;
+        outer->wait_exc_msg = NULL;
+        outer->wait_exc_obj = NULL;
+        outer->wait_has_value = 0;
         return 1;
     }
     return 0;
@@ -3936,6 +4003,13 @@ static PYAOT_UNUSED ListEntry py_gen_await_entry_in(PyGen *outer,
                            "resumer in pyaot");
                 continue;
             }
+            if (g->pending_wait) {
+                if (!py_gen_propagate_wait(outer, g))
+                    py_die("RuntimeError: asyncio suspension "
+                           "outside a running event loop task "
+                           "in pyaot");
+                continue;
+            }
             if (yielded)
                 py_die("RuntimeError: coroutine yielded a value "
                        "(yield inside async def without async "
@@ -3970,7 +4044,21 @@ static PYAOT_UNUSED ListEntry py_gen_await_entry_in(PyGen *outer,
             ListEntry *e = py_gen_throw_entry(
                 t, g->throw_msg, g->throw_obj, g->throw_value,
                 g->throw_has_value);
-            while (t->pending_await) {
+            while (t->pending_await || t->pending_wait) {
+                if (t->pending_wait) {
+                    if (!py_gen_propagate_wait(outer, t))
+                        py_die("RuntimeError: asyncio suspension "
+                               "outside a running event loop "
+                               "task in pyaot");
+                    t->send_value = py_entry_none();
+                    t->send_is_none = 1;
+                    if (!py_gen_resume(t)) {
+                        if (t->has_exc) py_gen_reraise_exc(t);
+                        py_die("StopAsyncIteration");
+                    }
+                    e = &t->yield_value;
+                    continue;
+                }
                 if (!py_gen_propagate_pending(outer, t))
                     py_die("RuntimeError: foreign await inside "
                            "native async generator with no event "
@@ -3996,6 +4084,15 @@ static PYAOT_UNUSED ListEntry py_gen_await_entry_in(PyGen *outer,
         t->send_is_none = g->send_is_none;
         for (;;) {
             int yielded = py_gen_resume(t);
+            if (t->pending_wait) {
+                if (!py_gen_propagate_wait(outer, t))
+                    py_die("RuntimeError: asyncio suspension "
+                           "outside a running event loop task "
+                           "in pyaot");
+                t->send_value = py_entry_none();
+                t->send_is_none = 1;
+                continue;
+            }
             if (t->pending_await) {
                 if (!py_gen_propagate_pending(outer, t))
                     py_die("RuntimeError: foreign await inside "
@@ -4027,6 +4124,15 @@ static PYAOT_UNUSED int py_async_gen_next_in(PyGen *outer, PyGen *g,
     g->send_value = py_entry_none();
     for (;;) {
         int yielded = py_gen_resume(g);
+        if (g->pending_wait) {
+            if (!py_gen_propagate_wait(outer, g))
+                py_die("RuntimeError: asyncio suspension "
+                       "outside a running event loop task "
+                       "in pyaot");
+            g->send_value = py_entry_none();
+            g->send_is_none = 1;
+            continue;
+        }
         if (g->pending_await) {
             if (!py_gen_propagate_pending(outer, g))
                 py_die("RuntimeError: foreign await inside native "
@@ -10665,6 +10771,137 @@ static PYAOT_UNUSED PyAny *py_any_await(PyGen *outer, PyAny *a) {
     py_die(msg);
     return NULL;
 }
+/* asyncio shim event loop primitives.  suspend(wait) is called
+   from inside a task coroutine (via shim async helpers): it
+   records the wait descriptor on the running coroutine and
+   swaps back to the scheduler (through nested coroutine awaits,
+   see py_gen_propagate_wait).  On resume it returns the value
+   the scheduler delivered, or raises the delivered exception
+   (cancellation).  step(coro, mode, value) resumes a task
+   coroutine once: mode 0 = deliver result value, 1 = throw
+   exception value, 2 = first step.  Returns (status, value):
+   0 = finished with result, 1 = suspended on wait descriptor,
+   2 = raised exception (as an Any exception/class value). */
+static PYAOT_UNUSED PyAny *py_asyncio_suspend(PyAny *wait) {
+    PyGen *g = py_running_coro;
+    if (!g || g->kind != 3 || !g->caller)
+        py_die("RuntimeError: asyncio suspension outside a "
+               "running event loop task in pyaot");
+    g->pending_wait = wait;
+    g->wait_result = NULL;
+    g->wait_has_exc = 0;
+    g->wait_exc_msg = NULL;
+    g->wait_exc_obj = NULL;
+    g->wait_has_value = 0;
+    py_gen_suspend(g);
+    if (g->wait_has_exc) {
+        const char *msg = g->wait_exc_msg;
+        void *obj = g->wait_exc_obj;
+        ListEntry value = g->wait_exc_value;
+        int has_value = g->wait_has_value;
+        g->wait_has_exc = 0;
+        g->wait_exc_msg = NULL;
+        g->wait_exc_obj = NULL;
+        g->wait_has_value = 0;
+        py_reraise(msg, obj, value, has_value);
+    }
+    PyAny *result = (PyAny *)g->wait_result;
+    g->wait_result = NULL;
+    return result ? result : py_any_none();
+}
+static PYAOT_UNUSED List *py_asyncio_step(PyAny *coro_any,
+                                          long long mode,
+                                          PyAny *value) {
+    coro_any = py_any_or_none(coro_any);
+    if (coro_any->tag != PY_ANY_GEN || !coro_any->p ||
+            ((PyGen *)coro_any->p)->kind != 3)
+        py_die("TypeError: asyncio task step needs a coroutine");
+    PyGen *g = (PyGen *)coro_any->p;
+    List *out = py_list_new();
+    if (g->state == 3) {
+        py_list_append_i(out, 2);
+        py_list_append_p(out, py_any_exc_new(
+            "RuntimeError", "cannot reuse already awaited coroutine"));
+        return out;
+    }
+    if (mode == 1 && g->state == 0) {
+        /* Throw into a just-started coroutine: body never runs. */
+        g->state = 3;
+        py_gen_free_stack(g);
+        free(g->args); g->args = NULL;
+        py_list_append_i(out, 2);
+        py_list_append_p(out, value ? value : py_any_none());
+        return out;
+    }
+    if (g->state != 0) {
+        if (mode == 1) {
+            void *obj = NULL;
+            char *msg = py_any_exc_msg(value, &obj);
+            if (!msg)
+                py_die("TypeError: exceptions must derive from "
+                       "BaseException");
+            g->wait_has_exc = 1;
+            g->wait_exc_msg = msg;
+            g->wait_exc_obj = obj;
+            g->wait_exc_value = py_entry_none();
+            g->wait_has_value = 0;
+            g->wait_result = NULL;
+        } else {
+            g->wait_has_exc = 0;
+            g->wait_result = value;
+        }
+    }
+    g->send_value = py_entry_none();
+    g->send_is_none = 1;
+    int yielded = py_gen_resume(g);
+    if (g->pending_wait) {
+        PyAny *wait = (PyAny *)g->pending_wait;
+        g->pending_wait = NULL;
+        py_list_append_i(out, 1);
+        py_list_append_p(out, wait);
+        return out;
+    }
+    if (g->pending_await) {
+        /* Foreign await with no foreign loop resumer: drive it
+           synchronously via the ffi hook, then step again. */
+        if (!py_gen_propagate_pending(NULL, g))
+            py_die("RuntimeError: foreign await inside native "
+                   "coroutine with no event loop resumer in pyaot");
+        return py_asyncio_step(coro_any, 0, py_any_none());
+    }
+    if (yielded) {
+        py_list_append_i(out, 2);
+        py_list_append_p(out, py_any_exc_new(
+            "RuntimeError",
+            "coroutine yielded a value (yield inside async def "
+            "without async generator protocol)"));
+        return out;
+    }
+    if (g->has_exc) {
+        py_list_append_i(out, 2);
+        if (g->exc_obj) {
+            py_list_append_p(out, py_any_classval(g->exc_obj));
+        } else {
+            const char *msg = g->exc_msg ? g->exc_msg : "Exception";
+            const char *colon = strchr(msg, ':');
+            char *name;
+            const char *body = "";
+            if (colon && colon[1] == ' ') {
+                name = py_strndup(msg, (size_t)(colon - msg));
+                body = colon + 2;
+            } else {
+                name = py_strdup(msg);
+            }
+            py_list_append_p(out, py_any_exc_new(name, body));
+        }
+        return out;
+    }
+    const char *desc = g->elem_desc ? g->elem_desc : "any";
+    py_list_append_i(out, 0);
+    py_list_append_p(out,
+                     py_any_from_slot_desc(g->ret_value, &desc));
+    return out;
+}
 /* signal shim: real POSIX handler registration.  The C
    handler calls the Python handler directly from signal
    context (no main-thread checkpoint exists in pyaot). */
@@ -11837,6 +12074,15 @@ static PYAOT_UNUSED PyBytes *py_sock_recv(long long fd, long long n) {
     free(buf);
     return out;
 }
+static PYAOT_UNUSED long long py_sock_getsockopt_int(long long fd,
+                                                     long long level,
+                                                     long long opt) {
+    int v = 0;
+    socklen_t len = sizeof v;
+    if (getsockopt((int)fd, (int)level, (int)opt, &v, &len) != 0)
+        py_os_error2("");
+    return (long long)v;
+}
 static PYAOT_UNUSED void py_sock_setsockopt_int(long long fd,
                                                 long long level,
                                                 long long opt,
@@ -12005,6 +12251,8 @@ typedef struct {
     const char *(*OpenSSL_version)(int);
 } PyaotSslApi;
 static PyaotSslApi py_ssl_api;
+static void *py_ssl_handle;
+static void *py_crypto_handle;
 static char py_ssl_errbuf[512];
 static long long py_ssl_err_kind = 0;
 static void py_ssl_set_error(long long kind, const char *msg) {
@@ -12059,10 +12307,13 @@ static int py_ssl_load(void) {
         ssl_h = dlopen(ssl_names[i], RTLD_NOW | RTLD_GLOBAL);
     for (int i = 0; crypto_names[i] && !crypto_h; i++)
         crypto_h = dlopen(crypto_names[i], RTLD_NOW | RTLD_GLOBAL);
-    if (!ssl_h) {
-        py_ssl_set_error(1, "OpenSSL libssl not found "
+    py_ssl_handle = ssl_h;
+    py_crypto_handle = crypto_h;
+    if (!ssl_h && !crypto_h) {
+        py_ssl_set_error(1, "OpenSSL libssl/libcrypto not found "
                             "(tried libssl.so.3, libssl.so, "
-                            "libssl.so.1.1); TLS unavailable");
+                            "libssl.so.1.1); TLS/crypto "
+                            "unavailable");
         return 0;
     }
 #define PY_SSL_SYM(field)                                              \
@@ -12111,14 +12362,8 @@ static int py_ssl_load(void) {
     PY_SSL_SYM(ERR_error_string_n);
     PY_SSL_SYM(OpenSSL_version);
 #undef PY_SSL_SYM
-    if (!py_ssl_api.TLS_client_method || !py_ssl_api.SSL_CTX_new ||
-        !py_ssl_api.SSL_new || !py_ssl_api.SSL_connect ||
-        !py_ssl_api.SSL_accept || !py_ssl_api.SSL_read ||
-        !py_ssl_api.SSL_write || !py_ssl_api.SSL_free) {
-        py_ssl_set_error(1, "OpenSSL libssl is missing required "
-                            "symbols; TLS unavailable");
-        return 0;
-    }
+    /* TLS entry points are checked by py_ssl_available();
+       libcrypto alone still enables _pyaot_crypto. */
     py_ssl_api.loaded = 1;
     py_ssl_errbuf[0] = '\0';
     py_ssl_err_kind = 0;
@@ -12187,7 +12432,16 @@ static int py_ssl_alpn_select_cb(void *ssl,
     return 3;
 }
 static PYAOT_UNUSED long long py_ssl_available(void) {
-    return py_ssl_load() ? 1 : 0;
+    if (!py_ssl_load()) return 0;
+    if (!py_ssl_api.TLS_client_method || !py_ssl_api.SSL_CTX_new ||
+        !py_ssl_api.SSL_new || !py_ssl_api.SSL_connect ||
+        !py_ssl_api.SSL_accept || !py_ssl_api.SSL_read ||
+        !py_ssl_api.SSL_write || !py_ssl_api.SSL_free) {
+        py_ssl_set_error(1, "OpenSSL libssl is missing required "
+                            "symbols; TLS unavailable");
+        return 0;
+    }
+    return 1;
 }
 static PYAOT_UNUSED char *py_ssl_version(void) {
     if (!py_ssl_load() || !py_ssl_api.OpenSSL_version)
@@ -12202,7 +12456,7 @@ static PYAOT_UNUSED long long py_ssl_error_kind(void) {
     return py_ssl_err_kind;
 }
 static PYAOT_UNUSED long long py_ssl_ctx_new(long long server) {
-    if (!py_ssl_load()) return -1;
+    if (!py_ssl_available()) return -1;
     for (long long i = 0; i < 64; i++) {
         if (py_ssl_ctxs[i].ctx) continue;
         /* server: 0 client, 1 server, 2 generic TLS_method */
@@ -12556,6 +12810,827 @@ static PYAOT_UNUSED long long py_ssl_cipher_bits(long long h) {
     if (!cipher) return 0;
     return py_ssl_api.SSL_CIPHER_get_bits(cipher, NULL);
 }
+/* _pyaot_crypto: real cryptography via OpenSSL EVP, dlopen()ed
+   through the same loader as _pyaot_ssl (libcrypto is enough;
+   no link-time dependency).  Stateless: RSA keys cross the
+   boundary as DER bytes (PKCS8 private / SPKI public) and are
+   parsed per operation, so no handle table is needed.  Every
+   function returns a tuple whose last element is an error
+   string ("" on success); the Python shims raise from it.
+   Crypto is never faked: if libcrypto is absent, available()
+   is 0 and operations report the loader error. */
+typedef struct {
+    const void *(*EVP_aes_128_ecb)(void);
+    const void *(*EVP_aes_192_ecb)(void);
+    const void *(*EVP_aes_256_ecb)(void);
+    const void *(*EVP_aes_128_cbc)(void);
+    const void *(*EVP_aes_192_cbc)(void);
+    const void *(*EVP_aes_256_cbc)(void);
+    const void *(*EVP_aes_128_ctr)(void);
+    const void *(*EVP_aes_192_ctr)(void);
+    const void *(*EVP_aes_256_ctr)(void);
+    const void *(*EVP_aes_128_cfb128)(void);
+    const void *(*EVP_aes_192_cfb128)(void);
+    const void *(*EVP_aes_256_cfb128)(void);
+    const void *(*EVP_aes_128_ofb)(void);
+    const void *(*EVP_aes_192_ofb)(void);
+    const void *(*EVP_aes_256_ofb)(void);
+    const void *(*EVP_aes_128_gcm)(void);
+    const void *(*EVP_aes_192_gcm)(void);
+    const void *(*EVP_aes_256_gcm)(void);
+    const void *(*EVP_chacha20_poly1305)(void);
+    const void *(*EVP_des_ede3_cbc)(void);
+    const void *(*EVP_md5)(void);
+    const void *(*EVP_sha1)(void);
+    const void *(*EVP_sha224)(void);
+    const void *(*EVP_sha256)(void);
+    const void *(*EVP_sha384)(void);
+    const void *(*EVP_sha512)(void);
+    void *(*EVP_CIPHER_CTX_new)(void);
+    void (*EVP_CIPHER_CTX_free)(void *);
+    int (*EVP_CipherInit_ex)(void *, const void *, void *,
+                             const unsigned char *,
+                             const unsigned char *, int);
+    int (*EVP_CIPHER_CTX_ctrl)(void *, int, int, void *);
+    int (*EVP_CIPHER_CTX_set_padding)(void *, int);
+    int (*EVP_CipherUpdate)(void *, unsigned char *, int *,
+                            const unsigned char *, int);
+    int (*EVP_CipherFinal_ex)(void *, unsigned char *, int *);
+    void *(*EVP_PKEY_CTX_new_id)(int, void *);
+    void *(*EVP_PKEY_CTX_new)(void *, void *);
+    void (*EVP_PKEY_CTX_free)(void *);
+    int (*EVP_PKEY_keygen_init)(void *);
+    int (*EVP_PKEY_CTX_ctrl)(void *, int, int, int, int, void *);
+    int (*EVP_PKEY_keygen)(void *, void **);
+    int (*EVP_PKEY_encrypt_init)(void *);
+    int (*EVP_PKEY_encrypt)(void *, unsigned char *, size_t *,
+                            const unsigned char *, size_t);
+    int (*EVP_PKEY_decrypt_init)(void *);
+    int (*EVP_PKEY_decrypt)(void *, unsigned char *, size_t *,
+                            const unsigned char *, size_t);
+    void (*EVP_PKEY_free)(void *);
+    void *(*EVP_PKEY_get1_RSA)(void *);
+    void (*RSA_free)(void *);
+    int (*EVP_PKEY_get_base_id)(const void *);
+    int (*EVP_PKEY_get_bn_param)(const void *, const char *,
+                                 void **);
+    void *(*EVP_MD_CTX_new)(void);
+    void (*EVP_MD_CTX_free)(void *);
+    int (*EVP_DigestSignInit)(void *, void **, const void *,
+                              void *, void *);
+    int (*EVP_DigestSignUpdate)(void *, const void *, size_t);
+    int (*EVP_DigestSignFinal)(void *, unsigned char *, size_t *);
+    int (*EVP_DigestVerifyInit)(void *, void **, const void *,
+                                void *, void *);
+    int (*EVP_DigestVerifyUpdate)(void *, const void *, size_t);
+    int (*EVP_DigestVerifyFinal)(void *, const unsigned char *,
+                                 size_t);
+    int (*i2d_PrivateKey)(const void *, unsigned char **);
+    int (*i2d_PUBKEY)(const void *, unsigned char **);
+    void *(*d2i_PrivateKey)(int, void **, const unsigned char **,
+                            long);
+    void *(*d2i_PUBKEY)(void **, const unsigned char **, long);
+    void *(*d2i_PrivateKey_ex)(int, void **,
+                               const unsigned char **, long,
+                               void *, void *);
+    void *(*BIO_new_mem_buf)(const void *, int);
+    void *(*BIO_new)(const void *);
+    const void *(*BIO_s_mem)(void);
+    int (*BIO_free)(void *);
+    long (*BIO_ctrl)(void *, int, long, void *);
+    void *(*PEM_read_bio_PrivateKey)(void *, void **, void *,
+                                     void *);
+    void *(*PEM_read_bio_PUBKEY)(void *, void **, void *, void *);
+    int (*PEM_write_bio_PrivateKey)(void *, const void *,
+                                    const void *,
+                                    const unsigned char *, int,
+                                    void *, void *);
+    int (*PEM_write_bio_PUBKEY)(void *, const void *);
+    int (*PEM_write_bio_RSAPrivateKey)(void *, const void *,
+                                       const void *,
+                                       const unsigned char *,
+                                       int, void *, void *);
+    int (*PEM_write_bio_RSA_PUBKEY)(void *, const void *);
+    int (*i2d_RSAPrivateKey)(const void *, unsigned char **);
+    int (*i2d_RSA_PUBKEY)(const void *, unsigned char **);
+    const void *(*EVP_aes_256_cbc_hmac_sha1)(void);
+    int (*PKCS5_PBKDF2_HMAC)(const char *, int,
+                             const unsigned char *, int, int,
+                             const void *, int, unsigned char *);
+    int (*RAND_bytes)(unsigned char *, int);
+    void (*BN_free)(void *);
+    int (*BN_num_bits)(const void *);
+    int (*BN_bn2bin)(const void *, unsigned char *);
+    void (*CRYPTO_free)(void *, const char *, int);
+} PyaotCryptoApi;
+static PyaotCryptoApi py_crypto_api;
+static int py_crypto_tried;
+static int py_crypto_loaded;
+static int py_crypto_load(void) {
+    if (py_crypto_tried) return py_crypto_loaded;
+    py_crypto_tried = 1;
+    if (!py_ssl_load()) return 0;
+#define PY_CRYPTO_SYM(field)                                           \
+    py_crypto_api.field = py_ssl_sym(py_ssl_handle,                    \
+                                     py_crypto_handle, #field)
+    PY_CRYPTO_SYM(EVP_aes_128_ecb); PY_CRYPTO_SYM(EVP_aes_192_ecb);
+    PY_CRYPTO_SYM(EVP_aes_256_ecb); PY_CRYPTO_SYM(EVP_aes_128_cbc);
+    PY_CRYPTO_SYM(EVP_aes_192_cbc); PY_CRYPTO_SYM(EVP_aes_256_cbc);
+    PY_CRYPTO_SYM(EVP_aes_128_ctr); PY_CRYPTO_SYM(EVP_aes_192_ctr);
+    PY_CRYPTO_SYM(EVP_aes_256_ctr);
+    PY_CRYPTO_SYM(EVP_aes_128_cfb128);
+    PY_CRYPTO_SYM(EVP_aes_192_cfb128);
+    PY_CRYPTO_SYM(EVP_aes_256_cfb128);
+    PY_CRYPTO_SYM(EVP_aes_128_ofb); PY_CRYPTO_SYM(EVP_aes_192_ofb);
+    PY_CRYPTO_SYM(EVP_aes_256_ofb); PY_CRYPTO_SYM(EVP_aes_128_gcm);
+    PY_CRYPTO_SYM(EVP_aes_192_gcm); PY_CRYPTO_SYM(EVP_aes_256_gcm);
+    PY_CRYPTO_SYM(EVP_chacha20_poly1305);
+    PY_CRYPTO_SYM(EVP_des_ede3_cbc);
+    PY_CRYPTO_SYM(EVP_md5); PY_CRYPTO_SYM(EVP_sha1);
+    PY_CRYPTO_SYM(EVP_sha224); PY_CRYPTO_SYM(EVP_sha256);
+    PY_CRYPTO_SYM(EVP_sha384); PY_CRYPTO_SYM(EVP_sha512);
+    PY_CRYPTO_SYM(EVP_CIPHER_CTX_new);
+    PY_CRYPTO_SYM(EVP_CIPHER_CTX_free);
+    PY_CRYPTO_SYM(EVP_CipherInit_ex);
+    PY_CRYPTO_SYM(EVP_CIPHER_CTX_ctrl);
+    PY_CRYPTO_SYM(EVP_CIPHER_CTX_set_padding);
+    PY_CRYPTO_SYM(EVP_CipherUpdate);
+    PY_CRYPTO_SYM(EVP_CipherFinal_ex);
+    PY_CRYPTO_SYM(EVP_PKEY_CTX_new_id);
+    PY_CRYPTO_SYM(EVP_PKEY_CTX_new);
+    PY_CRYPTO_SYM(EVP_PKEY_CTX_free);
+    PY_CRYPTO_SYM(EVP_PKEY_keygen_init);
+    PY_CRYPTO_SYM(EVP_PKEY_CTX_ctrl);
+    PY_CRYPTO_SYM(EVP_PKEY_keygen);
+    PY_CRYPTO_SYM(EVP_PKEY_encrypt_init);
+    PY_CRYPTO_SYM(EVP_PKEY_encrypt);
+    PY_CRYPTO_SYM(EVP_PKEY_decrypt_init);
+    PY_CRYPTO_SYM(EVP_PKEY_decrypt);
+    PY_CRYPTO_SYM(EVP_PKEY_free);
+    PY_CRYPTO_SYM(EVP_PKEY_get1_RSA);
+    PY_CRYPTO_SYM(RSA_free);
+    PY_CRYPTO_SYM(EVP_PKEY_get_base_id);
+    PY_CRYPTO_SYM(EVP_PKEY_get_bn_param);
+    PY_CRYPTO_SYM(EVP_MD_CTX_new); PY_CRYPTO_SYM(EVP_MD_CTX_free);
+    PY_CRYPTO_SYM(EVP_DigestSignInit);
+    PY_CRYPTO_SYM(EVP_DigestSignUpdate);
+    PY_CRYPTO_SYM(EVP_DigestSignFinal);
+    PY_CRYPTO_SYM(EVP_DigestVerifyInit);
+    PY_CRYPTO_SYM(EVP_DigestVerifyUpdate);
+    PY_CRYPTO_SYM(EVP_DigestVerifyFinal);
+    PY_CRYPTO_SYM(i2d_PrivateKey); PY_CRYPTO_SYM(i2d_PUBKEY);
+    PY_CRYPTO_SYM(d2i_PrivateKey); PY_CRYPTO_SYM(d2i_PUBKEY);
+    PY_CRYPTO_SYM(d2i_PrivateKey_ex);
+    PY_CRYPTO_SYM(BIO_new_mem_buf); PY_CRYPTO_SYM(BIO_new);
+    PY_CRYPTO_SYM(BIO_s_mem); PY_CRYPTO_SYM(BIO_free);
+    PY_CRYPTO_SYM(BIO_ctrl);
+    PY_CRYPTO_SYM(PEM_read_bio_PrivateKey);
+    PY_CRYPTO_SYM(PEM_read_bio_PUBKEY);
+    PY_CRYPTO_SYM(PEM_write_bio_PrivateKey);
+    PY_CRYPTO_SYM(PEM_write_bio_PUBKEY);
+    PY_CRYPTO_SYM(PEM_write_bio_RSAPrivateKey);
+    PY_CRYPTO_SYM(PEM_write_bio_RSA_PUBKEY);
+    PY_CRYPTO_SYM(i2d_RSAPrivateKey); PY_CRYPTO_SYM(i2d_RSA_PUBKEY);
+    PY_CRYPTO_SYM(EVP_aes_256_cbc_hmac_sha1);
+    PY_CRYPTO_SYM(PKCS5_PBKDF2_HMAC);
+    PY_CRYPTO_SYM(RAND_bytes);
+    PY_CRYPTO_SYM(BN_free); PY_CRYPTO_SYM(BN_num_bits);
+    PY_CRYPTO_SYM(BN_bn2bin); PY_CRYPTO_SYM(CRYPTO_free);
+#undef PY_CRYPTO_SYM
+    if (!py_crypto_api.EVP_CIPHER_CTX_new ||
+        !py_crypto_api.EVP_PKEY_CTX_new_id ||
+        !py_crypto_api.EVP_PKEY_keygen ||
+        !py_crypto_api.i2d_PrivateKey ||
+        !py_crypto_api.d2i_PrivateKey) {
+        py_ssl_set_error(1, "OpenSSL libcrypto is missing "
+                            "required EVP symbols; cryptography "
+                            "unavailable");
+        return 0;
+    }
+    py_crypto_loaded = 1;
+    return 1;
+}
+static PYAOT_UNUSED long long py_crypto_available(void) {
+    return py_crypto_load() ? 1 : 0;
+}
+static List *py_crypto_result2(PyBytes *data, const char *err) {
+    List *out = py_list_new();
+    py_list_append_p(out, data ? data : py_bytes_new(NULL, 0, 0));
+    py_list_append_s(out, py_strdup(err ? err : ""));
+    return out;
+}
+static List *py_crypto_fail2(const char *what) {
+    py_ssl_capture(1, what);
+    return py_crypto_result2(NULL, py_ssl_errbuf);
+}
+static const void *py_crypto_md(const char *name) {
+    if (!name || !*name) return NULL;
+    if (!strcmp(name, "md5")) return py_crypto_api.EVP_md5();
+    if (!strcmp(name, "sha1")) return py_crypto_api.EVP_sha1();
+    if (!strcmp(name, "sha224")) return py_crypto_api.EVP_sha224();
+    if (!strcmp(name, "sha256")) return py_crypto_api.EVP_sha256();
+    if (!strcmp(name, "sha384")) return py_crypto_api.EVP_sha384();
+    if (!strcmp(name, "sha512")) return py_crypto_api.EVP_sha512();
+    return NULL;
+}
+/* mode: 0 ECB, 1 CBC, 2 CTR, 3 CFB128, 4 OFB, 5 GCM,
+   6 ChaCha20-Poly1305, 7 3DES-CBC.  Padding is always off
+   (the Python shims pad).  AEAD encrypt appends the 16-byte
+   tag; AEAD decrypt expects it appended. */
+static PYAOT_UNUSED List *py_crypto_cipher(PyBytes *key,
+                                           PyBytes *iv,
+                                           PyBytes *data,
+                                           long long mode,
+                                           long long encrypt,
+                                           PyBytes *aad) {
+    if (!py_crypto_load())
+        return py_crypto_result2(NULL, py_ssl_errbuf);
+    const void *cipher = NULL;
+    long long klen = key->len;
+    if (mode == 6) {
+        cipher = py_crypto_api.EVP_chacha20_poly1305
+            ? py_crypto_api.EVP_chacha20_poly1305() : NULL;
+    } else if (mode == 7) {
+        cipher = py_crypto_api.EVP_des_ede3_cbc
+            ? py_crypto_api.EVP_des_ede3_cbc() : NULL;
+    } else {
+        const void *(*fn)(void) = NULL;
+        if (mode == 0)
+            fn = klen == 16 ? py_crypto_api.EVP_aes_128_ecb
+                : klen == 24 ? py_crypto_api.EVP_aes_192_ecb
+                : klen == 32 ? py_crypto_api.EVP_aes_256_ecb : NULL;
+        else if (mode == 1)
+            fn = klen == 16 ? py_crypto_api.EVP_aes_128_cbc
+                : klen == 24 ? py_crypto_api.EVP_aes_192_cbc
+                : klen == 32 ? py_crypto_api.EVP_aes_256_cbc : NULL;
+        else if (mode == 2)
+            fn = klen == 16 ? py_crypto_api.EVP_aes_128_ctr
+                : klen == 24 ? py_crypto_api.EVP_aes_192_ctr
+                : klen == 32 ? py_crypto_api.EVP_aes_256_ctr : NULL;
+        else if (mode == 3)
+            fn = klen == 16 ? py_crypto_api.EVP_aes_128_cfb128
+                : klen == 24 ? py_crypto_api.EVP_aes_192_cfb128
+                : klen == 32 ? py_crypto_api.EVP_aes_256_cfb128
+                : NULL;
+        else if (mode == 4)
+            fn = klen == 16 ? py_crypto_api.EVP_aes_128_ofb
+                : klen == 24 ? py_crypto_api.EVP_aes_192_ofb
+                : klen == 32 ? py_crypto_api.EVP_aes_256_ofb : NULL;
+        else if (mode == 5)
+            fn = klen == 16 ? py_crypto_api.EVP_aes_128_gcm
+                : klen == 24 ? py_crypto_api.EVP_aes_192_gcm
+                : klen == 32 ? py_crypto_api.EVP_aes_256_gcm : NULL;
+        cipher = fn ? fn() : NULL;
+    }
+    if (!cipher)
+        return py_crypto_result2(NULL, "unsupported cipher or "
+                                       "key length");
+    int aead = (mode == 5 || mode == 6);
+    const unsigned char *in = data->data;
+    long long inlen = data->len;
+    unsigned char tag[16];
+    if (aead && !encrypt) {
+        if (inlen < 16)
+            return py_crypto_result2(NULL, "AEAD ciphertext too "
+                                           "short for tag");
+        memcpy(tag, in + inlen - 16, 16);
+        inlen -= 16;
+    }
+    void *ctx = py_crypto_api.EVP_CIPHER_CTX_new();
+    if (!ctx) return py_crypto_fail2("EVP_CIPHER_CTX_new failed");
+    List *result = NULL;
+    unsigned char *out = NULL;
+    int ok = py_crypto_api.EVP_CipherInit_ex(
+        ctx, cipher, NULL, NULL, NULL, encrypt ? 1 : 0);
+    /* EVP_CTRL_AEAD_SET_IVLEN = 9 */
+    if (ok && aead)
+        ok = py_crypto_api.EVP_CIPHER_CTX_ctrl(ctx, 9,
+                                               (int)iv->len, NULL);
+    if (ok)
+        ok = py_crypto_api.EVP_CipherInit_ex(
+            ctx, NULL, NULL, key->data,
+            mode == 0 ? NULL : iv->data, encrypt ? 1 : 0);
+    if (ok && py_crypto_api.EVP_CIPHER_CTX_set_padding)
+        py_crypto_api.EVP_CIPHER_CTX_set_padding(ctx, 0);
+    int outlen = 0, tmplen = 0;
+    if (ok && aead && aad && aad->len > 0) {
+        int aadlen = 0;
+        ok = py_crypto_api.EVP_CipherUpdate(ctx, NULL, &aadlen,
+                                            aad->data,
+                                            (int)aad->len);
+    }
+    if (ok) {
+        out = (unsigned char *)malloc((size_t)inlen + 32);
+        if (!out) py_die("MemoryError");
+        ok = py_crypto_api.EVP_CipherUpdate(ctx, out, &outlen, in,
+                                            (int)inlen);
+    }
+    /* EVP_CTRL_AEAD_SET_TAG = 17 (before Final on decrypt) */
+    if (ok && aead && !encrypt)
+        ok = py_crypto_api.EVP_CIPHER_CTX_ctrl(ctx, 17, 16, tag);
+    if (ok)
+        ok = py_crypto_api.EVP_CipherFinal_ex(ctx, out + outlen,
+                                              &tmplen);
+    if (!ok) {
+        result = py_crypto_fail2(encrypt ? "cipher encrypt failed"
+                                         : "cipher decrypt failed");
+        free(out);
+        py_crypto_api.EVP_CIPHER_CTX_free(ctx);
+        return result;
+    }
+    outlen += tmplen;
+    if (aead && encrypt) {
+        /* EVP_CTRL_AEAD_GET_TAG = 16 */
+        if (!py_crypto_api.EVP_CIPHER_CTX_ctrl(ctx, 16, 16, tag)) {
+            free(out);
+            py_crypto_api.EVP_CIPHER_CTX_free(ctx);
+            return py_crypto_fail2("AEAD get tag failed");
+        }
+        memcpy(out + outlen, tag, 16);
+        outlen += 16;
+    }
+    result = py_crypto_result2(py_bytes_new(out, outlen, 0), "");
+    free(out);
+    py_crypto_api.EVP_CIPHER_CTX_free(ctx);
+    return result;
+}
+static void *py_crypto_parse_key(PyBytes *der, long long priv) {
+    const unsigned char *p = der->data;
+    void *key = priv
+        ? py_crypto_api.d2i_PrivateKey(0, NULL, &p, der->len)
+        : py_crypto_api.d2i_PUBKEY(NULL, &p, der->len);
+    return key;
+}
+static List *py_crypto_key_der(void *key, long long priv) {
+    unsigned char *buf = NULL;
+    int n = priv ? py_crypto_api.i2d_PrivateKey(key, &buf)
+                 : py_crypto_api.i2d_PUBKEY(key, &buf);
+    if (n <= 0 || !buf) return py_crypto_fail2("key encode failed");
+    List *out = py_crypto_result2(py_bytes_new(buf, n, 0), "");
+    if (py_crypto_api.CRYPTO_free)
+        py_crypto_api.CRYPTO_free(buf, "", 0);
+    return out;
+}
+static PYAOT_UNUSED List *py_crypto_rsa_generate(long long bits,
+                                                 long long e) {
+    if (!py_crypto_load())
+        return py_crypto_result2(NULL, py_ssl_errbuf);
+    /* EVP_PKEY_RSA = NID_rsaEncryption = 6;
+       EVP_PKEY_CTRL_RSA_KEYGEN_BITS = RSA_PKEY_CTRL_BASE+3,
+       EVP_PKEY_ALG_CTRL = 0x1000, RSA base = EVP_PKEY_ALG_CTRL,
+       so bits ctrl = 0x1003, pubexp ctrl = 0x1004 (BIGNUM*).
+       The exponent is set through a BIGNUM built from bytes to
+       avoid depending on BN_set_word availability. */
+    void *ctx = py_crypto_api.EVP_PKEY_CTX_new_id(6, NULL);
+    if (!ctx) return py_crypto_fail2("RSA keygen ctx failed");
+    void *key = NULL;
+    int ok = py_crypto_api.EVP_PKEY_keygen_init(ctx) > 0;
+    if (ok)
+        ok = py_crypto_api.EVP_PKEY_CTX_ctrl(ctx, 6, -1, 0x1003,
+                                             (int)bits, NULL) > 0;
+    if (ok && e != 65537) {
+        /* Non-default exponent: use the params API via a
+           temporary BIGNUM from BN_bin2bn if present. */
+        void *(*bn_bin2bn)(const unsigned char *, int, void *) =
+            (void *(*)(const unsigned char *, int, void *))
+            py_ssl_sym(py_ssl_handle, py_crypto_handle,
+                       "BN_bin2bn");
+        if (!bn_bin2bn) ok = 0;
+        else {
+            unsigned char eb[8];
+            long long v = e;
+            int i = 8;
+            while (v > 0 && i > 0) { eb[--i] = v & 0xff; v >>= 8; }
+            void *bn = bn_bin2bn(eb + i, 8 - i, NULL);
+            ok = bn && py_crypto_api.EVP_PKEY_CTX_ctrl(
+                     ctx, 6, -1, 0x1004, 0, bn) > 0;
+            if (!ok && bn && py_crypto_api.BN_free)
+                py_crypto_api.BN_free(bn);
+        }
+    }
+    if (ok) ok = py_crypto_api.EVP_PKEY_keygen(ctx, &key) > 0;
+    py_crypto_api.EVP_PKEY_CTX_free(ctx);
+    if (!ok || !key) {
+        if (key) py_crypto_api.EVP_PKEY_free(key);
+        return py_crypto_fail2("RSA key generation failed");
+    }
+    List *out = py_crypto_key_der(key, 1);
+    py_crypto_api.EVP_PKEY_free(key);
+    return out;
+}
+/* kind: 0 priv PEM PKCS8, 1 priv DER PKCS8, 2 priv PEM
+   traditional, 3 priv DER traditional, 4 pub PEM SPKI,
+   5 pub DER SPKI, 6 pub PEM PKCS1, 7 pub DER PKCS1.
+   password non-empty encrypts private PEM (AES-256-CBC for
+   PKCS8, the traditional PEM cipher otherwise). */
+static PYAOT_UNUSED List *py_crypto_key_convert(PyBytes *der,
+                                                long long priv,
+                                                long long kind,
+                                                PyBytes *password) {
+    if (!py_crypto_load())
+        return py_crypto_result2(NULL, py_ssl_errbuf);
+    void *key = py_crypto_parse_key(der, priv);
+    if (!key) return py_crypto_fail2("key parse failed");
+    List *out = NULL;
+    if (kind == 1 || kind == 5) {
+        out = py_crypto_key_der(key, kind == 1);
+    } else if (kind == 3 || kind == 7) {
+        unsigned char *buf = NULL;
+        int (*fn)(const void *, unsigned char **) =
+            kind == 3 ? py_crypto_api.i2d_RSAPrivateKey
+                      : py_crypto_api.i2d_RSA_PUBKEY;
+        void *rsa = py_crypto_api.EVP_PKEY_get1_RSA
+            ? py_crypto_api.EVP_PKEY_get1_RSA(key) : NULL;
+        int n = fn && rsa ? fn(rsa, &buf) : -1;
+        if (rsa && py_crypto_api.RSA_free)
+            py_crypto_api.RSA_free(rsa);
+        if (n <= 0 || !buf)
+            out = py_crypto_fail2("traditional key encode failed");
+        else {
+            out = py_crypto_result2(py_bytes_new(buf, n, 0), "");
+            if (py_crypto_api.CRYPTO_free)
+                py_crypto_api.CRYPTO_free(buf, "", 0);
+        }
+    } else {
+        void *bio = py_crypto_api.BIO_new(py_crypto_api.BIO_s_mem());
+        if (!bio) {
+            py_crypto_api.EVP_PKEY_free(key);
+            return py_crypto_fail2("BIO_new failed");
+        }
+        const void *enc = NULL;
+        const unsigned char *pw = NULL;
+        int pwlen = 0;
+        if (password && password->len > 0 &&
+            (kind == 0 || kind == 2)) {
+            enc = py_crypto_api.EVP_aes_256_cbc();
+            pw = password->data;
+            pwlen = (int)password->len;
+        }
+        int ok;
+        if (kind == 0)
+            ok = py_crypto_api.PEM_write_bio_PrivateKey(
+                bio, key, enc, pw, pwlen, NULL, NULL);
+        else if (kind == 2) {
+            void *rsa = py_crypto_api.EVP_PKEY_get1_RSA
+                ? py_crypto_api.EVP_PKEY_get1_RSA(key) : NULL;
+            ok = rsa && py_crypto_api.PEM_write_bio_RSAPrivateKey
+                ? py_crypto_api.PEM_write_bio_RSAPrivateKey(
+                      bio, rsa, enc, pw, pwlen, NULL, NULL)
+                : 0;
+            if (rsa && py_crypto_api.RSA_free)
+                py_crypto_api.RSA_free(rsa);
+        }
+        else if (kind == 4)
+            ok = py_crypto_api.PEM_write_bio_PUBKEY(bio, key);
+        else {
+            void *rsa = py_crypto_api.EVP_PKEY_get1_RSA
+                ? py_crypto_api.EVP_PKEY_get1_RSA(key) : NULL;
+            ok = rsa && py_crypto_api.PEM_write_bio_RSA_PUBKEY
+                ? py_crypto_api.PEM_write_bio_RSA_PUBKEY(bio, rsa)
+                : 0;
+            if (rsa && py_crypto_api.RSA_free)
+                py_crypto_api.RSA_free(rsa);
+        }
+        if (!ok) {
+            out = py_crypto_fail2("PEM encode failed");
+        } else {
+            char *ptr = NULL;
+            /* BIO_CTRL_INFO = 3 returns length, sets ptr. */
+            long n = py_crypto_api.BIO_ctrl(bio, 3, 0, &ptr);
+            out = py_crypto_result2(
+                py_bytes_new((unsigned char *)ptr, n, 0), "");
+        }
+        py_crypto_api.BIO_free(bio);
+    }
+    py_crypto_api.EVP_PKEY_free(key);
+    return out;
+}
+/* Load PEM or DER; returns (der, base_id, error).  Private
+   keys normalize to PKCS8 DER, public to SPKI DER. */
+static PYAOT_UNUSED List *py_crypto_key_load(PyBytes *data,
+                                             PyBytes *password,
+                                             long long priv) {
+    List *out = py_list_new();
+    if (!py_crypto_load()) {
+        py_list_append_p(out, py_bytes_new(NULL, 0, 0));
+        py_list_append_i(out, 0);
+        py_list_append_s(out, py_strdup(py_ssl_errbuf));
+        return out;
+    }
+    void *key = NULL;
+    int is_pem = data->len >= 10 &&
+                 memcmp(data->data, "-----BEGIN", 10) == 0;
+    if (is_pem) {
+        void *bio = py_crypto_api.BIO_new_mem_buf(data->data,
+                                                  (int)data->len);
+        if (bio) {
+            if (priv) {
+                /* Password via callback userdata: PEM expects
+                   a NUL-terminated string when cb is NULL. */
+                char *pw = NULL;
+                if (password && password->len > 0) {
+                    pw = (char *)malloc((size_t)password->len + 1);
+                    if (!pw) py_die("MemoryError");
+                    memcpy(pw, password->data,
+                           (size_t)password->len);
+                    pw[password->len] = '\0';
+                }
+                key = py_crypto_api.PEM_read_bio_PrivateKey(
+                    bio, NULL, NULL, pw);
+                free(pw);
+            } else {
+                key = py_crypto_api.PEM_read_bio_PUBKEY(
+                    bio, NULL, NULL, NULL);
+            }
+            py_crypto_api.BIO_free(bio);
+        }
+    } else if (priv) {
+        const unsigned char *p = data->data;
+        key = py_crypto_api.d2i_PrivateKey(0, NULL, &p, data->len);
+        if (!key && password && password->len > 0 &&
+            py_crypto_api.d2i_PrivateKey_ex) {
+            /* Encrypted PKCS8 DER: needs a passphrase via the
+               OSSL_DECODER path, not d2i; report clearly. */
+            py_ssl_set_error(1, "encrypted DER private keys are "
+                                "not supported in pyaot "
+                                "standalone; use PEM");
+        }
+    } else {
+        const unsigned char *p = data->data;
+        key = py_crypto_api.d2i_PUBKEY(NULL, &p, data->len);
+    }
+    if (!key) {
+        if (!py_ssl_errbuf[0] || is_pem || priv)
+            py_ssl_capture(1, "key load failed");
+        py_list_append_p(out, py_bytes_new(NULL, 0, 0));
+        py_list_append_i(out, 0);
+        py_list_append_s(out, py_strdup(py_ssl_errbuf));
+        return out;
+    }
+    long long base = py_crypto_api.EVP_PKEY_get_base_id
+        ? py_crypto_api.EVP_PKEY_get_base_id(key) : 0;
+    List *der = py_crypto_key_der(key, priv);
+    py_crypto_api.EVP_PKEY_free(key);
+    py_list_append_p(out, der->data[0].p);
+    py_list_append_i(out, base);
+    py_list_append_s(out, der->data[1].s);
+    return out;
+}
+static int py_crypto_set_rsa_padding(void *ctx, long long padding,
+                                     const char *hash,
+                                     const char *mgf_hash,
+                                     long long salt_len,
+                                     PyBytes *label) {
+    /* EVP_PKEY_CTRL_RSA_PADDING = 0x1001,
+       EVP_PKEY_CTRL_RSA_PSS_SALTLEN = 0x1002,
+       EVP_PKEY_CTRL_RSA_MGF1_MD = 0x1005,
+       EVP_PKEY_CTRL_RSA_OAEP_MD = 0x1009,
+       EVP_PKEY_CTRL_RSA_OAEP_LABEL = 0x100a. */
+    int ok = py_crypto_api.EVP_PKEY_CTX_ctrl(ctx, 6, -1, 0x1001,
+                                             (int)padding, NULL) > 0;
+    if (ok && padding == 4) { /* OAEP */
+        const void *md = py_crypto_md(hash);
+        const void *mgf = py_crypto_md(mgf_hash);
+        if (!md || !mgf) return 0;
+        ok = py_crypto_api.EVP_PKEY_CTX_ctrl(
+                 ctx, 6, -1, 0x1009, 0, (void *)md) > 0;
+        if (ok)
+            ok = py_crypto_api.EVP_PKEY_CTX_ctrl(
+                     ctx, 6, -1, 0x1005, 0, (void *)mgf) > 0;
+        if (ok && label && label->len > 0) {
+            unsigned char *copy =
+                (unsigned char *)malloc((size_t)label->len);
+            if (!copy) py_die("MemoryError");
+            memcpy(copy, label->data, (size_t)label->len);
+            ok = py_crypto_api.EVP_PKEY_CTX_ctrl(
+                     ctx, 6, -1, 0x100a, (int)label->len,
+                     copy) > 0;
+            if (!ok) free(copy);
+        }
+    }
+    if (ok && padding == 6) { /* PSS */
+        const void *mgf = py_crypto_md(mgf_hash);
+        if (!mgf) return 0;
+        ok = py_crypto_api.EVP_PKEY_CTX_ctrl(
+                 ctx, 6, -1, 0x1005, 0, (void *)mgf) > 0;
+        if (ok)
+            ok = py_crypto_api.EVP_PKEY_CTX_ctrl(
+                     ctx, 6, -1, 0x1002, (int)salt_len, NULL) > 0;
+    }
+    return ok;
+}
+static PYAOT_UNUSED List *py_crypto_rsa_crypt(
+        PyBytes *der, long long priv, PyBytes *data,
+        long long padding, const char *hash, const char *mgf_hash,
+        PyBytes *label, long long encrypt) {
+    if (!py_crypto_load())
+        return py_crypto_result2(NULL, py_ssl_errbuf);
+    void *key = py_crypto_parse_key(der, priv);
+    if (!key) return py_crypto_fail2("RSA key parse failed");
+    void *ctx = py_crypto_api.EVP_PKEY_CTX_new(key, NULL);
+    if (!ctx) {
+        py_crypto_api.EVP_PKEY_free(key);
+        return py_crypto_fail2("RSA ctx failed");
+    }
+    int ok = encrypt ? py_crypto_api.EVP_PKEY_encrypt_init(ctx) > 0
+                     : py_crypto_api.EVP_PKEY_decrypt_init(ctx) > 0;
+    if (ok)
+        ok = py_crypto_set_rsa_padding(ctx, padding, hash,
+                                       mgf_hash, -1, label);
+    size_t outlen = 0;
+    if (ok)
+        ok = (encrypt
+                  ? py_crypto_api.EVP_PKEY_encrypt(
+                        ctx, NULL, &outlen, data->data,
+                        (size_t)data->len)
+                  : py_crypto_api.EVP_PKEY_decrypt(
+                        ctx, NULL, &outlen, data->data,
+                        (size_t)data->len)) > 0;
+    unsigned char *out = NULL;
+    if (ok) {
+        out = (unsigned char *)malloc(outlen ? outlen : 1);
+        if (!out) py_die("MemoryError");
+        ok = (encrypt
+                  ? py_crypto_api.EVP_PKEY_encrypt(
+                        ctx, out, &outlen, data->data,
+                        (size_t)data->len)
+                  : py_crypto_api.EVP_PKEY_decrypt(
+                        ctx, out, &outlen, data->data,
+                        (size_t)data->len)) > 0;
+    }
+    py_crypto_api.EVP_PKEY_CTX_free(ctx);
+    py_crypto_api.EVP_PKEY_free(key);
+    if (!ok) {
+        free(out);
+        return py_crypto_fail2(encrypt ? "RSA encrypt failed"
+                                       : "RSA decrypt failed");
+    }
+    List *result =
+        py_crypto_result2(py_bytes_new(out, (long long)outlen, 0),
+                          "");
+    free(out);
+    return result;
+}
+static PYAOT_UNUSED List *py_crypto_rsa_sign(
+        PyBytes *der, PyBytes *data, long long padding,
+        const char *hash, const char *mgf_hash,
+        long long salt_len) {
+    if (!py_crypto_load())
+        return py_crypto_result2(NULL, py_ssl_errbuf);
+    void *key = py_crypto_parse_key(der, 1);
+    if (!key) return py_crypto_fail2("RSA key parse failed");
+    void *mdctx = py_crypto_api.EVP_MD_CTX_new();
+    void *pctx = NULL;
+    const void *md = py_crypto_md(hash);
+    int ok = mdctx && md &&
+             py_crypto_api.EVP_DigestSignInit(mdctx, &pctx, md,
+                                              NULL, key) > 0;
+    if (ok && pctx)
+        ok = py_crypto_set_rsa_padding(pctx, padding, hash,
+                                       mgf_hash, salt_len, NULL);
+    if (ok)
+        ok = py_crypto_api.EVP_DigestSignUpdate(
+                 mdctx, data->data, (size_t)data->len) > 0;
+    size_t siglen = 0;
+    if (ok)
+        ok = py_crypto_api.EVP_DigestSignFinal(mdctx, NULL,
+                                               &siglen) > 0;
+    unsigned char *sig = NULL;
+    if (ok) {
+        sig = (unsigned char *)malloc(siglen ? siglen : 1);
+        if (!sig) py_die("MemoryError");
+        ok = py_crypto_api.EVP_DigestSignFinal(mdctx, sig,
+                                               &siglen) > 0;
+    }
+    if (mdctx) py_crypto_api.EVP_MD_CTX_free(mdctx);
+    py_crypto_api.EVP_PKEY_free(key);
+    if (!ok) {
+        free(sig);
+        return py_crypto_fail2("RSA sign failed");
+    }
+    List *result =
+        py_crypto_result2(py_bytes_new(sig, (long long)siglen, 0),
+                          "");
+    free(sig);
+    return result;
+}
+/* Returns 1 valid, 0 invalid, -1 error (error()). */
+static PYAOT_UNUSED long long py_crypto_rsa_verify(
+        PyBytes *der, long long priv, PyBytes *sig, PyBytes *data,
+        long long padding, const char *hash, const char *mgf_hash,
+        long long salt_len) {
+    if (!py_crypto_load()) return -1;
+    void *key = py_crypto_parse_key(der, priv);
+    if (!key) {
+        py_ssl_capture(1, "RSA key parse failed");
+        return -1;
+    }
+    void *mdctx = py_crypto_api.EVP_MD_CTX_new();
+    void *pctx = NULL;
+    const void *md = py_crypto_md(hash);
+    int ok = mdctx && md &&
+             py_crypto_api.EVP_DigestVerifyInit(mdctx, &pctx, md,
+                                                NULL, key) > 0;
+    if (ok && pctx)
+        ok = py_crypto_set_rsa_padding(pctx, padding, hash,
+                                       mgf_hash, salt_len, NULL);
+    if (ok)
+        ok = py_crypto_api.EVP_DigestVerifyUpdate(
+                 mdctx, data->data, (size_t)data->len) > 0;
+    int verdict = -1;
+    if (ok)
+        verdict = py_crypto_api.EVP_DigestVerifyFinal(
+            mdctx, sig->data, (size_t)sig->len);
+    if (mdctx) py_crypto_api.EVP_MD_CTX_free(mdctx);
+    py_crypto_api.EVP_PKEY_free(key);
+    if (!ok) {
+        py_ssl_capture(1, "RSA verify setup failed");
+        return -1;
+    }
+    if (verdict == 1) return 1;
+    if (verdict == 0) {
+        /* Drain the queue so a later capture is not polluted. */
+        if (py_ssl_api.ERR_get_error)
+            while (py_ssl_api.ERR_get_error()) {}
+        return 0;
+    }
+    py_ssl_capture(1, "RSA verify failed");
+    return -1;
+}
+/* (n, e, d, p, q, dmp1, dmq1, iqmp, error) as big-endian
+   bytes; absent components are empty. */
+static PYAOT_UNUSED List *py_crypto_rsa_numbers(PyBytes *der,
+                                                long long priv) {
+    List *out = py_list_new();
+    static const char *names[8] = {
+        "n", "e", "d", "rsa-factor1", "rsa-factor2",
+        "rsa-exponent1", "rsa-exponent2", "rsa-coefficient1"};
+    if (!py_crypto_load()) {
+        for (int i = 0; i < 8; i++)
+            py_list_append_p(out, py_bytes_new(NULL, 0, 0));
+        py_list_append_s(out, py_strdup(py_ssl_errbuf));
+        return out;
+    }
+    void *key = py_crypto_parse_key(der, priv);
+    if (!key) {
+        py_ssl_capture(1, "RSA key parse failed");
+        for (int i = 0; i < 8; i++)
+            py_list_append_p(out, py_bytes_new(NULL, 0, 0));
+        py_list_append_s(out, py_strdup(py_ssl_errbuf));
+        return out;
+    }
+    for (int i = 0; i < 8; i++) {
+        void *bn = NULL;
+        int got = py_crypto_api.EVP_PKEY_get_bn_param &&
+                  py_crypto_api.EVP_PKEY_get_bn_param(key, names[i],
+                                                      &bn) > 0 &&
+                  bn;
+        if (!got) {
+            if (py_ssl_api.ERR_get_error)
+                while (py_ssl_api.ERR_get_error()) {}
+            py_list_append_p(out, py_bytes_new(NULL, 0, 0));
+            continue;
+        }
+        int bits = py_crypto_api.BN_num_bits(bn);
+        int nbytes = (bits + 7) / 8;
+        unsigned char *buf =
+            (unsigned char *)malloc((size_t)(nbytes ? nbytes : 1));
+        if (!buf) py_die("MemoryError");
+        py_crypto_api.BN_bn2bin(bn, buf);
+        py_list_append_p(out, py_bytes_new(buf, nbytes, 0));
+        free(buf);
+        if (py_crypto_api.BN_free) py_crypto_api.BN_free(bn);
+    }
+    py_crypto_api.EVP_PKEY_free(key);
+    py_list_append_s(out, py_strdup(""));
+    return out;
+}
+static PYAOT_UNUSED List *py_crypto_pbkdf2(PyBytes *password,
+                                           PyBytes *salt,
+                                           long long iterations,
+                                           const char *hash,
+                                           long long dklen) {
+    if (!py_crypto_load())
+        return py_crypto_result2(NULL, py_ssl_errbuf);
+    const void *md = py_crypto_md(hash);
+    if (!md || !py_crypto_api.PKCS5_PBKDF2_HMAC)
+        return py_crypto_result2(NULL, "unsupported PBKDF2 hash");
+    unsigned char *out =
+        (unsigned char *)malloc((size_t)(dklen > 0 ? dklen : 1));
+    if (!out) py_die("MemoryError");
+    int ok = py_crypto_api.PKCS5_PBKDF2_HMAC(
+        (const char *)password->data, (int)password->len,
+        salt->data, (int)salt->len, (int)iterations, md,
+        (int)dklen, out);
+    if (!ok) {
+        free(out);
+        return py_crypto_fail2("PBKDF2 failed");
+    }
+    List *result = py_crypto_result2(py_bytes_new(out, dklen, 0),
+                                     "");
+    free(out);
+    return result;
+}
 #else
 static PYAOT_UNUSED void py_posix_unsupported(void) {
     py_die("OSError: [Errno 38] Function not implemented "
@@ -12647,6 +13722,11 @@ static PYAOT_UNUSED long long py_sock_send(long long a, PyBytes *d) {
 }
 static PYAOT_UNUSED PyBytes *py_sock_recv(long long a, long long n) {
     (void)a; (void)n; py_posix_unsupported(); return NULL;
+}
+static PYAOT_UNUSED long long py_sock_getsockopt_int(long long a,
+                                                     long long b,
+                                                     long long c) {
+    (void)a; (void)b; (void)c; py_posix_unsupported(); return 0;
 }
 static PYAOT_UNUSED void py_sock_setsockopt_int(long long a, long long b,
                                                 long long c, long long d) {
@@ -12758,6 +13838,82 @@ static PYAOT_UNUSED long long py_ssl_ctx_set_ciphers(
 }
 static PYAOT_UNUSED long long py_ssl_cipher_bits(long long h) {
     (void)h; return 0;
+}
+/* _pyaot_crypto on Windows: no dlopen/OpenSSL path (documented
+   limit); available() is 0 and the shims raise. */
+static PYAOT_UNUSED long long py_crypto_available(void) { return 0; }
+static List *py_crypto_win_fail(void) {
+    List *out = py_list_new();
+    py_list_append_p(out, py_bytes_new(NULL, 0, 0));
+    py_list_append_s(out, py_strdup(
+        "cryptography via OpenSSL is not supported on Windows "
+        "in pyaot standalone"));
+    return out;
+}
+static PYAOT_UNUSED List *py_crypto_cipher(PyBytes *a, PyBytes *b,
+                                           PyBytes *c, long long d,
+                                           long long e, PyBytes *f) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+    return py_crypto_win_fail();
+}
+static PYAOT_UNUSED List *py_crypto_rsa_generate(long long a,
+                                                 long long b) {
+    (void)a; (void)b; return py_crypto_win_fail();
+}
+static PYAOT_UNUSED List *py_crypto_key_convert(PyBytes *a,
+                                                long long b,
+                                                long long c,
+                                                PyBytes *d) {
+    (void)a; (void)b; (void)c; (void)d;
+    return py_crypto_win_fail();
+}
+static PYAOT_UNUSED List *py_crypto_key_load(PyBytes *a,
+                                             PyBytes *b,
+                                             long long c) {
+    (void)a; (void)b; (void)c;
+    List *out = py_list_new();
+    py_list_append_p(out, py_bytes_new(NULL, 0, 0));
+    py_list_append_i(out, 0);
+    py_list_append_s(out, py_strdup(
+        "cryptography via OpenSSL is not supported on Windows "
+        "in pyaot standalone"));
+    return out;
+}
+static PYAOT_UNUSED List *py_crypto_rsa_crypt(
+        PyBytes *a, long long b, PyBytes *c, long long d,
+        const char *e, const char *f, PyBytes *g, long long h) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+    (void)g; (void)h; return py_crypto_win_fail();
+}
+static PYAOT_UNUSED List *py_crypto_rsa_sign(
+        PyBytes *a, PyBytes *b, long long c, const char *d,
+        const char *e, long long f) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+    return py_crypto_win_fail();
+}
+static PYAOT_UNUSED long long py_crypto_rsa_verify(
+        PyBytes *a, long long b, PyBytes *c, PyBytes *d,
+        long long e, const char *f, const char *g, long long h) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+    (void)g; (void)h; return -1;
+}
+static PYAOT_UNUSED List *py_crypto_rsa_numbers(PyBytes *a,
+                                                long long b) {
+    (void)a; (void)b;
+    List *out = py_list_new();
+    for (int i = 0; i < 8; i++)
+        py_list_append_p(out, py_bytes_new(NULL, 0, 0));
+    py_list_append_s(out, py_strdup(
+        "cryptography via OpenSSL is not supported on Windows "
+        "in pyaot standalone"));
+    return out;
+}
+static PYAOT_UNUSED List *py_crypto_pbkdf2(PyBytes *a, PyBytes *b,
+                                           long long c,
+                                           const char *d,
+                                           long long e) {
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return py_crypto_win_fail();
 }
 #endif
 /* os.path, POSIX semantics (posixpath) */
@@ -23423,11 +24579,17 @@ class Compiler:
         for module in list(self.module_order) if not self.ffi else []:
             for stmt in _ast_walk(module.tree):
                 if isinstance(stmt, ast.ClassDef) and any(
-                        isinstance(b, ast.Name) and b.id in
-                        ("dict", "list", "str", "set")
-                        and b.id not in module.classes
-                        and b.id not in module.from_imports
-                        and b.id not in module.imports
+                        (isinstance(b, ast.Name) and b.id in
+                         ("dict", "list", "str", "set")
+                         and b.id not in module.classes
+                         and b.id not in module.from_imports
+                         and b.id not in module.imports)
+                        or (isinstance(b, ast.Name)
+                            and module.from_imports.get(b.id) in
+                            (("typing", "TypedDict"),
+                             ("typing_extensions", "TypedDict")))
+                        or (isinstance(b, ast.Attribute)
+                            and b.attr == "TypedDict")
                         for b in stmt.bases):
                     self._import_module("_pyaot_builtin_bases",
                                         stmt, module)
@@ -24073,6 +25235,9 @@ class Compiler:
     _SHIM_SPECIAL_BASES = {
         ("typing", "TypedDict"), ("typing", "NamedTuple"),
         ("typing", "Protocol"), ("typing", "Generic"),
+        ("typing_extensions", "TypedDict"),
+        ("typing_extensions", "NamedTuple"),
+        ("typing_extensions", "Protocol"),
         ("typing", "Dict"), ("typing", "List"), ("typing", "Set"),
         ("typing", "FrozenSet"), ("typing", "Tuple"),
         ("typing", "Type"), ("typing", "Callable"),
@@ -24081,6 +25246,9 @@ class Compiler:
     _SHIM_FOREIGN_BASES = {
         ("typing", "TypedDict"), ("typing", "NamedTuple"),
         ("typing", "Protocol"), ("typing", "Generic"),
+        ("typing_extensions", "TypedDict"),
+        ("typing_extensions", "NamedTuple"),
+        ("typing_extensions", "Protocol"),
         ("typing", "Dict"), ("typing", "List"), ("typing", "Set"),
         ("typing", "FrozenSet"), ("typing", "Tuple"),
         ("typing", "Type"), ("typing", "Callable"),
@@ -25626,7 +26794,27 @@ class Compiler:
                 "markitdown.converters",
                 "markitdown.converters._llm_caption",
                 "markitdown.converters._exiftool", "bs4", "builtins",
-                "signal"):
+                "signal", "cryptography", "cryptography.hazmat",
+                "cryptography.hazmat.primitives",
+                "cryptography.hazmat.primitives.asymmetric",
+                "cryptography.hazmat.primitives.asymmetric.rsa",
+                "cryptography.hazmat.primitives.asymmetric.padding",
+                "cryptography.hazmat.primitives.asymmetric.utils",
+                "cryptography.hazmat.primitives.ciphers",
+                "cryptography.hazmat.primitives.ciphers.aead",
+                "cryptography.hazmat.primitives.hashes",
+                "cryptography.hazmat.primitives.serialization",
+                "cryptography.hazmat.primitives.kdf",
+                "cryptography.hazmat.primitives.kdf.pbkdf2",
+                "cryptography.hazmat.primitives.kdf.hkdf",
+                "cryptography.hazmat.primitives.kdf.scrypt",
+                "cryptography.hazmat.primitives.hmac",
+                "cryptography.hazmat.primitives.padding",
+                "cryptography.fernet", "cryptography.exceptions",
+                "Crypto", "Crypto.Cipher", "Crypto.Util",
+                "Crypto.Util.Padding", "Crypto.PublicKey",
+                "Crypto.Signature", "Crypto.Hash",
+                "Crypto.Random", "typing_extensions"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -26112,6 +27300,29 @@ class Compiler:
                     dep = self.modules["_pyaot_builtin_bases"]
                     base_key = (f"{dep.prefix}."
                                 f"_{base.id.capitalize()}Base")
+                if not self.ffi:
+                    # typing.TypedDict / typing_extensions.TypedDict
+                    # base: dict-backed class (annotations are not
+                    # enforced, like CPython at runtime).
+                    _td = False
+                    if isinstance(base, ast.Name) and \
+                            module.from_imports.get(base.id) in (
+                                ("typing", "TypedDict"),
+                                ("typing_extensions", "TypedDict")):
+                        _td = True
+                    elif isinstance(base, ast.Attribute) and \
+                            base.attr == "TypedDict":
+                        _td = True
+                    if _td and "_pyaot_builtin_bases" in self.modules:
+                        dep = self.modules["_pyaot_builtin_bases"]
+                        base_key = f"{dep.prefix}._DictBase"
+                    elif base_key is None and \
+                            isinstance(base, ast.Name) and \
+                            module.from_imports.get(base.id) in (
+                                ("typing", "Protocol"),
+                                ("typing", "Generic"),
+                                ("typing_extensions", "Protocol")):
+                        continue
                 if base_key is None and isinstance(base, ast.Name) \
                         and base.id in EXCEPTIONS:
                     info.is_exception = True
@@ -26144,6 +27355,13 @@ class Compiler:
                 info.metaclass_key = mk
             extra_kw = [kw.arg for kw in stmt.keywords
                         if kw.arg != "metaclass"]
+            # TypedDict total= is annotation metadata.
+            if any(isinstance(b, ast.Name) and
+                   module.from_imports.get(b.id) in (
+                       ("typing", "TypedDict"),
+                       ("typing_extensions", "TypedDict"))
+                   for b in stmt.bases):
+                extra_kw = [k for k in extra_kw if k != "total"]
             if extra_kw:
                 has_hook = False
                 for bk in info.base_keys:
@@ -30541,10 +31759,12 @@ class Compiler:
                      "sock_shutdown": (2, 2),
                      "sock_settimeout": (2, 2),
                      "sock_resolve": (1, 1),
-                     "sock_gethostname": (0, 0), "poll": (3, 3)}[name]
+                     "sock_gethostname": (0, 0), "poll": (3, 3),
+                     "sock_getsockopt_int": (3, 3)}[name]
             self._shim_arg_types(mod, name, node, scope,
                                  arity[0], arity[1], None)
-            if name in ("sock_create", "sock_send"):
+            if name in ("sock_create", "sock_send",
+                        "sock_getsockopt_int"):
                 return "int"
             if name == "sock_accept":
                 return make_tuple(["int", "str", "int"])
@@ -30558,6 +31778,13 @@ class Compiler:
                 return make_tuple([make_list("int"),
                                    make_list("int")])
             return "void"
+        if mod == "_pyaot_asyncio":
+            arity = {"suspend": (1, 1), "step": (3, 3)}[name]
+            self._shim_arg_types(mod, name, node, scope,
+                                 arity[0], arity[1], None)
+            if name == "suspend":
+                return "any"
+            return make_tuple(["int", "any"])
         if mod == "_pyaot_signal":
             arity = {"set_handler": (2, 2),
                      "set_default": (1, 1),
@@ -30565,6 +31792,25 @@ class Compiler:
             self._shim_arg_types(mod, name, node, scope,
                                  arity[0], arity[1], None)
             return "void"
+        if mod == "_pyaot_crypto":
+            arity = {"available": (0, 0), "cipher": (6, 6),
+                     "rsa_generate": (2, 2),
+                     "key_convert": (4, 4), "key_load": (3, 3),
+                     "rsa_crypt": (8, 8), "rsa_sign": (6, 6),
+                     "rsa_verify": (8, 8),
+                     "rsa_numbers": (2, 2),
+                     "pbkdf2": (5, 5)}[name]
+            self._shim_arg_types(mod, name, node, scope,
+                                 arity[0], arity[1], None)
+            if name == "available":
+                return "int"
+            if name == "rsa_verify":
+                return "int"
+            if name == "key_load":
+                return make_tuple(["bytes", "int", "str"])
+            if name == "rsa_numbers":
+                return make_tuple(["bytes"] * 8 + ["str"])
+            return make_tuple(["bytes", "str"])
         if mod == "_pyaot_ssl":
             arity = {"available": (0, 0), "version": (0, 0),
                      "error": (0, 0), "error_kind": (0, 0),
@@ -30932,7 +32178,9 @@ class Compiler:
                 if orig == "sleep":
                     for a in node.args:
                         self.expr_type(a, scope)
-                    return make_coroutine_type("none")
+                    if self.ffi:
+                        return make_coroutine_type("none")
+                    return make_coroutine_type("any")
                 if self.ffi:
                     # Real asyncio object via embedded CPython
                     # (Lock/Event/Queue/iscoroutine/...).
@@ -31133,7 +32381,9 @@ class Compiler:
                 if attr == "sleep":
                     for a in node.args:
                         self.expr_type(a, scope)
-                    return make_coroutine_type("none")
+                    if self.ffi:
+                        return make_coroutine_type("none")
+                    return make_coroutine_type("any")
                 if self.ffi:
                     for a in node.args:
                         self._foreign_arg_type(a, scope)
@@ -42408,6 +43658,25 @@ class CodeGenerator:
                     code, t = args[0]
                     if t == "foreign":
                         return f"pyffi_asyncio_run({code})", "foreign"
+                    if not c.ffi:
+                        # Standalone: the asyncio shim event loop
+                        # drives the coroutine as a task.
+                        dep = c.modules.get("asyncio")
+                        if dep is not None and "run" in dep.functions:
+                            fn = dep.functions["run"]
+                            call_args = self.build_call_codes(
+                                fn, node, scope)
+                            call = (f"{fn.c_name}"
+                                    f"({', '.join(call_args)})")
+                            if is_coroutine_type(t):
+                                result_t = coroutine_result_type(t)
+                                if result_t in ("void", "none",
+                                                "unknown"):
+                                    return call, "any"
+                                return (self.cast(call, "any",
+                                                  result_t),
+                                        result_t)
+                            return call, "any"
                     if is_coroutine_type(t):
                         result_t = coroutine_result_type(t)
                         return (self.entry_extract(
@@ -42419,6 +43688,16 @@ class CodeGenerator:
                                 "foreign")
                     return self.cast(code, t, "any"), "any"
                 if orig == "sleep":
+                    if not c.ffi:
+                        dep = c.modules.get("asyncio")
+                        if dep is not None and \
+                                "sleep" in dep.functions:
+                            fn = dep.functions["sleep"]
+                            call_args = self.build_call_codes(
+                                fn, node, scope)
+                            return (f"{fn.c_name}"
+                                    f"({', '.join(call_args)})",
+                                    fn.return_type)
                     return "py_sleep_awaitable()", make_coroutine_type("none")
                 if c.ffi:
                     fn_code = (f"pyffi_import_attr(\"asyncio\", "
@@ -43502,9 +44781,32 @@ class CodeGenerator:
             ("_pyaot_io", "sock_resolve"): ["str", "int"],
             ("_pyaot_io", "poll"):
                 [make_list("int"), make_list("int"), "int"],
+            ("_pyaot_asyncio", "suspend"): ["any"],
+            ("_pyaot_asyncio", "step"): ["any", "int", "any"],
+            ("_pyaot_io", "sock_getsockopt_int"):
+                ["int", "int", "int"],
             ("_pyaot_signal", "set_handler"): ["int", "any"],
             ("_pyaot_signal", "set_default"): ["int"],
             ("_pyaot_signal", "set_ignore"): ["int"],
+            ("_pyaot_crypto", "cipher"):
+                ["bytes", "bytes", "bytes", "int", "int",
+                 "bytes"],
+            ("_pyaot_crypto", "rsa_generate"): ["int", "int"],
+            ("_pyaot_crypto", "key_convert"):
+                ["bytes", "int", "int", "bytes"],
+            ("_pyaot_crypto", "key_load"):
+                ["bytes", "bytes", "int"],
+            ("_pyaot_crypto", "rsa_crypt"):
+                ["bytes", "int", "bytes", "int", "str", "str",
+                 "bytes", "int"],
+            ("_pyaot_crypto", "rsa_sign"):
+                ["bytes", "bytes", "int", "str", "str", "int"],
+            ("_pyaot_crypto", "rsa_verify"):
+                ["bytes", "int", "bytes", "bytes", "int", "str",
+                 "str", "int"],
+            ("_pyaot_crypto", "rsa_numbers"): ["bytes", "int"],
+            ("_pyaot_crypto", "pbkdf2"):
+                ["bytes", "bytes", "int", "str", "int"],
             ("_pyaot_ssl", "ctx_new"): ["int"],
             ("_pyaot_ssl", "ctx_free"): ["int"],
             ("_pyaot_ssl", "ctx_load_verify"):
@@ -43747,8 +45049,11 @@ class CodeGenerator:
                   "sock_settimeout": "py_sock_settimeout",
                   "sock_resolve": "py_sock_resolve",
                   "sock_gethostname": "py_sock_gethostname",
+                  "sock_getsockopt_int":
+                      "py_sock_getsockopt_int",
                   "poll": "py_io_poll"}[name]
             rtype = {"sock_create": "int", "sock_send": "int",
+                     "sock_getsockopt_int": "int",
                      "sock_accept": make_tuple(["int", "str", "int"]),
                      "sock_getsockname": make_tuple(["str", "int"]),
                      "sock_getpeername": make_tuple(["str", "int"]),
@@ -43764,6 +45069,16 @@ class CodeGenerator:
             if name == "sock_settimeout":
                 call_codes[1] = self.cast(codes[1], types[1], "float")
             return f"{fn}({', '.join(call_codes)})", rtype
+        if mod == "_pyaot_asyncio":
+            call_codes = [self.cast(codes[0], types[0], "any")]
+            if name == "suspend":
+                return (f"py_asyncio_suspend({call_codes[0]})",
+                        "any")
+            call_codes.append(codes[1])
+            call_codes.append(
+                self.cast(codes[2], types[2], "any"))
+            return (f"py_asyncio_step({', '.join(call_codes)})",
+                    make_tuple(["int", "any"]))
         if mod == "_pyaot_signal":
             fn = {"set_handler": "py_signal_set_handler",
                   "set_default": "py_signal_set_default",
@@ -43773,6 +45088,25 @@ class CodeGenerator:
                 call_codes[1] = self.cast(codes[1], types[1],
                                           "any")
             return f"{fn}({', '.join(call_codes)})", "void"
+        if mod == "_pyaot_crypto":
+            fn = {"available": "py_crypto_available",
+                  "cipher": "py_crypto_cipher",
+                  "rsa_generate": "py_crypto_rsa_generate",
+                  "key_convert": "py_crypto_key_convert",
+                  "key_load": "py_crypto_key_load",
+                  "rsa_crypt": "py_crypto_rsa_crypt",
+                  "rsa_sign": "py_crypto_rsa_sign",
+                  "rsa_verify": "py_crypto_rsa_verify",
+                  "rsa_numbers": "py_crypto_rsa_numbers",
+                  "pbkdf2": "py_crypto_pbkdf2"}[name]
+            rtype = {"available": "int",
+                     "rsa_verify": "int",
+                     "key_load": make_tuple(
+                         ["bytes", "int", "str"]),
+                     "rsa_numbers": make_tuple(
+                         ["bytes"] * 8 + ["str"])}.get(
+                             name, make_tuple(["bytes", "str"]))
+            return f"{fn}({', '.join(codes)})", rtype
         if mod == "_pyaot_ssl":
             fn = {"available": "py_ssl_available",
                   "version": "py_ssl_version",
@@ -44713,6 +46047,23 @@ class CodeGenerator:
                     code, t = self.gen_expr(node.args[0], scope)
                     if t == "foreign":
                         return f"pyffi_asyncio_run({code})", "foreign"
+                    if not c.ffi:
+                        dep = c.modules.get("asyncio")
+                        if dep is not None and "run" in dep.functions:
+                            fn = dep.functions["run"]
+                            call_args = self.build_call_codes(
+                                fn, node, scope)
+                            call = (f"{fn.c_name}"
+                                    f"({', '.join(call_args)})")
+                            if is_coroutine_type(t):
+                                result_t = coroutine_result_type(t)
+                                if result_t in ("void", "none",
+                                                "unknown"):
+                                    return call, "any"
+                                return (self.cast(call, "any",
+                                                  result_t),
+                                        result_t)
+                            return call, "any"
                     if is_coroutine_type(t):
                         result_t = coroutine_result_type(t)
                         return (self.entry_extract(
@@ -44723,6 +46074,15 @@ class CodeGenerator:
                                 f"{self.cast(code, t, 'foreign')})",
                                 "foreign")
                     return self.cast(code, t, "any"), "any"
+                if attr == "sleep" and not c.ffi:
+                    dep = c.modules.get("asyncio")
+                    if dep is not None and "sleep" in dep.functions:
+                        fn = dep.functions["sleep"]
+                        call_args = self.build_call_codes(
+                            fn, node, scope)
+                        return (f"{fn.c_name}"
+                                f"({', '.join(call_args)})",
+                                fn.return_type)
                 if attr == "sleep":
                     if node.args:
                         code, t = self.gen_expr(node.args[0], scope)

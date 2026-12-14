@@ -905,6 +905,26 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     (`isinstance(x, str)` is `False`; it compares equal to
     `str` and delegates `str` methods), unknown entities keep
     their trailing semicolon.
+  - `cryptography` + `Crypto` (pycryptodome) subsets
+    (standalone; real packages under `--ffi`): real crypto via
+    OpenSSL EVP dlopen()ed at runtime (libcrypto, no link-time
+    dependency; clear error if absent, never faked). RSA key
+    generation, PEM/DER serialization (PKCS8/Traditional/SPKI/
+    PKCS1, password-encrypted PEM), PKCS1v15/OAEP
+    encrypt+decrypt, PKCS1v15/PSS sign+verify, public/private
+    numbers and reconstruction; hashes, HMAC, AES
+    ECB/CBC/CTR/CFB/OFB/GCM, ChaCha20-Poly1305, TripleDES-CBC,
+    PKCS7/ANSIX923 padding, PBKDF2/HKDF/Scrypt, Fernet/
+    MultiFernet; `Crypto.Cipher` AES/DES3/ChaCha20_Poly1305/
+    PKCS1_OAEP/PKCS1_v1_5, `Crypto.PublicKey.RSA`,
+    `Crypto.Signature` pkcs1_15/pss, `Crypto.Hash`,
+    `Crypto.Util.Padding`, `Crypto.Random`. Limits: RSA only
+    (EC/Ed25519/x509 raise `UnsupportedAlgorithm`), cipher
+    contexts buffer until `finalize()` (concatenated output
+    identical), encrypted DER private keys unsupported (use
+    PEM), OpenSSH key format unsupported, AES-CCM/SIV/OCB and
+    ChaCha20-non-AEAD raise, GCM `decrypt()` without
+    `decrypt_and_verify()` raises in the `Crypto` shim.
   - `builtins` (standalone; real module under `--ffi`):
     constructor/function delegates (`print`, `len`, `int`,
     `sorted`, `isinstance`, `getattr`, …), the exception
@@ -922,25 +942,38 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     thread between bytecodes, pyaot has no checkpoint, so
     handlers should be small), and `getsignal` for a never-set
     signal returns `SIG_DFL` (not `default_int_handler`).
-  - `asyncio` extras (standalone; real module under `--ffi`
-    apart from compiler-lowered `run`/`sleep`):
-    `create_task`/`ensure_future`/`Task`/`Future`, `gather`,
-    `wait_for`, `shield`, `wait`, `get_running_loop`/
-    `get_event_loop`/`new_event_loop` with `create_future`,
-    `call_soon`/`call_later`, `run_in_executor`, `to_thread`,
-    `Lock`/`Event`/`Condition`/`Semaphore`/`Queue` family,
-    and real TCP `open_connection`/`start_server` over the
-    `socket` shim. Sequential semantics, honestly: a task runs
-    when awaited (not in the background), cancel-before-await
-    raises `CancelledError` at the await and the coroutine
-    never runs, `wait_for` cannot preempt (timeout ≤ 0 raises
-    immediately; otherwise the coroutine runs to completion
-    and `TimeoutError` is raised afterwards if it overran —
-    `wait_for(sleep(n), t)` never times out since `sleep` is a
-    no-op), blocking lock/event/queue waits raise
-    `RuntimeError` instead of deadlocking, loop callbacks run
-    at `run_until_complete` boundaries, and `run_in_executor`/
-    `to_thread` run the callable immediately in this thread.
+  - `asyncio` (standalone; real module under `--ffi` apart
+    from compiler-lowered `run`/`sleep` there): a real
+    single-threaded event loop. Tasks are native coroutines
+    stepped by the scheduler and suspend at `sleep` timers,
+    unfinished `Future`/`Task` awaits, lock/event/condition/
+    semaphore/queue waits, and socket fd readiness, so
+    concurrent tasks interleave at awaits exactly like
+    CPython. `run`, `create_task`/`ensure_future`/`Task`/
+    `Future`, `gather`, `wait`, `wait_for` (real timeout:
+    cancels the inner task and raises `TimeoutError` after
+    its cleanup), `shield`, `timeout`/`timeout_at`,
+    `TaskGroup`, cancellation delivered as `CancelledError`
+    at the current suspension point (before the first step
+    the body never runs; cancelling the running task
+    delivers at its next suspension point),
+    `get_running_loop` (raises outside a loop)/
+    `get_event_loop`/`new_event_loop`/`set_event_loop`,
+    `call_soon`/`call_later`/`call_at`, `add_reader`/
+    `add_writer`, `run_until_complete`/`run_forever`/`stop`,
+    `current_task`/`all_tasks`, `Lock`/`Event`/`Condition`/
+    `Semaphore`/`BoundedSemaphore`/`Queue`/`PriorityQueue`/
+    `LifoQueue` with waiter wakeup, and nonblocking TCP
+    `open_connection`/`start_server` (concurrent connection
+    handlers) over the `socket` shim. Limits:
+    `run_in_executor`/`to_thread` run the callable
+    immediately in this thread (a blocking callable blocks
+    the loop), `open_connection(ssl=...)` and the protocol
+    API (`loop.create_server`) raise `NotImplementedError`,
+    `TaskGroup` raises the first child exception instead of
+    an `ExceptionGroup`, and `run_until_complete` on a
+    future that can never complete raises `RuntimeError`
+    instead of blocking forever.
   - `os` process/fd primitives: `pipe`, `fork`, `execv`/`execve`,
     `_exit`, `waitpid`, `kill`, `dup`/`dup2`, `close`, `read`,
     `write`, `open`, `setsid`, `getppid`, `isatty`,
@@ -1021,7 +1054,7 @@ compiled with `-std=c11 -Wall -Wextra -lm`
   expression and genexps in default-argument/decorator/key-lambda
   positions are compile errors. `repr(gen)` is `<generator>`
   (CPython includes a name and address).
-- **`async` (sequential subset):** `async def` without `yield`
+- **`async`:** `async def` without `yield`
   returns a lazy coroutine object (body runs on `await` /
   `asyncio.run(...)`; re-awaiting raises `RuntimeError`);
   `async def` with `yield` is an async generator with
@@ -1031,15 +1064,15 @@ compiled with `-std=c11 -Wall -Wextra -lm`
   native and foreign `__aenter__`/`__aexit__` (exception type/value
   passed, suppression honoured; `__exit__`/`__aexit__` receive the
   exception type name and message as strings, `None` when no
-  exception, and no traceback object). `asyncio.run(coro)` drives a
-  native coroutine; `asyncio.sleep(...)` is an awaitable no-op.
-  Native async is still sequential: awaiting drives the coroutine
-  to its next yield/completion in the current thread — there is no
-  native task concurrency or preemptive cancellation. The
-  `asyncio` shim (see above) adds `create_task`/`gather`/
-  `wait_for`/`get_running_loop`/`open_connection` etc. with
-  sequential semantics. Foreign coroutines under `--ffi` run on
-  the embedded CPython loop as before.
+  exception, and no traceback object). Standalone,
+  `asyncio.run(coro)` runs the shim event loop (see above):
+  tasks interleave at suspension points (`asyncio.sleep`
+  timers, future/lock/queue waits, fd readiness), with real
+  cancellation and `wait_for` timeouts; awaiting a plain
+  coroutine drives it in the current task, as in CPython.
+  Foreign coroutines under `--ffi` run on the embedded
+  CPython loop as before (compiler-lowered `sleep` there is
+  still a no-op awaitable).
 - **Dynamic class creation:** `type(name, (Base,), attrs)` —
   the g4f provider pattern
   (`CustomProvider = type(name, (OpenaiTemplate,), class_attrs)`)
@@ -1577,29 +1610,35 @@ then `difflib`, then `aiohttp` (client subset) and
 `requests`, then `ssl`/HTTPS (real TLS over runtime-loaded
 OpenSSL), `starlette`, `fastapi`, `flask`, `uvicorn`,
 `pydantic`, `a2wsgi`, and a `markitdown` stub, then `bs4`,
-`builtins`, `signal`, and the `asyncio` extras
-(`create_task`/`wait_for`/`get_running_loop`/`open_connection`):
+`builtins`, `signal`, the `asyncio` event loop, then
+`cryptography`/`Crypto` (real OpenSSL EVP) and a
+`typing_extensions` shim with `TypedDict` bases:
 standalone **50/264** compile (was 0/264 before the first eight
 shims, when `functools` alone blocked 68 files and
 `contextlib` 30; 35/264 before the web-framework tranche,
-40/264 before `bs4`).
+40/264 before `bs4`). The headline is unchanged by the
+crypto tranche because the files it unblocked now fail on
+the next wall (below), not on a missing import.
 None of `subprocess` (36 files), `http` (28), `socket` (8),
 `importlib` (47), `operator` (14), `ipaddress` (7), `atexit`
 (5), `weakref` (6), `webbrowser` (4), `xml` (4), `tempfile`
 (3), `email` (3), `hmac` (2), `collections` (2), `concurrent`
 (2), `fnmatch` (6), `zipfile`/`gzip` (5), `aiohttp` (147),
 `requests` (18), `markitdown` (166), `fastapi` (7), `flask`
-(6), `uvicorn` (5), `bs4` (174), `builtins` (5), or `signal`
-(1) block anything any more, but nearly every file they
-unblocked now fails on its next missing import deeper in the
-graph; 185 files are blocked by 7 missing imports (6
-top-level packages), largest `cryptography` (178, reached
-transitively by most provider files), `Crypto`/`gpt4all`
-(2 each). No pure-stdlib blockers remain; the rest are
-foreign packages (`cryptography`, …) that belong to
-`--ffi`/`--bundle`. The remaining non-import failures are
-mostly relative imports in script-style entry files (11) and
-foreign base classes (7). `--ffi`
+(6), `uvicorn` (5), `bs4` (174), `builtins` (5), `signal`
+(1), or `cryptography`/`Crypto` (178) block anything any
+more. Only 22 files are blocked by missing imports now
+(`werkzeug` 9, `headroom` 7, `gpt4all` 4,
+`langchain_community` 1, `pydantic_ai` 1). The dominant
+remaining wall is 163 files failing on a base class that is
+not a class defined in the program: chiefly the conditional
+duplicate `class FormData(CurlMime)` in
+`g4f/requests/curl_cffi.py` and self-shadowing
+`class BaseModel(BaseModel)` in `g4f/client/stubs.py`,
+reached transitively by most provider files. The other
+non-import failures are mostly relative imports in
+script-style entry files (11) and a handful of static type
+conflicts. `--ffi`
 sampled every 6th file **44/44** compile (2026-12-12; a full
 `--ffi` recount is impractical because each entry point re-infers
 its whole dependency graph, ~14 s for large-graph files even
@@ -1795,7 +1834,7 @@ never silent miscompilation). "Support every language feature" is
 | operator dunders | partial | arithmetic/reflected/in-place + NotImplemented, comparisons, get/set/delitem, contains, call, hash, int/float; identity dict/set keys only |
 | iterator protocol (`__iter__`/`__next__`, `iter()`/`next()`) | partial | list/generator/iterator/sequence-protocol iteration; `next(it[, default])`; `range` is a reusable range value, `enumerate`/`zip` are lazy iterators |
 | generators (`yield`/`yield from`) | partial | truly lazy via POSIX ucontext stacks: send/throw/close/StopIteration.value/yield-from delegation/genexp; 512 KiB stack per live generator, no GC finalisation, static yield/send/return types |
-| `async`/`await`/`asyncio.run` | partial | lazy coroutines, sequential execution, sleep is a no-op awaitable; asyncio shim adds create_task/gather/wait_for/get_running_loop/open_connection with sequential semantics; no native concurrency/preemption (foreign coroutines use the embedded loop) |
+| `async`/`await`/`asyncio.run` | partial | lazy coroutines; standalone asyncio shim is a real event loop (concurrent tasks, sleep timers, cancellation, wait_for timeouts, locks/queues, nonblocking TCP); run_in_executor/to_thread inline; foreign coroutines use the embedded loop |
 | async generators / `async for` / `async with` | partial | `__anext__`/`asend`/`athrow`/`aclose`, user `__aiter__`/`__anext__`, native + foreign `__aenter__`/`__aexit__`; sequential, no concurrency |
 | dynamic attributes (`__dict__`, computed setattr) | partial | per-instance dynamic attributes via computed-name `getattr`/`setattr`/`hasattr`/`delattr`, `vars(obj)`, `obj.__dict__` (live dynamic dict with field values merged at access; writes to field names through it do not update field slots, merged field entries can go stale), `__getattr__`/`__setattr__`/`__delattr__`, property/data-descriptor precedence, slots-only classes reject dynamic attributes; `__getattribute__` is a clear compile error; a literal known-method call `obj.method()` uses static dispatch and does not see an instance attribute shadowing that method (getattr/Any dispatch does) |
 | `getattr`/`hasattr`/`setattr`/`delattr` | partial | literal or computed names on class instances, `Any` values, and foreign objects under `--ffi` |
@@ -1803,7 +1842,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
 | dynamic class creation `type(name, bases, dict)` | partial | runtime subclass of a native base in both modes (attrs/methods override, instantiation, isinstance/issubclass, classmethod cls); foreign base under `--ffi` makes a real CPython class; lambda namespace methods do not bind self |
