@@ -64,12 +64,6 @@ def main(argv=None):
                              "runtime; requires the static "
                              "libpythonX.Y.a and libz.a for the "
                              "target")
-    parser.add_argument("--bundle-sourceless", action="store_true",
-                        help="bundle bytecode only (sourceless "
-                             "<module>.pyc instead of .py + "
-                             "__pycache__): smaller, but tracebacks "
-                             "show no source lines; the runtime "
-                             "Python must match the build X.Y")
     parser.add_argument("--bundle-exclude", metavar="NAME",
                         action="append", default=[],
                         help="exclude this distribution from the "
@@ -126,8 +120,6 @@ def main(argv=None):
     parser.add_argument("-O", dest="opt", default="2", choices=["0", "1", "2", "3", "s"],
                         help="C optimization level (default: 2)")
     args = parser.parse_args(argv)
-    if args.bundle_sourceless:
-        os.environ["PYAOT_BUNDLE_SOURCELESS"] = "1"
 
     output = args.output or os.path.splitext(os.path.basename(args.input))[0]
     bundle = (args.bundle or bool(args.bundle_requirements)

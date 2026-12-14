@@ -391,19 +391,9 @@ def _stdlib_files(dynload_suffix=None):
         sysconfig.get_path("stdlib")
     dynload_dir = os.environ.get("PYAOT_DYNLOAD_DIR")
     suffix = dynload_suffix or sysconfig.get_config_var("EXT_SUFFIX")
-    # Not importable or not needed in an embedded runtime: tests,
-    # IDLE/tkinter (no _tkinter), pydoc's help topics (pydoc falls
-    # back when pydoc_data is missing), lib2to3, ensurepip's wheels.
     skip_dirs = {"test", "tests", "idlelib", "turtledemo",
                  "__pycache__", "site-packages", "dist-packages",
-                 "ensurepip", "tkinter", "pydoc_data", "lib2to3"}
-    skip_files = {"turtle.py", "antigravity.py", "__hello__.py",
-                  "this.py"}
-    # _sysconfigdata of other multiarch triplets (Debian/Ubuntu keep
-    # several side by side): only the target's is ever imported.
-    triplet = None
-    if suffix and suffix.count("-") >= 2:
-        triplet = suffix.split("-", 2)[2].rsplit(".", 1)[0]
+                 "ensurepip"}
     files = {}
     for dirpath, dirnames, filenames in os.walk(stdlib):
         rel_dir = os.path.relpath(dirpath, stdlib)
@@ -423,12 +413,7 @@ def _stdlib_files(dynload_suffix=None):
         for name in filenames:
             if name.endswith((".pyc", ".pyo", ".a")):
                 continue
-            if name == "EXTERNALLY-MANAGED" or (
-                    not parts and name in skip_files):
-                continue
-            if not parts and triplet and \
-                    name.startswith("_sysconfigdata_") and \
-                    triplet not in name:
+            if name == "EXTERNALLY-MANAGED":
                 continue
             arc = "__pyaot_stdlib__/" + "/".join(parts + [name])
             files[arc] = os.path.join(dirpath, name)
@@ -459,7 +444,7 @@ def _pyc_bytes(source, arc):
 
 
 def build_bundle(distributions, include_stdlib=False,
-                 dynload_suffix=None, sourceless=None):
+                 dynload_suffix=None):
     """Zip the distributions' files (as recorded in their RECORD,
     relative to site-packages) into an in-memory archive.
     Returns (zip_bytes, info dict).  Pre-existing __pycache__/*.pyc
@@ -472,15 +457,7 @@ def build_bundle(distributions, include_stdlib=False,
     correct.  Files recorded outside site-packages
     (console scripts, data files) are skipped and reported.
     include_stdlib (--static-python) additionally embeds the
-    CPython standard library under __pyaot_stdlib__/.
-    sourceless (--bundle-sourceless or PYAOT_BUNDLE_SOURCELESS=1)
-    ships bytecode only: each .py becomes a sourceless <module>.pyc
-    (about a third smaller; tracebacks show no source lines and
-    inspect.getsource() fails).  The bytecode is the build
-    interpreter's, so the runtime Python must be the same X.Y; a
-    file the build interpreter cannot compile keeps its .py."""
-    if sourceless is None:
-        sourceless = bool(os.environ.get("PYAOT_BUNDLE_SOURCELESS"))
+    CPython standard library under __pyaot_stdlib__/."""
     files = {}       # arcname -> source path
     skipped = []
     for key in sorted(distributions):
@@ -534,18 +511,6 @@ def build_bundle(distributions, include_stdlib=False,
                 data = f.read()
             if arc.endswith(".so") or ".so." in arc:
                 data = _stripped(data)
-            if sourceless and arc.endswith(".py"):
-                # Legacy sourceless layout: <module>.pyc where the .py
-                # was (CPython's SourcelessFileLoader imports it; a
-                # __pycache__ .pyc without its source is ignored).
-                pyc = _pyc_bytes(data, arc)
-                if pyc is not None:
-                    pinfo = zipfile.ZipInfo(
-                        arc + "c", date_time=(1980, 1, 1, 0, 0, 0))
-                    pinfo.compress_type = zipfile.ZIP_DEFLATED
-                    pinfo.external_attr = 0o644 << 16
-                    zf.writestr(pinfo, pyc)
-                    continue
             zf.writestr(info, data)
             if arc.endswith(".py") and not os.environ.get(
                     "PYAOT_NO_PYC"):

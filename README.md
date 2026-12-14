@@ -891,7 +891,7 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     converters, `request`/`g`/`session`, `jsonify`/
     `redirect`/`abort`/`send_file`/`send_from_directory`,
     `render_template(_string)` subset, `url_for`,
-    `test_client`, WSGI app, concurrent `run()`), `uvicorn`
+    `test_client`, WSGI app, sequential `run()`), `uvicorn`
     (`run`/`Config`/`Server`, `"module:attr"` + factory,
     lifespan, TLS via `ssl_keyfile`/`ssl_certfile`),
     `pydantic` (`BaseModel` defaults/`Field`/validators/
@@ -901,14 +901,8 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     converter dispatch; built-in conversion raises
     `NotImplementedError`, never faked). Real HTTP serving
     (chunked request/response, WebSocket frames in the
-    Starlette/FastAPI path). Connections are served
-    concurrently, one asyncio-shim task each: a socket read or
-    write that would block suspends only that connection
-    (fd readiness), so slow clients, streaming responses and
-    WebSockets do not hold up others; the same goes for the
-    WSGI server and Flask `run()`. Limits: `Connection: close`
-    (no keep-alive); TLS connections are handled blocking once
-    their first bytes arrive; no
+    Starlette/FastAPI path). Limits: **sequential serving —
+    one connection at a time, `Connection: close`**; no
     pydantic annotation-driven validation (coercion only
     from a default value's type; model-annotated FastAPI
     parameters receive the parsed dict standalone);
@@ -960,6 +954,76 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     PEM), OpenSSH key format unsupported, AES-CCM/SIV/OCB and
     ChaCha20-non-AEAD raise, GCM `decrypt()` without
     `decrypt_and_verify()` raises in the `Crypto` shim.
+  - `enum` (standalone; real module under `--ffi`):
+    `Enum`/`IntEnum`/`StrEnum`/`Flag`/`IntFlag`, `auto()`,
+    aliases (identity, excluded from iteration, in
+    `__members__`), value/name lookup, `_missing_`,
+    `_generate_next_value_`, custom `__init__`/`__new__`
+    (tuple member values unpacked), mixed-in bases
+    (`class C(str, Enum)`, `(int, Enum)`, `(tuple, Enum)`),
+    named Flag composites and pseudo-members, boundaries
+    (`STRICT`/`KEEP`/`CONFORM`/`EJECT`), `@unique`,
+    `@verify(UNIQUE/CONTINUOUS)`, `@global_enum`,
+    `member()`/`nonmember()`/`_ignore_`, and the functional
+    API (`Enum('E', 'A B')`, pairs, `start=`/`type=`).
+    Members are native class instances registered in a C
+    registry, so methods/properties/classmethods (including
+    iterating `cls`), `isinstance` against the mixin type,
+    and identity all behave as in CPython. Limits: members
+    cannot be added after class creation, extending an enum
+    with members raises `TypeError` as in CPython,
+    `type(EnumClass)` prints `<class 'type'>` (not
+    `<class 'enum.EnumType'>`), and pickle support is
+    `__reduce_ex__` returning `(EnumClass, (value,))`.
+  - `ast` + `token`/`tokenize` (standalone; real modules
+    under `--ffi`): `tokenize` is a hand-written lexer
+    producing CPython-shaped `TokenInfo` tuples (NAME/NUMBER/
+    STRING/OP/COMMENT/NEWLINE/NL/INDENT/DEDENT/ENDMARKER and
+    FSTRING_START/MIDDLE/END, `generate_tokens`, bytes
+    `tokenize` with ENCODING, `detect_encoding`, `untokenize`);
+    `ast.parse` is a recursive-descent parser over those
+    tokens producing node objects for the full CPython 3.12
+    node set (`Module`/`FunctionDef`/`Call`/`Name`/`Constant`/
+    `Match`/type parameters/… with `lineno`/`col_offset`/
+    `end_lineno`/`end_col_offset` as UTF-8 byte offsets),
+    plus `walk` (BFS), `iter_fields`/`iter_child_nodes`,
+    `NodeVisitor`/`NodeTransformer`, `literal_eval`, `dump`
+    (including `include_attributes`/`indent`), `unparse`,
+    `get_docstring`, `get_source_segment`,
+    `copy_location`/`fix_missing_locations`/
+    `increment_lineno`. Verified against CPython: `dump`
+    identical on 129/130 real files sampled from the stdlib
+    and site-packages (1 skipped, CPython `SyntaxError`), and
+    token streams identical on the test corpus. Limits: the
+    parser is lenient (some invalid programs CPython rejects
+    are accepted), type comments are not attached
+    (`type_ignores` is empty), `\N{...}` string escapes raise
+    `SyntaxError`, syntax-error messages/positions are
+    approximate, and `compile()` of a node tree is not
+    available standalone. `tokenize` limits: type comments
+    are plain COMMENT tokens, soft keywords are NAME.
+  - `optparse`, `fractions`, `numbers`, `calendar`,
+    `linecache`, `contextvars`, `bisect` (standalone; real
+    modules under `--ffi`): `optparse` `OptionParser`/
+    `OptionGroup`/`Values` with store/store_const/store_true/
+    store_false/append/count/callback/help/version actions,
+    int/float/complex/choice types, abbreviated long options,
+    CPython-shaped usage/help/error output (help wrapping is
+    a simple approximation; `Values.read_module`/`read_file`
+    raise `NotImplementedError`); `fractions.Fraction` exact
+    rational arithmetic (construction from int/float/str/
+    `as_integer_ratio`, `limit_denominator`, CPython numeric
+    hash so equal numbers hash equal); `numbers` ABC hierarchy
+    (`Number`>`Complex`>`Real`>`Rational`>`Integral`;
+    builtin int/float/complex are not virtual subclasses, so
+    `isinstance(1, numbers.Integral)` is `False` standalone);
+    `calendar` with `Day`/`Month` IntEnums, `Calendar`/
+    `TextCalendar`/`HTMLCalendar` (English names only;
+    `itermonthdates` yields `(year, month, day)` tuples, not
+    `datetime.date`); `linecache` getline/getlines/cache;
+    `contextvars` `ContextVar`/`Context`/`Token`/
+    `copy_context` over a single global current context (no
+    per-thread/asyncio-task isolation); `bisect` with `key=`.
   - `builtins` (standalone; real module under `--ffi`):
     constructor/function delegates (`print`, `len`, `int`,
     `sorted`, `isinstance`, `getattr`, …), the exception
@@ -1136,6 +1200,7 @@ compiled with `-std=c11 -Wall -Wextra -lm`
   abs min max round range isinstance list dict set frozenset tuple
   bytes bytearray sum any all sorted reversed enumerate zip map
   filter chr ord hex oct bin open input type id hash iter next
+  format (`map`/`zip` take multiple iterables, shortest wins)
   callable`, plus `getattr`/`hasattr`/`setattr`/`delattr`/`vars`
   with literal or computed attribute names (class instances, `Any`
   values, and foreign objects under `--ffi`; `getattr` default
@@ -1357,13 +1422,6 @@ site-packages are skipped (reported at build time; e.g.
 charset-normalizer's and idna's `bin/` entry points); package data
 files inside site-packages are included. Entry points declared in
 `.dist-info` are present for `importlib.metadata`, but no console
-`--bundle-sourceless` (or `PYAOT_BUNDLE_SOURCELESS=1`) ships
-bytecode only: each bundled `.py` becomes a sourceless
-`<module>.pyc` in its place, instead of the `.py` plus its
-`__pycache__` copy (the g4f bundle shrinks by about 8.5 MB
-compressed). Tracebacks then show no source lines and
-`inspect.getsource()` fails; the bytecode is the build
-interpreter's, so the runtime Python must be the same X.Y.
 scripts are created. `--bundle` cannot be combined with
 `--emit-c -` (the archive belongs to the built executable).
 
@@ -1431,8 +1489,7 @@ libpython is linked **statically** (`libpythonX.Y-pic.a` preferred,
 symbols from the executable) and the bundle archive additionally
 carries the **standard library** (under `__pyaot_stdlib__/`,
 including target-arch `lib-dynload` extension modules; test
-suites, IDLE/tkinter, `pydoc_data`, `lib2to3`, `ensurepip` and
-other triplets' `_sysconfigdata` skipped). Because there is no interpreter yet at startup,
+suites skipped). Because there is no interpreter yet at startup,
 the runtime extracts the archive in C (statically linked zlib,
 footer SHA-256 verified) to the same hash-keyed cache before
 `Py_Initialize`, then derives `sys.path`/`sys.prefix` from the
@@ -1672,11 +1729,10 @@ re-evaluated per parameter; a missing required key raises
 `KeyError`), `asyncio` subprocess `Process`/
 `create_subprocess_exec`/`create_subprocess_shell`,
 `wrap_future`/`run_coroutine_threadsafe`, and the `werkzeug`
-shim. `headroom`, `gpt4all`, `langchain_community`, and
-`pydantic_ai` have no shim: standalone, importing them raises
-`ModuleNotFoundError`, so a program's `except ImportError`
-fallback runs (under `--ffi` the real packages are used). Stubs
-raising at runtime, and the documented dynamic
+shim plus sound stubs for `headroom`, `gpt4all`,
+`langchain_community`, and `pydantic_ai` (unimplemented entry
+points raise `NotImplementedError` at runtime; nothing is
+faked). Stubs raising at runtime, and the documented dynamic
 approximations above, are the boundary: compiling is not the
 same as every provider working standalone (network, browser
 automation, and optional native dependencies still need their
@@ -1687,21 +1743,19 @@ dependency graph). Dependency `.py` files: 5,060 excluding g4f
 (5,306 total in the venv site-packages, 2026-12-14; the older
 5,058/5,304 count was the same venv earlier). Sampled every
 50th file (102 files) with `tools/recount.py --stub` standalone:
-**5/102 compile** (wall 22.6 s, jobs=2), unchanged from the
-5/102 before this tranche's new shims (`keyword`, `itertools`,
-`textwrap`, `struct`, `locale`, `decimal`, `array`, `codecs`,
-`pprint`, `reprlib`, `yarl`): files those shims unblocked then
-hit the next wall. Top remaining blockers in the sample:
-`enum` 43/102 (no standalone enum shim; member-object/metaclass
-semantics are not faked), `pytest` 9, `optparse` 4, `trio` 3,
-`ast` 3, then `email.errors`/`linecache`/`tokenize`/`bisect`/
-`pydantic_core._pydantic_core` 2 each and 20 singletons
-(including native-extension imports such as
-`cryptography.hazmat.bindings._rust` and `lxml.etree`, which
-have no `.py` source to compile). The 5 compiling sampled files
-are `Crypto/SelfTest/Signature/__init__.py`, `Xlib/Xutil.py`,
-`cryptography/__about__.py`, `fastapi/middleware/cors.py`, and
-`uvicorn/middleware/__init__.py`.
+**5/102 compile** (wall 40.4 s, jobs=2, 2026-12-14 after the
+`ast`/`tokenize`/`optparse`/`fractions`/`contextvars`/
+`linecache`/`calendar`/`bisect`/`numbers` shims): those walls
+(`ast` 31/102, `optparse` 4, `fractions`/`linecache`/
+`contextvars` 3 each, `calendar`/`tokenize`/`bisect`/`numbers`
+2 each in the previous sample) are gone — files they unblocked
+now hit the next wall, mostly native-extension imports with no
+`.py` source to compile. Top remaining blockers in the sample:
+`numpy._core._multiarray_umath` 28/102, `pytest` 9, `ctypes` 6,
+`pickle` 6, `colorsys`/`exceptiongroup`/`trio`/`email.errors`/
+`lxml.etree` 3 each, then `_thread`/`annotationlib`/
+`cryptography.hazmat.bindings._rust`/`torch`/`sysconfig`/
+`pydantic_core._pydantic_core` 2 each and 21 singletons.
 Compiling *all* g4f + deps files is not reached; the remaining
 walls are compile time per entry point and the dynamic
 approximations documented above. No g4f speedup is claimed:
@@ -1995,7 +2049,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto/werkzeug/keyword/itertools/textwrap/struct/locale/decimal/array/codecs/pprint/reprlib/yarl/starlette.middleware.base) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto/werkzeug/headroom-stub/gpt4all-stub/langchain_community-stub/pydantic_ai-stub/keyword/itertools/textwrap/struct/locale/decimal/array/codecs/pprint/reprlib/yarl/starlette.middleware.base/enum/ast/token/tokenize/optparse/fractions/numbers/calendar/linecache/contextvars/bisect) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone `exec`/`eval`/`compile` compile and raise `NotImplementedError` at runtime (no Python runtime); `globals()`/`locals()`/`vars()` return an empty snapshot dict |
 | dynamic class creation `type(name, bases, dict)` | partial | runtime subclass of a native base in both modes (attrs/methods override, instantiation, isinstance/issubclass, classmethod cls); foreign base under `--ffi` makes a real CPython class; lambda namespace methods do not bind self |

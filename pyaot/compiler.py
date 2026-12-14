@@ -54,7 +54,7 @@ BUILTINS = {"print", "len", "int", "float", "str", "bool", "abs", "min",
             "hasattr", "setattr", "delattr", "vars", "eval", "exec",
             "compile", "id", "hash", "iter", "next", "callable",
             "globals", "locals",
-            "bytes", "bytearray", "complex", "divmod", "pow"}
+            "bytes", "bytearray", "complex", "divmod", "pow", "format"}
 DICT_VALUES = {"int", "float", "bool", "str", "unknown"}
 EXCEPTIONS = {"Exception", "BaseException", "ValueError", "TypeError",
               "KeyError", "IndexError", "ZeroDivisionError", "RuntimeError",
@@ -168,7 +168,8 @@ SHIM_MODULES = {"math", "cmath", "typing", "__future__", "dataclasses",
                 "base64", "re", "hashlib", "warnings", "_pyaot_io",
                 "_pyaot_import", "_pyaot_zlib", "_pyaot_ssl",
                 "_pyaot_crypto",
-                "_pyaot_signal", "_pyaot_asyncio"}
+                "_pyaot_signal", "_pyaot_asyncio", "_pyaot_enum",
+                "_pyaot_ctypes"}
 SHIM_FUNCS = {
     "dataclasses": {"field", "is_dataclass", "asdict", "astuple",
                     "fields", "replace"},
@@ -225,6 +226,20 @@ SHIM_FUNCS = {
     # Private native coroutine suspend/step primitives for the
     # asyncio shim event loop (see py_asyncio_*).
     "_pyaot_asyncio": {"suspend", "step"},
+    # Private native enum registry for the enum shim (member
+    # lookup, Flag composites; see py_enum_* in C_RUNTIME).
+    "_pyaot_enum": {"flag_op", "flag_members", "lookup_by_tid",
+                    "auto_value", "is_canonical", "make_class",
+                    "set_class_attr", "new_member", "register",
+                    "check_unique", "make_global", "set_boundary",
+                    "verify", "class_by_tid"},
+    # Private native dlopen/foreign-call primitives for the
+    # ctypes shim (libffi dlopen()ed; see py_ct_*).
+    "_pyaot_ctypes": {"dlopen", "dlsym", "dlerror", "dlclose",
+                      "alloc", "free", "read", "write",
+                      "read_int", "write_int", "read_float",
+                      "write_float", "errno", "set_errno",
+                      "string_at", "call", "callback"},
     "os.path": {"join", "basename", "dirname", "splitext", "split",
                 "exists", "isfile", "isdir", "abspath", "expanduser",
                 "normpath", "getsize", "getmtime", "getatime",
@@ -1380,6 +1395,18 @@ class ClassInfo:
     metaclass_name: object = None
     class_keywords: list = field(default_factory=list)
     conditional: bool = False   # defined under if/try/for/while/with
+    # Enum support: 0 none, 1 IntEnum, 2 StrEnum, 3 Flag,
+    # 4 IntFlag, 5 plain Enum.  Members are singleton instances
+    # created at class-definition time.
+    enum_kind: int = 0
+    enum_mixin: int = 0      # 0 none, 1 int, 2 str, 3 tuple, 4 float
+    enum_boundary: int = 0   # 0 default, 1 STRICT, 2 CONFORM,
+    # 3 EJECT, 4 KEEP
+    enum_members: list = field(default_factory=list)
+    # [(name, value_node)] in definition order (may alias)
+    enum_extends_members: object = None  # base name if extending
+    enum_dup_member: object = None       # duplicate member name
+    enum_reserved: object = None         # reserved sunder name
     unknown_bases: list = field(default_factory=list)  # base names
     # not defined in the program (conditional class only): the
     # class shell compiles with no base, and executing the class
@@ -3870,6 +3897,13 @@ static PYAOT_UNUSED void py_gen_close(PyGen *g) {
         if (g->target2) py_gen_close(g->target2);
         return;
     }
+    if (g->kind == 8) {  /* zip over N iterators */
+        g->state = 3;
+        if (g->list)
+            for (long long i = 0; i < g->list->len; i++)
+                py_gen_close((PyGen *)g->list->data[i].p);
+        return;
+    }
     if (py_gen_close_core(g))
         py_die(g->kind == 2
                ? "RuntimeError: async generator ignored GeneratorExit"
@@ -3886,6 +3920,12 @@ static PYAOT_UNUSED PyGen *py_zip_new(PyGen *a, PyGen *b) {
     PyGen *g = py_gen_alloc(6);
     g->target = a;
     g->target2 = b;
+    return g;
+}
+static PYAOT_UNUSED PyGen *py_zip_new_n(List *targets) {
+    /* kind 8: zip over N iterators (list of PyGen* in g->list) */
+    PyGen *g = py_gen_alloc(8);
+    g->list = targets;
     return g;
 }
 static PYAOT_UNUSED PyGen *py_callback_iter_new(
@@ -3933,6 +3973,17 @@ static PYAOT_UNUSED ListEntry *py_iter_next_entry(PyIter *it) {
         *py_list_slot(pair) = av;
         *py_list_slot(pair) = *b;
         it->yield_value.p = pair;
+        return &it->yield_value;
+    }
+    if (it->kind == 8) {  /* zip over N iterators */
+        if (it->state == 3) py_die_stop(py_entry_none());
+        List *tuple = py_list_new();
+        for (long long i = 0; i < it->list->len; i++) {
+            ListEntry *e = py_iter_next_entry(
+                (PyGen *)it->list->data[i].p);
+            *py_list_slot(tuple) = *e;
+        }
+        it->yield_value.p = tuple;
         return &it->yield_value;
     }
     if (it->kind == 0) {
@@ -6143,8 +6194,29 @@ static PYAOT_UNUSED char *py_percent_dict(const char *fmt, Dict *d, char value_k
     }
     return out;
 }
+static PYAOT_UNUSED char *py_type_name_only(const char *name) {
+    if (name && name[0] == '\x01') {
+        const char *colon = strchr(name, ':');
+        if (colon) return py_strdup(colon + 1);
+    }
+    return py_strdup(name ? name : "");
+}
 static PYAOT_UNUSED char *py_type_repr(const char *name) {
     if (!name) return py_strdup("None");
+    if (name[0] == '\x01') {
+        const char *colon = strchr(name, ':');
+        if (colon) {
+            char tag[16];
+            size_t tl = (size_t)(colon - name - 1);
+            if (tl >= sizeof(tag)) tl = sizeof(tag) - 1;
+            memcpy(tag, name + 1, tl); tag[tl] = '\0';
+            size_t n = strlen(colon + 1) + 24;
+            char *out = (char *)malloc(n);
+            if (!out) py_die("MemoryError");
+            snprintf(out, n, "<%s '%s'>", tag, colon + 1);
+            return out;
+        }
+    }
     size_t n = strlen(name) + 16;
     char *out = (char *)malloc(n);
     if (!out) py_die("MemoryError");
@@ -6850,6 +6922,25 @@ static PYAOT_UNUSED PyAny *py_pyaot_module_object(char *_name);
 static PYAOT_UNUSED void py_any_setattr(PyAny *a, const char *name, PyAny *v);
 static PYAOT_UNUSED void py_any_setitem(PyAny *a, PyAny *key, PyAny *v);
 static PYAOT_UNUSED List *py_any_iter_list(PyAny *a);
+static PYAOT_UNUSED int py_enum_is_class(PyAny *cls);
+static PYAOT_UNUSED const char *py_any_type_name_marked(PyAny *a);
+static PYAOT_UNUSED PyAny *py_enum_class_repr(PyAny *cls);
+static PYAOT_UNUSED PyAny *py_enum_lookup_tid(long long tid,
+                                              PyAny *value);
+static PYAOT_UNUSED PyAny *py_enum_by_name_tid(long long tid,
+                                               const char *name);
+static PYAOT_UNUSED List *py_enum_members_cls(PyAny *cls);
+static PYAOT_UNUSED long long py_enum_len_cls(PyAny *cls);
+static PYAOT_UNUSED int py_enum_contains_cls(PyAny *cls,
+                                             PyAny *value);
+static PYAOT_UNUSED PyAny *py_enum_by_name_cls(PyAny *cls,
+                                               const char *name);
+static PYAOT_UNUSED PyAny *py_enum_call_class(PyAny *cls,
+                                              List *args,
+                                              Dict *kwargs);
+static PYAOT_UNUSED PyAny *py_enum_getattr_cls(PyAny *cls,
+                                               const char *name,
+                                               int *found);
 static PYAOT_UNUSED PyAny *py_any_new(int tag) {
     PyAny *a = (PyAny *)calloc(1, sizeof(PyAny));
     if (!a) py_die("MemoryError");
@@ -7794,6 +7885,9 @@ static PYAOT_UNUSED long long py_any_len(PyAny *a) {
     case PY_ANY_LIST: case PY_ANY_SET: case PY_ANY_TUPLE:
         return ((List *)a->p)->len;
     case PY_ANY_DICT: return ((Dict *)a->p)->len;
+    case PY_ANY_CLASSOBJ:
+        if (py_enum_is_class(a)) return py_enum_len_cls(a);
+        break;
     case PY_ANY_CLASS: {
         int handled = 0;
         if (py_any_class_len_hook) {
@@ -7896,6 +7990,10 @@ static PYAOT_UNUSED char *py_any_repr(PyAny *a) {
         return py_str_concat("<", py_str_concat(
             py_any_type_name(a), " object>"));
     case PY_ANY_TYPEOBJ: case PY_ANY_CLASSOBJ: {
+        if (a->tag == PY_ANY_CLASSOBJ && py_enum_is_class(a)) {
+            PyAny *r = py_enum_class_repr(a);
+            if (r) return r->s;
+        }
         if (a->tag == PY_ANY_CLASSOBJ && a->p) {
             PyDynClass *dc = (PyDynClass *)a->p;
             if (dc->module && dc->module[0]
@@ -7940,6 +8038,17 @@ static PYAOT_UNUSED char *py_any_str(PyAny *a) {
 }
 static PYAOT_UNUSED char *py_any_format(PyAny *a, const char *spec) {
     a = py_any_or_none(a);
+    if (a->tag == PY_ANY_CLASS && py_any_class_getattr_hook) {
+        int handled = 0;
+        PyAny *fn = py_any_class_getattr_hook(a->p, "__format__",
+                                              &handled);
+        if (handled && fn) {
+            List *args = py_list_new();
+            py_list_append_p(args, py_any_strval(spec ? spec : ""));
+            PyAny *r = py_any_call(fn, args, NULL);
+            return py_any_str(r);
+        }
+    }
     if (!spec || !spec[0]) return py_any_str(a);
     switch (a->tag) {
     case PY_ANY_INT: return py_format_value(0, a->i, 0.0, NULL, spec);
@@ -8581,6 +8690,10 @@ static PYAOT_UNUSED PyAny *py_any_getitem(PyAny *a, PyAny *key) {
         out = py_str_concat(out, "]");
         return py_any_typeobjval(out);
     }
+    case PY_ANY_CLASSOBJ:
+        if (py_enum_is_class(a) && key->tag == PY_ANY_STR)
+            return py_enum_by_name_cls(a, key->s);
+        break;
     case PY_ANY_CLASS: {
         int handled = 0;
         if (py_any_class_getitem_hook) {
@@ -8909,6 +9022,10 @@ static PYAOT_UNUSED int py_any_contains(PyAny *a, PyAny *key) {
         py_die("TypeError: a bytes-like object is required");
         return 0;
     }
+    case PY_ANY_CLASSOBJ:
+        if (py_enum_is_class(a))
+            return py_enum_contains_cls(a, key);
+        break;
     case PY_ANY_CLASS: {
         int handled = 0;
         if (py_any_class_contains_hook) {
@@ -8958,6 +9075,9 @@ static PYAOT_UNUSED List *py_any_iter_list(PyAny *a) {
             py_list_append_p(r, py_any_int(b->data[i]));
         return r;
     }
+    case PY_ANY_CLASSOBJ:
+        if (py_enum_is_class(a)) return py_enum_members_cls(a);
+        break;
     case PY_ANY_CLASS: {
         int handled = 0;
         if (py_any_class_getattr_hook) {
@@ -9257,6 +9377,11 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
         break;
     }
     case PY_ANY_CLASSOBJ: {
+        if (py_enum_is_class(a)) {
+            int found5 = 0;
+            PyAny *r = py_enum_getattr_cls(a, name, &found5);
+            if (found5) return py_any_or_none(r);
+        }
         if (a->p) {
             int found4 = 0;
             PyAny *r = py_dynclass_class_getattr(a, name, &found4);
@@ -10554,6 +10679,10 @@ static PYAOT_UNUSED PyAny *py_any_call(PyAny *fn, List *args, Dict *kwargs) {
         return py_any_call((PyAny *)fn->attrs, a2, kwargs);
     }
     case PY_ANY_CLASSOBJ:
+        if (py_enum_is_class(fn)) {
+            PyAny *r = py_enum_call_class(fn, args, kwargs);
+            if (r) return r;
+        }
         if (fn->p) {
             extern PyAny *py_dynclass_construct(PyAny *, List *,
                                                 Dict *);
@@ -11217,6 +11346,723 @@ static PYAOT_UNUSED PyAny *py_any_type_create(PyAny *name,
         }
     }
     return cls;
+}
+/* ---- enum registry (enum shim + compiler-generated member
+   creation).  Members are singleton instances; the registry maps
+   a class (native tid or dynamic class object) to its canonical
+   members, all names (aliases/composites included) and lookup
+   behaviour (value lookup, _missing_, Flag boundaries). ---- */
+typedef struct PyEnumEntry {
+    PyAny *cls;
+    long long tid;
+    long long member_tid;
+    char *name;
+    int kind;      /* 1 IntEnum 2 StrEnum 3 Flag 4 IntFlag 5 Enum */
+    int boundary;  /* 1 STRICT 2 CONFORM 3 EJECT 4 KEEP */
+    List *members;   /* canonical member PyAny* */
+    List *all_names; /* char* via PyAny str */
+    Dict *by_name;   /* str -> member PyAny* */
+    PyAny *missing;  /* _missing_ callable or NULL */
+    int is_base;
+    struct PyEnumEntry *next;
+} PyEnumEntry;
+static PyEnumEntry *py_enum_entries = NULL;
+static PyEnumEntry *py_enum_find_cls(PyAny *cls) {
+    cls = py_any_or_none(cls);
+    if (cls->tag != PY_ANY_CLASSOBJ) return NULL;
+    for (PyEnumEntry *e = py_enum_entries; e; e = e->next)
+        if (e->cls == cls) return e;
+    if (!cls->p && cls->i)
+        for (PyEnumEntry *e = py_enum_entries; e; e = e->next)
+            if (e->tid == cls->i && e->cls && !e->cls->p) return e;
+    return NULL;
+}
+static PyEnumEntry *py_enum_find_tid(long long tid) {
+    for (PyEnumEntry *e = py_enum_entries; e; e = e->next)
+        if (e->member_tid == tid || e->tid == tid) return e;
+    return NULL;
+}
+static PyAny *py_enum_member_value(PyAny *m) {
+    int found = 0;
+    PyAny *v = py_any_getattr_opt(m, "_value_", &found);
+    return found ? py_any_or_none(v) : py_any_none();
+}
+static PYAOT_UNUSED const char *py_any_type_name_marked(PyAny *a) {
+    a = py_any_or_none(a);
+    if (a->tag == PY_ANY_CLASS) {
+        /* A user __getattr__ may raise AttributeError for the
+           probe name; that just means "not an enum member". */
+        jmp_buf buf; jmp_buf *prev = py_handler;
+        py_handler = &buf;
+        if (setjmp(buf) != 0) {
+            py_handler = prev;
+            if (py_exc_matches("AttributeError"))
+                return py_any_type_name(a);
+            py_reraise(py_exc_msg, py_exc_obj, py_exc_value,
+                       py_exc_has_value);
+        }
+        int found = 0;
+        PyAny *kind = py_any_getattr_opt(a, "_enum_kind_",
+                                         &found);
+        py_handler = prev;
+        if (found && kind && kind->tag == PY_ANY_INT &&
+                kind->i) {
+            int found2 = 0;
+            PyAny *cn = py_any_getattr_opt(
+                a, "_enum_class_name_", &found2);
+            if (found2 && cn && cn->tag == PY_ANY_STR && cn->s[0]) {
+                const char *tag = (kind->i == 3 || kind->i == 4)
+                    ? "flag" : "enum";
+                size_t n = strlen(tag) + strlen(cn->s) + 3;
+                char *out = (char *)malloc(n);
+                if (!out) py_die("MemoryError");
+                snprintf(out, n, "\x01%s:%s", tag, cn->s);
+                return out;
+            }
+        }
+    }
+    return py_any_type_name(a);
+}
+static const char *py_enum_member_name(PyAny *m) {
+    int found = 0;
+    PyAny *v = py_any_getattr_opt(m, "_name_", &found);
+    if (found && v && v->tag == PY_ANY_STR) return v->s;
+    return NULL;
+}
+static int py_enum_is_flag_kind(int kind) {
+    return kind == 3 || kind == 4;
+}
+static int py_enum_is_canonical_value(int kind, PyAny *value) {
+    value = py_any_or_none(value);
+    if (!py_enum_is_flag_kind(kind)) return 1;
+    if (value->tag != PY_ANY_INT && value->tag != PY_ANY_BOOL)
+        return 1;
+    long long v = value->i;
+    if (v == 0) return 1;
+    return v > 0 && (v & (v - 1)) == 0;
+}
+static void py_enum_register_entry(PyAny *cls, long long tid,
+                                   const char *name, int kind,
+                                   int boundary, List *members,
+                                   List *all_names, PyAny *missing,
+                                   int is_base) {
+    PyEnumEntry *e = py_enum_find_cls(cls);
+    if (!e && tid) e = py_enum_find_tid(tid);
+    if (!e) {
+        e = (PyEnumEntry *)calloc(1, sizeof(PyEnumEntry));
+        if (!e) py_die("MemoryError");
+        e->next = py_enum_entries;
+        py_enum_entries = e;
+    }
+    e->cls = cls;
+    e->tid = tid;
+    if (!e->member_tid)
+        e->member_tid = tid ? tid
+            : -(long long)(uintptr_t)cls;
+    e->name = py_strdup(name ? name : "Enum");
+    e->kind = kind;
+    e->boundary = boundary ? boundary
+        : (kind == 3 ? 1 : kind == 4 ? 4 : 0);
+    e->members = members ? members : py_list_new();
+    e->all_names = all_names ? all_names : py_list_new();
+    e->missing = missing;
+    e->is_base = is_base;
+    e->by_name = py_dict_new();
+    for (long long i = 0; i < e->all_names->len; i++) {
+        PyAny *nm = (PyAny *)e->all_names->data[i].p;
+        if (!nm || nm->tag != PY_ANY_STR) continue;
+        int found = 0;
+        PyAny *m = py_any_getattr_opt(cls, nm->s, &found);
+        if (found && m)
+            py_dict_set_sp(e->by_name, py_strdup(nm->s),
+                           (void *)m);
+    }
+}
+static PYAOT_UNUSED void py_enum_register_native(
+        PyAny *cls, long long tid, const char *name, int kind,
+        int boundary, List *members, List *all_names,
+        PyAny *missing, int is_base) {
+    py_enum_register_entry(cls, tid, name, kind, boundary,
+                           members, all_names, missing, is_base);
+}
+static PYAOT_UNUSED void py_enum_register_shim(
+        PyAny *cls, const char *name, int kind, int boundary,
+        List *members, List *all_names) {
+    py_enum_register_entry(cls, 0, name, kind, boundary,
+                           members, all_names, NULL, 0);
+}
+static PyAny *py_enum_make_member(PyEnumEntry *e, const char *name,
+                                  PyAny *value, int kind,
+                                  int mixin) {
+    PyAny *inst = NULL;
+    long long alloc_tid = e ? (e->tid ? e->tid
+                               : (e->cls ? e->cls->i : 0)) : 0;
+    if (alloc_tid && py_any_new_instance_hook)
+        inst = py_any_new_instance_hook(alloc_tid);
+    if (!inst) py_die("TypeError: cannot create enum member");
+    if (e && e->cls && e->cls->p)
+        py_dyn_set(inst->p, "__pyaot_dynclass__", e->cls);
+    py_any_setattr(inst, "_name_",
+                   name ? py_any_strval(py_strdup(name)) : py_any_none());
+    py_any_setattr(inst, "_value_", py_any_or_none(value));
+    py_any_setattr(inst, "_enum_class_name_",
+                   py_any_strval(py_strdup(e ? e->name : "Enum")));
+    py_any_setattr(inst, "_enum_kind_", py_any_int(kind));
+    py_any_setattr(inst, "_enum_mixin_", py_any_int(mixin));
+    py_any_setattr(inst, "_enum_tid_",
+                   py_any_int(e ? e->member_tid : alloc_tid));
+    if (mixin)
+        py_any_setattr(inst, "_data", py_any_or_none(value));
+    return inst;
+}
+static PYAOT_UNUSED PyAny *py_enum_new_member_shim(
+        PyAny *cls, const char *name, PyAny *value, int kind,
+        int mixin) {
+    PyEnumEntry *tmp = (PyEnumEntry *)calloc(1,
+                                             sizeof(PyEnumEntry));
+    if (!tmp) py_die("MemoryError");
+    tmp->cls = cls;
+    tmp->name = py_strdup(cls && cls->s ? cls->s : "Enum");
+    tmp->member_tid = -(long long)(uintptr_t)cls;
+    PyAny *inst = py_enum_make_member(tmp, name, value, kind,
+                                      mixin);
+    return inst;
+}
+static long long py_enum_flag_allowed(PyEnumEntry *e) {
+    long long allowed = 0;
+    for (long long i = 0; i < e->members->len; i++) {
+        PyAny *v = py_enum_member_value(
+            (PyAny *)e->members->data[i].p);
+        if (v->tag == PY_ANY_INT || v->tag == PY_ANY_BOOL)
+            allowed |= v->i;
+    }
+    /* named composites contribute their bits too */
+    for (long long i = 0; i < e->by_name->len; i++) {
+        PyAny *v = py_enum_member_value(
+            (PyAny *)e->by_name->data[i].p);
+        if (v->tag == PY_ANY_INT || v->tag == PY_ANY_BOOL)
+            allowed |= v->i;
+    }
+    return allowed;
+}
+static char *py_enum_flag_name(PyEnumEntry *e, long long value) {
+    if (value == 0) return py_strdup("0");
+    char *out = py_strdup("");
+    long long rest = value;
+    for (long long i = 0; i < e->members->len; i++) {
+        PyAny *m = (PyAny *)e->members->data[i].p;
+        PyAny *v = py_enum_member_value(m);
+        if (v->tag != PY_ANY_INT && v->tag != PY_ANY_BOOL)
+            continue;
+        if (v->i && (value & v->i) == v->i) {
+            const char *nm = py_enum_member_name(m);
+            if (nm) {
+                if (out[0]) out = py_str_concat(out, "|");
+                out = py_str_concat(out, nm);
+            }
+            rest &= ~v->i;
+        }
+    }
+    if (rest) {
+        char buf[40];
+        snprintf(buf, sizeof(buf), "%lld", rest);
+        if (out[0]) out = py_str_concat(out, "|");
+        out = py_str_concat(out, buf);
+    }
+    return out;
+}
+static PyAny *py_enum_flag_pseudo(PyEnumEntry *e, long long value) {
+    int mixin = e->kind == 4 ? 1 : 0;
+    char *nm = py_enum_flag_name(e, value);
+    PyAny *inst = py_enum_make_member(e, nm, py_any_int(value),
+                                      e->kind, mixin);
+    return inst;
+}
+static PYAOT_UNUSED PyAny *py_enum_lookup(PyEnumEntry *e,
+                                          PyAny *value) {
+    value = py_any_or_none(value);
+    /* exact member (including aliases/composites) */
+    for (long long i = 0; i < e->by_name->len; i++) {
+        PyAny *m = (PyAny *)e->by_name->data[i].p;
+        if (py_any_eq(py_enum_member_value(m), value)) return m;
+    }
+    if (py_enum_is_flag_kind(e->kind) &&
+            (value->tag == PY_ANY_INT ||
+             value->tag == PY_ANY_BOOL)) {
+        long long v = value->i;
+        long long allowed = py_enum_flag_allowed(e);
+        long long extra = v & ~allowed;
+        if (v < 0) extra = v;
+        if (!extra) return py_enum_flag_pseudo(e, v);
+        if (e->boundary == 2)  /* CONFORM */
+            return py_enum_flag_pseudo(e, v & allowed);
+        if (e->boundary == 4)  /* KEEP */
+            return py_enum_flag_pseudo(e, v);
+        if (e->boundary == 3) {  /* EJECT */
+            if (e->kind == 4) return py_any_int(v);
+            char *msg = py_str_concat(
+                "TypeError: ", py_str_concat(
+                    py_any_repr(value),
+                    " is not a valid Flag value"));
+            py_die(msg);
+        }
+        /* STRICT */
+        {
+            long long both = v | allowed;
+            int width = 0;
+            for (long long t = both; t > 0; t >>= 1) width++;
+            if (width < 1) width = 1;
+            char given[80], allow[80];
+            for (int i = 0; i < width && i < 70; i++) {
+                given[i] = (v >> (width - 1 - i)) & 1 ? '1' : '0';
+                allow[i] = (allowed >> (width - 1 - i)) & 1
+                    ? '1' : '0';
+            }
+            given[width < 70 ? width : 70] = '\0';
+            allow[width < 70 ? width : 70] = '\0';
+            char buf[512];
+            snprintf(buf, sizeof(buf),
+                     "ValueError: <flag '%s'> invalid value %lld\n"
+                     "    given 0b0 %s\n  allowed 0b0 %s",
+                     e->name, v, given, allow);
+            py_die(buf);
+        }
+    }
+    if (e->missing) {
+        List *args = py_list_new();
+        py_list_append_p(args, value);
+        PyAny *r = py_any_or_none(
+            py_any_call(e->missing, args, NULL));
+        if (r->tag != PY_ANY_NONE) return r;
+    }
+    {
+        char *msg = py_str_concat(
+            "ValueError: ", py_str_concat(
+                py_any_repr(value),
+                py_str_concat(" is not a valid ", e->name)));
+        py_die(msg);
+    }
+    return NULL;
+}
+static PYAOT_UNUSED PyAny *py_enum_lookup_tid(long long tid,
+                                              PyAny *value) {
+    PyEnumEntry *e = py_enum_find_tid(tid);
+    if (!e) py_die("ValueError: unknown enum class");
+    return py_enum_lookup(e, value);
+}
+static PYAOT_UNUSED PyAny *py_enum_by_name_tid(long long tid,
+                                               const char *name) {
+    PyEnumEntry *e = py_enum_find_tid(tid);
+    if (!e) py_die("KeyError: unknown enum class");
+    long long i = py_dict_find_s(e->by_name, name);
+    if (i < 0) {
+        char *msg = py_str_concat("KeyError: ",
+                                  py_any_repr(
+                                      py_any_strval(py_strdup(name))));
+        py_die(msg);
+    }
+    return (PyAny *)e->by_name->data[i].p;
+}
+static PYAOT_UNUSED List *py_enum_members_tid(long long tid) {
+    PyEnumEntry *e = py_enum_find_tid(tid);
+    if (!e) return py_list_new();
+    List *out = py_list_new();
+    for (long long i = 0; i < e->members->len; i++)
+        py_list_append_p(out, e->members->data[i].p);
+    return out;
+}
+static PYAOT_UNUSED List *py_enum_members_typed(long long tid) {
+    PyEnumEntry *e = py_enum_find_tid(tid);
+    List *out = py_list_new();
+    if (e)
+        for (long long i = 0; i < e->members->len; i++) {
+            PyAny *m = (PyAny *)e->members->data[i].p;
+            py_list_append_p(out, m ? m->p : NULL);
+        }
+    return out;
+}
+static PYAOT_UNUSED PyAny *py_enum_members_dict_tid(long long tid) {
+    PyEnumEntry *e = py_enum_find_tid(tid);
+    Dict *d = py_dict_new();
+    if (e) {
+        for (long long i = 0; i < e->all_names->len; i++) {
+            PyAny *nm = (PyAny *)e->all_names->data[i].p;
+            if (!nm || nm->tag != PY_ANY_STR) continue;
+            long long j = py_dict_find_s(e->by_name, nm->s);
+            if (j >= 0)
+                py_dict_set_sp(d, py_strdup(nm->s),
+                               e->by_name->data[j].p);
+        }
+    }
+    return py_any_container(PY_ANY_DICT, d, "str;any");
+}
+static PYAOT_UNUSED PyAny *py_enum_names_list_tid(long long tid,
+                                                  int canonical) {
+    PyEnumEntry *e = py_enum_find_tid(tid);
+    List *out = py_list_new();
+    if (e) {
+        if (canonical) {
+            for (long long i = 0; i < e->members->len; i++) {
+                const char *nm = py_enum_member_name(
+                    (PyAny *)e->members->data[i].p);
+                if (nm) py_list_append_p(out, py_any_strval(py_strdup(nm)));
+            }
+        } else {
+            for (long long i = 0; i < e->all_names->len; i++)
+                py_list_append_p(out, e->all_names->data[i].p);
+        }
+    }
+    return py_any_container(PY_ANY_LIST, out, "any");
+}
+static PYAOT_UNUSED PyAny *py_enum_value_map_tid(long long tid) {
+    PyEnumEntry *e = py_enum_find_tid(tid);
+    Dict *d = py_dict_new_kind(7);
+    if (e) {
+        for (long long i = 0; i < e->members->len; i++) {
+            PyAny *m = (PyAny *)e->members->data[i].p;
+            py_dict_set_ap(d, (void *)py_enum_member_value(m),
+                           (void *)m);
+        }
+    }
+    return py_any_container(PY_ANY_DICT, d, "any;any");
+}
+static PYAOT_UNUSED long long py_enum_len_tid(long long tid) {
+    PyEnumEntry *e = py_enum_find_tid(tid);
+    return e ? e->members->len : 0;
+}
+static PYAOT_UNUSED int py_enum_contains_tid(long long tid,
+                                             PyAny *value) {
+    PyEnumEntry *e = py_enum_find_tid(tid);
+    if (!e) return 0;
+    value = py_any_or_none(value);
+    if (value->tag == PY_ANY_CLASS) {
+        int found = 0;
+        PyAny *t = py_any_getattr_opt(value, "_enum_tid_",
+                                      &found);
+        if (found && t && (t->tag == PY_ANY_INT ||
+                           t->tag == PY_ANY_BOOL) &&
+                t->i == e->member_tid) {
+            if (py_enum_is_flag_kind(e->kind)) {
+                PyAny *v = py_enum_member_value(value);
+                return v->tag == PY_ANY_INT ||
+                       v->tag == PY_ANY_BOOL;
+            }
+            return 1;
+        }
+        return 0;
+    }
+    for (long long i = 0; i < e->members->len; i++) {
+        PyAny *m = (PyAny *)e->members->data[i].p;
+        if (py_any_eq(py_enum_member_value(m), value)) return 1;
+    }
+    return 0;
+}
+static PYAOT_UNUSED PyAny *py_enum_auto_value(
+        int kind, const char *name, long long count,
+        PyAny *prev, int has_prev) {
+    if (kind == 2) {
+        char *lower = py_strdup(name ? name : "");
+        for (char *p = lower; *p; p++)
+            if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+        return py_any_strval(lower);
+    }
+    if (py_enum_is_flag_kind(kind)) {
+        if (has_prev && prev &&
+                (prev->tag == PY_ANY_INT ||
+                 prev->tag == PY_ANY_BOOL) && prev->i > 0) {
+            long long v = 1;
+            while (v <= prev->i) v <<= 1;
+            return py_any_int(v);
+        }
+        return py_any_int(1);
+    }
+    if (has_prev && prev &&
+            (prev->tag == PY_ANY_INT ||
+             prev->tag == PY_ANY_BOOL))
+        return py_any_int(prev->i + 1);
+    (void)count;
+    return py_any_int(1);
+}
+static PYAOT_UNUSED PyAny *py_enum_flag_op(PyAny *self,
+                                           PyAny *other, int op) {
+    self = py_any_or_none(self);
+    int found = 0;
+    PyAny *tid_a = py_any_getattr_opt(self, "_enum_tid_", &found);
+    long long tid = found && tid_a ? tid_a->i : 0;
+    PyEnumEntry *e = py_enum_find_tid(tid);
+    PyAny *sv = py_enum_member_value(self);
+    long long a = (sv->tag == PY_ANY_INT ||
+                   sv->tag == PY_ANY_BOOL) ? sv->i : 0;
+    long long b = 0;
+    if (op != 3) {
+        other = py_any_or_none(other);
+        if (other->tag == PY_ANY_CLASS) {
+            int f2 = 0;
+            PyAny *ot = py_any_getattr_opt(other, "_enum_tid_",
+                                           &f2);
+            if (!f2 || !ot || ot->i != tid) {
+                py_die("TypeError: unsupported operand type(s) "
+                       "for flag operation");
+            }
+            PyAny *ov = py_enum_member_value(other);
+            b = (ov->tag == PY_ANY_INT ||
+                 ov->tag == PY_ANY_BOOL) ? ov->i : 0;
+        } else if (other->tag == PY_ANY_INT ||
+                   other->tag == PY_ANY_BOOL) {
+            if (e && e->kind != 4)
+                py_die("TypeError: unsupported operand type(s) "
+                       "for |: 'Flag' and 'int'");
+            b = other->i;
+        } else {
+            py_die("TypeError: unsupported operand type(s) "
+                   "for flag operation");
+        }
+    }
+    long long r;
+    if (op == 0) r = a | b;
+    else if (op == 1) r = a & b;
+    else if (op == 2) r = a ^ b;
+    else {
+        long long allowed = e ? py_enum_flag_allowed(e) : a;
+        r = allowed & ~a;
+    }
+    if (!e) return py_any_int(r);
+    /* exact named member/composite wins (identity) */
+    for (long long i = 0; i < e->by_name->len; i++) {
+        PyAny *m = (PyAny *)e->by_name->data[i].p;
+        PyAny *v = py_enum_member_value(m);
+        if ((v->tag == PY_ANY_INT || v->tag == PY_ANY_BOOL) &&
+                v->i == r)
+            return m;
+    }
+    return py_enum_flag_pseudo(e, r);
+}
+static PYAOT_UNUSED PyAny *py_enum_flag_members(PyAny *self) {
+    self = py_any_or_none(self);
+    int found = 0;
+    PyAny *tid_a = py_any_getattr_opt(self, "_enum_tid_", &found);
+    PyEnumEntry *e = found && tid_a
+        ? py_enum_find_tid(tid_a->i) : NULL;
+    List *out = py_list_new();
+    if (!e) return py_any_container(PY_ANY_LIST, out, "any");
+    PyAny *sv = py_enum_member_value(self);
+    long long v = (sv->tag == PY_ANY_INT ||
+                   sv->tag == PY_ANY_BOOL) ? sv->i : 0;
+    for (long long i = 0; i < e->members->len; i++) {
+        PyAny *m = (PyAny *)e->members->data[i].p;
+        PyAny *mv = py_enum_member_value(m);
+        if ((mv->tag == PY_ANY_INT || mv->tag == PY_ANY_BOOL) &&
+                mv->i && (v & mv->i) == mv->i)
+            py_list_append_p(out, m);
+    }
+    return py_any_container(PY_ANY_LIST, out, "any");
+}
+static PYAOT_UNUSED void py_enum_check_unique(PyAny *cls) {
+    PyEnumEntry *e = py_enum_find_cls(cls);
+    if (!e) return;
+    for (long long i = 0; i < e->all_names->len; i++) {
+        PyAny *nm = (PyAny *)e->all_names->data[i].p;
+        if (!nm || nm->tag != PY_ANY_STR) continue;
+        long long j = py_dict_find_s(e->by_name, nm->s);
+        if (j < 0) continue;
+        PyAny *m = (PyAny *)e->by_name->data[j].p;
+        const char *canonical = py_enum_member_name(m);
+        if (canonical && strcmp(canonical, nm->s) != 0) {
+            char *msg = py_str_concat(
+                "ValueError: duplicate values found in <enum '",
+                py_str_concat(e->name, py_str_concat(
+                    "'>: ", py_str_concat(
+                        nm->s, py_str_concat(" -> ",
+                                             canonical)))));
+            py_die(msg);
+        }
+    }
+}
+static PYAOT_UNUSED void py_enum_set_boundary(PyAny *cls,
+                                              long long code) {
+    PyEnumEntry *e = py_enum_find_cls(cls);
+    if (e && code) e->boundary = (int)code;
+}
+static PYAOT_UNUSED PyAny *py_enum_class_by_tid(long long tid) {
+    PyEnumEntry *e = py_enum_find_tid(tid);
+    if (e && e->cls) return e->cls;
+    return py_any_none();
+}
+static PYAOT_UNUSED void py_enum_verify(PyAny *cls,
+                                        long long code) {
+    /* verify(STRICT/KEEP/CONFORM/EJECT) only checks the boundary
+       already in force (it does not set it); UNIQUE/CONTINUOUS
+       check aliases / missing int values. */
+    PyEnumEntry *e = py_enum_find_cls(cls);
+    if (!e) return;
+    if (code == 6) {  /* UNIQUE */
+        for (long long i = 0; i < e->all_names->len; i++) {
+            PyAny *nm = (PyAny *)e->all_names->data[i].p;
+            if (!nm || nm->tag != PY_ANY_STR) continue;
+            long long j = py_dict_find_s(e->by_name, nm->s);
+            if (j < 0) continue;
+            PyAny *m = (PyAny *)e->by_name->data[j].p;
+            const char *canonical = py_enum_member_name(m);
+            if (canonical && strcmp(canonical, nm->s) != 0) {
+                char *msg = py_str_concat(
+                    "ValueError: aliases found in <enum '",
+                    py_str_concat(e->name, py_str_concat(
+                        "'>: ", py_str_concat(
+                            nm->s, py_str_concat(
+                                " -> ", canonical)))));
+                py_die(msg);
+            }
+        }
+    } else if (code == 5) {  /* CONTINUOUS */
+        long long lo = 0, hi = 0;
+        int have = 0;
+        for (long long i = 0; i < e->members->len; i++) {
+            PyAny *v = py_enum_member_value(
+                (PyAny *)e->members->data[i].p);
+            if (v->tag != PY_ANY_INT && v->tag != PY_ANY_BOOL)
+                return;
+            long long x = v->i;
+            if (!have || x < lo) lo = x;
+            if (!have || x > hi) hi = x;
+            have = 1;
+        }
+        if (!have) return;
+        char *missing = NULL;
+        for (long long x = lo; x <= hi; x++) {
+            int found = 0;
+            for (long long i = 0; i < e->members->len; i++) {
+                PyAny *v = py_enum_member_value(
+                    (PyAny *)e->members->data[i].p);
+                if (v->i == x) { found = 1; break; }
+            }
+            if (!found) {
+                char buf[32];
+                snprintf(buf, sizeof buf, "%lld", x);
+                missing = missing
+                    ? py_str_concat(missing,
+                                    py_str_concat(", ", buf))
+                    : py_strdup(buf);
+            }
+        }
+        if (missing) {
+            char *msg = py_str_concat(
+                "ValueError: invalid enum '",
+                py_str_concat(e->name, py_str_concat(
+                    "': missing values ", missing)));
+            py_die(msg);
+        }
+    }
+}
+static PYAOT_UNUSED PyAny *py_enum_class_repr(PyAny *cls) {
+    PyEnumEntry *e = py_enum_find_cls(cls);
+    if (!e) return NULL;
+    const char *tag = py_enum_is_flag_kind(e->kind)
+        ? "flag" : "enum";
+    char *s = py_str_concat("<", py_str_concat(
+        tag, py_str_concat(" '", py_str_concat(
+            e->name, "'>"))));
+    return py_any_strval(s);
+}
+static PYAOT_UNUSED int py_enum_is_class(PyAny *cls) {
+    return py_enum_find_cls(cls) != NULL;
+}
+
+static PYAOT_UNUSED List *py_enum_members_cls(PyAny *cls) {
+    PyEnumEntry *e = py_enum_find_cls(cls);
+    List *out = py_list_new();
+    if (e)
+        for (long long i = 0; i < e->members->len; i++)
+            py_list_append_p(out, e->members->data[i].p);
+    return out;
+}
+static PYAOT_UNUSED long long py_enum_len_cls(PyAny *cls) {
+    PyEnumEntry *e = py_enum_find_cls(cls);
+    return e ? e->members->len : 0;
+}
+static PYAOT_UNUSED int py_enum_contains_cls(PyAny *cls,
+                                             PyAny *value) {
+    PyEnumEntry *e = py_enum_find_cls(cls);
+    if (!e) return 0;
+    return py_enum_contains_tid(e->member_tid, value);
+}
+static PYAOT_UNUSED PyAny *py_enum_by_name_cls(PyAny *cls,
+                                               const char *name) {
+    PyEnumEntry *e = py_enum_find_cls(cls);
+    if (!e) py_die("KeyError: unknown enum class");
+    long long i = py_dict_find_s(e->by_name, name);
+    if (i < 0) {
+        char *msg = py_str_concat("KeyError: ",
+            py_any_repr(py_any_strval(py_strdup(name))));
+        py_die(msg);
+    }
+    return (PyAny *)e->by_name->data[i].p;
+}
+static PYAOT_UNUSED PyAny *py_enum_getattr_cls(PyAny *cls,
+                                               const char *name,
+                                               int *found) {
+    *found = 0;
+    PyEnumEntry *e = py_enum_find_cls(cls);
+    if (!e) return NULL;
+    if (strcmp(name, "__members__") == 0 ||
+            strcmp(name, "_member_map_") == 0) {
+        *found = 1;
+        return py_enum_members_dict_tid(e->member_tid);
+    }
+    if (strcmp(name, "_value2member_map_") == 0) {
+        *found = 1;
+        return py_enum_value_map_tid(e->member_tid);
+    }
+    if (strcmp(name, "_member_names_") == 0) {
+        *found = 1;
+        return py_enum_names_list_tid(e->member_tid, 1);
+    }
+    if (strcmp(name, "_all_member_names_") == 0) {
+        *found = 1;
+        return py_enum_names_list_tid(e->member_tid, 0);
+    }
+    return NULL;
+}
+static PYAOT_UNUSED int py_enum_value_matches_mixin(
+        PyAny *value, int mixin) {
+    value = py_any_or_none(value);
+    if (mixin == 1)
+        return value->tag == PY_ANY_INT ||
+               value->tag == PY_ANY_BOOL;
+    if (mixin == 2) return value->tag == PY_ANY_STR;
+    if (mixin == 3) return value->tag == PY_ANY_TUPLE;
+    if (mixin == 4)
+        return value->tag == PY_ANY_FLOAT ||
+               value->tag == PY_ANY_INT;
+    if (mixin == 5) return value->tag == PY_ANY_BYTES;
+    return 0;
+}
+static PYAOT_UNUSED int py_enum_is_auto(PyAny *value) {
+    value = py_any_or_none(value);
+    if (value->tag != PY_ANY_CLASS) return 0;
+    int found = 0;
+    PyAny *v = py_any_getattr_opt(value, "_pyaot_auto", &found);
+    return found && v && py_any_truthy(v);
+}
+static PYAOT_UNUSED PyAny *py_enum_find_alias(List *distinct,
+                                              PyAny *value) {
+    for (long long i = 0; i < distinct->len; i++) {
+        PyAny *m = (PyAny *)distinct->data[i].p;
+        if (py_any_eq(py_enum_member_value(m), value)) return m;
+    }
+    return NULL;
+}
+static PYAOT_UNUSED void py_enum_make_global(PyAny *cls) {
+    (void)cls;  /* native classes: compiler injects module vars */
+}
+static PYAOT_UNUSED PyAny *py_enum_call_class(PyAny *cls,
+                                              List *args,
+                                              Dict *kwargs) {
+    PyEnumEntry *e = py_enum_find_cls(cls);
+    if (!e) return NULL;
+    if (e->is_base) return NULL;  /* functional API / construct */
+    if (!args || args->len != 1 || (kwargs && kwargs->len))
+        py_die("TypeError: enum lookup takes exactly one value");
+    return py_enum_lookup(e, (PyAny *)args->data[0].p);
 }
 static PYAOT_UNUSED int py_any_issubclass_any(PyAny *sub,
                                               PyAny *sup) {
@@ -14331,6 +15177,879 @@ static PYAOT_UNUSED List *py_crypto_pbkdf2(PyBytes *password,
     free(out);
     return result;
 }
+/* _pyaot_ctypes: real dlopen/dlsym + foreign calls for the
+   ctypes shim.  Calls go through libffi when it can be
+   dlopen()ed (ffi_prep_cif/ffi_call, incl. variadic via
+   ffi_prep_cif_var and closures for callbacks); otherwise a
+   generated trampoline switch covers int/pointer/double
+   arguments (<= 6) on the register-based ABIs pyaot targets.
+   Struct-by-value arguments/returns are not supported (the
+   shim raises).  Kind codes are comma-separated: i1/i2/i4/i8,
+   u1/u2/u4/u8, p (pointer), d (double), f (float); return
+   kinds add v (void).  Argument values arrive as a
+   space-separated token string (integers decimal, floats as
+   their bit patterns) and the result is returned the same
+   way; a leading '!' marks an error message. */
+static char py_ct_errbuf[512];
+static void *py_ct_ffi_handle;
+static int py_ct_ffi_tried;
+typedef struct {
+    void *prep_cif;
+    void *prep_cif_var;
+    void *call;
+    void *closure_alloc;
+    void *closure_free;
+    void *prep_closure_loc;
+    void *type_void;
+    void *type_sint8;
+    void *type_sint16;
+    void *type_sint32;
+    void *type_sint64;
+    void *type_uint8;
+    void *type_uint16;
+    void *type_uint32;
+    void *type_uint64;
+    void *type_float;
+    void *type_double;
+    void *type_pointer;
+} PyCtFfi;
+static PyCtFfi py_ct_ffi;
+static int py_ct_load_ffi(void) {
+    if (py_ct_ffi_tried) return py_ct_ffi_handle != NULL;
+    py_ct_ffi_tried = 1;
+    const char *names[] = {"libffi.so.8", "libffi.so.7",
+                           "libffi.so.6", "libffi.so",
+                           "libffi.dylib", NULL};
+    for (int i = 0; names[i]; i++) {
+        py_ct_ffi_handle = dlopen(names[i], RTLD_NOW);
+        if (py_ct_ffi_handle) break;
+    }
+    if (!py_ct_ffi_handle) return 0;
+#define PY_CT_SYM(field, sym) \
+    py_ct_ffi.field = dlsym(py_ct_ffi_handle, sym)
+    PY_CT_SYM(prep_cif, "ffi_prep_cif");
+    PY_CT_SYM(prep_cif_var, "ffi_prep_cif_var");
+    PY_CT_SYM(call, "ffi_call");
+    PY_CT_SYM(closure_alloc, "ffi_closure_alloc");
+    PY_CT_SYM(closure_free, "ffi_closure_free");
+    PY_CT_SYM(prep_closure_loc, "ffi_prep_closure_loc");
+    PY_CT_SYM(type_void, "ffi_type_void");
+    PY_CT_SYM(type_sint8, "ffi_type_sint8");
+    PY_CT_SYM(type_sint16, "ffi_type_sint16");
+    PY_CT_SYM(type_sint32, "ffi_type_sint32");
+    PY_CT_SYM(type_sint64, "ffi_type_sint64");
+    PY_CT_SYM(type_uint8, "ffi_type_uint8");
+    PY_CT_SYM(type_uint16, "ffi_type_uint16");
+    PY_CT_SYM(type_uint32, "ffi_type_uint32");
+    PY_CT_SYM(type_uint64, "ffi_type_uint64");
+    PY_CT_SYM(type_float, "ffi_type_float");
+    PY_CT_SYM(type_double, "ffi_type_double");
+    PY_CT_SYM(type_pointer, "ffi_type_pointer");
+#undef PY_CT_SYM
+    if (!py_ct_ffi.prep_cif || !py_ct_ffi.call ||
+        !py_ct_ffi.type_void || !py_ct_ffi.type_sint64 ||
+        !py_ct_ffi.type_double || !py_ct_ffi.type_pointer) {
+        py_ct_ffi_handle = NULL;
+        return 0;
+    }
+    return 1;
+}
+#if defined(__x86_64__)
+#define PY_CT_FFI_ABI 3 /* FFI_UNIX64 == FFI_DEFAULT_ABI */
+#elif defined(__aarch64__)
+#define PY_CT_FFI_ABI 1 /* FFI_SYSV == FFI_DEFAULT_ABI */
+#elif defined(__i386__)
+#define PY_CT_FFI_ABI 2 /* FFI_SYSV */
+#else
+#define PY_CT_FFI_ABI 0
+#endif
+static void *py_ct_ffi_type(const char *kind) {
+    if (kind[0] == 'v') return py_ct_ffi.type_void;
+    if (kind[0] == 'p') return py_ct_ffi.type_pointer;
+    if (kind[0] == 'd') return py_ct_ffi.type_double;
+    if (kind[0] == 'f') return py_ct_ffi.type_float;
+    int size = kind[1] - '0';
+    if (kind[0] == 'u') {
+        if (size == 1) return py_ct_ffi.type_uint8;
+        if (size == 2) return py_ct_ffi.type_uint16;
+        if (size == 4) return py_ct_ffi.type_uint32;
+        return py_ct_ffi.type_uint64;
+    }
+    if (size == 1) return py_ct_ffi.type_sint8;
+    if (size == 2) return py_ct_ffi.type_sint16;
+    if (size == 4) return py_ct_ffi.type_sint32;
+    return py_ct_ffi.type_sint64;
+}
+static int py_ct_parse_kinds(const char *kinds, char out[][4],
+                             int max) {
+    int n = 0;
+    const char *p = kinds;
+    while (*p) {
+        if (n >= max) return -1;
+        int len = 0;
+        while (p[len] && p[len] != ',' && len < 3) len++;
+        memcpy(out[n], p, (size_t)len);
+        out[n][len] = 0;
+        n++;
+        p += len;
+        if (*p == ',') p++;
+    }
+    return n;
+}
+static PYAOT_UNUSED long long py_ct_dlopen(const char *name,
+                                            long long mode) {
+    void *h = dlopen(name && *name ? name : NULL,
+                     mode ? (int)mode : RTLD_NOW);
+    return (long long)(uintptr_t)h;
+}
+static PYAOT_UNUSED long long py_ct_dlsym(long long handle,
+                                           const char *name) {
+    void *p = dlsym((void *)(uintptr_t)handle, name);
+    return (long long)(uintptr_t)p;
+}
+static PYAOT_UNUSED char *py_ct_dlerror(void) {
+    const char *e = dlerror();
+    return py_strdup(e ? e : "");
+}
+static PYAOT_UNUSED long long py_ct_dlclose(long long handle) {
+    return dlclose((void *)(uintptr_t)handle);
+}
+static PYAOT_UNUSED long long py_ct_alloc(long long size) {
+    void *p = calloc(1, (size_t)(size > 0 ? size : 1));
+    if (!p) py_die("MemoryError");
+    return (long long)(uintptr_t)p;
+}
+static PYAOT_UNUSED void py_ct_free(long long addr) {
+    free((void *)(uintptr_t)addr);
+}
+static PYAOT_UNUSED PyBytes *py_ct_read(long long addr,
+                                        long long size) {
+    if (!addr || size < 0)
+        return py_bytes_new(NULL, 0, 0);
+    return py_bytes_new((const unsigned char *)(uintptr_t)addr,
+                        size, 0);
+}
+static PYAOT_UNUSED void py_ct_write(long long addr,
+                                     PyBytes *data) {
+    if (addr && data && data->len)
+        memcpy((void *)(uintptr_t)addr, data->data,
+               (size_t)data->len);
+}
+static PYAOT_UNUSED long long py_ct_read_int(long long addr,
+                                             long long size,
+                                             long long is_signed) {
+    unsigned long long v = 0;
+    if (!addr) return 0;
+    memcpy(&v, (void *)(uintptr_t)addr,
+           (size_t)(size < 8 ? size : 8));
+    if (is_signed && size < 8) {
+        int shift = (int)(64 - size * 8);
+        return (long long)(v << shift) >> shift;
+    }
+    return (long long)v;
+}
+static PYAOT_UNUSED void py_ct_write_int(long long addr,
+                                         long long size,
+                                         long long value) {
+    if (!addr) return;
+    memcpy((void *)(uintptr_t)addr, &value,
+           (size_t)(size < 8 ? size : 8));
+}
+static PYAOT_UNUSED double py_ct_read_float(long long addr,
+                                            long long size) {
+    if (!addr) return 0.0;
+    if (size == 4) {
+        float f;
+        memcpy(&f, (void *)(uintptr_t)addr, 4);
+        return (double)f;
+    }
+    double d;
+    memcpy(&d, (void *)(uintptr_t)addr, 8);
+    return d;
+}
+static PYAOT_UNUSED void py_ct_write_float(long long addr,
+                                           long long size,
+                                           double value) {
+    if (!addr) return;
+    if (size == 4) {
+        float f = (float)value;
+        memcpy((void *)(uintptr_t)addr, &f, 4);
+    } else {
+        memcpy((void *)(uintptr_t)addr, &value, 8);
+    }
+}
+static PYAOT_UNUSED long long py_ct_errno(void) {
+    return (long long)errno;
+}
+static PYAOT_UNUSED void py_ct_set_errno(long long value) {
+    errno = (int)value;
+}
+static PYAOT_UNUSED PyBytes *py_ct_string_at(long long addr,
+                                             long long size) {
+    if (!addr) return py_bytes_new(NULL, 0, 0);
+    const char *s = (const char *)(uintptr_t)addr;
+    long long n = size >= 0 ? size : (long long)strlen(s);
+    return py_bytes_new((const unsigned char *)s, n, 0);
+}
+static int py_ct_tramp_i(void *fn, const char *kinds,
+        long long *iv, double *dv, long long *ri, double *rd) {
+    int n = (int)strlen(kinds);
+    if (n > 6) return 0;
+    for (int i = 0; i < n; i++)
+        if (kinds[i] != 'i' && kinds[i] != 'd') return 0;
+    int key = n << 8;
+    for (int i = 0; i < n; i++)
+        if (kinds[i] == 'd') key |= 1 << i;
+    switch (key) {
+    case 0: *ri = ((long long (*)(void))fn)(); return 1;
+    case 256: *ri = ((long long (*)(long long))fn)(iv[0]); return 1;
+    case 257: *ri = ((long long (*)(double))fn)(dv[0]); return 1;
+    case 512: *ri = ((long long (*)(long long, long long))fn)(iv[0], iv[1]); return 1;
+    case 513: *ri = ((long long (*)(double, long long))fn)(dv[0], iv[1]); return 1;
+    case 514: *ri = ((long long (*)(long long, double))fn)(iv[0], dv[1]); return 1;
+    case 515: *ri = ((long long (*)(double, double))fn)(dv[0], dv[1]); return 1;
+    case 768: *ri = ((long long (*)(long long, long long, long long))fn)(iv[0], iv[1], iv[2]); return 1;
+    case 769: *ri = ((long long (*)(double, long long, long long))fn)(dv[0], iv[1], iv[2]); return 1;
+    case 770: *ri = ((long long (*)(long long, double, long long))fn)(iv[0], dv[1], iv[2]); return 1;
+    case 771: *ri = ((long long (*)(double, double, long long))fn)(dv[0], dv[1], iv[2]); return 1;
+    case 772: *ri = ((long long (*)(long long, long long, double))fn)(iv[0], iv[1], dv[2]); return 1;
+    case 773: *ri = ((long long (*)(double, long long, double))fn)(dv[0], iv[1], dv[2]); return 1;
+    case 774: *ri = ((long long (*)(long long, double, double))fn)(iv[0], dv[1], dv[2]); return 1;
+    case 775: *ri = ((long long (*)(double, double, double))fn)(dv[0], dv[1], dv[2]); return 1;
+    case 1024: *ri = ((long long (*)(long long, long long, long long, long long))fn)(iv[0], iv[1], iv[2], iv[3]); return 1;
+    case 1025: *ri = ((long long (*)(double, long long, long long, long long))fn)(dv[0], iv[1], iv[2], iv[3]); return 1;
+    case 1026: *ri = ((long long (*)(long long, double, long long, long long))fn)(iv[0], dv[1], iv[2], iv[3]); return 1;
+    case 1027: *ri = ((long long (*)(double, double, long long, long long))fn)(dv[0], dv[1], iv[2], iv[3]); return 1;
+    case 1028: *ri = ((long long (*)(long long, long long, double, long long))fn)(iv[0], iv[1], dv[2], iv[3]); return 1;
+    case 1029: *ri = ((long long (*)(double, long long, double, long long))fn)(dv[0], iv[1], dv[2], iv[3]); return 1;
+    case 1030: *ri = ((long long (*)(long long, double, double, long long))fn)(iv[0], dv[1], dv[2], iv[3]); return 1;
+    case 1031: *ri = ((long long (*)(double, double, double, long long))fn)(dv[0], dv[1], dv[2], iv[3]); return 1;
+    case 1032: *ri = ((long long (*)(long long, long long, long long, double))fn)(iv[0], iv[1], iv[2], dv[3]); return 1;
+    case 1033: *ri = ((long long (*)(double, long long, long long, double))fn)(dv[0], iv[1], iv[2], dv[3]); return 1;
+    case 1034: *ri = ((long long (*)(long long, double, long long, double))fn)(iv[0], dv[1], iv[2], dv[3]); return 1;
+    case 1035: *ri = ((long long (*)(double, double, long long, double))fn)(dv[0], dv[1], iv[2], dv[3]); return 1;
+    case 1036: *ri = ((long long (*)(long long, long long, double, double))fn)(iv[0], iv[1], dv[2], dv[3]); return 1;
+    case 1037: *ri = ((long long (*)(double, long long, double, double))fn)(dv[0], iv[1], dv[2], dv[3]); return 1;
+    case 1038: *ri = ((long long (*)(long long, double, double, double))fn)(iv[0], dv[1], dv[2], dv[3]); return 1;
+    case 1039: *ri = ((long long (*)(double, double, double, double))fn)(dv[0], dv[1], dv[2], dv[3]); return 1;
+    case 1280: *ri = ((long long (*)(long long, long long, long long, long long, long long))fn)(iv[0], iv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1281: *ri = ((long long (*)(double, long long, long long, long long, long long))fn)(dv[0], iv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1282: *ri = ((long long (*)(long long, double, long long, long long, long long))fn)(iv[0], dv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1283: *ri = ((long long (*)(double, double, long long, long long, long long))fn)(dv[0], dv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1284: *ri = ((long long (*)(long long, long long, double, long long, long long))fn)(iv[0], iv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1285: *ri = ((long long (*)(double, long long, double, long long, long long))fn)(dv[0], iv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1286: *ri = ((long long (*)(long long, double, double, long long, long long))fn)(iv[0], dv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1287: *ri = ((long long (*)(double, double, double, long long, long long))fn)(dv[0], dv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1288: *ri = ((long long (*)(long long, long long, long long, double, long long))fn)(iv[0], iv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1289: *ri = ((long long (*)(double, long long, long long, double, long long))fn)(dv[0], iv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1290: *ri = ((long long (*)(long long, double, long long, double, long long))fn)(iv[0], dv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1291: *ri = ((long long (*)(double, double, long long, double, long long))fn)(dv[0], dv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1292: *ri = ((long long (*)(long long, long long, double, double, long long))fn)(iv[0], iv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1293: *ri = ((long long (*)(double, long long, double, double, long long))fn)(dv[0], iv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1294: *ri = ((long long (*)(long long, double, double, double, long long))fn)(iv[0], dv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1295: *ri = ((long long (*)(double, double, double, double, long long))fn)(dv[0], dv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1296: *ri = ((long long (*)(long long, long long, long long, long long, double))fn)(iv[0], iv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1297: *ri = ((long long (*)(double, long long, long long, long long, double))fn)(dv[0], iv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1298: *ri = ((long long (*)(long long, double, long long, long long, double))fn)(iv[0], dv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1299: *ri = ((long long (*)(double, double, long long, long long, double))fn)(dv[0], dv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1300: *ri = ((long long (*)(long long, long long, double, long long, double))fn)(iv[0], iv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1301: *ri = ((long long (*)(double, long long, double, long long, double))fn)(dv[0], iv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1302: *ri = ((long long (*)(long long, double, double, long long, double))fn)(iv[0], dv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1303: *ri = ((long long (*)(double, double, double, long long, double))fn)(dv[0], dv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1304: *ri = ((long long (*)(long long, long long, long long, double, double))fn)(iv[0], iv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1305: *ri = ((long long (*)(double, long long, long long, double, double))fn)(dv[0], iv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1306: *ri = ((long long (*)(long long, double, long long, double, double))fn)(iv[0], dv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1307: *ri = ((long long (*)(double, double, long long, double, double))fn)(dv[0], dv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1308: *ri = ((long long (*)(long long, long long, double, double, double))fn)(iv[0], iv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1309: *ri = ((long long (*)(double, long long, double, double, double))fn)(dv[0], iv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1310: *ri = ((long long (*)(long long, double, double, double, double))fn)(iv[0], dv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1311: *ri = ((long long (*)(double, double, double, double, double))fn)(dv[0], dv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1536: *ri = ((long long (*)(long long, long long, long long, long long, long long, long long))fn)(iv[0], iv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1537: *ri = ((long long (*)(double, long long, long long, long long, long long, long long))fn)(dv[0], iv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1538: *ri = ((long long (*)(long long, double, long long, long long, long long, long long))fn)(iv[0], dv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1539: *ri = ((long long (*)(double, double, long long, long long, long long, long long))fn)(dv[0], dv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1540: *ri = ((long long (*)(long long, long long, double, long long, long long, long long))fn)(iv[0], iv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1541: *ri = ((long long (*)(double, long long, double, long long, long long, long long))fn)(dv[0], iv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1542: *ri = ((long long (*)(long long, double, double, long long, long long, long long))fn)(iv[0], dv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1543: *ri = ((long long (*)(double, double, double, long long, long long, long long))fn)(dv[0], dv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1544: *ri = ((long long (*)(long long, long long, long long, double, long long, long long))fn)(iv[0], iv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1545: *ri = ((long long (*)(double, long long, long long, double, long long, long long))fn)(dv[0], iv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1546: *ri = ((long long (*)(long long, double, long long, double, long long, long long))fn)(iv[0], dv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1547: *ri = ((long long (*)(double, double, long long, double, long long, long long))fn)(dv[0], dv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1548: *ri = ((long long (*)(long long, long long, double, double, long long, long long))fn)(iv[0], iv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1549: *ri = ((long long (*)(double, long long, double, double, long long, long long))fn)(dv[0], iv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1550: *ri = ((long long (*)(long long, double, double, double, long long, long long))fn)(iv[0], dv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1551: *ri = ((long long (*)(double, double, double, double, long long, long long))fn)(dv[0], dv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1552: *ri = ((long long (*)(long long, long long, long long, long long, double, long long))fn)(iv[0], iv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1553: *ri = ((long long (*)(double, long long, long long, long long, double, long long))fn)(dv[0], iv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1554: *ri = ((long long (*)(long long, double, long long, long long, double, long long))fn)(iv[0], dv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1555: *ri = ((long long (*)(double, double, long long, long long, double, long long))fn)(dv[0], dv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1556: *ri = ((long long (*)(long long, long long, double, long long, double, long long))fn)(iv[0], iv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1557: *ri = ((long long (*)(double, long long, double, long long, double, long long))fn)(dv[0], iv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1558: *ri = ((long long (*)(long long, double, double, long long, double, long long))fn)(iv[0], dv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1559: *ri = ((long long (*)(double, double, double, long long, double, long long))fn)(dv[0], dv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1560: *ri = ((long long (*)(long long, long long, long long, double, double, long long))fn)(iv[0], iv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1561: *ri = ((long long (*)(double, long long, long long, double, double, long long))fn)(dv[0], iv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1562: *ri = ((long long (*)(long long, double, long long, double, double, long long))fn)(iv[0], dv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1563: *ri = ((long long (*)(double, double, long long, double, double, long long))fn)(dv[0], dv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1564: *ri = ((long long (*)(long long, long long, double, double, double, long long))fn)(iv[0], iv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1565: *ri = ((long long (*)(double, long long, double, double, double, long long))fn)(dv[0], iv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1566: *ri = ((long long (*)(long long, double, double, double, double, long long))fn)(iv[0], dv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1567: *ri = ((long long (*)(double, double, double, double, double, long long))fn)(dv[0], dv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1568: *ri = ((long long (*)(long long, long long, long long, long long, long long, double))fn)(iv[0], iv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1569: *ri = ((long long (*)(double, long long, long long, long long, long long, double))fn)(dv[0], iv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1570: *ri = ((long long (*)(long long, double, long long, long long, long long, double))fn)(iv[0], dv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1571: *ri = ((long long (*)(double, double, long long, long long, long long, double))fn)(dv[0], dv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1572: *ri = ((long long (*)(long long, long long, double, long long, long long, double))fn)(iv[0], iv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1573: *ri = ((long long (*)(double, long long, double, long long, long long, double))fn)(dv[0], iv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1574: *ri = ((long long (*)(long long, double, double, long long, long long, double))fn)(iv[0], dv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1575: *ri = ((long long (*)(double, double, double, long long, long long, double))fn)(dv[0], dv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1576: *ri = ((long long (*)(long long, long long, long long, double, long long, double))fn)(iv[0], iv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1577: *ri = ((long long (*)(double, long long, long long, double, long long, double))fn)(dv[0], iv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1578: *ri = ((long long (*)(long long, double, long long, double, long long, double))fn)(iv[0], dv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1579: *ri = ((long long (*)(double, double, long long, double, long long, double))fn)(dv[0], dv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1580: *ri = ((long long (*)(long long, long long, double, double, long long, double))fn)(iv[0], iv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1581: *ri = ((long long (*)(double, long long, double, double, long long, double))fn)(dv[0], iv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1582: *ri = ((long long (*)(long long, double, double, double, long long, double))fn)(iv[0], dv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1583: *ri = ((long long (*)(double, double, double, double, long long, double))fn)(dv[0], dv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1584: *ri = ((long long (*)(long long, long long, long long, long long, double, double))fn)(iv[0], iv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1585: *ri = ((long long (*)(double, long long, long long, long long, double, double))fn)(dv[0], iv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1586: *ri = ((long long (*)(long long, double, long long, long long, double, double))fn)(iv[0], dv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1587: *ri = ((long long (*)(double, double, long long, long long, double, double))fn)(dv[0], dv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1588: *ri = ((long long (*)(long long, long long, double, long long, double, double))fn)(iv[0], iv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1589: *ri = ((long long (*)(double, long long, double, long long, double, double))fn)(dv[0], iv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1590: *ri = ((long long (*)(long long, double, double, long long, double, double))fn)(iv[0], dv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1591: *ri = ((long long (*)(double, double, double, long long, double, double))fn)(dv[0], dv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1592: *ri = ((long long (*)(long long, long long, long long, double, double, double))fn)(iv[0], iv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1593: *ri = ((long long (*)(double, long long, long long, double, double, double))fn)(dv[0], iv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1594: *ri = ((long long (*)(long long, double, long long, double, double, double))fn)(iv[0], dv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1595: *ri = ((long long (*)(double, double, long long, double, double, double))fn)(dv[0], dv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1596: *ri = ((long long (*)(long long, long long, double, double, double, double))fn)(iv[0], iv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1597: *ri = ((long long (*)(double, long long, double, double, double, double))fn)(dv[0], iv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1598: *ri = ((long long (*)(long long, double, double, double, double, double))fn)(iv[0], dv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1599: *ri = ((long long (*)(double, double, double, double, double, double))fn)(dv[0], dv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    }
+    return 0;
+}
+static int py_ct_tramp_d(void *fn, const char *kinds,
+        long long *iv, double *dv, long long *ri, double *rd) {
+    int n = (int)strlen(kinds);
+    if (n > 6) return 0;
+    for (int i = 0; i < n; i++)
+        if (kinds[i] != 'i' && kinds[i] != 'd') return 0;
+    int key = n << 8;
+    for (int i = 0; i < n; i++)
+        if (kinds[i] == 'd') key |= 1 << i;
+    switch (key) {
+    case 0: *rd = ((double (*)(void))fn)(); return 1;
+    case 256: *rd = ((double (*)(long long))fn)(iv[0]); return 1;
+    case 257: *rd = ((double (*)(double))fn)(dv[0]); return 1;
+    case 512: *rd = ((double (*)(long long, long long))fn)(iv[0], iv[1]); return 1;
+    case 513: *rd = ((double (*)(double, long long))fn)(dv[0], iv[1]); return 1;
+    case 514: *rd = ((double (*)(long long, double))fn)(iv[0], dv[1]); return 1;
+    case 515: *rd = ((double (*)(double, double))fn)(dv[0], dv[1]); return 1;
+    case 768: *rd = ((double (*)(long long, long long, long long))fn)(iv[0], iv[1], iv[2]); return 1;
+    case 769: *rd = ((double (*)(double, long long, long long))fn)(dv[0], iv[1], iv[2]); return 1;
+    case 770: *rd = ((double (*)(long long, double, long long))fn)(iv[0], dv[1], iv[2]); return 1;
+    case 771: *rd = ((double (*)(double, double, long long))fn)(dv[0], dv[1], iv[2]); return 1;
+    case 772: *rd = ((double (*)(long long, long long, double))fn)(iv[0], iv[1], dv[2]); return 1;
+    case 773: *rd = ((double (*)(double, long long, double))fn)(dv[0], iv[1], dv[2]); return 1;
+    case 774: *rd = ((double (*)(long long, double, double))fn)(iv[0], dv[1], dv[2]); return 1;
+    case 775: *rd = ((double (*)(double, double, double))fn)(dv[0], dv[1], dv[2]); return 1;
+    case 1024: *rd = ((double (*)(long long, long long, long long, long long))fn)(iv[0], iv[1], iv[2], iv[3]); return 1;
+    case 1025: *rd = ((double (*)(double, long long, long long, long long))fn)(dv[0], iv[1], iv[2], iv[3]); return 1;
+    case 1026: *rd = ((double (*)(long long, double, long long, long long))fn)(iv[0], dv[1], iv[2], iv[3]); return 1;
+    case 1027: *rd = ((double (*)(double, double, long long, long long))fn)(dv[0], dv[1], iv[2], iv[3]); return 1;
+    case 1028: *rd = ((double (*)(long long, long long, double, long long))fn)(iv[0], iv[1], dv[2], iv[3]); return 1;
+    case 1029: *rd = ((double (*)(double, long long, double, long long))fn)(dv[0], iv[1], dv[2], iv[3]); return 1;
+    case 1030: *rd = ((double (*)(long long, double, double, long long))fn)(iv[0], dv[1], dv[2], iv[3]); return 1;
+    case 1031: *rd = ((double (*)(double, double, double, long long))fn)(dv[0], dv[1], dv[2], iv[3]); return 1;
+    case 1032: *rd = ((double (*)(long long, long long, long long, double))fn)(iv[0], iv[1], iv[2], dv[3]); return 1;
+    case 1033: *rd = ((double (*)(double, long long, long long, double))fn)(dv[0], iv[1], iv[2], dv[3]); return 1;
+    case 1034: *rd = ((double (*)(long long, double, long long, double))fn)(iv[0], dv[1], iv[2], dv[3]); return 1;
+    case 1035: *rd = ((double (*)(double, double, long long, double))fn)(dv[0], dv[1], iv[2], dv[3]); return 1;
+    case 1036: *rd = ((double (*)(long long, long long, double, double))fn)(iv[0], iv[1], dv[2], dv[3]); return 1;
+    case 1037: *rd = ((double (*)(double, long long, double, double))fn)(dv[0], iv[1], dv[2], dv[3]); return 1;
+    case 1038: *rd = ((double (*)(long long, double, double, double))fn)(iv[0], dv[1], dv[2], dv[3]); return 1;
+    case 1039: *rd = ((double (*)(double, double, double, double))fn)(dv[0], dv[1], dv[2], dv[3]); return 1;
+    case 1280: *rd = ((double (*)(long long, long long, long long, long long, long long))fn)(iv[0], iv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1281: *rd = ((double (*)(double, long long, long long, long long, long long))fn)(dv[0], iv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1282: *rd = ((double (*)(long long, double, long long, long long, long long))fn)(iv[0], dv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1283: *rd = ((double (*)(double, double, long long, long long, long long))fn)(dv[0], dv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1284: *rd = ((double (*)(long long, long long, double, long long, long long))fn)(iv[0], iv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1285: *rd = ((double (*)(double, long long, double, long long, long long))fn)(dv[0], iv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1286: *rd = ((double (*)(long long, double, double, long long, long long))fn)(iv[0], dv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1287: *rd = ((double (*)(double, double, double, long long, long long))fn)(dv[0], dv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1288: *rd = ((double (*)(long long, long long, long long, double, long long))fn)(iv[0], iv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1289: *rd = ((double (*)(double, long long, long long, double, long long))fn)(dv[0], iv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1290: *rd = ((double (*)(long long, double, long long, double, long long))fn)(iv[0], dv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1291: *rd = ((double (*)(double, double, long long, double, long long))fn)(dv[0], dv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1292: *rd = ((double (*)(long long, long long, double, double, long long))fn)(iv[0], iv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1293: *rd = ((double (*)(double, long long, double, double, long long))fn)(dv[0], iv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1294: *rd = ((double (*)(long long, double, double, double, long long))fn)(iv[0], dv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1295: *rd = ((double (*)(double, double, double, double, long long))fn)(dv[0], dv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1296: *rd = ((double (*)(long long, long long, long long, long long, double))fn)(iv[0], iv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1297: *rd = ((double (*)(double, long long, long long, long long, double))fn)(dv[0], iv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1298: *rd = ((double (*)(long long, double, long long, long long, double))fn)(iv[0], dv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1299: *rd = ((double (*)(double, double, long long, long long, double))fn)(dv[0], dv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1300: *rd = ((double (*)(long long, long long, double, long long, double))fn)(iv[0], iv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1301: *rd = ((double (*)(double, long long, double, long long, double))fn)(dv[0], iv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1302: *rd = ((double (*)(long long, double, double, long long, double))fn)(iv[0], dv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1303: *rd = ((double (*)(double, double, double, long long, double))fn)(dv[0], dv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1304: *rd = ((double (*)(long long, long long, long long, double, double))fn)(iv[0], iv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1305: *rd = ((double (*)(double, long long, long long, double, double))fn)(dv[0], iv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1306: *rd = ((double (*)(long long, double, long long, double, double))fn)(iv[0], dv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1307: *rd = ((double (*)(double, double, long long, double, double))fn)(dv[0], dv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1308: *rd = ((double (*)(long long, long long, double, double, double))fn)(iv[0], iv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1309: *rd = ((double (*)(double, long long, double, double, double))fn)(dv[0], iv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1310: *rd = ((double (*)(long long, double, double, double, double))fn)(iv[0], dv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1311: *rd = ((double (*)(double, double, double, double, double))fn)(dv[0], dv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1536: *rd = ((double (*)(long long, long long, long long, long long, long long, long long))fn)(iv[0], iv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1537: *rd = ((double (*)(double, long long, long long, long long, long long, long long))fn)(dv[0], iv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1538: *rd = ((double (*)(long long, double, long long, long long, long long, long long))fn)(iv[0], dv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1539: *rd = ((double (*)(double, double, long long, long long, long long, long long))fn)(dv[0], dv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1540: *rd = ((double (*)(long long, long long, double, long long, long long, long long))fn)(iv[0], iv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1541: *rd = ((double (*)(double, long long, double, long long, long long, long long))fn)(dv[0], iv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1542: *rd = ((double (*)(long long, double, double, long long, long long, long long))fn)(iv[0], dv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1543: *rd = ((double (*)(double, double, double, long long, long long, long long))fn)(dv[0], dv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1544: *rd = ((double (*)(long long, long long, long long, double, long long, long long))fn)(iv[0], iv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1545: *rd = ((double (*)(double, long long, long long, double, long long, long long))fn)(dv[0], iv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1546: *rd = ((double (*)(long long, double, long long, double, long long, long long))fn)(iv[0], dv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1547: *rd = ((double (*)(double, double, long long, double, long long, long long))fn)(dv[0], dv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1548: *rd = ((double (*)(long long, long long, double, double, long long, long long))fn)(iv[0], iv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1549: *rd = ((double (*)(double, long long, double, double, long long, long long))fn)(dv[0], iv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1550: *rd = ((double (*)(long long, double, double, double, long long, long long))fn)(iv[0], dv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1551: *rd = ((double (*)(double, double, double, double, long long, long long))fn)(dv[0], dv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1552: *rd = ((double (*)(long long, long long, long long, long long, double, long long))fn)(iv[0], iv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1553: *rd = ((double (*)(double, long long, long long, long long, double, long long))fn)(dv[0], iv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1554: *rd = ((double (*)(long long, double, long long, long long, double, long long))fn)(iv[0], dv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1555: *rd = ((double (*)(double, double, long long, long long, double, long long))fn)(dv[0], dv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1556: *rd = ((double (*)(long long, long long, double, long long, double, long long))fn)(iv[0], iv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1557: *rd = ((double (*)(double, long long, double, long long, double, long long))fn)(dv[0], iv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1558: *rd = ((double (*)(long long, double, double, long long, double, long long))fn)(iv[0], dv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1559: *rd = ((double (*)(double, double, double, long long, double, long long))fn)(dv[0], dv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1560: *rd = ((double (*)(long long, long long, long long, double, double, long long))fn)(iv[0], iv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1561: *rd = ((double (*)(double, long long, long long, double, double, long long))fn)(dv[0], iv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1562: *rd = ((double (*)(long long, double, long long, double, double, long long))fn)(iv[0], dv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1563: *rd = ((double (*)(double, double, long long, double, double, long long))fn)(dv[0], dv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1564: *rd = ((double (*)(long long, long long, double, double, double, long long))fn)(iv[0], iv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1565: *rd = ((double (*)(double, long long, double, double, double, long long))fn)(dv[0], iv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1566: *rd = ((double (*)(long long, double, double, double, double, long long))fn)(iv[0], dv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1567: *rd = ((double (*)(double, double, double, double, double, long long))fn)(dv[0], dv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1568: *rd = ((double (*)(long long, long long, long long, long long, long long, double))fn)(iv[0], iv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1569: *rd = ((double (*)(double, long long, long long, long long, long long, double))fn)(dv[0], iv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1570: *rd = ((double (*)(long long, double, long long, long long, long long, double))fn)(iv[0], dv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1571: *rd = ((double (*)(double, double, long long, long long, long long, double))fn)(dv[0], dv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1572: *rd = ((double (*)(long long, long long, double, long long, long long, double))fn)(iv[0], iv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1573: *rd = ((double (*)(double, long long, double, long long, long long, double))fn)(dv[0], iv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1574: *rd = ((double (*)(long long, double, double, long long, long long, double))fn)(iv[0], dv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1575: *rd = ((double (*)(double, double, double, long long, long long, double))fn)(dv[0], dv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1576: *rd = ((double (*)(long long, long long, long long, double, long long, double))fn)(iv[0], iv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1577: *rd = ((double (*)(double, long long, long long, double, long long, double))fn)(dv[0], iv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1578: *rd = ((double (*)(long long, double, long long, double, long long, double))fn)(iv[0], dv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1579: *rd = ((double (*)(double, double, long long, double, long long, double))fn)(dv[0], dv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1580: *rd = ((double (*)(long long, long long, double, double, long long, double))fn)(iv[0], iv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1581: *rd = ((double (*)(double, long long, double, double, long long, double))fn)(dv[0], iv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1582: *rd = ((double (*)(long long, double, double, double, long long, double))fn)(iv[0], dv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1583: *rd = ((double (*)(double, double, double, double, long long, double))fn)(dv[0], dv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1584: *rd = ((double (*)(long long, long long, long long, long long, double, double))fn)(iv[0], iv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1585: *rd = ((double (*)(double, long long, long long, long long, double, double))fn)(dv[0], iv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1586: *rd = ((double (*)(long long, double, long long, long long, double, double))fn)(iv[0], dv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1587: *rd = ((double (*)(double, double, long long, long long, double, double))fn)(dv[0], dv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1588: *rd = ((double (*)(long long, long long, double, long long, double, double))fn)(iv[0], iv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1589: *rd = ((double (*)(double, long long, double, long long, double, double))fn)(dv[0], iv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1590: *rd = ((double (*)(long long, double, double, long long, double, double))fn)(iv[0], dv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1591: *rd = ((double (*)(double, double, double, long long, double, double))fn)(dv[0], dv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1592: *rd = ((double (*)(long long, long long, long long, double, double, double))fn)(iv[0], iv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1593: *rd = ((double (*)(double, long long, long long, double, double, double))fn)(dv[0], iv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1594: *rd = ((double (*)(long long, double, long long, double, double, double))fn)(iv[0], dv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1595: *rd = ((double (*)(double, double, long long, double, double, double))fn)(dv[0], dv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1596: *rd = ((double (*)(long long, long long, double, double, double, double))fn)(iv[0], iv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1597: *rd = ((double (*)(double, long long, double, double, double, double))fn)(dv[0], iv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1598: *rd = ((double (*)(long long, double, double, double, double, double))fn)(iv[0], dv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1599: *rd = ((double (*)(double, double, double, double, double, double))fn)(dv[0], dv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    }
+    return 0;
+}
+static int py_ct_tramp_v(void *fn, const char *kinds,
+        long long *iv, double *dv, long long *ri, double *rd) {
+    int n = (int)strlen(kinds);
+    if (n > 6) return 0;
+    for (int i = 0; i < n; i++)
+        if (kinds[i] != 'i' && kinds[i] != 'd') return 0;
+    int key = n << 8;
+    for (int i = 0; i < n; i++)
+        if (kinds[i] == 'd') key |= 1 << i;
+    switch (key) {
+    case 0: ((void (*)(void))fn)(); return 1;
+    case 256: ((void (*)(long long))fn)(iv[0]); return 1;
+    case 257: ((void (*)(double))fn)(dv[0]); return 1;
+    case 512: ((void (*)(long long, long long))fn)(iv[0], iv[1]); return 1;
+    case 513: ((void (*)(double, long long))fn)(dv[0], iv[1]); return 1;
+    case 514: ((void (*)(long long, double))fn)(iv[0], dv[1]); return 1;
+    case 515: ((void (*)(double, double))fn)(dv[0], dv[1]); return 1;
+    case 768: ((void (*)(long long, long long, long long))fn)(iv[0], iv[1], iv[2]); return 1;
+    case 769: ((void (*)(double, long long, long long))fn)(dv[0], iv[1], iv[2]); return 1;
+    case 770: ((void (*)(long long, double, long long))fn)(iv[0], dv[1], iv[2]); return 1;
+    case 771: ((void (*)(double, double, long long))fn)(dv[0], dv[1], iv[2]); return 1;
+    case 772: ((void (*)(long long, long long, double))fn)(iv[0], iv[1], dv[2]); return 1;
+    case 773: ((void (*)(double, long long, double))fn)(dv[0], iv[1], dv[2]); return 1;
+    case 774: ((void (*)(long long, double, double))fn)(iv[0], dv[1], dv[2]); return 1;
+    case 775: ((void (*)(double, double, double))fn)(dv[0], dv[1], dv[2]); return 1;
+    case 1024: ((void (*)(long long, long long, long long, long long))fn)(iv[0], iv[1], iv[2], iv[3]); return 1;
+    case 1025: ((void (*)(double, long long, long long, long long))fn)(dv[0], iv[1], iv[2], iv[3]); return 1;
+    case 1026: ((void (*)(long long, double, long long, long long))fn)(iv[0], dv[1], iv[2], iv[3]); return 1;
+    case 1027: ((void (*)(double, double, long long, long long))fn)(dv[0], dv[1], iv[2], iv[3]); return 1;
+    case 1028: ((void (*)(long long, long long, double, long long))fn)(iv[0], iv[1], dv[2], iv[3]); return 1;
+    case 1029: ((void (*)(double, long long, double, long long))fn)(dv[0], iv[1], dv[2], iv[3]); return 1;
+    case 1030: ((void (*)(long long, double, double, long long))fn)(iv[0], dv[1], dv[2], iv[3]); return 1;
+    case 1031: ((void (*)(double, double, double, long long))fn)(dv[0], dv[1], dv[2], iv[3]); return 1;
+    case 1032: ((void (*)(long long, long long, long long, double))fn)(iv[0], iv[1], iv[2], dv[3]); return 1;
+    case 1033: ((void (*)(double, long long, long long, double))fn)(dv[0], iv[1], iv[2], dv[3]); return 1;
+    case 1034: ((void (*)(long long, double, long long, double))fn)(iv[0], dv[1], iv[2], dv[3]); return 1;
+    case 1035: ((void (*)(double, double, long long, double))fn)(dv[0], dv[1], iv[2], dv[3]); return 1;
+    case 1036: ((void (*)(long long, long long, double, double))fn)(iv[0], iv[1], dv[2], dv[3]); return 1;
+    case 1037: ((void (*)(double, long long, double, double))fn)(dv[0], iv[1], dv[2], dv[3]); return 1;
+    case 1038: ((void (*)(long long, double, double, double))fn)(iv[0], dv[1], dv[2], dv[3]); return 1;
+    case 1039: ((void (*)(double, double, double, double))fn)(dv[0], dv[1], dv[2], dv[3]); return 1;
+    case 1280: ((void (*)(long long, long long, long long, long long, long long))fn)(iv[0], iv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1281: ((void (*)(double, long long, long long, long long, long long))fn)(dv[0], iv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1282: ((void (*)(long long, double, long long, long long, long long))fn)(iv[0], dv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1283: ((void (*)(double, double, long long, long long, long long))fn)(dv[0], dv[1], iv[2], iv[3], iv[4]); return 1;
+    case 1284: ((void (*)(long long, long long, double, long long, long long))fn)(iv[0], iv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1285: ((void (*)(double, long long, double, long long, long long))fn)(dv[0], iv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1286: ((void (*)(long long, double, double, long long, long long))fn)(iv[0], dv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1287: ((void (*)(double, double, double, long long, long long))fn)(dv[0], dv[1], dv[2], iv[3], iv[4]); return 1;
+    case 1288: ((void (*)(long long, long long, long long, double, long long))fn)(iv[0], iv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1289: ((void (*)(double, long long, long long, double, long long))fn)(dv[0], iv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1290: ((void (*)(long long, double, long long, double, long long))fn)(iv[0], dv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1291: ((void (*)(double, double, long long, double, long long))fn)(dv[0], dv[1], iv[2], dv[3], iv[4]); return 1;
+    case 1292: ((void (*)(long long, long long, double, double, long long))fn)(iv[0], iv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1293: ((void (*)(double, long long, double, double, long long))fn)(dv[0], iv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1294: ((void (*)(long long, double, double, double, long long))fn)(iv[0], dv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1295: ((void (*)(double, double, double, double, long long))fn)(dv[0], dv[1], dv[2], dv[3], iv[4]); return 1;
+    case 1296: ((void (*)(long long, long long, long long, long long, double))fn)(iv[0], iv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1297: ((void (*)(double, long long, long long, long long, double))fn)(dv[0], iv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1298: ((void (*)(long long, double, long long, long long, double))fn)(iv[0], dv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1299: ((void (*)(double, double, long long, long long, double))fn)(dv[0], dv[1], iv[2], iv[3], dv[4]); return 1;
+    case 1300: ((void (*)(long long, long long, double, long long, double))fn)(iv[0], iv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1301: ((void (*)(double, long long, double, long long, double))fn)(dv[0], iv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1302: ((void (*)(long long, double, double, long long, double))fn)(iv[0], dv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1303: ((void (*)(double, double, double, long long, double))fn)(dv[0], dv[1], dv[2], iv[3], dv[4]); return 1;
+    case 1304: ((void (*)(long long, long long, long long, double, double))fn)(iv[0], iv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1305: ((void (*)(double, long long, long long, double, double))fn)(dv[0], iv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1306: ((void (*)(long long, double, long long, double, double))fn)(iv[0], dv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1307: ((void (*)(double, double, long long, double, double))fn)(dv[0], dv[1], iv[2], dv[3], dv[4]); return 1;
+    case 1308: ((void (*)(long long, long long, double, double, double))fn)(iv[0], iv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1309: ((void (*)(double, long long, double, double, double))fn)(dv[0], iv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1310: ((void (*)(long long, double, double, double, double))fn)(iv[0], dv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1311: ((void (*)(double, double, double, double, double))fn)(dv[0], dv[1], dv[2], dv[3], dv[4]); return 1;
+    case 1536: ((void (*)(long long, long long, long long, long long, long long, long long))fn)(iv[0], iv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1537: ((void (*)(double, long long, long long, long long, long long, long long))fn)(dv[0], iv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1538: ((void (*)(long long, double, long long, long long, long long, long long))fn)(iv[0], dv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1539: ((void (*)(double, double, long long, long long, long long, long long))fn)(dv[0], dv[1], iv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1540: ((void (*)(long long, long long, double, long long, long long, long long))fn)(iv[0], iv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1541: ((void (*)(double, long long, double, long long, long long, long long))fn)(dv[0], iv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1542: ((void (*)(long long, double, double, long long, long long, long long))fn)(iv[0], dv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1543: ((void (*)(double, double, double, long long, long long, long long))fn)(dv[0], dv[1], dv[2], iv[3], iv[4], iv[5]); return 1;
+    case 1544: ((void (*)(long long, long long, long long, double, long long, long long))fn)(iv[0], iv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1545: ((void (*)(double, long long, long long, double, long long, long long))fn)(dv[0], iv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1546: ((void (*)(long long, double, long long, double, long long, long long))fn)(iv[0], dv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1547: ((void (*)(double, double, long long, double, long long, long long))fn)(dv[0], dv[1], iv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1548: ((void (*)(long long, long long, double, double, long long, long long))fn)(iv[0], iv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1549: ((void (*)(double, long long, double, double, long long, long long))fn)(dv[0], iv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1550: ((void (*)(long long, double, double, double, long long, long long))fn)(iv[0], dv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1551: ((void (*)(double, double, double, double, long long, long long))fn)(dv[0], dv[1], dv[2], dv[3], iv[4], iv[5]); return 1;
+    case 1552: ((void (*)(long long, long long, long long, long long, double, long long))fn)(iv[0], iv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1553: ((void (*)(double, long long, long long, long long, double, long long))fn)(dv[0], iv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1554: ((void (*)(long long, double, long long, long long, double, long long))fn)(iv[0], dv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1555: ((void (*)(double, double, long long, long long, double, long long))fn)(dv[0], dv[1], iv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1556: ((void (*)(long long, long long, double, long long, double, long long))fn)(iv[0], iv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1557: ((void (*)(double, long long, double, long long, double, long long))fn)(dv[0], iv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1558: ((void (*)(long long, double, double, long long, double, long long))fn)(iv[0], dv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1559: ((void (*)(double, double, double, long long, double, long long))fn)(dv[0], dv[1], dv[2], iv[3], dv[4], iv[5]); return 1;
+    case 1560: ((void (*)(long long, long long, long long, double, double, long long))fn)(iv[0], iv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1561: ((void (*)(double, long long, long long, double, double, long long))fn)(dv[0], iv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1562: ((void (*)(long long, double, long long, double, double, long long))fn)(iv[0], dv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1563: ((void (*)(double, double, long long, double, double, long long))fn)(dv[0], dv[1], iv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1564: ((void (*)(long long, long long, double, double, double, long long))fn)(iv[0], iv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1565: ((void (*)(double, long long, double, double, double, long long))fn)(dv[0], iv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1566: ((void (*)(long long, double, double, double, double, long long))fn)(iv[0], dv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1567: ((void (*)(double, double, double, double, double, long long))fn)(dv[0], dv[1], dv[2], dv[3], dv[4], iv[5]); return 1;
+    case 1568: ((void (*)(long long, long long, long long, long long, long long, double))fn)(iv[0], iv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1569: ((void (*)(double, long long, long long, long long, long long, double))fn)(dv[0], iv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1570: ((void (*)(long long, double, long long, long long, long long, double))fn)(iv[0], dv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1571: ((void (*)(double, double, long long, long long, long long, double))fn)(dv[0], dv[1], iv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1572: ((void (*)(long long, long long, double, long long, long long, double))fn)(iv[0], iv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1573: ((void (*)(double, long long, double, long long, long long, double))fn)(dv[0], iv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1574: ((void (*)(long long, double, double, long long, long long, double))fn)(iv[0], dv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1575: ((void (*)(double, double, double, long long, long long, double))fn)(dv[0], dv[1], dv[2], iv[3], iv[4], dv[5]); return 1;
+    case 1576: ((void (*)(long long, long long, long long, double, long long, double))fn)(iv[0], iv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1577: ((void (*)(double, long long, long long, double, long long, double))fn)(dv[0], iv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1578: ((void (*)(long long, double, long long, double, long long, double))fn)(iv[0], dv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1579: ((void (*)(double, double, long long, double, long long, double))fn)(dv[0], dv[1], iv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1580: ((void (*)(long long, long long, double, double, long long, double))fn)(iv[0], iv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1581: ((void (*)(double, long long, double, double, long long, double))fn)(dv[0], iv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1582: ((void (*)(long long, double, double, double, long long, double))fn)(iv[0], dv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1583: ((void (*)(double, double, double, double, long long, double))fn)(dv[0], dv[1], dv[2], dv[3], iv[4], dv[5]); return 1;
+    case 1584: ((void (*)(long long, long long, long long, long long, double, double))fn)(iv[0], iv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1585: ((void (*)(double, long long, long long, long long, double, double))fn)(dv[0], iv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1586: ((void (*)(long long, double, long long, long long, double, double))fn)(iv[0], dv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1587: ((void (*)(double, double, long long, long long, double, double))fn)(dv[0], dv[1], iv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1588: ((void (*)(long long, long long, double, long long, double, double))fn)(iv[0], iv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1589: ((void (*)(double, long long, double, long long, double, double))fn)(dv[0], iv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1590: ((void (*)(long long, double, double, long long, double, double))fn)(iv[0], dv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1591: ((void (*)(double, double, double, long long, double, double))fn)(dv[0], dv[1], dv[2], iv[3], dv[4], dv[5]); return 1;
+    case 1592: ((void (*)(long long, long long, long long, double, double, double))fn)(iv[0], iv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1593: ((void (*)(double, long long, long long, double, double, double))fn)(dv[0], iv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1594: ((void (*)(long long, double, long long, double, double, double))fn)(iv[0], dv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1595: ((void (*)(double, double, long long, double, double, double))fn)(dv[0], dv[1], iv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1596: ((void (*)(long long, long long, double, double, double, double))fn)(iv[0], iv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1597: ((void (*)(double, long long, double, double, double, double))fn)(dv[0], iv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1598: ((void (*)(long long, double, double, double, double, double))fn)(iv[0], dv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    case 1599: ((void (*)(double, double, double, double, double, double))fn)(dv[0], dv[1], dv[2], dv[3], dv[4], dv[5]); return 1;
+    }
+    return 0;
+}
+static PYAOT_UNUSED char *py_ct_call(long long addr,
+                                      const char *kinds,
+                                      const char *ret,
+                                      long long nfixed,
+                                      const char *args) {
+    char kind_list[32][4];
+    int nargs = py_ct_parse_kinds(kinds, kind_list, 32);
+    if (nargs < 0)
+        return py_strdup("!too many arguments (max 32)");
+    long long iv[32];
+    double dv[32];
+    const char *p = args;
+    for (int i = 0; i < nargs; i++) {
+        char *end = NULL;
+        if (kind_list[i][0] == 'd' || kind_list[i][0] == 'f') {
+            unsigned long long bits = strtoull(p, &end, 10);
+            if (kind_list[i][0] == 'd') {
+                memcpy(&dv[i], &bits, 8);
+            } else {
+                unsigned int fbits = (unsigned int)bits;
+                float f;
+                memcpy(&f, &fbits, 4);
+                dv[i] = (double)f;
+            }
+            iv[i] = (long long)bits;
+        } else {
+            iv[i] = strtoll(p, &end, 10);
+            dv[i] = (double)iv[i];
+        }
+        p = end ? end : p;
+        while (*p == ' ') p++;
+    }
+    void *fn = (void *)(uintptr_t)addr;
+    if (!fn) return py_strdup("!null function pointer");
+    long long ri = 0;
+    double rd = 0.0;
+    int done = 0;
+    if (PY_CT_FFI_ABI != 0 && py_ct_load_ffi()) {
+        /* ffi_cif is opaque here; 256 zeroed bytes covers
+           every libffi port's layout. */
+        unsigned char *cif = (unsigned char *)calloc(1, 256);
+        void **arg_types = (void **)malloc(
+            sizeof(void *) * (size_t)(nargs > 0 ? nargs : 1));
+        void **values = (void **)malloc(
+            sizeof(void *) * (size_t)(nargs > 0 ? nargs : 1));
+        unsigned long long slots[32];
+        if (!cif || !arg_types || !values)
+            py_die("MemoryError");
+        for (int i = 0; i < nargs; i++) {
+            arg_types[i] = py_ct_ffi_type(kind_list[i]);
+            if (kind_list[i][0] == 'd') {
+                memcpy(&slots[i], &dv[i], 8);
+            } else if (kind_list[i][0] == 'f') {
+                float f = (float)dv[i];
+                unsigned int fbits;
+                memcpy(&fbits, &f, 4);
+                slots[i] = fbits;
+            } else {
+                slots[i] = (unsigned long long)iv[i];
+            }
+            values[i] = &slots[i];
+        }
+        typedef int (*PyCtPrepCif)(void *, int, unsigned int,
+                                   void *, void **);
+        typedef int (*PyCtPrepCifVar)(void *, int, unsigned int,
+                                      unsigned int, void *,
+                                      void **);
+        typedef void (*PyCtFfiCall)(void *, void *, void *,
+                                    void **);
+        int status;
+        if (nfixed >= 0 && nfixed < nargs &&
+            py_ct_ffi.prep_cif_var) {
+            status = ((PyCtPrepCifVar)py_ct_ffi.prep_cif_var)(
+                cif, PY_CT_FFI_ABI, (unsigned int)nfixed,
+                (unsigned int)nargs, py_ct_ffi_type(ret),
+                arg_types);
+        } else {
+            status = ((PyCtPrepCif)py_ct_ffi.prep_cif)(
+                cif, PY_CT_FFI_ABI, (unsigned int)nargs,
+                py_ct_ffi_type(ret), arg_types);
+        }
+        if (status != 0) {
+            free(cif); free(arg_types); free(values);
+            return py_strdup("!ffi_prep_cif failed");
+        }
+        unsigned long long rslot[2] = {0, 0};
+        ((PyCtFfiCall)py_ct_ffi.call)(cif, fn, rslot, values);
+        ri = (long long)rslot[0];
+        if (ret[0] == 'd') {
+            memcpy(&rd, rslot, 8);
+        } else if (ret[0] == 'f') {
+            unsigned int fbits = (unsigned int)rslot[0];
+            float f;
+            memcpy(&f, &fbits, 4);
+            rd = (double)f;
+        }
+        free(cif); free(arg_types); free(values);
+        done = 1;
+    } else {
+        char simple[33];
+        for (int i = 0; i < nargs; i++)
+            simple[i] = kind_list[i][0] == 'd' ? 'd' :
+                        kind_list[i][0] == 'f' ? 'f' : 'i';
+        simple[nargs] = 0;
+        if (ret[0] == 'v')
+            done = py_ct_tramp_v(fn, simple, iv, dv, &ri, &rd);
+        else if (ret[0] == 'd')
+            done = py_ct_tramp_d(fn, simple, iv, dv, &ri, &rd);
+        else if (ret[0] == 'f')
+            done = 0;
+        else
+            done = py_ct_tramp_i(fn, simple, iv, dv, &ri, &rd);
+        if (!done)
+            return py_strdup(
+                "!libffi is not available and the signature "
+                "is outside the trampoline subset (int/"
+                "pointer/double, <= 6 args)");
+    }
+    (void)done;
+    char buf[64];
+    if (ret[0] == 'v') return py_strdup("");
+    if (ret[0] == 'd') {
+        unsigned long long bits;
+        memcpy(&bits, &rd, 8);
+        snprintf(buf, sizeof(buf), "%llu", bits);
+    } else if (ret[0] == 'f') {
+        float f = (float)rd;
+        unsigned int bits;
+        memcpy(&bits, &f, 4);
+        snprintf(buf, sizeof(buf), "%u", bits);
+    } else {
+        snprintf(buf, sizeof(buf), "%lld", ri);
+    }
+    return py_strdup(buf);
+}
+/* Callbacks via libffi closures.  The handler runs pyaot code
+   from inside the C library call; an exception in the
+   callback longjmps to the nearest pyaot handler, skipping C
+   cleanup -- documented in the ctypes shim. */
+typedef struct {
+    PyAny *fn;
+    char kinds[32][4];
+    int nargs;
+    char ret[4];
+    void *closure;
+    void *cif;
+    void **arg_types;
+} PyCtCallback;
+static void py_ct_closure_handler(void *cif, void *retp,
+                                  void **args, void *user) {
+    (void)cif;
+    PyCtCallback *cb = (PyCtCallback *)user;
+    List *call_args = py_list_new();
+    for (int i = 0; i < cb->nargs; i++) {
+        const char *kind = cb->kinds[i];
+        if (kind[0] == 'd') {
+            double d;
+            memcpy(&d, args[i], 8);
+            py_list_append_p(call_args,
+                             (void *)py_any_float(d));
+        } else if (kind[0] == 'f') {
+            float f;
+            memcpy(&f, args[i], 4);
+            py_list_append_p(call_args,
+                             (void *)py_any_float((double)f));
+        } else {
+            int size = kind[0] == 'p' ? 8 : kind[1] - '0';
+            unsigned long long v = 0;
+            memcpy(&v, args[i], (size_t)size);
+            if (kind[0] == 'i' && size < 8) {
+                int shift = 64 - size * 8;
+                long long sv = (long long)(v << shift) >> shift;
+                py_list_append_p(call_args,
+                                 (void *)py_any_int(sv));
+            } else {
+                py_list_append_p(
+                    call_args,
+                    (void *)py_any_int((long long)v));
+            }
+        }
+    }
+    PyAny *result = py_any_call(cb->fn, call_args, NULL);
+    if (cb->ret[0] == 'v' || !retp) return;
+    result = py_any_or_none(result);
+    if (cb->ret[0] == 'd') {
+        double d = result->tag == PY_ANY_FLOAT ? result->f :
+                   (double)result->i;
+        memcpy(retp, &d, 8);
+    } else if (cb->ret[0] == 'f') {
+        float f = (float)(result->tag == PY_ANY_FLOAT ?
+                          result->f : (double)result->i);
+        memcpy(retp, &f, 4);
+    } else {
+        long long v = result->tag == PY_ANY_FLOAT ?
+                      (long long)result->f : result->i;
+        int size = cb->ret[0] == 'p' ? 8 : cb->ret[1] - '0';
+        memcpy(retp, &v, (size_t)size);
+    }
+}
+static PYAOT_UNUSED long long py_ct_callback(PyAny *fn,
+                                             const char *kinds,
+                                             const char *ret) {
+    if (PY_CT_FFI_ABI == 0 || !py_ct_load_ffi() ||
+        !py_ct_ffi.closure_alloc ||
+        !py_ct_ffi.prep_closure_loc)
+        return 0;
+    PyCtCallback *cb = (PyCtCallback *)calloc(
+        1, sizeof(PyCtCallback));
+    if (!cb) py_die("MemoryError");
+    cb->fn = fn;
+    cb->nargs = py_ct_parse_kinds(kinds, cb->kinds, 32);
+    if (cb->nargs < 0) { free(cb); return 0; }
+    strncpy(cb->ret, ret, 3);
+    cb->cif = calloc(1, 256);
+    cb->arg_types = (void **)malloc(
+        sizeof(void *) * (size_t)(cb->nargs > 0 ? cb->nargs : 1));
+    if (!cb->cif || !cb->arg_types) py_die("MemoryError");
+    for (int i = 0; i < cb->nargs; i++)
+        cb->arg_types[i] = py_ct_ffi_type(cb->kinds[i]);
+    typedef int (*PyCtPrepCif)(void *, int, unsigned int,
+                               void *, void **);
+    int status = ((PyCtPrepCif)py_ct_ffi.prep_cif)(
+        cb->cif, PY_CT_FFI_ABI, (unsigned int)cb->nargs,
+        py_ct_ffi_type(cb->ret), cb->arg_types);
+    if (status != 0) return 0;
+    typedef void *(*PyCtClosureAlloc)(size_t, void **);
+    typedef int (*PyCtPrepClosure)(void *, void *,
+                                   void (*)(void *, void *,
+                                            void **, void *),
+                                   void *, void *);
+    void *code = NULL;
+    cb->closure = ((PyCtClosureAlloc)py_ct_ffi.closure_alloc)(
+        64, &code);
+    if (!cb->closure || !code) return 0;
+    status = ((PyCtPrepClosure)py_ct_ffi.prep_closure_loc)(
+        cb->closure, cb->cif, py_ct_closure_handler, cb, code);
+    if (status != 0) return 0;
+    return (long long)(uintptr_t)code;
+}
 #else
 static PYAOT_UNUSED void py_posix_unsupported(void) {
     py_die("OSError: [Errno 38] Function not implemented "
@@ -14614,6 +16333,113 @@ static PYAOT_UNUSED List *py_crypto_pbkdf2(PyBytes *a, PyBytes *b,
                                            long long e) {
     (void)a; (void)b; (void)c; (void)d; (void)e;
     return py_crypto_win_fail();
+}
+/* _pyaot_ctypes on Windows: no dlopen path (documented
+   limit); the ctypes shim raises OSError. */
+static PYAOT_UNUSED long long py_ct_dlopen(const char *n,
+                                           long long m) {
+    (void)n; (void)m; return 0;
+}
+static PYAOT_UNUSED long long py_ct_dlsym(long long h,
+                                          const char *n) {
+    (void)h; (void)n; return 0;
+}
+static PYAOT_UNUSED char *py_ct_dlerror(void) {
+    return py_strdup("ctypes via dlopen is not supported on "
+                     "Windows in pyaot standalone");
+}
+static PYAOT_UNUSED long long py_ct_dlclose(long long h) {
+    (void)h; return -1;
+}
+static PYAOT_UNUSED long long py_ct_alloc(long long size) {
+    void *p = calloc(1, (size_t)(size > 0 ? size : 1));
+    if (!p) py_die("MemoryError");
+    return (long long)(uintptr_t)p;
+}
+static PYAOT_UNUSED void py_ct_free(long long addr) {
+    free((void *)(uintptr_t)addr);
+}
+static PYAOT_UNUSED PyBytes *py_ct_read(long long addr,
+                                        long long size) {
+    if (!addr || size < 0) return py_bytes_new(NULL, 0, 0);
+    return py_bytes_new((const unsigned char *)(uintptr_t)addr,
+                        size, 0);
+}
+static PYAOT_UNUSED void py_ct_write(long long addr,
+                                     PyBytes *data) {
+    if (addr && data && data->len)
+        memcpy((void *)(uintptr_t)addr, data->data,
+               (size_t)data->len);
+}
+static PYAOT_UNUSED long long py_ct_read_int(long long addr,
+                                             long long size,
+                                             long long s) {
+    unsigned long long v = 0;
+    if (!addr) return 0;
+    memcpy(&v, (void *)(uintptr_t)addr,
+           (size_t)(size < 8 ? size : 8));
+    if (s && size < 8) {
+        int shift = (int)(64 - size * 8);
+        return (long long)(v << shift) >> shift;
+    }
+    return (long long)v;
+}
+static PYAOT_UNUSED void py_ct_write_int(long long addr,
+                                         long long size,
+                                         long long value) {
+    if (!addr) return;
+    memcpy((void *)(uintptr_t)addr, &value,
+           (size_t)(size < 8 ? size : 8));
+}
+static PYAOT_UNUSED double py_ct_read_float(long long addr,
+                                            long long size) {
+    if (!addr) return 0.0;
+    if (size == 4) {
+        float f;
+        memcpy(&f, (void *)(uintptr_t)addr, 4);
+        return (double)f;
+    }
+    double d;
+    memcpy(&d, (void *)(uintptr_t)addr, 8);
+    return d;
+}
+static PYAOT_UNUSED void py_ct_write_float(long long addr,
+                                           long long size,
+                                           double value) {
+    if (!addr) return;
+    if (size == 4) {
+        float f = (float)value;
+        memcpy((void *)(uintptr_t)addr, &f, 4);
+    } else {
+        memcpy((void *)(uintptr_t)addr, &value, 8);
+    }
+}
+static PYAOT_UNUSED long long py_ct_errno(void) {
+    return (long long)errno;
+}
+static PYAOT_UNUSED void py_ct_set_errno(long long value) {
+    errno = (int)value;
+}
+static PYAOT_UNUSED PyBytes *py_ct_string_at(long long addr,
+                                             long long size) {
+    if (!addr) return py_bytes_new(NULL, 0, 0);
+    const char *s = (const char *)(uintptr_t)addr;
+    long long n = size >= 0 ? size : (long long)strlen(s);
+    return py_bytes_new((const unsigned char *)s, n, 0);
+}
+static PYAOT_UNUSED char *py_ct_call(long long a,
+                                     const char *k,
+                                     const char *r,
+                                     long long n,
+                                     const char *args) {
+    (void)a; (void)k; (void)r; (void)n; (void)args;
+    return py_strdup("!ctypes via dlopen is not supported on "
+                     "Windows in pyaot standalone");
+}
+static PYAOT_UNUSED long long py_ct_callback(PyAny *fn,
+                                             const char *k,
+                                             const char *r) {
+    (void)fn; (void)k; (void)r; return 0;
 }
 #endif
 /* os.path, POSIX semantics (posixpath) */
@@ -20512,17 +22338,6 @@ static PYAOT_UNUSED int pyffi_callable(PyObject *o) {
     return o && PyCallable_Check(o);
 }
 static PYAOT_UNUSED PyObject *pyffi_builtin_type(const char *name) {
-    /* Qualified type values ("typing.Annotated", "typing.Type" from
-       the typing shim) live in their module, not in builtins. */
-    const char *dot = name ? strrchr(name, '.') : NULL;
-    if (dot && dot != name) {
-        char *mod = py_strndup(name, (size_t)(dot - name));
-        PyObject *m = PyImport_ImportModule(mod);
-        if (!m) pyffi_die_exc();
-        PyObject *r = pyffi_check(PyObject_GetAttrString(m, dot + 1));
-        Py_DECREF(m);
-        return r;
-    }
     PyObject *b = PyImport_ImportModule("builtins");
     if (!b) pyffi_die_exc();
     return pyffi_check(PyObject_GetAttrString(b, name));
@@ -21543,19 +23358,6 @@ static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a);
    isinstance/issubclass, classmethod cls); a foreign base makes
    a real CPython class via type(). */
 static PyAny *pyffi_native_from_token(PyObject *token);
-/* A foreign Python str (e.g. a json/urllib value) as a native str
-   Any; anything else is returned unchanged.  pyffi_to_any only wraps,
-   so type() would reject a foreign str name and drop foreign keys. */
-static PYAOT_UNUSED PyAny *pyffi_str_to_any(PyAny *a) {
-    if (a && a->tag == PY_ANY_FOREIGN && a->p
-            && PyUnicode_Check((PyObject *)a->p)) {
-        const char *u = PyUnicode_AsUTF8((PyObject *)a->p);
-        if (u)
-            return py_any_from_slot((ListEntry){.s = py_strdup(u)}, "str");
-        PyErr_Clear();
-    }
-    return a;
-}
 static PYAOT_UNUSED PyAny *pyffi_type_create_any(PyAny *name,
                                                  PyAny *bases,
                                                  PyAny *ns,
@@ -21564,7 +23366,7 @@ static PYAOT_UNUSED PyAny *pyffi_type_create_any(PyAny *name,
     ns = py_any_or_none(ns);
     name = py_any_or_none(name);
     if (name->tag == PY_ANY_FOREIGN)
-        name = pyffi_str_to_any(name);
+        name = pyffi_to_any((PyObject *)name->p);
     /* Native class names reach here as foreign wrapper classes
        under --ffi; unwrap them back to native class objects so
        the dynamic class gets native semantics. */
@@ -21626,7 +23428,7 @@ static PYAOT_UNUSED PyAny *pyffi_type_create_any(PyAny *name,
                 PyAny *k = (PyAny *)keys->data[i].p;
                 PyAny *v = py_any_getitem(ns, k);
                 if (k && k->tag == PY_ANY_FOREIGN)
-                    k = pyffi_str_to_any(k);
+                    k = pyffi_to_any((PyObject *)k->p);
                 if (v && v->tag == PY_ANY_FOREIGN)
                     v = pyffi_to_any((PyObject *)v->p);
                 if (k && k->tag == PY_ANY_STR)
@@ -21684,8 +23486,7 @@ static PyObject *pyffi_factory(const char *name, const char *src) {
 static PYAOT_UNUSED PyObject *pyffi_wrap_function(
         PyObject *cb, const char *name, const char *qualname,
         const char *module, const char *doc, const char *sig_spec,
-        PyObject *defaults, PyObject *annotations, int is_async,
-        PyObject *globalns) {
+        PyObject *defaults, PyObject *annotations, int is_async) {
     /* Wrap a callback trampoline (a PyCFunction, which is not a
        descriptor and cannot carry attributes) in a real Python
        function with the right name/qualname/module/doc/signature,
@@ -21695,26 +23496,15 @@ static PYAOT_UNUSED PyObject *pyffi_wrap_function(
        the default values in order; annotations a dict of strings. */
     PyObject *make = pyffi_factory("_pyaot_make_function",
         "import inspect as _inspect\n"
-        "import types as _types\n"
         "def _pyaot_make_function(cb, name, qualname, module, doc,\n"
         "                         sig_spec, defaults, annotations,\n"
-        "                         is_async, globalns=None):\n"
+        "                         is_async):\n"
         "    if is_async:\n"
         "        async def wrapper(*args, **kwargs):\n"
         "            return await cb(*args, **kwargs)\n"
         "    else:\n"
         "        def wrapper(*args, **kwargs):\n"
         "            return cb(*args, **kwargs)\n"
-        "    if globalns:\n"
-        "        # Names the string annotations refer to, so\n"
-        "        # typing.get_type_hints / FastAPI can evaluate them\n"
-        "        # against wrapper.__globals__.\n"
-        "        ns = dict(globalns)\n"
-        "        ns['__builtins__'] = __builtins__\n"
-        "        ns['__name__'] = module\n"
-        "        wrapper = _types.FunctionType(\n"
-        "            wrapper.__code__, ns, name, None,\n"
-        "            wrapper.__closure__)\n"
         "    wrapper.__name__ = name\n"
         "    wrapper.__qualname__ = qualname\n"
         "    wrapper.__module__ = module\n"
@@ -21739,7 +23529,7 @@ static PYAOT_UNUSED PyObject *pyffi_wrap_function(
         "            return_annotation=wrapper.__annotations__.get(\n"
         "                'return', _inspect.Parameter.empty))\n"
         "    return wrapper\n");
-    PyObject *args = pyffi_tuple_new(10);
+    PyObject *args = pyffi_tuple_new(9);
     pyffi_tuple_set(args, 0, cb);
     pyffi_tuple_set(args, 1, pyffi_from_str(name));
     pyffi_tuple_set(args, 2, pyffi_from_str(qualname));
@@ -21750,7 +23540,6 @@ static PYAOT_UNUSED PyObject *pyffi_wrap_function(
     pyffi_tuple_set(args, 6, defaults ? defaults : Py_None);
     pyffi_tuple_set(args, 7, annotations ? annotations : Py_None);
     pyffi_tuple_set(args, 8, pyffi_from_bool(is_async));
-    pyffi_tuple_set(args, 9, globalns ? globalns : Py_None);
     return pyffi_call(make, args, NULL);
 }
 static PYAOT_UNUSED PyObject *pyffi_bind_function(
@@ -23326,14 +25115,10 @@ def _annotation_type(node, owner, compiler=None, module=None):
         # real value), so Optional[float] etc. become Any.
         lt = annotation_type(node.left, owner, compiler, module)
         rt = annotation_type(node.right, owner, compiler, module)
-        if lt in (None, "none"):
+        if lt in (None, "none", "unknown"):
             return "any" if rt in NUMERIC or rt == "complex" else rt
-        if rt in (None, "none"):
+        if rt in (None, "none", "unknown"):
             return "any" if lt in NUMERIC or lt == "complex" else lt
-        if "unknown" in (lt, rt):
-            # An unresolved member (e.g. Exception | str): the union
-            # is not the other member's type; infer from call sites.
-            return "unknown"
         if compiler is not None:
             merged = compiler.promote_type(lt, rt)
             return merged if merged is not None else "unknown"
@@ -23357,12 +25142,8 @@ def _annotation_type(node, owner, compiler=None, module=None):
             elts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
             for elt in elts:
                 t = annotation_type(elt, owner, compiler, module)
-                if t in (None, "none"):
+                if t in (None, "none", "unknown"):
                     continue
-                if t == "unknown":
-                    # Unresolved member (Union[Exception, str]): not
-                    # narrowed to the other members' type.
-                    return "unknown"
                 if result == "unknown":
                     result = t
                 else:
@@ -24114,7 +25895,23 @@ class _ClosureLowerer:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self.process_function(stmt, {})
             elif isinstance(stmt, ast.ClassDef):
-                for sub in stmt.body:
+                for _i, sub in enumerate(stmt.body):
+                    if isinstance(sub, ast.Assign) and \
+                            len(sub.targets) == 1 and isinstance(
+                                sub.targets[0], ast.Name) and \
+                            isinstance(sub.value, ast.Lambda):
+                        # helper = lambda self: ... binds as a
+                        # method; lower to a def before closure
+                        # lowering turns it into a callable value.
+                        _fn = ast.FunctionDef(
+                            name=sub.targets[0].id,
+                            args=sub.value.args,
+                            body=[ast.Return(
+                                value=sub.value.body)],
+                            decorator_list=[], returns=None)
+                        ast.copy_location(_fn, sub)
+                        stmt.body[_i] = _fn
+                        sub = _fn
                     if isinstance(sub, (ast.FunctionDef,
                                         ast.AsyncFunctionDef)):
                         self.process_function(sub, {})
@@ -24963,99 +26760,6 @@ def _rename_except_vars(tree):
     return _ExceptVarRenamer().visit(tree)
 
 
-def _hoist_kwarg_splats(tree):
-    """f(**expr) with expr not a plain name or dict literal: evaluate
-    expr into a fresh local just before the statement, so the call
-    binds named parameters from the mapping at runtime (the binding
-    re-reads the mapping per parameter, which needs a name).  Only
-    calls evaluated exactly once and unconditionally by the statement
-    are hoisted: not inside lambdas, comprehensions, conditional-
-    expression branches, short-circuit operands, while tests, or
-    class bodies."""
-    used = {n.id for n in _ast_walk(tree) if isinstance(n, ast.Name)}
-    counter = [0]
-
-    def fresh():
-        while True:
-            counter[0] += 1
-            name = f"_pyaot_kwsplat{counter[0]}"
-            if name not in used:
-                used.add(name)
-                return name
-
-    def scan(node, out):
-        """Post-order: replace hoistable **expr in node, appending
-        (name, expr) to out in evaluation order."""
-        if node is None or isinstance(node, (
-                ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp,
-                ast.GeneratorExp)):
-            return
-        if isinstance(node, ast.IfExp):
-            scan(node.test, out)
-            return
-        if isinstance(node, ast.BoolOp):
-            if node.values:
-                scan(node.values[0], out)
-            return
-        for field, value in ast.iter_fields(node):
-            if isinstance(value, list):
-                for item in value:
-                    if isinstance(item, ast.AST):
-                        scan(item, out)
-            elif isinstance(value, ast.AST):
-                scan(value, out)
-        if isinstance(node, ast.Call):
-            for kw in node.keywords:
-                if kw.arg is None and not isinstance(
-                        kw.value, (ast.Name, ast.Dict)):
-                    name = fresh()
-                    out.append((name, kw.value))
-                    kw.value = ast.copy_location(
-                        ast.Name(id=name, ctx=ast.Load()), kw.value)
-
-    def stmt_exprs(stmt):
-        if isinstance(stmt, ast.If):
-            return [stmt.test]
-        if isinstance(stmt, (ast.For, ast.AsyncFor)):
-            return [stmt.iter]
-        if isinstance(stmt, (ast.With, ast.AsyncWith)):
-            return [item.context_expr for item in stmt.items]
-        if isinstance(stmt, (ast.Expr, ast.Return, ast.Assign,
-                             ast.AugAssign, ast.AnnAssign)):
-            return [stmt]
-        return []
-
-    def block(stmts, in_class=False):
-        result = []
-        for stmt in stmts:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                stmt.body = block(stmt.body)
-            elif isinstance(stmt, ast.ClassDef):
-                stmt.body = block(stmt.body, in_class=True)
-            else:
-                for attr in ("body", "orelse", "finalbody"):
-                    inner = getattr(stmt, attr, None)
-                    if isinstance(inner, list) and inner and \
-                            isinstance(inner[0], ast.stmt):
-                        setattr(stmt, attr, block(inner))
-                for handler in getattr(stmt, "handlers", []) or []:
-                    handler.body = block(handler.body)
-            if not in_class:
-                hoisted = []
-                for expr in stmt_exprs(stmt):
-                    scan(expr, hoisted)
-                for name, value in hoisted:
-                    result.append(ast.copy_location(ast.Assign(
-                        targets=[ast.Name(id=name, ctx=ast.Store())],
-                        value=value), stmt))
-            result.append(stmt)
-        return result
-
-    tree.body = block(tree.body)
-    ast.fix_missing_locations(tree)
-    return tree
-
-
 
 def _strip_type_checking(tree):
     """`if TYPE_CHECKING:` blocks never execute at runtime
@@ -25267,9 +26971,9 @@ class Compiler:
             return self.modules[name]
         # Closure lowering is deferred to _collect_all, after user
         # decorators are inlined (lowering would destroy their shape).
-        module = Module(name=name, path=path, tree=_hoist_kwarg_splats(_rename_except_vars(
+        module = Module(name=name, path=path, tree=_rename_except_vars(
             _lower_match(_strip_type_checking(
-                self._parse(source, path or name))))))
+                self._parse(source, path or name)))))
         module.declared_names = self._declared_names(module.tree)
         module.is_namespace = namespace
         if namespace:
@@ -25541,17 +27245,12 @@ class Compiler:
                             continue
                         synthetic = self._synthetic_name(
                             module, public)
-                        # import a.b (no "as") binds the top package
-                        # a, not a.b
-                        bound_top = isinstance(stmt, ast.Import) and \
-                            not alias.asname
                         alias.asname = synthetic
                         # Resolve THIS statement's target (the saved
                         # binding is only the first of several
                         # competing imports).
                         if isinstance(stmt, ast.Import):
-                            target = alias.name.split(".")[0] \
-                                if bound_top else alias.name
+                            target = alias.name
                             if target not in self.modules and \
                                     target not in SHIM_SOURCES and \
                                     target.split(".")[0] not in \
@@ -25973,7 +27672,8 @@ class Compiler:
             for stmt in _ast_walk(module.tree):
                 if isinstance(stmt, ast.ClassDef) and any(
                         (isinstance(b, ast.Name) and b.id in
-                         ("dict", "list", "str", "set")
+                         ("dict", "list", "str", "set", "int",
+                          "tuple")
                          and b.id not in module.classes
                          and b.id not in module.from_imports
                          and b.id not in module.imports)
@@ -26011,6 +27711,15 @@ class Compiler:
         self._compute_mros()
         for module in self.module_order:
             self._collect_class_bodies(module)
+        # Extending an enum that already has members is a
+        # runtime TypeError (recorded; raised at class creation).
+        for _info in self.classes.values():
+            if _info.enum_kind and _info.enum_members:
+                for _bk in _info.base_keys:
+                    _base = self.classes.get(_bk)
+                    if _base is not None and _base.enum_members:
+                        _info.enum_extends_members = _base.name
+                        break
         for module in self.module_order:
             self._collect_functions(module)
         for module in self.module_order:
@@ -26816,6 +28525,68 @@ class Compiler:
             if not grew:
                 break
 
+    def builtin_new_key(self, scope, obj, attr, node):
+        """Class key for int.__new__(cls, ...) style allocation."""
+        if attr != "__new__" or not isinstance(obj, ast.Name):
+            return None
+        if obj.id not in ("int", "str", "tuple", "float",
+                          "object", "bytes", "list", "dict",
+                          "set"):
+            return None
+        if not node.args or not isinstance(node.args[0], ast.Name):
+            return None
+        key = self.cls_owner_key(scope, node.args[0].id)
+        if key is None:
+            key = self.resolve_class_name(scope.module,
+                                          node.args[0].id)
+        return key
+
+    def enum_class_key(self, scope, node):
+        """Class key if node names an enum class, else None."""
+        key = None
+        if isinstance(node, ast.Name):
+            key = self.cls_owner_key(scope, node.id)
+            if key is None:
+                if scope.function is not None and (
+                        node.id in scope.function.all_params
+                        or node.id in scope.function.locals):
+                    return None
+                key = self.resolve_class_name(scope.module, node.id)
+        elif isinstance(node, ast.Attribute):
+            chain = resolve_module_attr(node, scope.module,
+                                        self.modules)
+            if chain is not None:
+                dep = self.modules.get(chain[0])
+                if dep is not None and chain[1] in dep.classes:
+                    key = f"{dep.prefix}.{chain[1]}"
+        if key is not None:
+            info = self.classes.get(key)
+            if info is not None and info.enum_kind:
+                return key
+        return None
+
+    def _enum_decorator_name(self, module, dec):
+        """'unique'/'global_enum'/'verify' if dec is an enum
+        class decorator imported from the enum module."""
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if isinstance(target, ast.Name):
+            imp = module.from_imports.get(target.id)
+            if imp is not None and imp[0] == "enum" and imp[1] in (
+                    "unique", "global_enum", "verify"):
+                return imp[1]
+        elif isinstance(target, ast.Attribute) and target.attr in (
+                "unique", "global_enum", "verify"):
+            chain = shim_attr_chain(target, module)
+            if chain is not None and chain[0] == "enum":
+                return chain[1]
+            root = target
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name) and \
+                    module.imports.get(root.id) == "enum":
+                return target.attr
+        return None
+
     def _decorator_kind(self, module, dec):
         """(kind, name): kind is descriptor / native_ignore /
         dataclass / apply.  name is the descriptor name."""
@@ -26858,6 +28629,8 @@ class Compiler:
                     not self.is_foreign_name(module, root_name):
                 return "native_ignore", name
             return "apply", None
+        if self._enum_decorator_name(module, dec) is not None:
+            return "enum", self._enum_decorator_name(module, dec)
         if name == "dataclass":
             if isinstance(target, ast.Name) and \
                     self.is_foreign_name(module, name):
@@ -27038,7 +28811,7 @@ class Compiler:
     def _transform_native_class(self, module, stmt, qual_prefix):
         for dec in stmt.decorator_list:
             kind, _n = self._decorator_kind(module, dec)
-            if kind != "dataclass":
+            if kind not in ("dataclass", "enum"):
                 raise CompileError(
                     "class decorators on a native pyaot class are "
                     "not supported except @dataclass (pyaot classes "
@@ -27050,6 +28823,23 @@ class Compiler:
         new_body = []
         changed = False
         for item in stmt.body:
+            if isinstance(item, ast.Assign) and \
+                    len(item.targets) == 1 and isinstance(
+                        item.targets[0], ast.Name) and isinstance(
+                            item.value, ast.Lambda):
+                # helper = lambda self: ... is a method.
+                _lam = item.value
+                _fn = ast.FunctionDef(
+                    name=item.targets[0].id, args=_lam.args,
+                    body=[ast.Return(value=_lam.body)],
+                    decorator_list=[], returns=None)
+                ast.copy_location(_fn, item)
+                for _sub in _ast_walk(_fn):
+                    if not hasattr(_sub, "lineno"):
+                        ast.copy_location(_sub, item)
+                new_body.append(_fn)
+                changed = True
+                continue
             if isinstance(item, (ast.FunctionDef,
                                  ast.AsyncFunctionDef)) and \
                     item.decorator_list:
@@ -28235,7 +30025,12 @@ class Compiler:
                 "pydantic_ai.models.openai",
                 "keyword", "itertools", "textwrap", "struct",
                 "locale", "decimal", "array", "codecs", "pprint",
-                "reprlib", "yarl", "starlette.middleware.base"):
+                "reprlib", "yarl", "starlette.middleware.base", "enum",
+                "ast", "token", "tokenize", "optparse", "fractions",
+                "numbers", "calendar", "linecache", "contextvars",
+                "bisect", "colorsys", "email.errors",
+                "sysconfig", "exceptiongroup", "pytest",
+                "pickle", "ctypes", "ctypes.util", "copyreg"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -28675,7 +30470,9 @@ class Compiler:
                     dec.attr if isinstance(dec, ast.Attribute) else \
                     dec.func.id if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name) else \
                     dec.func.attr if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) else None
-                if dec_name == "dataclass":
+                if self._enum_decorator_name(module, dec) is not None:
+                    pass
+                elif dec_name == "dataclass":
                     is_dataclass = True
                     if isinstance(dec, ast.Call):
                         for kw in dec.keywords:
@@ -28687,7 +30484,15 @@ class Compiler:
                         "class decorators are not supported except @dataclass", dec)
             metaclass_name = None
             for kw in stmt.keywords:
-                if kw.arg == "metaclass" and isinstance(
+                if kw.arg == "metaclass" and (
+                        (isinstance(kw.value, ast.Name) and
+                         module.from_imports.get(kw.value.id) in (
+                             ("enum", "EnumMeta"),
+                             ("enum", "EnumType")))
+                        or (isinstance(kw.value, ast.Attribute) and
+                            kw.value.attr in ("EnumMeta", "EnumType"))):
+                    pass  # enum metaclass: native enum support
+                elif kw.arg == "metaclass" and isinstance(
                         kw.value, ast.Name):
                     metaclass_name = kw.value.id
                 elif kw.arg == "metaclass":
@@ -28725,6 +30530,14 @@ class Compiler:
                 if info.exc_base is None:
                     info.exc_base = info.name
             stmt = info.node
+            if module.name == "enum" and str(
+                    module.path or "").startswith("<pyaot-shim:"):
+                _kinds = {"Enum": 5, "IntEnum": 1, "StrEnum": 2,
+                          "Flag": 3, "IntFlag": 4}
+                if info.name in _kinds:
+                    info.enum_kind = _kinds[info.name]
+                    info.enum_mixin = {1: 1, 2: 2, 4: 1}.get(
+                        info.enum_kind, 0)
             for base in stmt.bases:
                 base_key = None
                 if isinstance(base, ast.Name):
@@ -28740,12 +30553,19 @@ class Compiler:
                         if base_attr in self.modules[mod_name].classes:
                             base_key = f"{self.modules[mod_name].prefix}.{base_attr}"
                 if base_key is None and isinstance(base, ast.Name) \
-                        and base.id in ("dict", "list", "str", "set") \
+                        and base.id in ("dict", "list", "str", "set",
+                                        "int", "tuple") \
                         and not self.ffi \
                         and "_pyaot_builtin_bases" in self.modules:
                     dep = self.modules["_pyaot_builtin_bases"]
                     base_key = (f"{dep.prefix}."
                                 f"_{base.id.capitalize()}Base")
+                    if base.id == "int":
+                        info.enum_mixin = 1
+                    elif base.id == "str":
+                        info.enum_mixin = 2
+                    elif base.id == "tuple":
+                        info.enum_mixin = 3
                 if not self.ffi:
                     # typing.TypedDict / typing_extensions.TypedDict
                     # base: dict-backed class (annotations are not
@@ -28791,6 +30611,25 @@ class Compiler:
                                 ("typing", "Generic"),
                                 ("typing_extensions", "Protocol")):
                         continue
+                if base_key is None and not self.ffi and (
+                        (isinstance(base, ast.Name) and
+                         module.from_imports.get(base.id) in (
+                             ("enum", "EnumMeta"),
+                             ("enum", "EnumType")))
+                        or (isinstance(base, ast.Attribute) and
+                            base.attr in ("EnumMeta", "EnumType")
+                            and shim_attr_chain(base, module)
+                            is not None
+                            and shim_attr_chain(base, module)[0]
+                            == "enum")):
+                    continue  # subclassing the enum metaclass
+                if base_key is None and isinstance(base, ast.Name) \
+                        and base.id in ("float", "bytes") \
+                        and not self.ffi:
+                    # Mixin base for an enum (class F(float, Enum));
+                    # validated below once all bases are seen.
+                    info.enum_mixin = 4 if base.id == "float" else 5
+                    continue
                 if base_key is None and isinstance(base, ast.Name) \
                         and base.id in EXCEPTIONS:
                     info.is_exception = True
@@ -28854,6 +30693,18 @@ class Compiler:
                         f"duplicate base class {self.classes[base_key].name!r}",
                         base)
                 info.base_keys.append(base_key)
+                _base_info = self.classes.get(base_key)
+                if _base_info is not None and _base_info.enum_kind:
+                    if not info.enum_kind:
+                        info.enum_kind = _base_info.enum_kind
+                    if not info.enum_mixin:
+                        info.enum_mixin = _base_info.enum_mixin
+                    if not info.enum_boundary:
+                        info.enum_boundary = _base_info.enum_boundary
+            if info.enum_mixin in (4, 5) and not info.enum_kind:
+                raise CompileError(
+                    "base class must be a class defined in this "
+                    "program or a builtin exception", stmt)
             if info.metaclass_name is not None:
                 mk = self.resolve_class_name(module, info.metaclass_name)
                 if mk is None:
@@ -28863,6 +30714,17 @@ class Compiler:
                 info.metaclass_key = mk
             extra_kw = [kw.arg for kw in stmt.keywords
                         if kw.arg != "metaclass"]
+            if info.enum_kind:
+                for kw in stmt.keywords:
+                    if kw.arg == "boundary":
+                        _bname = kw.value.id if isinstance(
+                            kw.value, ast.Name) else \
+                            kw.value.attr if isinstance(
+                                kw.value, ast.Attribute) else None
+                        info.enum_boundary = {
+                            "STRICT": 1, "CONFORM": 2,
+                            "EJECT": 3, "KEEP": 4}.get(_bname, 0)
+                extra_kw = [k for k in extra_kw if k != "boundary"]
             # TypedDict total= is annotation metadata.
             if any(isinstance(b, ast.Name) and
                    module.from_imports.get(b.id) in (
@@ -28881,10 +30743,76 @@ class Compiler:
                 info.class_keywords = extra_kw
             else:
                 info.class_keywords = []
+    def _enum_value_kind(self, module, value):
+        """'member'/'nonmember'/None for member()/nonmember()
+        wrapper calls from the enum module."""
+        if not isinstance(value, ast.Call):
+            return None
+        func = value.func
+        if isinstance(func, ast.Name):
+            imp = module.from_imports.get(func.id)
+            if imp is not None and imp[0] == "enum" and imp[1] in (
+                    "member", "nonmember"):
+                return imp[1]
+        elif isinstance(func, ast.Attribute) and func.attr in (
+                "member", "nonmember"):
+            chain = shim_attr_chain(func, module)
+            if chain is not None and chain[0] == "enum":
+                return chain[1]
+        return None
+
+    def _is_descriptor_value(self, module, value):
+        """True for descriptor instances / lambdas assigned in an
+        enum class body (not members in CPython)."""
+        if isinstance(value, ast.Lambda):
+            return True
+        if isinstance(value, ast.Call):
+            func = value.func
+            if isinstance(func, ast.Name):
+                if func.id in ("property", "classmethod",
+                               "staticmethod"):
+                    return True
+                key = self.resolve_class_name(module, func.id)
+                if key is not None:
+                    return self.find_method(key, "__get__")[1] \
+                        is not None
+            elif isinstance(func, ast.Attribute):
+                if func.attr in ("property", "classmethod",
+                                 "staticmethod"):
+                    return True
+                chain = resolve_module_attr(func, module,
+                                            self.modules)
+                if chain is not None:
+                    dep = self.modules.get(chain[0])
+                    if dep is not None and chain[1] in dep.classes:
+                        key = f"{dep.prefix}.{chain[1]}"
+                        return self.find_method(
+                            key, "__get__")[1] is not None
+        return False
+
     def _collect_class_bodies(self, module):
         # Class variables and methods (bases/MRO already resolved).
         for info in list(module.classes.values()):
             stmt = info.node
+            _enum_user = bool(info.enum_kind) and not (
+                module.name == "enum" and str(
+                    module.path or "").startswith("<pyaot-shim:"))
+            _ignore = set()
+            if _enum_user:
+                for _item in stmt.body:
+                    if isinstance(_item, (ast.Assign, ast.AnnAssign)) \
+                            and _item.value is not None:
+                        _tgts = _item.targets if isinstance(
+                            _item, ast.Assign) else [_item.target]
+                        if any(isinstance(t, ast.Name)
+                               and t.id == "_ignore_"
+                               for t in _tgts) and isinstance(
+                                   _item.value, (ast.List, ast.Tuple,
+                                                 ast.Set)):
+                            for _e in _item.value.elts:
+                                if isinstance(_e, ast.Constant) and \
+                                        isinstance(_e.value, str):
+                                    _ignore.add(_e.value)
             for item in stmt.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     fn = self._make_function(
@@ -28903,6 +30831,72 @@ class Compiler:
                     info.methods[reg_name] = fn
                 elif isinstance(item, (ast.Assign, ast.AnnAssign)):
                     targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                    if isinstance(item, ast.Assign) and \
+                            len(targets) == 1 and isinstance(
+                                targets[0], ast.Name) and isinstance(
+                                    item.value, ast.Lambda):
+                        # helper = lambda self: ... binds as a
+                        # method (descriptor protocol), as in
+                        # CPython; also a non-member in enums.
+                        _lam = item.value
+                        _fn_node = ast.FunctionDef(
+                            name=targets[0].id, args=_lam.args,
+                            body=[ast.Return(value=_lam.body)],
+                            decorator_list=[], returns=None)
+                        ast.copy_location(_fn_node, item)
+                        for _sub in _ast_walk(_fn_node):
+                            if not hasattr(_sub, "lineno"):
+                                ast.copy_location(_sub, item)
+                        info.methods[targets[0].id] = \
+                            self._make_function(
+                                _fn_node, module,
+                                owner_class=info.key)
+                        info.class_vars.setdefault(
+                            targets[0].id, "any")
+                        continue
+                    if _enum_user and item.value is not None:
+                        _wrap = self._enum_value_kind(
+                            module, item.value)
+                        _is_member = _wrap == "member"
+                        if _wrap is None and not \
+                                self._is_descriptor_value(
+                                    module, item.value):
+                            _is_member = True
+                        _handled = True
+                        for t in targets:
+                            if not isinstance(t, ast.Name):
+                                _handled = False
+                                break
+                            _nm = t.id
+                            if _nm in _ignore or _nm == "_ignore_":
+                                _handled = False
+                                break
+                            if _nm.startswith("__") and \
+                                    _nm.endswith("__"):
+                                _handled = False
+                                break
+                            if _is_member and _nm.startswith("_") \
+                                    and _nm.endswith("_") and \
+                                    len(_nm) > 2 and \
+                                    not _nm.startswith("__"):
+                                info.enum_reserved = _nm
+                            if _is_member:
+                                if any(mn == _nm for mn, _v in
+                                       info.enum_members):
+                                    info.enum_dup_member = _nm
+                                _val = item.value
+                                if _wrap == "member" and \
+                                        isinstance(_val, ast.Call) \
+                                        and _val.args:
+                                    _val = _val.args[0]
+                                info.enum_members.append((_nm, _val))
+                                info.class_vars[_nm] = \
+                                    "class:" + info.key
+                            else:
+                                info.class_vars.setdefault(
+                                    _nm, "unknown")
+                        if _handled:
+                            continue
                     for t in targets:
                         if not isinstance(t, ast.Name):
                             raise CompileError(
@@ -29346,8 +31340,20 @@ class Compiler:
 
     def find_method(self, key, name):
         """(defining ClassInfo, Function) or (None, None)."""
-        for info in self.class_hierarchy(key):
+        hierarchy = self.class_hierarchy(key)
+        for info in hierarchy:
             if name in info.methods:
+                # Mixed-in enum (class C(str, Enum)): CPython's
+                # Enum __str__/__repr__/__format__ win over the
+                # mixin type's.
+                if name in ("__str__", "__repr__", "__format__") \
+                        and info.module.name == \
+                        "_pyaot_builtin_bases" and hierarchy and \
+                        hierarchy[0].enum_kind:
+                    for later in hierarchy:
+                        if later.module.name == "enum" and \
+                                name in later.methods:
+                            return later, later.methods[name]
                 return info, info.methods[name]
         return None, None
 
@@ -29647,8 +31653,17 @@ class Compiler:
         fn.is_abstract = is_abstract
         fn.is_property = is_property
         fn.is_cached_property = is_cached_property
+        _owner_info = self.classes.get(owner_class) \
+            if owner_class is not None else None
+        _owner_enum = bool(_owner_info is not None
+                           and _owner_info.enum_kind)
+        if _owner_enum and node.name == "_generate_next_value_" \
+                and not is_classmethod:
+            is_static = True
+            fn.is_static = True
         fn.is_classmethod = is_classmethod or (
-            owner_class is not None and node.name == "__init_subclass__")
+            owner_class is not None and node.name == "__init_subclass__") or (
+            _owner_enum and node.name in ("__new__", "_missing_"))
         fn.property_kind = property_kind
         if property_kind and owner_class:
             mod, cls = owner_class.rsplit(".", 1)
@@ -29678,15 +31693,8 @@ class Compiler:
             all_args.append(args.vararg)
         if args.kwarg:
             all_args.append(args.kwarg)
-        # Params whose annotation resolved to a concrete type: call
-        # sites cannot change those (see _check_call_args).  An
-        # unresolved annotation (Union[Exception, str]) is inferred
-        # from call sites like an unannotated param.
-        fn.pinned_params = set()
         for a in all_args:
             ann = annotation_type(a.annotation, a.arg, self, module)
-            if ann and ann != "unknown":
-                fn.pinned_params.add(a.arg)
             if ann:
                 if owner_class is not None and not is_static \
                         and a.arg == fn.params[0]:
@@ -29877,6 +31885,13 @@ class Compiler:
                 visit(child)
         for stmt in module.tree.body:
             visit(stmt)
+        for _info in module.classes.values():
+            if _info.enum_kind and any(
+                    self._enum_decorator_name(module, _dec)
+                    == "global_enum"
+                    for _dec in _info.node.decorator_list):
+                for _mn, _mv in _info.enum_members:
+                    module.module_vars[_mn] = "class:" + _info.key
         for name in module.module_vars:
             pass  # assigning to an imported name is allowed:
             # conditional fallback (except ImportError: x = None)
@@ -30280,6 +32295,12 @@ class Compiler:
                     if info.is_dataclass and isinstance(item, ast.AnnAssign):
                         continue
                     value = item.value
+                    if value is not None and \
+                            self._enum_value_kind(
+                                scope.module, value) == "nonmember" \
+                            and isinstance(value, ast.Call) \
+                            and value.args:
+                        value = value.args[0]
                     if value is not None:
                         body_scope = Scope(
                             scope.module,
@@ -30294,13 +32315,64 @@ class Compiler:
                         targets = item.targets if isinstance(item, ast.Assign) else [item.target]
                         for target in targets:
                             if isinstance(target, ast.Name):
-                                self.set_type(info.class_vars, target.id, t,
-                                              item, what="class variable")
+                                if any(mn == target.id for mn, _v in
+                                       info.enum_members):
+                                    info.class_vars[target.id] = \
+                                        "class:" + info.key
+                                else:
+                                    self.set_type(
+                                        info.class_vars, target.id, t,
+                                        item, what="class variable")
                                 renames[target.id] = (
                                     f"g_{scope.module.prefix}_"
                                     f"{info.name}_{target.id}",
                                     info.class_vars.get(target.id,
                                                         "unknown"))
+            if info.enum_kind and info.enum_members:
+                for _hook in ("__init__", "__new__"):
+                    _owner, _fn = self.find_method(info.key, _hook)
+                    if _fn is None or _owner is None or (
+                            _owner.module.name == "enum" and str(
+                                _owner.module.path or "").startswith(
+                                    "<pyaot-shim:")):
+                        continue
+                    _params = _fn.all_params[1:]
+                    for _mn, _mv in info.enum_members:
+                        _body_scope = Scope(scope.module)
+                        if isinstance(_mv, ast.Tuple) and \
+                                len(_params) > 1:
+                            for _p, _elt in zip(_params, _mv.elts):
+                                if _p in (_fn.vararg, _fn.kwarg):
+                                    continue
+                                self.set_type(
+                                    _fn.param_types, _p,
+                                    self.expr_type(_elt, _body_scope),
+                                    item, what="parameter")
+                        elif _params and _params[0] not in (
+                                _fn.vararg, _fn.kwarg):
+                            self.set_type(
+                                _fn.param_types, _params[0],
+                                self.expr_type(_mv, _body_scope),
+                                item, what="parameter")
+                _owner, _fn = self.find_method(info.key, "_missing_")
+                if _fn is not None and len(_fn.all_params) > 1:
+                    _p = _fn.all_params[1]
+                    if _fn.param_types.get(_p) == "unknown":
+                        _fn.param_types[_p] = "any"
+                        self.changed = True
+                    if _fn.return_type == "unknown":
+                        _fn.return_type = "class:" + info.key
+                        _fn.value_return_type = _fn.return_type
+                        self.changed = True
+                _owner, _fn = self.find_method(
+                    info.key, "_generate_next_value_")
+                if _fn is not None:
+                    for _p, _t in zip(_fn.all_params,
+                                      ("str", "int", "int",
+                                       make_list("any"))):
+                        if _fn.param_types.get(_p) == "unknown":
+                            _fn.param_types[_p] = _t
+                            self.changed = True
             return
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             return
@@ -30660,13 +32732,18 @@ class Compiler:
             return ["int", inner[0]]
         if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
                 and it.func.id == "zip":
-            if it.keywords or len(it.args) != 2:
-                raise CompileError("zip() takes exactly two iterables in pyaot", it)
-            a = self.iterable_target_types(it.args[0], scope, node)
-            b = self.iterable_target_types(it.args[1], scope, node)
-            if len(a) != 1 or len(b) != 1:
-                raise CompileError("zip() over pairs is not supported", it)
-            return [a[0], b[0]]
+            if it.keywords or not it.args:
+                raise CompileError("zip() takes at least one iterable", it)
+            out = []
+            for arg in it.args:
+                a = self.iterable_target_types(arg, scope, node)
+                if len(a) != 1:
+                    raise CompileError("zip() over pairs is not supported", it)
+                out.append(a[0])
+            return out
+        _ekey = self.enum_class_key(scope, it)
+        if _ekey is not None:
+            return ["class:" + _ekey]
         # range / plain iterable: reuse for_elem_type logic via a shim
         shim = ast.For(target=ast.Name(id="_", ctx=ast.Store()), iter=it,
                        body=[], orelse=[])
@@ -31036,8 +33113,8 @@ class Compiler:
                 mod_name = module.imports[obj.id]
                 if is_foreign_module(mod_name):
                     return  # foreign module attribute assignment
-                if mod_name in SHIM_MODULES or mod_name not in self.modules:
-                    return  # shim, or asyncio under --ffi (not loaded)
+                if mod_name in SHIM_MODULES:
+                    return
                 dep = self.modules[mod_name]
                 if attr not in dep.module_vars:
                     dep.module_vars[attr] = "unknown"
@@ -31580,9 +33657,7 @@ class Compiler:
                     raise CompileError(
                         f"cmath.{attr} is not a supported constant "
                         f"({', '.join(sorted(CMATH_CONSTS))})", node)
-                dep = self.modules.get(mod_name)
-                if dep is None:  # built-in shim module (e.g. asyncio)
-                    return "foreign" if self.ffi else "any"
+                dep = self.modules[mod_name]
                 if attr in dep.module_vars:
                     return dep.module_vars[attr]
                 if attr in dep.classes or attr in dep.functions:
@@ -31599,6 +33674,16 @@ class Compiler:
                 return "any"
             key = self.resolve_class_name(module, obj.id)
             if key:
+                _einfo = self.classes.get(key)
+                if _einfo is not None and _einfo.enum_kind and attr in (
+                        "__members__", "_member_map_",
+                        "_value2member_map_"):
+                    return make_dict("class:" + key, "str") \
+                        if attr != "_value2member_map_" else \
+                        make_dict("class:" + key, "any")
+                if _einfo is not None and _einfo.enum_kind and attr in (
+                        "_member_names_", "_all_member_names_"):
+                    return make_list("str")
                 desc = self.descriptor_for(key, attr)
                 if desc is not None and "__get__" in desc[2]:
                     return self._descriptor_call_type(
@@ -31791,8 +33876,7 @@ class Compiler:
                 if target in ("math", "cmath") or (target, orig) == ("os", "environ") \
                         or orig in SHIM_CONSTS.get(target, {}):
                     pass
-                elif target in SHIM_MODULES or target not in self.modules:
-                    # SHIM_MODULES, or asyncio under --ffi (not loaded)
+                elif target in SHIM_MODULES:
                     return "foreign" if self.ffi else "any"
                 elif orig not in self.modules[target].module_vars:
                     dep = self.modules[target]
@@ -32110,6 +34194,10 @@ class Compiler:
                 if base == "unknown":
                     return "unknown"
                 return "any"
+            _ekey = self.enum_class_key(scope, node.value)
+            if _ekey is not None:
+                self.expr_type(node.slice, scope)
+                return "class:" + _ekey
             base = self.expr_type(node.value, scope)
             idx = self.expr_type(node.slice, scope)
             if base == "foreign":
@@ -32650,11 +34738,9 @@ class Compiler:
     def _check_call_args(self, fn, node, scope, skip_self=False):
         assigned, vararg_nodes, vararg_starred, kwarg_entries, kwarg_starred = \
             self.map_call_args(fn, node, skip_self)
-        annotated = getattr(fn, "pinned_params", None)
-        if annotated is None:
-            annotated = {a.arg for a in list(fn.node.args.args)
-                         + list(fn.node.args.kwonlyargs)
-                         if a.annotation is not None}
+        annotated = {a.arg for a in list(fn.node.args.args)
+                     + list(fn.node.args.kwonlyargs)
+                     if a.annotation is not None}
         for param, arg in assigned.items():
             self._record_json_loads(arg, fn.param_types.get(param), scope)
             t = self.expr_type(arg, scope)
@@ -32699,13 +34785,6 @@ class Compiler:
             if kwarg_starred is not None:
                 t = self.expr_type(kwarg_starred, scope)
                 if is_dict(t):
-                    if self.ffi:
-                        # Keyword names are str: the kwargs dict is
-                        # built str-keyed, so it must not be typed
-                        # Any-keyed (its keys were read as PyAny,
-                        # crashing setattr).  Standalone keeps the
-                        # Any-keyed type, which it converts.
-                        t = make_dict(dict_value_type(t))
                     self.set_type(fn.param_types, fn.kwarg, t, node,
                                   what="parameter")
                 elif t == "foreign":
@@ -32720,6 +34799,20 @@ class Compiler:
                     pass
 
     def _constructor_type(self, key, node, scope):
+        _info = self.classes.get(key)
+        if _info is not None and _info.enum_kind:
+            for a in node.args:
+                self.expr_type(a.value if isinstance(
+                    a, ast.Starred) else a, scope)
+            for kw in node.keywords:
+                self.expr_type(kw.value, scope)
+            if _info.module.name == "enum" and str(
+                    _info.module.path or "").startswith(
+                        "<pyaot-shim:"):
+                return "any"  # functional API: Enum('E', 'A B')
+            if _info.enum_boundary == 3:
+                return "any"  # EJECT may return a plain int
+            return "class:" + key
         info, init = self.find_method(key, "__init__")
         if init is None:
             if node.args or node.keywords:
@@ -33175,6 +35268,26 @@ class Compiler:
                 node)
         if mod == "_pyaot_import":
             self._shim_arg_types(mod, name, node, scope, 1, 1, None)
+            return "any"
+        if mod == "_pyaot_enum":
+            _arity = {"flag_op": (3, 3), "flag_members": (1, 1),
+                      "lookup_by_tid": (2, 2), "auto_value": (5, 5),
+                      "is_canonical": (2, 2), "make_class": (3, 3),
+                      "set_class_attr": (3, 3), "new_member": (5, 5),
+                      "register": (6, 6), "check_unique": (1, 1),
+                      "make_global": (1, 1), "set_boundary": (2, 2),
+                      "verify": (2, 2), "class_by_tid": (1, 1)}
+            self._shim_arg_types(mod, name, node, scope,
+                                 _arity[name][0], _arity[name][1],
+                                 None)
+            if name == "flag_members":
+                return "any"
+            if name == "is_canonical":
+                return "bool"
+            if name in ("set_class_attr", "register",
+                        "check_unique", "make_global",
+                        "set_boundary", "verify"):
+                return "void"
             return "any"
         if mod in ("json", "json.decoder", "json.encoder"):
             if name in ("JSONDecoder", "JSONEncoder"):
@@ -33648,6 +35761,28 @@ class Compiler:
             self._shim_arg_types(mod, name, node, scope,
                                  arity[0], arity[1], None)
             return "void"
+        if mod == "_pyaot_ctypes":
+            arity = {"dlopen": (2, 2), "dlsym": (2, 2),
+                     "dlerror": (0, 0), "dlclose": (1, 1),
+                     "alloc": (1, 1), "free": (1, 1),
+                     "read": (2, 2), "write": (2, 2),
+                     "read_int": (3, 3), "write_int": (3, 3),
+                     "read_float": (2, 2),
+                     "write_float": (3, 3), "errno": (0, 0),
+                     "set_errno": (1, 1), "string_at": (2, 2),
+                     "call": (5, 5), "callback": (3, 3)}[name]
+            self._shim_arg_types(mod, name, node, scope,
+                                 arity[0], arity[1], None)
+            if name in ("dlerror", "call"):
+                return "str"
+            if name in ("read", "string_at"):
+                return "bytes"
+            if name == "read_float":
+                return "float"
+            if name in ("free", "write", "write_int",
+                        "write_float", "set_errno"):
+                return "void"
+            return "int"
         if mod == "_pyaot_crypto":
             arity = {"available": (0, 0), "cipher": (6, 6),
                      "rsa_generate": (2, 2),
@@ -34151,6 +36286,13 @@ class Compiler:
         func = node.func
         attr = func.attr
         obj = func.value
+        _new_key = self.builtin_new_key(scope, obj, attr, node)
+        if _new_key is not None:
+            for a in node.args[1:]:
+                self.expr_type(a, scope)
+            for kw in node.keywords:
+                self.expr_type(kw.value, scope)
+            return "class:" + _new_key
         shim = resolve_shim_chain(func, scope.module)
         if shim is not None and shim[0] not in ("math", "cmath", "asyncio"):
             return self._shim_call_type(shim[0], shim[1], node, scope)
@@ -35019,6 +37161,104 @@ class Compiler:
         raise CompileError(
             "expected a lambda or a function name here", func_node)
 
+
+    def key_function_type_multi(self, func_node, elem_ts, scope, node):
+        """Return type of applying func to one element from each of
+        several iterables (map(f, it1, it2, ...))."""
+        if len(elem_ts) == 1:
+            return self.key_function_type(func_node, elem_ts[0], scope, node)
+        if isinstance(func_node, ast.Lambda):
+            params = [a.arg for a in func_node.args.posonlyargs] + \
+                [a.arg for a in func_node.args.args]
+            if len(params) != len(elem_ts) or func_node.args.defaults \
+                    or func_node.args.vararg or func_node.args.kwarg \
+                    or func_node.args.kwonlyargs:
+                raise CompileError(
+                    f"lambda here must take exactly {len(elem_ts)} "
+                    "parameters", func_node)
+            inner = Scope(scope.module, scope.function,
+                          renames={**scope.renames,
+                                   **{p: ("", t) for p, t in
+                                      zip(params, elem_ts)}})
+            return self.expr_type(func_node.body, inner)
+        if isinstance(func_node, ast.Name):
+            if func_node.id == "pow" and len(elem_ts) == 2:
+                if "foreign" in elem_ts:
+                    return "foreign"
+                if "any" in elem_ts:
+                    return "any"
+                if "float" in elem_ts:
+                    return "float"
+                if "complex" in elem_ts:
+                    return "complex"
+                return "int"
+            if func_node.id == "divmod" and len(elem_ts) == 2:
+                elem = "float" if "float" in elem_ts else "int"
+                return make_tuple([elem, elem])
+            if func_node.id in ("min", "max") and len(elem_ts) == 2:
+                merged = promote(elem_ts[0], elem_ts[1])
+                return merged if merged is not None else "any"
+            fn = None
+            if scope.function is not None and \
+                    func_node.id in scope.function.lambdas:
+                fn = scope.function.lambdas[func_node.id]
+            elif func_node.id in scope.module.functions:
+                fn = scope.module.functions[func_node.id]
+            if fn is not None:
+                required = [p for p in fn.params
+                            if p not in fn.defaults]
+                if len(required) > len(elem_ts) or \
+                        (len(elem_ts) > len(fn.params)
+                         and not fn.vararg) or \
+                        any(p not in fn.defaults for p in fn.kwonly):
+                    raise CompileError(
+                        f"function {func_node.id!r} must take "
+                        f"{len(elem_ts)} arguments here", node)
+                for param, elem_t in zip(fn.params, elem_ts):
+                    self.set_type(fn.param_types, param, elem_t, node,
+                                  what="parameter")
+                return fn.return_type
+        if isinstance(func_node, ast.Attribute):
+            try:
+                obj_t = self.expr_type(func_node.value, scope)
+            except CompileError:
+                obj_t = "unknown"
+            if is_class(obj_t):
+                _d, method = self.find_method(class_key(obj_t),
+                                              func_node.attr)
+                if method is not None and not method.is_property:
+                    params = method.all_params[1:]
+                    required = [p for p in params
+                                if p not in method.defaults]
+                    if len(required) > len(elem_ts) or \
+                            (len(elem_ts) > len(params)
+                             and not method.vararg):
+                        raise CompileError(
+                            "callable here must take "
+                            f"{len(elem_ts)} arguments", node)
+                    for param, elem_t in zip(params, elem_ts):
+                        self.set_type(method.param_types, param,
+                                      elem_t, node, what="parameter")
+                    return method.return_type
+        func_t = self.expr_type(func_node, scope)
+        if func_t == "foreign":
+            return "foreign"
+        if func_t == "any":
+            return "any"
+        if func_t == "unknown":
+            return "unknown"
+        if is_class(func_t) and self.dunder(func_t, "__call__")[1] is not None:
+            _d, method = self.dunder(func_t, "__call__")
+            params = method.all_params[1:]
+            if len(params) < len(elem_ts) and not method.vararg:
+                raise CompileError(
+                    f"callable here must take {len(elem_ts)} arguments",
+                    node)
+            self.infer_dunder_args(method, elem_ts, node)
+            return method.return_type
+        raise CompileError(
+            "expected a lambda or a function name here", func_node)
+
     def builtin_type(self, name, node, scope):
         return self._st(self._builtin_type(name, node, scope))
 
@@ -35425,11 +37665,16 @@ class Compiler:
             elem_t = self.iterable_target_types(args[0], scope, node)[0]
             return make_list(elem_t)
         if name in ("map", "filter"):
-            if len(args) != 2 or kwargs:
-                pass
-            elem_t = self.iterable_target_types(args[1], scope, node)[0]
-            result_t = self.key_function_type(args[0], elem_t, scope, node)
-            return make_list(elem_t if name == "filter" else result_t)
+            if len(args) < 2 or kwargs or (name == "filter" and len(args) != 2):
+                raise CompileError(
+                    f"{name}() takes a function and "
+                    + ("one iterable" if name == "filter"
+                       else "at least one iterable"), node)
+            elem_ts = [self.iterable_target_types(a, scope, node)[0]
+                       for a in args[1:]]
+            result_t = self.key_function_type_multi(
+                args[0], elem_ts, scope, node)
+            return make_list(elem_ts[0] if name == "filter" else result_t)
         if name in ("chr", "hex", "oct", "bin"):
             if len(args) != 1 or kwargs:
                 pass
@@ -35484,14 +37729,16 @@ class Compiler:
                 self.expr_type(args[1], scope)
             return "iterator:" + make_tuple(["int", elem_t[0]])
         if name == "zip":
-            if kwargs or len(args) != 2:
-                pass
-            a = self.iterable_target_types(args[0], scope, node) if len(args)>0 else ["any"]
-            b = self.iterable_target_types(args[1], scope, node) if len(args)>1 else ["any"]
-            if len(a) != 1 or len(b) != 1:
-                raise CompileError("zip() over pairs is not supported",
-                                   node)
-            return "iterator:" + make_tuple([a[0], b[0]])
+            if kwargs or not args:
+                raise CompileError("zip() takes at least one iterable", node)
+            elem_ts = []
+            for a in args:
+                t = self.iterable_target_types(a, scope, node)
+                if len(t) != 1:
+                    raise CompileError("zip() over pairs is not supported",
+                                       node)
+                elem_ts.append(t[0])
+            return "iterator:" + make_tuple(elem_ts)
         types = [self.expr_type(a, scope) for a in args]
         if name == "len":
             return "int"
@@ -35531,6 +37778,8 @@ class Compiler:
         if name == "repr":
             if len(args) != 1 or types[0] == "void":
                 pass
+            return "str"
+        if name == "format":
             return "str"
         if name == "abs":
             if len(args) != 1:
@@ -35845,19 +38094,6 @@ class CodeGenerator:
         if not self.c.ffi:
             # Standalone: a foreign-typed slot holds a native Any.
             from_t, to_t = standalone_type(from_t), standalone_type(to_t)
-        if is_async_generator_type(from_t) and \
-                is_async_generator_type(to_t) and \
-                async_generator_parts(from_t)[0] == \
-                async_generator_parts(to_t)[0]:
-            # Same yield type, different send type: the same native
-            # generator (a round trip through a foreign object would
-            # not convert back).
-            return f"({c_type(to_t)})({code})"
-        if is_generator_type(from_t) and is_generator_type(to_t) and \
-                generator_parts(from_t)[0] == generator_parts(to_t)[0] \
-                and generator_parts(from_t)[2] == \
-                generator_parts(to_t)[2]:
-            return f"({c_type(to_t)})({code})"
         if from_t == "void" and to_t not in (None, "unknown", "void"):
             # A void-typed call used as a value (e.g. set.add()
             # in a comprehension) yields None in CPython.
@@ -36396,90 +38632,10 @@ class CodeGenerator:
             annotations_code = "NULL"
         doc = ast.get_docstring(fnode)
         is_async = 1 if fn.is_async and not fn.is_generator else 0
-        globals_code = self.annotation_globals_code(fn) \
-            if annotations else "NULL"
         return (f"pyffi_wrap_function({cb_code}, {c_escape(display)}, "
                 f"{c_escape(qualname)}, {c_escape(fn.module.name)}, "
                 f"{c_escape(doc) if doc else 'NULL'}, {sig_code}, "
-                f"{defaults_code}, {annotations_code}, {is_async}, "
-                f"{globals_code})")
-
-    def annotation_globals_code(self, fn):
-        """A dict of the module-level names fn's annotations use
-        (foreign imports, typing names, foreign-based classes), as
-        Python objects: the wrapper's __globals__, so string
-        annotations evaluate (FastAPI resolves `request: Request`
-        that way).  A class not defined yet is left out instead of
-        raising (a forward reference stays a string)."""
-        c = self.c
-        module = fn.module
-        fnode = fn.node
-        nodes = [a.annotation for a in (
-            list(fnode.args.posonlyargs) + list(fnode.args.args)
-            + list(fnode.args.kwonlyargs)
-            + [fnode.args.vararg, fnode.args.kwarg])
-            if a is not None and a.annotation is not None]
-        if fnode.returns is not None:
-            nodes.append(fnode.returns)
-        names = []
-        for node in nodes:
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Name) and sub.id not in names:
-                    names.append(sub.id)
-        entries = []
-        for name in names:
-            code = None
-            if name in module.from_imports:
-                target, orig = module.from_imports[name]
-                # Follow re-exports through compiled modules to the
-                # one that binds the name.
-                seen = set()
-                while target in c.modules and \
-                        (target, orig) not in seen:
-                    seen.add((target, orig))
-                    dep = c.modules[target]
-                    if orig in dep.from_imports and \
-                            orig not in dep.module_vars:
-                        target, orig = dep.from_imports[orig]
-                        continue
-                    break
-                dep = c.modules.get(target)
-                if dep is not None:
-                    if dep.module_vars.get(orig) == "foreign":
-                        code = (f"(g_def_{dep.prefix}_{orig} ? "
-                                f"g_{dep.prefix}_{orig} : NULL)")
-                elif is_foreign_module(target):
-                    code = (f"pyffi_import_attr("
-                            f"{c_escape(foreign_module_name(target))}, "
-                            f"{c_escape(orig)})")
-                elif target in ("typing", "typing_extensions") or (
-                        target not in c.modules and
-                        target.split(".")[0] not in SHIM_MODULES):
-                    code = (f"pyffi_import_attr({c_escape(target)}, "
-                            f"{c_escape(orig)})")
-            elif name in module.imports and name not in \
-                    module.module_vars:
-                target = module.imports[name]
-                if is_foreign_module(target):
-                    code = (f"pyffi_import("
-                            f"{c_escape(foreign_module_name(target))})")
-            elif module.module_vars.get(name) == "foreign":
-                code = (f"(g_def_{module.prefix}_{name} ? "
-                        f"g_{module.prefix}_{name} : NULL)")
-            if code is not None:
-                entries.append((name, code))
-        if not entries:
-            return "NULL"
-        tmp = self.temp("annglobals")
-        self.extra_decl(f"PyObject *{tmp};")
-        val = self.temp("annval")
-        self.extra_decl(f"PyObject *{val};")
-        parts = [f"{tmp} = pyffi_dict_new()"]
-        for name, code in entries:
-            parts.append(f"(({val} = {code}) ? (pyffi_dict_set("
-                         f"{tmp}, {c_escape(name)}, {val}), 0) : 0)")
-        parts.append(tmp)
-        return "(" + ", ".join(parts) + ")"
+                f"{defaults_code}, {annotations_code}, {is_async})")
 
     def gen_trampolines(self):
         """Emit callback trampolines for everything registered
@@ -38005,10 +40161,24 @@ class CodeGenerator:
                                 binfo.name in ("_DictBase",
                                                "_ListBase",
                                                "_StrBase",
-                                               "_SetBase"):
+                                               "_SetBase",
+                                               "_IntBase",
+                                               "_TupleBase"):
                             base_name = c_escape(
                                 binfo.name[1:-4].lower())
                             break
+                    if base_name == "NULL" and \
+                            by_tid[tid].enum_kind:
+                        _mixin = by_tid[tid].enum_mixin
+                        _kind = by_tid[tid].enum_kind
+                        _bn = {1: "int", 2: "str", 3: "tuple",
+                               4: "float", 5: "bytes"}.get(_mixin)
+                        if _bn is None and _kind in (1, 4):
+                            _bn = "int"
+                        if _bn is None and _kind == 2:
+                            _bn = "str"
+                        if _bn:
+                            base_name = c_escape(_bn)
                 builtin_bases.append(base_name)
             self.lines.append(
                 f"static const char *const _py_any_builtin_bases"
@@ -38615,10 +40785,20 @@ class CodeGenerator:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
                 and node.func.id == "zip" \
                 and node.func.id not in scope.module.functions:
-            a_code, a_t = self.iter_code(node.args[0], scope)
-            b_code, b_t = self.iter_code(node.args[1], scope)
-            return (f"py_zip_new({a_code}, {b_code})",
-                    make_tuple([a_t, b_t]))
+            if len(node.args) == 2:
+                a_code, a_t = self.iter_code(node.args[0], scope)
+                b_code, b_t = self.iter_code(node.args[1], scope)
+                return (f"py_zip_new({a_code}, {b_code})",
+                        make_tuple([a_t, b_t]))
+            codes = [self.iter_code(a, scope) for a in node.args]
+            tmp = self.temp("ziptargets")
+            self.extra_decl(f"List *{tmp};")
+            parts = [f"({tmp} = py_list_new())"]
+            for code, _t in codes:
+                parts.append(
+                    f"py_list_append_p({tmp}, (void *)({code}))")
+            return (f"py_zip_new_n(({', '.join(parts + [tmp])}))",
+                    make_tuple([t for _c, t in codes]))
         code, t = self.gen_expr(node, scope)
         if t == "any":
             return f"py_any_iter_gen({code})", "any"
@@ -38983,8 +41163,6 @@ class CodeGenerator:
         lines.append("")
         # ---- lookup ----
         lines.append("static PYAOT_UNUSED PyAny *"
-                     "py_pyaot_module_child(char *_name);")
-        lines.append("static PYAOT_UNUSED PyAny *"
                      "py_pyaot_module_snapshot(char *_name, int _init) {")
         for module in modules:
             lines.append(
@@ -39101,33 +41279,6 @@ class CodeGenerator:
                     lines.append(
                         "        py_dict_set_sp(_d, "
                         f"{c_escape(bind)}, (void *)({code}));")
-            # Submodules: `from . import sub` binds them, and an
-            # imported child is an attribute of its package (CPython
-            # sets pkg.child when pkg.child is loaded).
-            subs = {}
-            for bind, (target, orig) in module.from_imports.items():
-                full = f"{target}.{orig}"
-                if full in c.modules and \
-                        bind not in module.module_vars and \
-                        bind not in module.classes and \
-                        bind not in module.functions:
-                    subs[bind] = full
-            prefix = module.name + "."
-            for other in modules:
-                rest = other.name[len(prefix):] \
-                    if other.name.startswith(prefix) else ""
-                if rest and "." not in rest and \
-                        rest not in module.module_vars and \
-                        rest not in module.classes and \
-                        rest not in module.functions:
-                    subs.setdefault(rest, other.name)
-            for bind, full in sorted(subs.items()):
-                lines.append(
-                    "        { PyAny *_sub = py_pyaot_module_child("
-                    f"(char *){c_escape(full)});")
-                lines.append(
-                    "          if (_sub) py_dict_set_sp(_d, "
-                    f"{c_escape(bind)}, (void *)_sub); }}")
             lines.append(
                 "        return py_any_container(PY_ANY_DICT, "
                 "_d, \"str;any\");")
@@ -39244,34 +41395,6 @@ class CodeGenerator:
             lines.append("        }")
             lines.append("    }")
         lines.append("    return py_sys_modules_cache;")
-        lines.append("}")
-        lines.append("")
-        # A loaded submodule as an attribute of its package: the
-        # cached module object (identity kept), else a fresh one
-        # from its snapshot; NULL while it is not initialized.
-        # Uses only the cache, never a full sys.modules refresh,
-        # so building a package's namespace cannot recurse.
-        lines.append("static PYAOT_UNUSED PyAny *"
-                     "py_pyaot_module_child(char *_name) {")
-        lines.append("    if (!py_sys_modules_cache)")
-        lines.append("        py_sys_modules_cache = py_any_container("
-                     "PY_ANY_DICT, py_dict_new_kind(2), \"str;any\");")
-        lines.append("    Dict *_cache = (Dict *)"
-                     "py_sys_modules_cache->p;")
-        lines.append("    long long _idx = py_dict_find_s(_cache, "
-                     "_name);")
-        lines.append("    if (_idx >= 0) return (PyAny *)"
-                     "_cache->data[_idx].p;")
-        lines.append("    PyAny *_snap = "
-                     "py_pyaot_module_snapshot(_name, 0);")
-        lines.append("    if (!_snap || _snap->tag == PY_ANY_NONE) "
-                     "return NULL;")
-        lines.append("    PyAny *_mod = py_any_new(PY_ANY_MODULE);")
-        lines.append("    _mod->s = py_strdup(_name);")
-        lines.append("    _mod->p = _snap->p;")
-        lines.append("    py_dict_set_sp(_cache, py_strdup(_name), "
-                     "(void *)_mod);")
-        lines.append("    return _mod;")
         lines.append("}")
         lines.append("")
         # Module-as-value: stable identity via the sys.modules
@@ -39475,6 +41598,229 @@ class CodeGenerator:
             self.emit(indent, ";")
         else:
             self.gen_stmts(stmts, scope, indent)
+
+    def _enum_hook_args(self, fn, info, value_node, value_any,
+                        elt_temps, scope, indent):
+        """C argument codes for __new__/__init__ member hooks
+        (excluding cls/self).  elt_temps: [(code,type)] for a
+        tuple-literal member value, else None."""
+        params = fn.all_params[1:]
+        positional = [p for p in params
+                      if p not in (fn.vararg, fn.kwarg)
+                      and p not in fn.kwonly]
+        supplied = []
+        if elt_temps is not None and len(positional) > 1:
+            supplied = list(elt_temps)
+        elif positional:
+            supplied = [(value_any, "any")]
+        codes = []
+        for i, param in enumerate(positional):
+            ptype = fn.param_types.get(param, "any")
+            if i < len(supplied):
+                code, t = supplied[i]
+                codes.append(self.cast(code, t, ptype))
+            elif param in fn.defaults:
+                codes.append(f"g_default_{fn.c_name}_{param}")
+            else:
+                codes.append(c_zero(ptype))
+        if fn.vararg:
+            rest = supplied[len(positional):]
+            lst = self.temp("enumargs")
+            self.extra_decl(f"List *{lst};")
+            self.emit(indent, f"{lst} = py_list_new();")
+            elem_t = list_elem_type(
+                fn.param_types.get(fn.vararg, "list:any")) \
+                if is_list(fn.param_types.get(fn.vararg, "")) \
+                else "any"
+            for code, t in rest:
+                converted = self.cast(code, t, elem_t)
+                slot = {"int": "i", "bool": "i", "float": "f",
+                        "str": "s"}.get(elem_t, "p")
+                self.emit(indent,
+                          f"py_list_append_{slot}({lst}, "
+                          f"{converted});")
+            codes.append(lst)
+        for param in fn.kwonly:
+            if param in fn.defaults:
+                codes.append(f"g_default_{fn.c_name}_{param}")
+            else:
+                codes.append(c_zero(fn.param_types.get(param,
+                                                       "any")))
+        if fn.kwarg:
+            codes.append("py_dict_new()")
+        return codes
+
+    def gen_enum_member(self, info, target_name, value_node,
+                        state, scope, indent):
+        c = self.c
+        # Evaluate the member value once (tuple literal elements
+        # separately so __init__/__new__ can unpack them).
+        elt_temps = None
+        if isinstance(value_node, ast.Tuple) and not any(
+                isinstance(e, ast.Starred)
+                for e in value_node.elts):
+            elt_temps = []
+            for elt in value_node.elts:
+                code, t = self.gen_expr(elt, scope)
+                tmp = self.temp("enumelt")
+                self.extra_decl(f"{c_type(t)} {tmp};")
+                self.emit(indent, f"{tmp} = {code};")
+                elt_temps.append((tmp, t))
+            value_code, value_t = self.gen_expr(value_node, scope)
+            # gen_expr re-evaluates elements; for literal tuples
+            # that is unobservable, and the value must be the
+            # tuple itself.
+        else:
+            value_code, value_t = self.gen_expr(value_node, scope)
+        val = self.temp("enumval")
+        self.extra_decl(f"PyAny *{val};")
+        self.emit(indent,
+                  f"{val} = {self.cast(value_code, value_t, 'any')};")
+        # auto()
+        _d, gen_fn = c.find_method(info.key,
+                                   "_generate_next_value_")
+        if gen_fn is not None and _d.module.name == "enum" and \
+                str(_d.module.path or "").startswith(
+                    "<pyaot-shim:"):
+            gen_fn = None
+        self.emit(indent, f"if (py_enum_is_auto({val})) {{")
+        if gen_fn is not None:
+            start = "1"
+            call_args = []
+            supplied = [(c_escape(target_name), "str"),
+                        (start, "int"),
+                        (state["count"], "int"),
+                        (state["values"], "list:any")]
+            params = gen_fn.all_params
+            if gen_fn.is_static:
+                hook_params = params
+            elif gen_fn.is_classmethod:
+                hook_params = params[1:]
+                call_args.append(c_escape(info.name))
+            else:
+                hook_params = params
+            for i, param in enumerate(hook_params):
+                ptype = gen_fn.param_types.get(param, "any")
+                if i < len(supplied):
+                    code, t = supplied[i]
+                    call_args.append(self.cast(code, t, ptype))
+                elif param in gen_fn.defaults:
+                    call_args.append(
+                        f"g_default_{gen_fn.c_name}_{param}")
+                else:
+                    call_args.append(c_zero(ptype))
+            result = f"{gen_fn.c_name}({', '.join(call_args)})"
+            self.emit(indent + 1,
+                      f"{val} = {self.cast(result, gen_fn.return_type, 'any')};")
+        else:
+            self.emit(
+                indent + 1,
+                f"{val} = py_enum_auto_value({info.enum_kind}, "
+                f"{c_escape(target_name)}, {state['count']}, "
+                f"{state['prev']}, {state['has_prev']});")
+        self.emit(indent, "}")
+        inst = self.temp("enuminst")
+        self.extra_decl(
+            f"struct {info.struct_name} *{inst};")
+        alias = self.temp("enumalias")
+        self.extra_decl(f"PyAny *{alias};")
+        self.emit(indent,
+                  f"{alias} = py_enum_find_alias("
+                  f"{state['distinct']}, {val});")
+        self.emit(indent, f"if ({alias}) {{")
+        self.emit(indent + 1,
+                  f"{inst} = {self.cast(alias, 'any', 'class:' + info.key)};")
+        self.emit(indent, "} else {")
+        # allocate (custom __new__ or alloc_)
+        _nd, new_fn = c.find_method(info.key, "__new__")
+        if new_fn is not None and _nd.module.name in (
+                "enum", "_pyaot_builtin_bases") and \
+                str(_nd.module.path or "").startswith(
+                    "<pyaot-shim:"):
+            new_fn = None
+        if new_fn is not None:
+            hook_codes = self._enum_hook_args(
+                new_fn, info, value_node, val, elt_temps,
+                scope, indent + 1)
+            call = (f"{new_fn.c_name}({c_escape(info.name)}"
+                    + (", " + ", ".join(hook_codes)
+                       if hook_codes else "") + ")")
+            self.emit(
+                indent + 1,
+                f"{inst} = {self.cast(call, new_fn.return_type, 'class:' + info.key)};")
+        else:
+            self.emit(
+                indent + 1,
+                f"{inst} = alloc_{info.module.prefix}_{info.name}();")
+        fields = c.all_fields(info.key)
+        def set_field(fname, code, t):
+            if fname not in fields:
+                return
+            ref = self.field_ref(inst, fname, fields[fname])
+            self.emit(indent + 1,
+                      f"{ref} = {self.cast(code, t, fields[fname])};")
+        set_field("_name_", c_escape(target_name), "str")
+        if "_value_" in fields:
+            _vref = self.field_ref(inst, "_value_",
+                                   fields["_value_"])
+            self.emit(
+                indent + 1,
+                f"if (!{_vref} || {_vref}->tag == PY_ANY_NONE) "
+                f"{_vref} = {val};")
+        set_field("_enum_class_name_", c_escape(info.name), "str")
+        set_field("_enum_kind_", str(info.enum_kind), "int")
+        set_field("_enum_mixin_", str(info.enum_mixin), "int")
+        set_field("_enum_tid_", str(info.tid), "int")
+        if info.enum_mixin and "_data" in fields:
+            _dref = self.field_ref(inst, "_data",
+                                   fields["_data"])
+            _dcode = self.cast(val, "any", fields["_data"])
+            self.emit(
+                indent + 1,
+                f"if (py_enum_value_matches_mixin({val}, "
+                f"{info.enum_mixin})) {_dref} = {_dcode};")
+        _id, init_fn = c.find_method(info.key, "__init__")
+        if init_fn is not None and not (
+                _id.module.name in ("enum", "_pyaot_builtin_bases")
+                and str(_id.module.path or "").startswith(
+                    "<pyaot-shim:")):
+            hook_codes = self._enum_hook_args(
+                init_fn, info, value_node, val, elt_temps,
+                scope, indent + 1)
+            self_arg = (f"(struct {_id.struct_name} *){inst}")
+            self.emit(
+                indent + 1,
+                f"{init_fn.c_name}({self_arg}"
+                + (", " + ", ".join(hook_codes)
+                   if hook_codes else "") + ");")
+        self.emit(
+            indent + 1,
+            f"py_list_append_p({state['distinct']}, "
+            f"py_any_classval({inst}));")
+        self.emit(
+            indent + 1,
+            f"if (py_enum_is_canonical_value({info.enum_kind}, "
+            f"{val})) py_list_append_p({state['members']}, "
+            f"py_any_classval({inst}));")
+        self.emit(indent, "}")
+        self.emit(
+            indent,
+            f"py_list_append_p({state['names']}, "
+            f"py_any_strval({c_escape(target_name)}));")
+        self.emit(indent,
+                  f"py_list_append_p({state['values']}, {val});")
+        self.emit(
+            indent,
+            f"if ({val}->tag == PY_ANY_INT || "
+            f"{val}->tag == PY_ANY_BOOL) {{ "
+            f"{state['prev']} = {val}; "
+            f"{state['has_prev']} = 1; }}")
+        self.emit(indent, f"{state['count']}++;")
+        self.emit(
+            indent,
+            f"g_{info.module.prefix}_{info.name}_{target_name} "
+            f"= {inst};")
+        return inst
 
     def gen_stmt(self, node, scope, indent):
         if isinstance(node, ast.Expr) and isinstance(
@@ -39940,6 +42286,32 @@ class CodeGenerator:
             body_methods = {id(m.node): m for m in info.methods.values()
                             if m.node is not None}
             done_methods = set()
+            _enum_state = None
+            _enum_user = bool(info.enum_kind) and not (
+                scope.module.name == "enum" and str(
+                    scope.module.path or "").startswith(
+                        "<pyaot-shim:"))
+            if _enum_user:
+                _enum_state = {}
+                for _key, _decl in (
+                        ("members", "List *"), ("distinct", "List *"),
+                        ("names", "List *"), ("values", "List *")):
+                    _tmp = self.temp("enum" + _key)
+                    self.extra_decl(f"{_decl}{_tmp};")
+                    self.emit(indent, f"{_tmp} = py_list_new();")
+                    _enum_state[_key] = _tmp
+                _prev = self.temp("enumprev")
+                self.extra_decl(f"PyAny *{_prev};")
+                self.emit(indent, f"{_prev} = py_any_none();")
+                _enum_state["prev"] = _prev
+                _has = self.temp("enumhas")
+                self.extra_decl(f"int {_has};")
+                self.emit(indent, f"{_has} = 0;")
+                _enum_state["has_prev"] = _has
+                _count = self.temp("enumcount")
+                self.extra_decl(f"long long {_count};")
+                self.emit(indent, f"{_count} = 0;")
+                _enum_state["count"] = _count
             for item in node.body:
                 body_scope = Scope(scope.module,
                                    renames={**scope.renames, **renames})
@@ -39975,7 +42347,31 @@ class CodeGenerator:
                         and item.value is not None:
                     targets = item.targets if isinstance(item, ast.Assign) \
                         else [item.target]
-                    code, t = self.gen_expr(item.value, body_scope)
+                    if _enum_user and targets and all(
+                            isinstance(tg, ast.Name) and any(
+                                mn == tg.id
+                                for mn, _v in info.enum_members)
+                            for tg in targets):
+                        for tg in targets:
+                            _vnode = next(
+                                v for mn, v in info.enum_members
+                                if mn == tg.id)
+                            self.gen_enum_member(
+                                info, tg.id, _vnode, _enum_state,
+                                body_scope, indent)
+                            renames[tg.id] = (
+                                f"g_{scope.module.prefix}_"
+                                f"{info.name}_{tg.id}",
+                                "class:" + info.key)
+                        continue
+                    _value_node = item.value
+                    if self.c._enum_value_kind(
+                            scope.module, _value_node) == \
+                            "nonmember" and isinstance(
+                                _value_node, ast.Call) and \
+                            _value_node.args:
+                        _value_node = _value_node.args[0]
+                    code, t = self.gen_expr(_value_node, body_scope)
                     for target in targets:
                         vt = info.class_vars[target.id]
                         self.emit(indent,
@@ -39987,6 +42383,105 @@ class CodeGenerator:
             for method in info.methods.values():
                 if id(method) not in done_methods:
                     self.gen_defaults(method, scope, indent)
+            if info.enum_kind:
+                if info.enum_extends_members:
+                    _msg = (f"TypeError: <enum '{info.name}'> "
+                            f"cannot extend <enum "
+                            f"'{info.enum_extends_members}'>")
+                    self.emit(indent,
+                              f"py_die({c_escape(_msg)});")
+                if info.enum_dup_member:
+                    _first = next(
+                        (v for mn, v in info.enum_members
+                         if mn == info.enum_dup_member), None)
+                    _fv = ""
+                    if isinstance(_first, ast.Constant):
+                        _fv = f" as {_first.value!r}"
+                    _msg = (f"TypeError: "
+                            f"'{info.enum_dup_member}' already "
+                            f"defined{_fv}")
+                    self.emit(indent,
+                              f"py_die({c_escape(_msg)});")
+                if info.enum_reserved:
+                    _msg = (f"ValueError: _sunder_ names, such "
+                            f"as '{info.enum_reserved}', are "
+                            "reserved for future Enum use")
+                    self.emit(indent,
+                              f"py_die({c_escape(_msg)});")
+                _md, _missing = self.c.find_method(
+                    info.key, "_missing_")
+                if _missing is not None and _md.module.name == \
+                        "enum" and str(
+                            _md.module.path or "").startswith(
+                                "<pyaot-shim:"):
+                    _missing = None
+                _missing_code = "NULL"
+                if _missing is not None:
+                    _missing_code = (
+                        f"py_any_bound_method("
+                        f"alloc_{info.module.prefix}_{info.name}(), "
+                        f"{c_escape('_missing_')})")
+                if _enum_user:
+                    self.emit(
+                        indent,
+                        f"py_enum_register_native("
+                        f"py_any_classobj({info.tid}, "
+                        f"{c_escape(info.name)}), {info.tid}, "
+                        f"{c_escape(info.name)}, "
+                        f"{info.enum_kind}, {info.enum_boundary}, "
+                        f"{_enum_state['members']}, "
+                        f"{_enum_state['names']}, "
+                        f"{_missing_code}, 0);")
+                else:
+                    self.emit(
+                        indent,
+                        f"py_enum_register_native("
+                        f"py_any_classobj({info.tid}, "
+                        f"{c_escape(info.name)}), {info.tid}, "
+                        f"{c_escape(info.name)}, "
+                        f"{info.enum_kind}, {info.enum_boundary}, "
+                        f"py_list_new(), py_list_new(), NULL, 1);")
+                for _dec in node.decorator_list:
+                    _dname = self.c._enum_decorator_name(
+                        scope.module, _dec)
+                    if _dname == "unique":
+                        self.emit(
+                            indent,
+                            f"py_enum_check_unique("
+                            f"py_any_classobj({info.tid}, "
+                            f"{c_escape(info.name)}));")
+                    elif _dname == "verify" and isinstance(
+                            _dec, ast.Call) and _dec.args:
+                        _bcode, _bt = self.gen_expr(
+                            _dec.args[0], scope)
+                        _bany = self.cast(_bcode, _bt, "any")
+                        self.emit(
+                            indent,
+                            f"py_enum_verify("
+                            f"py_any_classobj({info.tid}, "
+                            f"{c_escape(info.name)}), "
+                            f"{self.cast('py_any_getattr(' + _bany + ', ' + chr(34) + '_code' + chr(34) + ')', 'any', 'int')});")
+                    elif _dname == "global_enum":
+                        for _mn, _mv in info.enum_members:
+                            _fields = self.c.all_fields(info.key)
+                            if "_enum_global_" in _fields:
+                                _ref = self.field_ref(
+                                    f"g_{scope.module.prefix}_"
+                                    f"{info.name}_{_mn}",
+                                    "_enum_global_",
+                                    _fields["_enum_global_"])
+                                self.emit(indent,
+                                          f"{_ref} = 1;")
+                            if _mn in scope.module.module_vars:
+                                self.emit(
+                                    indent,
+                                    f"g_{scope.module.prefix}_{_mn} "
+                                    f"= g_{scope.module.prefix}_"
+                                    f"{info.name}_{_mn};")
+                                self.emit(
+                                    indent,
+                                    f"g_def_{scope.module.prefix}_"
+                                    f"{_mn} = 1;")
             # Descriptor __set_name__(owner_name, attr) hooks.
             for attr in list(info.class_vars):
                 desc = self.c.descriptor_for(info.key, attr)
@@ -40133,11 +42628,10 @@ class CodeGenerator:
                         alias.name not in SHIM_SOURCES:
                     # Optional dependency unavailable standalone
                     # (discovery skipped binding it): executing the
-                    # import raises ModuleNotFoundError (an
-                    # ImportError), like CPython, so the except
-                    # fallback branch runs.
+                    # import raises ImportError, like CPython, so
+                    # the except fallback branch runs.
                     self.emit(indent, "py_die(" + c_escape(
-                        f"ModuleNotFoundError: No module named "
+                        f"ImportError: No module named "
                         f"{alias.name!r}") + ");")
                     continue
                 # import a.b.c initializes a, then a.b, then a.b.c
@@ -40150,12 +42644,9 @@ class CodeGenerator:
                 if c.ffi and alias.name in c.foreign_modules:
                     bind = alias.asname or alias.name.split(".")[0]
                     if bind in module.module_vars:
-                        value = self.cast(
-                            f"pyffi_import({c_escape(alias.name)})",
-                            "foreign", module.module_vars[bind])
                         self.emit(indent,
                                   f"g_{module.prefix}_{bind} = "
-                                  f"{value};")
+                                  f"pyffi_import({c_escape(alias.name)});")
                         self.emit(indent,
                                   f"g_def_{module.prefix}_{bind} = 1;")
                     else:
@@ -40180,23 +42671,18 @@ class CodeGenerator:
         elif not c.ffi and mod_name.split(".")[0] not in \
                 SHIM_MODULES and mod_name not in SHIM_SOURCES:
             self.emit(indent, "py_die(" + c_escape(
-                f"ModuleNotFoundError: No module named {mod_name!r}") + ");")
+                f"ImportError: No module named {mod_name!r}") + ");")
             return
         if c.ffi and mod_name in c.foreign_modules:
             for alias in node.names:
                 if alias.name != "*":
                     bind = alias.asname or alias.name
                     if bind in module.module_vars:
-                        # The variable can have a static type from
-                        # another binding (try: from m import X /
-                        # except ImportError: X = 422): convert.
-                        value = self.cast(
-                            f"pyffi_import_attr({c_escape(mod_name)}, "
-                            f"{c_escape(alias.name)})", "foreign",
-                            module.module_vars[bind])
                         self.emit(indent,
                                   f"g_{module.prefix}_{bind} = "
-                                  f"{value};")
+                                  f"pyffi_import_attr("
+                                  f"{c_escape(mod_name)}, "
+                                  f"{c_escape(alias.name)});")
                         self.emit(indent,
                                   f"g_def_{module.prefix}_{bind} = 1;")
                     else:
@@ -40627,10 +43113,6 @@ class CodeGenerator:
                             f"pyffi_exc_isinstance({cls_code})")
                         attr = n.attr if isinstance(n, ast.Attribute) \
                             else n.id
-                        if isinstance(n, ast.Name) and \
-                                n.id in scope.module.from_imports:
-                            # from m import X as Y: match by X
-                            attr = scope.module.from_imports[n.id][1]
                         parts.append(f'py_exc_matches("{attr}")')
                     elif isinstance(n, ast.Attribute):
                         match_names = self.c.exc_match_names(
@@ -41295,11 +43777,12 @@ class CodeGenerator:
                         f"py_exc_value, py_exc_has_value); }} "
                         f"{bind} py_handler = _prev{tmp}; "
                         f"{inner} }} }}")
-            tmp_a, tmp_b, idx = self.temp("zip"), self.temp("zip"), self.temp("i")
+            idx = self.temp("i")
             decls = []
             lens = []
             values = []
-            for (code, t, kind), tmp, elem_t in zip(codes, (tmp_a, tmp_b), types):
+            for (code, t, kind), elem_t in zip(codes, types):
+                tmp = self.temp("zip")
                 if kind == "str":
                     decls.append(f"char *{tmp} = {code};")
                     lens.append(f"((long long)strlen({tmp}))")
@@ -41309,8 +43792,9 @@ class CodeGenerator:
                     lens.append(f"{tmp}->len")
                     values.append(self._elem_code(tmp, idx, elem_t))
             bind = self._bind_target_str(target, types, values, scope, node)
+            cond = " && ".join(f"{idx} < {ln}" for ln in lens)
             return ("{ " + " ".join(decls) +
-                    f" for (long long {idx} = 0; {idx} < {lens[0]} && {idx} < {lens[1]}; {idx}++) "
+                    f" for (long long {idx} = 0; {cond}; {idx}++) "
                     f"{{ {bind} {inner} }} }}")
         if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) \
                 and it.func.id == "range":
@@ -41327,6 +43811,17 @@ class CodeGenerator:
                     f": py_int_cmp({t_var}, {t_end}) > 0; "
                     f"{t_var} = py_int_add({t_var}, {t_step})) "
                     f"{{ {bind} {inner} }} }}")
+        _ekey = c.enum_class_key(scope, it)
+        if _ekey is not None and len(types) == 1:
+            _einfo = c.classes[_ekey]
+            tmp, idx = self.temp("iter"), self.temp("i")
+            value = self._elem_code(tmp, idx, types[0])
+            bind = self._bind_target_str(target, types, [value],
+                                         scope, node)
+            return (f"{{ List *{tmp} = "
+                    f"py_enum_members_typed({_einfo.tid}); "
+                    f"for (long long {idx} = 0; {idx} < {tmp}->len; "
+                    f"{idx}++) {{ {bind} {inner} }} }}")
         view = None
         iter_node = it
         if isinstance(it, ast.Call) and isinstance(it.func, ast.Attribute) \
@@ -41559,6 +44054,11 @@ class CodeGenerator:
                 "generator expression in this position is not "
                 "supported in pyaot (default argument, decorator, or "
                 "key lambda); assign it to a variable first", node)
+        _ekey = self.c.enum_class_key(scope, node)
+        if _ekey is not None:
+            _einfo = self.c.classes[_ekey]
+            return (f"py_enum_members_typed({_einfo.tid})",
+                    "class:" + _ekey)
         code, t = self.gen_expr(node, scope)
         if t == "any":
             return f"py_any_iter_list({code})", "any"
@@ -41743,6 +44243,170 @@ class CodeGenerator:
                                                "__call__", codes),
                     method.return_type)
         raise CompileError("expected a lambda or a function name here", func_node)
+
+
+    def key_code_multi(self, func_node, elems, scope, node):
+        """(C code, type) applying func to elems [(code, type), ...]
+        (map(f, it1, it2, ...))."""
+        if len(elems) == 1:
+            return self.key_code(func_node, elems[0][0], elems[0][1],
+                                 scope, node)
+        if isinstance(func_node, ast.Lambda):
+            params = [a.arg for a in func_node.args.posonlyargs] + \
+                [a.arg for a in func_node.args.args]
+            inner = Scope(scope.module, scope.function,
+                          renames={**scope.renames,
+                                   **{p: e for p, e in
+                                      zip(params, elems)}})
+            return self.gen_expr(func_node.body, inner)
+        if isinstance(func_node, ast.Name):
+            if func_node.id == "pow" and len(elems) == 2:
+                (a, at), (b, bt) = elems
+                if "foreign" in (at, bt) or "any" in (at, bt):
+                    if self.c.ffi:
+                        tmp = self.temp("powargs")
+                        self.extra_decl(f"PyObject *{tmp};")
+                        return (f"({tmp} = pyffi_tuple_new(2), "
+                                f"pyffi_tuple_set({tmp}, 0, "
+                                f"{self.cast(a, at, 'foreign')}), "
+                                f"pyffi_tuple_set({tmp}, 1, "
+                                f"{self.cast(b, bt, 'foreign')}), "
+                                f"pyffi_call(pyffi_builtin_fn(\"pow\"), "
+                                f"{tmp}, NULL))"), "foreign"
+                    atmp = self.temp("powargs")
+                    self.extra_decl(f"List *{atmp};")
+                    return (f"py_any_call(py_any_builtin_fn(\"pow\"), "
+                            f"({atmp} = py_list_new(), "
+                            f"py_list_append_p({atmp}, (void *)"
+                            f"({self.cast(a, at, 'any')})), "
+                            f"py_list_append_p({atmp}, (void *)"
+                            f"({self.cast(b, bt, 'any')})), {atmp}), "
+                            f"NULL)"), "any"
+                if "complex" in (at, bt):
+                    return (f"py_complex_pow({self.cast(a, at, 'complex')}, "
+                            f"{self.cast(b, bt, 'complex')})"), "complex"
+                if "float" in (at, bt):
+                    return (f"pow({self.cast(a, at, 'float')}, "
+                            f"{self.cast(b, bt, 'float')})"), "float"
+                return f"py_pow_ll({a}, {b})", "int"
+            fn = None
+            if scope.function is not None and \
+                    func_node.id in scope.function.lambdas:
+                fn = scope.function.lambdas[func_node.id]
+            elif func_node.id in scope.module.functions:
+                fn = scope.module.functions[func_node.id]
+            if fn is not None:
+                codes = []
+                for i, param in enumerate(fn.params):
+                    if i < len(elems):
+                        codes.append(self.cast(
+                            elems[i][0], elems[i][1],
+                            fn.param_types[param]))
+                    else:
+                        codes.append(f"g_default_{fn.c_name}_{param}")
+                if fn.vararg:
+                    extra = elems[len(fn.params):]
+                    vtmp = self.temp("varargs")
+                    self.extra_decl(f"List *{vtmp};")
+                    parts = [f"({vtmp} = py_list_new())"]
+                    for code, t in extra:
+                        suffix = list_suffix(t)
+                        value = code
+                        if suffix == "p":
+                            value = f"(void *)({value})"
+                        parts.append(
+                            f"py_list_append_{suffix}({vtmp}, {value})")
+                    codes.append(f"({', '.join(parts + [vtmp])})")
+                for param in fn.kwonly:
+                    codes.append(f"g_default_{fn.c_name}_{param}")
+                if fn.kwarg:
+                    codes.append("py_dict_new()")
+                return (f"{fn.c_name}({', '.join(codes)})",
+                        fn.return_type)
+        if isinstance(func_node, ast.Attribute):
+            try:
+                _ot = self.c.expr_type(func_node.value, scope)
+            except CompileError:
+                _ot = "unknown"
+            if is_class(_ot):
+                _d, method = self.c.find_method(class_key(_ot),
+                                                func_node.attr)
+                if method is not None and not method.is_property \
+                        and not method.is_static \
+                        and not method.is_classmethod:
+                    obj_code, _ = self.gen_expr(func_node.value, scope)
+                    params = method.all_params[1:]
+                    codes = []
+                    for i, param in enumerate(params):
+                        if i < len(elems):
+                            codes.append(self.cast(
+                                elems[i][0], elems[i][1],
+                                method.param_types[param]))
+                        elif param in method.defaults:
+                            codes.append(
+                                f"g_default_{method.c_name}_{param}")
+                        else:
+                            raise CompileError(
+                                "callable here must take "
+                                f"{len(elems)} arguments", node)
+                    if method.vararg:
+                        codes.append("py_list_new()")
+                    for param in method.kwonly:
+                        codes.append(f"g_default_{method.c_name}_{param}")
+                    if method.kwarg:
+                        codes.append("py_dict_new()")
+                    return (self.method_call_code_args(
+                        obj_code, _ot, func_node.attr, codes),
+                        method.return_type)
+        obj_code, obj_t = self.gen_expr(func_node, scope)
+        if obj_t == "any":
+            atmp = self.temp("keyargs")
+            self.extra_decl(f"List *{atmp};")
+            parts = [f"({atmp} = py_list_new())"]
+            for code, t in elems:
+                parts.append(
+                    f"py_list_append_p({atmp}, (void *)"
+                    f"({self.cast(code, t, 'any')}))")
+            return (f"py_any_call({obj_code}, "
+                    f"({', '.join(parts + [atmp])}), NULL)", "any")
+        if obj_t == "foreign":
+            tmp = self.temp("keyfn")
+            self.extra_decl(f"PyObject *{tmp};")
+            args = self.temp("keyargs")
+            self.extra_decl(f"PyObject *{args};")
+            parts = [f"{tmp} = {obj_code}",
+                     f"{args} = pyffi_tuple_new({len(elems)})"]
+            for i, (code, t) in enumerate(elems):
+                parts.append(
+                    f"pyffi_tuple_set({args}, {i}, "
+                    f"{self.cast(code, t, 'foreign')})")
+            parts.append(f"pyffi_call({tmp}, {args}, NULL)")
+            return f"({', '.join(parts)})", "foreign"
+        if is_class(obj_t) and self.c.find_method(
+                class_key(obj_t), "__call__")[1] is not None:
+            _d, method = self.c.find_method(class_key(obj_t), "__call__")
+            params = method.all_params[1:]
+            overrides = self.closure_default_overrides(obj_code, obj_t,
+                                                      method)
+            codes = []
+            for i, param in enumerate(params):
+                if i < len(elems):
+                    codes.append(self.cast(
+                        elems[i][0], elems[i][1],
+                        method.param_types[param]))
+                elif param in overrides:
+                    codes.append(overrides[param])
+                elif param in method.defaults:
+                    codes.append(f"g_default_{method.c_name}_{param}")
+                else:
+                    raise CompileError(
+                        f"callable here must take {len(elems)} arguments",
+                        node)
+            return (self.method_call_code_args(obj_code, obj_t,
+                                               "__call__", codes),
+                    method.return_type)
+        raise CompileError("expected a lambda or a function name here",
+                           func_node)
 
     def gen_loop(self, node, scope, indent, kind):
         flag = self.temp("else") if node.orelse else None
@@ -44537,7 +47201,8 @@ class CodeGenerator:
                     return code, t
                 if obj_t0 == "typeobj":
                     if node.attr == "__name__":
-                        return obj_code, "str"
+                        return (f"py_type_name_only({obj_code})",
+                                "str")
                     if isinstance(node.value, ast.Name):
                         cls_key = c.cls_owner_key(scope, node.value.id)
                         if cls_key:
@@ -45193,6 +47858,12 @@ class CodeGenerator:
                     f"pyffi_getattr({tmp}, \"__format__\"), {args}, "
                     f"NULL), 0); }})")
         if is_class(t):
+            _d, _m = self.c.find_method(class_key(t), "__format__")
+            if _m is not None:
+                return self.cast(
+                    self.method_call_code_args(
+                        code, t, "__format__", [spec_code]),
+                    _m.return_type, "str")
             # object.__format__ default: format str(self) as str
             return (f"py_format_value(2, 0, 0.0, "
                     f"{self.to_str(code, t, node)}, {spec_code})")
@@ -45784,7 +48455,8 @@ class CodeGenerator:
                     bn = cls_node.id
                     builtin_base = False
                     if is_class(obj_t) and bn in (
-                            "dict", "list", "str", "set"):
+                            "dict", "list", "str", "set", "int",
+                            "tuple"):
                         want = f"_{bn.capitalize()}Base"
                         builtin_base = any(
                             c.classes[key].module.name ==
@@ -45792,6 +48464,21 @@ class CodeGenerator:
                             c.classes[key].name == want
                             for key in
                             c.classes[class_key(obj_t)].mro)
+                    if is_class(obj_t):
+                        _oinfo = c.classes[class_key(obj_t)]
+                        if _oinfo.enum_kind:
+                            _mixin_bn = {1: "int", 2: "str",
+                                         3: "tuple", 4: "float",
+                                         5: "bytes"}.get(
+                                             _oinfo.enum_mixin)
+                            if _mixin_bn is None and \
+                                    _oinfo.enum_kind in (1, 4):
+                                _mixin_bn = "int"
+                            if _mixin_bn is None and \
+                                    _oinfo.enum_kind == 2:
+                                _mixin_bn = "str"
+                            if bn == _mixin_bn:
+                                builtin_base = True
                     match = (
                         builtin_base
                         or bn == "object"
@@ -45911,7 +48598,7 @@ class CodeGenerator:
         if name == "type":
             code, t = self.gen_expr(node.args[0], scope)
             if t == "any":
-                return (f"py_strdup(py_any_type_name({code}))",
+                return (f"py_strdup(py_any_type_name_marked({code}))",
                         "typeobj")
             if t == "foreign":
                 return f"pyffi_type_name({code})", "typeobj"
@@ -45922,11 +48609,21 @@ class CodeGenerator:
                 cases = []
                 for info in c.classes.values():
                     if c.is_subclass(info.key, class_key(t)):
+                        _tname = info.name
+                        if info.enum_kind:
+                            _tag = "flag" if info.enum_kind in (
+                                3, 4) else "enum"
+                            _tname = "\x01" + _tag + ":" + _tname
                         cases.append(
                             f"{tmp}->_tid == {info.tid} ? "
-                            f"{c_escape(info.name)}")
-                expr = " : ".join(cases + [c_escape(
-                    c.classes[class_key(t)].name)])
+                            f"{c_escape(_tname)}")
+                _base_info = c.classes[class_key(t)]
+                _base_name = _base_info.name
+                if _base_info.enum_kind:
+                    _tag = "flag" if _base_info.enum_kind in (
+                        3, 4) else "enum"
+                    _base_name = "\x01" + _tag + ":" + _base_name
+                expr = " : ".join(cases + [c_escape(_base_name)])
                 return f"({tmp} = {code}, ({expr}))", "typeobj"
             type_name = {"notimpl": "NotImplementedType",
                          "int": "int", "float": "float", "bool": "bool",
@@ -46489,13 +49186,8 @@ class CodeGenerator:
                 return code, make_list(key_t)
             result_t = c.builtin_type(name, node, scope)
             if types[0] == "foreign":
-                # Convert to the inferred element type (e.g. list:str for
-                # list(sys.argv[1:] if argv is None else argv)), not
-                # list:foreign, or the slots are read as the wrong type.
-                desc = (self.ffi_descriptor(result_t)
-                        if is_list(result_t) else None) or "list:foreign"
                 return (f"(List *)pyffi_to_slot({codes[0]}, "
-                        f"\"{desc}\").p"), result_t
+                        f"\"list:foreign\").p"), result_t
             if is_bytes_like(types[0]):
                 list_code, _e = self.materialize_list(node.args[0], scope)
                 return list_code, result_t
@@ -46681,6 +49373,12 @@ class CodeGenerator:
             return self.truthy(codes[0], types[0]), "bool"
         if name == "repr":
             return self.to_repr(codes[0], types[0], node), "str"
+        if name == "format":
+            _spec = codes[1] if len(codes) > 1 else c_escape("")
+            if len(codes) > 1 and types[1] in ("any", "foreign"):
+                _spec = self.cast(_spec, types[1], "str")
+            return (self.format_value(codes[0], types[0], _spec,
+                                      node), "str")
         if name == "open":
             path = codes[0]
             if types[0] in ("any", "foreign"):
@@ -46910,21 +49608,41 @@ class CodeGenerator:
             return (f"({{ List *{tmp} = {list_code}; py_list_reverse({tmp}); {tmp}; }})",
                     make_list(elem_t))
         if name in ("map", "filter"):
-            func_node, iter_node = node.args
-            elem_t = c.iterable_target_types(iter_node, scope, node)[0]
-            if elem_t == "unknown":
-                elem_t = "int"
-            result_t = c.key_function_type(func_node, elem_t, scope, node)
+            func_node = node.args[0]
+            iter_nodes = node.args[1:]
+            elem_ts = []
+            for iter_node in iter_nodes:
+                et = c.iterable_target_types(iter_node, scope, node)[0]
+                elem_ts.append("int" if et == "unknown" else et)
+            elem_t = elem_ts[0]
+            result_t = c.key_function_type_multi(
+                func_node, elem_ts, scope, node)
             if result_t in ("unknown", "void"):
                 result_t = "int"
             out_t = elem_t if name == "filter" else result_t
             tmp = self.temp("comp")
-            var_name = f"_elem{tmp}"
-            inner_scope = Scope(scope.module, scope.function,
-                                renames={**scope.renames, var_name: (var_name, elem_t)})
-            target = ast.Name(id=var_name, ctx=ast.Store())
+            var_names = [f"_elem{tmp}_{i}" for i in range(len(elem_ts))]
+            var_name = var_names[0]
+            inner_scope = Scope(
+                scope.module, scope.function,
+                renames={**scope.renames,
+                         **{v: (v, t) for v, t in zip(var_names, elem_ts)}})
+            if len(iter_nodes) == 1:
+                target = ast.Name(id=var_name, ctx=ast.Store())
+                loop_node = iter_nodes[0]
+                loop_types = [elem_t]
+            else:
+                target = ast.Tuple(
+                    elts=[ast.Name(id=v, ctx=ast.Store())
+                          for v in var_names], ctx=ast.Store())
+                loop_node = ast.Call(
+                    func=ast.Name(id="zip", ctx=ast.Load()),
+                    args=list(iter_nodes), keywords=[])
+                ast.copy_location(loop_node, node)
+                loop_types = elem_ts
             if name == "map":
-                value_code, vt = self.key_code(func_node, var_name, elem_t, scope, node)
+                value_code, vt = self.key_code_multi(
+                    func_node, list(zip(var_names, elem_ts)), scope, node)
                 suffix = list_suffix(out_t)
                 value = "0" if vt == "void" else self.cast(value_code, vt, out_t)
                 if vt == "void":
@@ -46940,13 +49658,18 @@ class CodeGenerator:
                     value = f"(void *)({value})"
                 inner = (f"if ({self.truthy(cond_code, ct)}) "
                          f"py_list_append_{suffix}({tmp}, {value});")
-            if isinstance(iter_node, ast.GeneratorExp):
+            if any(isinstance(n, ast.GeneratorExp) for n in iter_nodes):
                 raise CompileError(f"{name}() over a generator expression is not supported",
                                    node)
-            loop = self.loop_str(iter_node, target, [elem_t], inner_scope, inner, node)
-            return (f"({{ List *{tmp} = py_list_new(); "
-                    f"{c_type(elem_t)} {var_name} = {c_zero(elem_t) if elem_t != 'str' else chr(34)+chr(34)}; "
-                    f"(void){var_name}; {loop} {tmp}; }})"), make_list(out_t)
+            loop = self.loop_str(loop_node, target, loop_types,
+                                 inner_scope, inner, node)
+            decls = " ".join(
+                f"{c_type(t)} {v} = "
+                f"{c_zero(t) if t != 'str' else chr(34)+chr(34)}; "
+                f"(void){v};"
+                for v, t in zip(var_names, elem_ts))
+            return (f"({{ List *{tmp} = py_list_new(); {decls} "
+                    f"{loop} {tmp}; }})"), make_list(out_t)
         # sum / any / all / min / max over iterable or generator expression
         arg = node.args[0]
         result_t = c.builtin_type(name, node, scope)
@@ -47032,6 +49755,66 @@ class CodeGenerator:
 
     def constructor_call(self, key, node, scope):
         info = self.c.classes[key]
+        if info.enum_kind:
+            check = self.defined_check(
+                info.module, info.name,
+                f"NameError: name {info.name!r} is not defined")
+            if info.module.name == "enum" and str(
+                    info.module.path or "").startswith(
+                        "<pyaot-shim:"):
+                # Functional API: Enum('E', 'A B', ...)
+                dep = self.c.modules.get("enum")
+                fn = dep.functions.get("_functional_create") \
+                    if dep is not None else None
+                if fn is None:
+                    raise CompileError(
+                        "enum functional API is not available",
+                        node)
+                params = ["kind", "value", "names", "module",
+                          "qualname", "type", "start", "boundary"]
+                supplied = {"kind": (str(info.enum_kind), "int")}
+                for param, arg in zip(params[1:], node.args):
+                    supplied[param] = self.gen_expr(arg, scope)
+                for kw in node.keywords:
+                    if kw.arg is None:
+                        raise CompileError(
+                            "enum functional API **kwargs are not "
+                            "supported", node)
+                    supplied[kw.arg] = self.gen_expr(
+                        kw.value, scope)
+                call_args = []
+                for param in params:
+                    ptype = fn.param_types.get(param, "any")
+                    if param in supplied:
+                        code, t = supplied[param]
+                        call_args.append(
+                            self.cast(code, t, ptype))
+                    elif param in fn.defaults:
+                        call_args.append(
+                            f"g_default_{fn.c_name}_{param}")
+                    else:
+                        call_args.append(
+                            self.cast("py_any_none()", "any",
+                                      ptype))
+                return (f"({check}, {fn.c_name}"
+                        f"({', '.join(call_args)}))", "any")
+            if len(node.args) != 1 or node.keywords:
+                for arg in node.args:
+                    code, t = self.gen_expr(arg, scope)
+                    if t != "void":
+                        pass
+                msg = (f"TypeError: {info.name}() takes exactly "
+                       "one value argument")
+                return (f"(py_die({c_escape(msg)}), "
+                        f"py_any_none())", "any")
+            code, t = self.gen_expr(node.args[0], scope)
+            lookup = (f"py_enum_lookup_tid({info.tid}, "
+                      f"{self.cast(code, t, 'any')})")
+            if info.enum_boundary == 3:
+                return f"({check}, {lookup})", "any"
+            return (f"({check}, "
+                    f"{self.cast(lookup, 'any', 'class:' + key)})",
+                    "class:" + key)
         _, init = self.c.find_method(key, "__init__")
         if init is None:
             call_args = []
@@ -47572,6 +50355,26 @@ class CodeGenerator:
             ("_pyaot_signal", "set_handler"): ["int", "any"],
             ("_pyaot_signal", "set_default"): ["int"],
             ("_pyaot_signal", "set_ignore"): ["int"],
+            ("_pyaot_ctypes", "dlopen"): ["str", "int"],
+            ("_pyaot_ctypes", "dlsym"): ["int", "str"],
+            ("_pyaot_ctypes", "dlclose"): ["int"],
+            ("_pyaot_ctypes", "alloc"): ["int"],
+            ("_pyaot_ctypes", "free"): ["int"],
+            ("_pyaot_ctypes", "read"): ["int", "int"],
+            ("_pyaot_ctypes", "write"): ["int", "bytes"],
+            ("_pyaot_ctypes", "read_int"):
+                ["int", "int", "int"],
+            ("_pyaot_ctypes", "write_int"):
+                ["int", "int", "int"],
+            ("_pyaot_ctypes", "read_float"): ["int", "int"],
+            ("_pyaot_ctypes", "write_float"):
+                ["int", "int", "float"],
+            ("_pyaot_ctypes", "set_errno"): ["int"],
+            ("_pyaot_ctypes", "string_at"): ["int", "int"],
+            ("_pyaot_ctypes", "call"):
+                ["int", "str", "str", "int", "str"],
+            ("_pyaot_ctypes", "callback"):
+                ["any", "str", "str"],
             ("_pyaot_crypto", "cipher"):
                 ["bytes", "bytes", "bytes", "int", "int",
                  "bytes"],
@@ -47834,6 +50637,55 @@ class CodeGenerator:
                 follow = "1" if name == "stat" else "0"
                 return (f"py_os_stat({codes[0]}, {follow})",
                         make_tuple(["int"] * 10))
+        if mod == "_pyaot_enum":
+            def _any(i):
+                return self.cast(codes[i], types[i], "any")
+            def _int(i):
+                return self.cast(codes[i], types[i], "int")
+            def _str(i):
+                return self.cast(codes[i], types[i], "str")
+            if name == "flag_op":
+                return (f"py_enum_flag_op({_any(0)}, {_any(1)}, "
+                        f"{_int(2)})", "any")
+            if name == "flag_members":
+                return f"py_enum_flag_members({_any(0)})", "any"
+            if name == "lookup_by_tid":
+                return (f"py_enum_lookup_tid({_int(0)}, "
+                        f"{_any(1)})", "any")
+            if name == "auto_value":
+                return (f"py_enum_auto_value({_int(0)}, "
+                        f"{_str(1)}, {_int(2)}, {_any(3)}, "
+                        f"{_int(4)})", "any")
+            if name == "is_canonical":
+                return (f"py_enum_is_canonical_value({_int(0)}, "
+                        f"{_any(1)})", "bool")
+            if name == "make_class":
+                return (f"py_any_type_create({_any(0)}, {_any(1)}, "
+                        f"{_any(2)}, \"__main__\")", "any")
+            if name == "set_class_attr":
+                return (f"py_any_setattr({_any(0)}, {_str(1)}, "
+                        f"{_any(2)})", "void")
+            if name == "new_member":
+                return (f"py_enum_new_member_shim({_any(0)}, "
+                        f"{_str(1)}, {_any(2)}, {_int(3)}, "
+                        f"{_int(4)})", "any")
+            if name == "register":
+                return (f"py_enum_register_shim({_any(0)}, "
+                        f"{_str(1)}, {_int(2)}, {_int(3)}, "
+                        f"py_any_iter_list({_any(4)}), "
+                        f"py_any_iter_list({_any(5)}))", "void")
+            if name == "check_unique":
+                return f"py_enum_check_unique({_any(0)})", "void"
+            if name == "make_global":
+                return f"py_enum_make_global({_any(0)})", "void"
+            if name == "set_boundary":
+                return (f"py_enum_set_boundary({_any(0)}, "
+                        f"{_int(1)})", "void")
+            if name == "verify":
+                return (f"py_enum_verify({_any(0)}, "
+                        f"{_int(1)})", "void")
+            if name == "class_by_tid":
+                return f"py_enum_class_by_tid({_int(0)})", "any"
         if mod == "_pyaot_zlib":
             fn = {"deflate": "py_zlib_deflate",
                   "inflate": "py_zlib_inflate",
@@ -47898,6 +50750,38 @@ class CodeGenerator:
                 call_codes[1] = self.cast(codes[1], types[1],
                                           "any")
             return f"{fn}({', '.join(call_codes)})", "void"
+        if mod == "_pyaot_ctypes":
+            fn = {"dlopen": "py_ct_dlopen",
+                  "dlsym": "py_ct_dlsym",
+                  "dlerror": "py_ct_dlerror",
+                  "dlclose": "py_ct_dlclose",
+                  "alloc": "py_ct_alloc",
+                  "free": "py_ct_free",
+                  "read": "py_ct_read",
+                  "write": "py_ct_write",
+                  "read_int": "py_ct_read_int",
+                  "write_int": "py_ct_write_int",
+                  "read_float": "py_ct_read_float",
+                  "write_float": "py_ct_write_float",
+                  "errno": "py_ct_errno",
+                  "set_errno": "py_ct_set_errno",
+                  "string_at": "py_ct_string_at",
+                  "call": "py_ct_call",
+                  "callback": "py_ct_callback"}[name]
+            rtype = {"dlerror": "str", "call": "str",
+                     "read": "bytes", "string_at": "bytes",
+                     "read_float": "float",
+                     "free": "void", "write": "void",
+                     "write_int": "void",
+                     "write_float": "void",
+                     "set_errno": "void"}.get(name, "int")
+            call_codes = list(codes)
+            if name == "callback":
+                call_codes[0] = self.cast(codes[0], types[0],
+                                          "any")
+            if name == "write" and types[1] == "str":
+                call_codes[1] = f"py_bytes_from_cstr({codes[1]}, 0)"
+            return f"{fn}({', '.join(call_codes)})", rtype
         if mod == "_pyaot_crypto":
             fn = {"available": "py_crypto_available",
                   "cipher": "py_crypto_cipher",
@@ -48885,6 +51769,45 @@ class CodeGenerator:
         shim = resolve_shim_chain(func, scope.module)
         if shim is not None and shim[0] not in ("math", "cmath", "asyncio"):
             return self.shim_call(shim[0], shim[1], node, scope)
+        _new_key = c.builtin_new_key(scope, obj, attr, node)
+        if _new_key is not None:
+            _info = c.classes[_new_key]
+            tmp = self.temp("newinst")
+            self.extra_decl(
+                f"struct {_info.struct_name} *{tmp};")
+            _alloc = (f"alloc_{_info.module.prefix}_"
+                      f"{_info.name}()")
+            if node.args and isinstance(node.args[0], ast.Name) \
+                    and c.cls_owner_key(scope, node.args[0].id) \
+                    == _new_key:
+                # object.__new__(cls) in a classmethod: allocate
+                # the runtime subclass named by cls.
+                for _sub in c.classes.values():
+                    if _sub.key != _new_key and \
+                            c.is_subclass(_sub.key, _new_key):
+                        _alloc = (
+                            f"(strcmp(v_{node.args[0].id}, "
+                            f"{c_escape(_sub.name)}) == 0 ? "
+                            f"(struct {_info.struct_name} *)"
+                            f"alloc_{_sub.module.prefix}_"
+                            f"{_sub.name}() : {_alloc})")
+            parts = [f"{tmp} = {_alloc}"]
+            _fields = c.all_fields(_new_key)
+            for _i, _arg in enumerate(node.args[1:]):
+                _code, _t = self.gen_expr(_arg, scope)
+                if _i == 0 and "_data" in _fields:
+                    _ref = self.field_ref(tmp, "_data",
+                                          _fields["_data"])
+                    parts.append(
+                        f"{_ref} = {self.cast(_code, _t, _fields['_data'])}")
+                elif _t != "void":
+                    parts.append(f"(void)({_code})")
+            for _kw in node.keywords:
+                _code, _t = self.gen_expr(_kw.value, scope)
+                if _t != "void":
+                    parts.append(f"(void)({_code})")
+            return ("({ " + "; ".join(parts) + f"; {tmp}; }})",
+                    "class:" + _new_key)
         try:
             _bt = c.expr_type(obj, scope)
         except CompileError:
