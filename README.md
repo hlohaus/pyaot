@@ -803,6 +803,35 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     diff/grouped-opcode results are lists, not generators;
     sequences are materialised to lists. Under `--ffi` the
     real stdlib module is used.
+  - `keyword` (`kwlist`/`softkwlist`/`iskeyword`/
+    `issoftkeyword`), `itertools` (`count`/`cycle`/`repeat`/
+    `chain`+`from_iterable`/`compress`/`dropwhile`/`takewhile`/
+    `filterfalse`/`islice`/`starmap`/`zip_longest`/`accumulate`/
+    `product`/`permutations`/`combinations`/
+    `combinations_with_replacement`/`groupby`/`tee` (shared
+    materialised cache)/`pairwise`/`batched`), `textwrap`
+    (`dedent`/`indent`/`TextWrapper`/`wrap`/`fill`/`shorten`;
+    no hyphen breaking), `struct` (`pack`/`unpack`/
+    `unpack_from`/`pack_into`/`calcsize`/`Struct`, format chars
+    `x c b B h H i I l L q Q n N e f d s p P`, byte orders
+    `< > = ! @` with x86_64 alignment for `@`, IEEE-754
+    half/single/double by hand), `locale` (C/POSIX only;
+    `setlocale`/`getlocale`/`localeconv`/`strxfrm`/`strcoll`/
+    `format_string`, other locales raise `locale.Error`),
+    `decimal` (exact coefficient/exponent `Decimal` arithmetic,
+    `quantize` rounding modes, `Context`/`getcontext`/
+    `setcontext`/`localcontext`, `as_tuple`; `from_float` uses
+    the shortest repr, not the exact binary expansion, and
+    transcendental methods are float fallbacks), `array`
+    (`array` typecodes `bBuhHiIlLqQfd`, `tobytes`/`frombytes`/
+    `tolist`/`byteswap`), `codecs` (`encode`/`decode`/`lookup`/
+    incremental UTF-8 codec/BOM constants; `getreader`/
+    `getwriter` raise `NotImplementedError`), `pprint`
+    (`pformat`/`pprint`/`PrettyPrinter`/`saferepr`), `reprlib`
+    (`Repr`/`aRepr`/`repr`), and `yarl` (`URL` parsing and
+    `with_*`/`joinpath`/`update_query` subset; no IDNA/
+    punycode or strict validation). Under `--ffi` the real
+    stdlib/`yarl` modules are used.
   - `aiohttp` client subset + `requests` subset (foreign
     packages, shimmed standalone over the `socket`/`http`
     shims): `ClientSession` get/post/put/delete/head/patch/
@@ -1594,67 +1623,74 @@ Pure-Python files are the compilation target. C-extension modules
 (157 `.so` files in the g4f[slim] venv) have no `.py` source to
 compile; under `--ffi`/`--bundle` they run via the embedded
 CPython/bundled packages instead — that is the boundary.
-Recount (method: each file compiled as an entry point with
-`--emit-c -`, i.e. front-end + C codegen without `cc`, per-file
-timeout; `tools/recount.py` caches results by file+compiler hash
-so re-recounts are incremental). Latest, 2026-12-13 against g4f
-upstream `1063c71` (264 files) after adding the `functools`,
-`contextlib`, `platform`, `binascii`, `secrets`, `copy`, `types`,
-and `mimetypes` shims, then `subprocess`, `socket`, and `http`,
-then `importlib`, `operator`, `ipaddress`, and `atexit`, then
-`weakref`, `webbrowser`, `xml.etree.ElementTree`, `collections`,
-`tempfile`, `email`, `concurrent.futures`, `hmac`, `shlex`,
-`traceback`, `fnmatch`, and `posixpath`, then `zlib`, `gzip`,
-and `zipfile` (own DEFLATE in the C prelude, no libz),
-then `difflib`, then `aiohttp` (client subset) and
-`requests`, then `ssl`/HTTPS (real TLS over runtime-loaded
-OpenSSL), `starlette`, `fastapi`, `flask`, `uvicorn`,
-`pydantic`, `a2wsgi`, and a `markitdown` stub, then `bs4`,
-`builtins`, `signal`, the `asyncio` event loop, then
-`cryptography`/`Crypto` (real OpenSSL EVP) and a
-`typing_extensions` shim with `TypedDict` bases:
-standalone **50/264** compile (was 0/264 before the first eight
-shims, when `functools` alone blocked 68 files and
-`contextlib` 30; 35/264 before the web-framework tranche,
-40/264 before `bs4`). The headline is unchanged by the
-crypto tranche because the files it unblocked now fail on
-the next wall (below), not on a missing import.
-None of `subprocess` (36 files), `http` (28), `socket` (8),
-`importlib` (47), `operator` (14), `ipaddress` (7), `atexit`
-(5), `weakref` (6), `webbrowser` (4), `xml` (4), `tempfile`
-(3), `email` (3), `hmac` (2), `collections` (2), `concurrent`
-(2), `fnmatch` (6), `zipfile`/`gzip` (5), `aiohttp` (147),
-`requests` (18), `markitdown` (166), `fastapi` (7), `flask`
-(6), `uvicorn` (5), `bs4` (174), `builtins` (5), `signal`
-(1), or `cryptography`/`Crypto` (178) block anything any
-more. Only 22 files are blocked by missing imports now
-(`werkzeug` 9, `headroom` 7, `gpt4all` 4,
-`langchain_community` 1, `pydantic_ai` 1). The dominant
-remaining wall is 163 files failing on a base class that is
-not a class defined in the program: chiefly the conditional
-duplicate `class FormData(CurlMime)` in
-`g4f/requests/curl_cffi.py` and self-shadowing
-`class BaseModel(BaseModel)` in `g4f/client/stubs.py`,
-reached transitively by most provider files. The other
-non-import failures are mostly relative imports in
-script-style entry files (11) and a handful of static type
-conflicts. `--ffi`
-sampled every 6th file **44/44** compile (2026-12-12; a full
-`--ffi` recount is impractical because each entry point re-infers
-its whole dependency graph, ~14 s for large-graph files even
-after the inference-iteration cap below).
-Representative entries `g4f/__init__.py`, `g4f/api/__init__.py`,
-`g4f/Provider/AgentTools.py`, `g4f/requests/curl_cffi.py`,
-`g4f/api/stubs.py`, `g4f/config.py`, and `g4f/debug.py` all
-generate C under `--ffi` (13-19 s each for the large-graph ones).
-Dependency `.py` files: 5,058 excluding g4f (5,304 total in
-site-packages); sampled every 250th: standalone 1/21, `--ffi`
-3/21, blockers mostly function-level-import restrictions and
-native/foreign base mixing in library code. Compiling *all* g4f +
-deps files is not reached; the remaining walls are compile time
-per entry point and the dynamic approximations documented above.
-No g4f speedup is claimed: g4f's real cost is network-bound
-provider calls.
+Recount (method: `tools/recount.py --stub` compiles
+`import pkg.mod` from an entry outside the package, how package
+modules really load, with `--emit-c -`, i.e. front-end + C codegen
+without `cc`, per-file timeout; results cached by file+compiler
+hash, and modules covered by another module's successful compile
+count as compiling). Latest, 2026-12-14 against g4f upstream
+`1063c71` (264 files): standalone **264/264 compile, 0 fail**
+(wall 1500.9 s at jobs=2 under a 1.5-core quota, 90 compiles for
+264 uncached files; was 50/264 on 2026-12-13, 0/264 before the
+first eight shims). An entry importing all 264 g4f modules in one
+graph also generates C standalone, as do `g4f.Provider`,
+`g4f.api`, `g4f.gui`, `g4f.client`, and the integration/locals/mcp
+entries individually. The last walls were: conditional duplicate
+classes with an unknown/foreign base (the `class
+FormData(CurlMime)` fallback in `g4f/requests/curl_cffi.py`
+compiles as a shell and raises `NameError` if that branch ever
+executes standalone, exactly where CPython would), self-shadowing
+bases (`class BaseModel(BaseModel)` in `g4f/client/stubs.py`
+resolves to the imported base), `__getattribute__` dispatch,
+typing `Dict`/`List`/`Set` bases, `NewType`/`TypeVar`/`cast` and
+`get_origin`/`get_args`/`get_type_hints` (returning
+`None`/`()`/`{}`; annotations are erased), non-ASCII regex
+character classes (UTF-8 codepoint ranges), guarded `isinstance`
+against a conditional-import class, conflicting return/parameter/
+local types widening to `Any`, `dataclasses.field(...)`,
+`json.dump(s)(..., default=...)`, `json.JSONDecoder`/
+`JSONEncoder` (incl. `raw_decode`), `hashlib.sha3_*` (own Keccak
+in the C prelude), `os.walk` (materialised; mutating `dirnames`
+to prune does not work), `random.choices`/`sample` (unweighted;
+weights ignored, seeded sequence differs from CPython),
+`**expr` forwarded to fixed parameters (the expression is
+re-evaluated per parameter; a missing required key raises
+`KeyError`), `asyncio` subprocess `Process`/
+`create_subprocess_exec`/`create_subprocess_shell`,
+`wrap_future`/`run_coroutine_threadsafe`, and the `werkzeug`
+shim plus sound stubs for `headroom`, `gpt4all`,
+`langchain_community`, and `pydantic_ai` (unimplemented entry
+points raise `NotImplementedError` at runtime; nothing is
+faked). Stubs raising at runtime, and the documented dynamic
+approximations above, are the boundary: compiling is not the
+same as every provider working standalone (network, browser
+automation, and optional native dependencies still need their
+real packages, via `--ffi`/`--bundle`). `--ffi` sampled every
+6th file **44/44** compile (2026-12-12; a full `--ffi` recount
+is impractical because each entry point re-infers its whole
+dependency graph). Dependency `.py` files: 5,060 excluding g4f
+(5,306 total in the venv site-packages, 2026-12-14; the older
+5,058/5,304 count was the same venv earlier). Sampled every
+50th file (102 files) with `tools/recount.py --stub` standalone:
+**5/102 compile** (wall 22.6 s, jobs=2), unchanged from the
+5/102 before this tranche's new shims (`keyword`, `itertools`,
+`textwrap`, `struct`, `locale`, `decimal`, `array`, `codecs`,
+`pprint`, `reprlib`, `yarl`): files those shims unblocked then
+hit the next wall. Top remaining blockers in the sample:
+`enum` 43/102 (no standalone enum shim; member-object/metaclass
+semantics are not faked), `pytest` 9, `optparse` 4, `trio` 3,
+`ast` 3, then `email.errors`/`linecache`/`tokenize`/`bisect`/
+`pydantic_core._pydantic_core` 2 each and 20 singletons
+(including native-extension imports such as
+`cryptography.hazmat.bindings._rust` and `lxml.etree`, which
+have no `.py` source to compile). The 5 compiling sampled files
+are `Crypto/SelfTest/Signature/__init__.py`, `Xlib/Xutil.py`,
+`cryptography/__about__.py`, `fastapi/middleware/cors.py`, and
+`uvicorn/middleware/__init__.py`.
+Compiling *all* g4f + deps files is not reached; the remaining
+walls are compile time per entry point and the dynamic
+approximations documented above. No g4f speedup is claimed:
+g4f's real cost is network-bound provider calls.
 
 #### End-to-end g4f entries (compiled and run, offline)
 
@@ -1702,6 +1738,108 @@ listing loads provider submodules dynamically over the package
 the compiled modules are native, dynamically loaded provider
 modules run in the embedded CPython. No network/provider calls
 are made by these entries (app construction only).
+
+#### Standalone g4f entries (no `--ffi`, no `--bundle`)
+
+Measured 2026-12-14 against current xtekky/gpt4free HEAD
+`f7c0f86` (268 `.py` files under `g4f`; the 264/264 recount
+above was the older `1063c71`, whose source was lost in a
+restart, so no fresh full 268-file recount is claimed here).
+Entry programs are `examples/g4f_e2e/stage1_providers.py` and
+`stage2_api.py` with the upstream `g4f` package next to the
+entry, compiled standalone (clang `-O0 --no-strip`; `-O0`
+because `cc` time on the ~60-70 MB generated C dominates under
+this VM's ~1.5-core quota) and diffed against CPython in the
+g4f venv with `PYTHONPATH` pointing at the same upstream tree.
+
+Stage 1 (provider listing + models) compiles and runs
+standalone. Native stdout:
+
+```text
+version None
+providers 68
+first ['AgentTools', 'Airforce', 'Antigravity', 'Arena', 'BingCreateImages']
+default model
+gpt-4o gpt-4o
+```
+
+CPython in the venv prints the same except `version 9.2.2`:
+g4f's `VersionUtils.current_version` reads `G4F_VERSION`, then
+`importlib.metadata.version("g4f")`, then git tags; the venv
+has installed g4f 9.2.2 distribution metadata, the standalone
+binary has none (and the staging tree has no usable `.git`),
+so it prints `None`. With `G4F_VERSION=9.2.2` the native
+stdout is byte-identical to CPython. Provider count (68),
+first five names, and model names match exactly, so dynamic
+provider loading over `__path__` works standalone.
+
+Stage 2 (API app construction) also compiles and runs
+standalone, stdout identical to CPython:
+
+```text
+FastAPI
+routes 108
+['/openapi.json', '/api-docs', '/docs/oauth2-redirect', '/redoc', '/v1/cdp/agent', '/json', '/json/list', '/json/new', '/json/new', '/json/close/{target_id}']
+```
+
+Both binaries link only libc/libm (`ldd`: `linux-vdso`,
+`libm.so.6`, `libc.so.6`, the dynamic loader; no libpython),
+and the generated C contains no `pyffi_*` code and no
+`PyObject` code (grep hits are two prelude comments only).
+Final builds (clang `-O0 --no-strip --no-cache`, run times
+are three consecutive runs; CPython reference runs were
+5.779 s for stage 1 and 3.200 s for stage 2 in the venv):
+
+| stage | compile | binary | generated C | native run |
+|---|---|---|---|---|
+| providers/models | 89.436 s | 32,948,336 B | 59,693,234 B, 576,891 lines | 0.215 s, 0.165 s, 0.165 s |
+| API app construction | 106.188 s | 40,269,000 B | 71,507,285 B, 675,132 lines | 0.115 s, 0.064 s, 0.064 s |
+
+Grep of both generated C files for `pyffi|PyObject` hits only
+prelude comments (lines 2051 and 5309-5310 in both): no
+`pyffi_*` code and no `PyObject` code standalone. This does not
+mean every provider works standalone: optional-dependency
+stubs/shims raise at runtime on actual use, and network/
+browser providers still need their real packages.
+
+New in this tranche, with CPython-diffed tests: duplicate
+method definitions compile with last-definition-wins semantics
+(overwritten defaults still evaluate in body order;
+`@overload`/`@final`/`@override` are no-ops); `yarl` URL shim
+subset (no IDNA/punycode, no strict validation, `?flag` vs
+`?flag=` query distinction lost); `keyword`, `itertools`,
+`textwrap` (no hyphen breaking), `struct` (IEEE-754 half/
+single/double by hand), `locale` (C/POSIX only, other locales
+raise `locale.Error`), `decimal` (exact coefficient/exponent
+arithmetic; `from_float` uses the shortest repr, not the exact
+binary expansion; no transcendental methods beyond float
+fallbacks), `array`, `codecs`, `pprint`, and `reprlib` shim
+subsets; FastAPI/Starlette `@app.middleware("http")` and
+`starlette.middleware.base.BaseHTTPMiddleware` (request and
+response bodies are buffered, so streaming and inner
+background tasks are not preserved) plus the
+`/docs/oauth2-redirect` docs route; module-as-value objects
+(`hasattr`/`getattr` on imported modules, PEP 562
+`__getattr__`); class and dynamic-class `__name__` assignment;
+`type(x)(...)` construction (user classes resolve by name
+only, so same-named classes in different modules are
+ambiguous); `staticmethod(fn)` as a value; shadowed builtin
+names (static: using a builtin before a later assignment that
+shadows it in the same module is unsupported); lazy
+`iter(Any)`/for-loop over `Any` and comprehension unpacking of
+`Any` elements; `math`/`cmath`/`re` with `Any` arguments
+(`re` callable repl and compiled-pattern `Any` values are not
+supported); `math.copysign`/`frexp`/`ldexp`/`hypot`/`fmod`/
+`remainder`/`expm1`/`log1p`/`log2`/hyperbolics/`isfinite`;
+`pow` as a builtin value (modular `pow` through `Any`
+computes the full power then the modulus);
+`sys.getprofile`/`setprofile`/`gettrace`/`settrace` hooks are
+stored and returned but never invoked (native code has no
+Python frames, so g4f's sandbox depth-limit hook does not
+police depth standalone); `urllib.parse.urlencode` accepts
+list-of-pairs and `doseq=True`; slice assignment on `Any`
+bytearray/list values; `str()`/`repr()` of a class instance
+whose `__str__`/`__repr__` return type widened to `Any`.
 
 ### Performance: caching, dead-code elimination, measurements
 
@@ -1828,7 +1966,7 @@ never silent miscompilation). "Support every language feature" is
 | metaclasses / descriptors (`__get__`/`__set__`) | partial | native descriptor protocol + metaclass hooks; under `--ffi` real foreign metaclasses via `__prepare__`/`__mro_entries__`/class keywords, foreign subclassing incl. `enum.Enum`/`TypedDict`/`Protocol`/`Generic`, `__init_subclass__`/`__set_name__` for real |
 | `@classmethod` | partial | cls receiver dispatch for class vars, static/class methods, and construction |
 | `@property` | supported | getter/setter/deleter incl. augmented assignment |
-| `@dataclass` | partial | generated __init__/__repr__/__eq__ from annotated fields |
+| `@dataclass` | partial | generated __init__/__repr__/__eq__ from annotated fields; `field(default=...)`/`field(default_factory=...)`/`field(init=False)`/`field(repr=False)`, `@dataclass(init=False)` (explicit `None` also gets the factory) |
 | `__slots__` | partial | enforced at compile time when whole hierarchy declares slots; slots-only classes reject dynamic attributes at runtime like CPython |
 | `abc` / `@abstractmethod` | partial | ABC + @abstractmethod enforced at instantiation; `abc.ABCMeta` as base/metaclass becomes a real foreign class under `--ffi`; no native virtual subclassing |
 | operator dunders | partial | arithmetic/reflected/in-place + NotImplemented, comparisons, get/set/delitem, contains, call, hash, int/float; identity dict/set keys only |
@@ -1836,15 +1974,15 @@ never silent miscompilation). "Support every language feature" is
 | generators (`yield`/`yield from`) | partial | truly lazy via POSIX ucontext stacks: send/throw/close/StopIteration.value/yield-from delegation/genexp; 512 KiB stack per live generator, no GC finalisation, static yield/send/return types |
 | `async`/`await`/`asyncio.run` | partial | lazy coroutines; standalone asyncio shim is a real event loop (concurrent tasks, sleep timers, cancellation, wait_for timeouts, locks/queues, nonblocking TCP); run_in_executor/to_thread inline; foreign coroutines use the embedded loop |
 | async generators / `async for` / `async with` | partial | `__anext__`/`asend`/`athrow`/`aclose`, user `__aiter__`/`__anext__`, native + foreign `__aenter__`/`__aexit__`; sequential, no concurrency |
-| dynamic attributes (`__dict__`, computed setattr) | partial | per-instance dynamic attributes via computed-name `getattr`/`setattr`/`hasattr`/`delattr`, `vars(obj)`, `obj.__dict__` (live dynamic dict with field values merged at access; writes to field names through it do not update field slots, merged field entries can go stale), `__getattr__`/`__setattr__`/`__delattr__`, property/data-descriptor precedence, slots-only classes reject dynamic attributes; `__getattribute__` is a clear compile error; a literal known-method call `obj.method()` uses static dispatch and does not see an instance attribute shadowing that method (getattr/Any dispatch does) |
+| dynamic attributes (`__dict__`, computed setattr) | partial | per-instance dynamic attributes via computed-name `getattr`/`setattr`/`hasattr`/`delattr`, `vars(obj)`, `obj.__dict__` (live dynamic dict with field values merged at access; writes to field names through it do not update field slots, merged field entries can go stale), `__getattr__`/`__setattr__`/`__delattr__`, property/data-descriptor precedence, slots-only classes reject dynamic attributes; `__getattribute__` dispatch (typed and `Any` access, `super().__getattribute__`); a literal known-method call `obj.method()` uses static dispatch and does not see an instance attribute shadowing that method (getattr/Any dispatch does) |
 | `getattr`/`hasattr`/`setattr`/`delattr` | partial | literal or computed names on class instances, `Any` values, and foreign objects under `--ffi` |
 | `type()` / `id()` | partial | type name has no module prefix; id is address/value based |
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto/werkzeug/headroom-stub/gpt4all-stub/langchain_community-stub/pydantic_ai-stub/keyword/itertools/textwrap/struct/locale/decimal/array/codecs/pprint/reprlib/yarl/starlette.middleware.base) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
-| `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone clear compile error (no Python runtime) |
+| `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone `exec`/`eval`/`compile` compile and raise `NotImplementedError` at runtime (no Python runtime); `globals()`/`locals()`/`vars()` return an empty snapshot dict |
 | dynamic class creation `type(name, bases, dict)` | partial | runtime subclass of a native base in both modes (attrs/methods override, instantiation, isinstance/issubclass, classmethod cls); foreign base under `--ffi` makes a real CPython class; lambda namespace methods do not bind self |
 | monkey-patching compiled code | partial | foreign class/object attributes under `--ffi`; native instance attributes shadow methods for getattr/Any dispatch; `setattr(NativeClass, name, value)` is visible to instance getattr/Any method dispatch via a class dynamic table, but a literal known-method call `obj.method()` and `Class.attr()` for class-variable assignment do not see every patch (see dynamic-attributes row) |
 | C-extension imports | partial | unsupported standalone; with `--ffi` via embedded CPython |
@@ -1894,8 +2032,9 @@ exact limits rather than faked.
   requires an explicit default. Dict key lookup is typed:
   `{1: 'a'}[1.0]` is a compile error, not a hit.
 - Instance fields are static (assigned somewhere in the program text);
-  no dynamic attribute addition. Printing an instance requires
-  `__str__`; a list of instances prints via `__repr__` or `__str__`.
+  no dynamic attribute addition. Printing an instance without
+  `__str__`/`__repr__` uses the default `<Class object at 0x...>`
+  form (class name without module prefix; address differs).
 - `reversed()` returns a list (or string), not an iterator;
   `map`/`filter` results are materialised lists (`enumerate`/`zip`
   are lazy iterators, `range` a reusable range value).

@@ -3586,17 +3586,26 @@ def unquote_plus(string, encoding="utf-8", errors="replace"):
 
 def urlencode(query, doseq=False, safe="", encoding: str = None, errors: str = None,
               quote_via: str = None):
-    # query: dict[str, str]. quote_via callables are not supported
-    # (passing one is a compile-time type error); quote_plus is
-    # always used, as in CPython's default. doseq has no effect
-    # for str values (list values are a compile-time type error).
+    # query: dict or sequence of (key, value) pairs, as CPython.
+    # quote_via callables are not supported; quote_plus is always
+    # used, as in CPython's default. doseq expands list/tuple
+    # values into repeated keys.
     if quote_via is not None:
         raise ValueError("pyaot: urlencode quote_via is not supported")
+    if isinstance(query, dict):
+        items = [(key, query[key]) for key in query]
+    else:
+        items = list(query)
     parts: list[str] = []
-    for key, value in query.items():
+    for pair in items:
+        key = pair[0]
+        value = pair[1]
         k = quote_plus(str(key), safe)
-        v = quote_plus(str(value), safe)
-        parts.append(k + "=" + v)
+        if doseq and isinstance(value, (list, tuple)):
+            for item in value:
+                parts.append(k + "=" + quote_plus(str(item), safe))
+        else:
+            parts.append(k + "=" + quote_plus(str(value), safe))
     return "&".join(parts)
 
 
@@ -24539,6 +24548,7 @@ _STARLETTE_APPLICATIONS = r'''
 import _pyaot_webcore as _core
 from starlette.datastructures import State
 from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Mount, Router
 from typing import Any
 
@@ -24566,6 +24576,15 @@ class Starlette:
                        *args: Any, **kwargs: Any) -> None:
         self.user_middleware.insert(
             0, Middleware(middleware_class, *args, **kwargs))
+
+    def middleware(self, middleware_type: str) -> Any:
+        if middleware_type != "http":
+            raise ValueError(
+                "Currently only 'http' middleware is supported")
+        def decorator(func: Any) -> Any:
+            self.add_middleware(BaseHTTPMiddleware, dispatch=func)
+            return func
+        return decorator
 
     def add_exception_handler(self, exc_class_or_status: Any,
                               handler: Any) -> None:
@@ -25087,6 +25106,104 @@ class Middleware:
     def __repr__(self) -> str:
         name = getattr(self.cls, "__name__", "middleware")
         return "Middleware(" + str(name) + ")"
+'''
+
+_STARLETTE_MIDDLEWARE_BASE = r'''
+# starlette.middleware.base subset (embedded pyaot shim).
+#
+# BaseHTTPMiddleware with a dispatch(request, call_next) function
+# (the @app.middleware("http") pattern) or a dispatch method
+# override.  Subset limits: the request body is buffered before
+# dispatch so both dispatch and the inner app can read it, and
+# the inner response is buffered into a Response (streaming
+# responses lose their streaming nature and background tasks of
+# the inner response do not run).
+import _pyaot_webcore as _core
+from starlette.requests import Request
+from starlette.responses import Response
+from typing import Any
+
+RequestResponseEndpoint = Any
+
+
+class _ReplayReceive:
+    def __init__(self, body: Any):
+        self._body: Any = body
+        self._sent = False
+
+    async def __call__(self) -> Any:
+        if not self._sent:
+            self._sent = True
+            return {"type": "http.request", "body": self._body,
+                    "more_body": False}
+        return {"type": "http.disconnect"}
+
+
+class _CaptureSend:
+    def __init__(self):
+        self.messages: Any = []
+
+    async def __call__(self, message: Any) -> None:
+        self.messages.append(message)
+
+
+class _CallNext:
+    def __init__(self, app: Any, body: Any):
+        self._app: Any = app
+        self._body: Any = body
+
+    async def __call__(self, request: Any) -> Any:
+        capture = _CaptureSend()
+        await self._app(request.scope, _ReplayReceive(self._body),
+                        capture)
+        status = 200
+        raw_headers: Any = []
+        chunks: Any = []
+        for message in capture.messages:
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                status = int(message.get("status") or 200)
+                raw_headers = message.get("headers") or []
+            elif mtype == "http.response.body":
+                chunk = message.get("body") or b""
+                if chunk:
+                    chunks.append(bytes(chunk))
+        response = Response(content=_core.join_bytes(chunks),
+                            status_code=status)
+        pairs: Any = []
+        for pair in raw_headers:
+            key = pair[0]
+            value = pair[1]
+            if isinstance(key, bytes):
+                key = key.decode("latin-1")
+            if isinstance(value, bytes):
+                value = value.decode("latin-1")
+            pairs.append((str(key), str(value)))
+        response.headers._pairs = pairs
+        return response
+
+
+class BaseHTTPMiddleware:
+    def __init__(self, app: Any, dispatch: Any = None):
+        self.app: Any = app
+        self.dispatch_func: Any = dispatch
+
+    async def dispatch(self, request: Any, call_next: Any) -> Any:
+        return await call_next(request)
+
+    async def __call__(self, scope: Any, receive: Any,
+                       send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope, receive)
+        body = await request.body()
+        call_next = _CallNext(self.app, body)
+        if self.dispatch_func is not None:
+            response = await self.dispatch_func(request, call_next)
+        else:
+            response = await self.dispatch(request, call_next)
+        await response(scope, receive, send)
 '''
 
 _STARLETTE_MIDDLEWARE_CORS = r'''
@@ -26016,7 +26133,7 @@ class Router:
             await send({"type": "websocket.close", "code": 1008,
                         "reason": ""})
             return
-        raise _WzNotFound()
+        raise HTTPException(404)
 '''
 
 _STARLETTE_STATICFILES = r'''
@@ -26024,8 +26141,14 @@ _STARLETTE_STATICFILES = r'''
 import os
 
 import _pyaot_webcore as _core
-from starlette.responses import FileResponse, PlainTextResponse
+from starlette.responses import FileResponse, PlainTextResponse, Response
 from typing import Any
+
+
+class NotModifiedResponse(Response):
+    def __init__(self, headers: Any = None):
+        super().__init__(content=b"", status_code=304,
+                         headers=headers)
 
 
 class StaticFiles:
@@ -26140,6 +26263,7 @@ HTTP_410_GONE = 410
 HTTP_411_LENGTH_REQUIRED = 411
 HTTP_412_PRECONDITION_FAILED = 412
 HTTP_413_REQUEST_ENTITY_TOO_LARGE = 413
+HTTP_413_CONTENT_TOO_LARGE = 413
 HTTP_414_REQUEST_URI_TOO_LONG = 414
 HTTP_415_UNSUPPORTED_MEDIA_TYPE = 415
 HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE = 416
@@ -26147,6 +26271,7 @@ HTTP_417_EXPECTATION_FAILED = 417
 HTTP_418_IM_A_TEAPOT = 418
 HTTP_421_MISDIRECTED_REQUEST = 421
 HTTP_422_UNPROCESSABLE_ENTITY = 422
+HTTP_422_UNPROCESSABLE_CONTENT = 422
 HTTP_423_LOCKED = 423
 HTTP_424_FAILED_DEPENDENCY = 424
 HTTP_425_TOO_EARLY = 425
@@ -26366,6 +26491,7 @@ from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.datastructures import MutableHeaders, State, UploadFile
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import (FileResponse, HTMLResponse,
                                  JSONResponse, PlainTextResponse,
@@ -26680,6 +26806,8 @@ class FastAPI:
                  openapi_url: Any = "/openapi.json",
                  docs_url: Any = "/docs",
                  redoc_url: Any = "/redoc",
+                 swagger_ui_oauth2_redirect_url: Any =
+                 "/docs/oauth2-redirect",
                  middleware: Any = None,
                  exception_handlers: Any = None,
                  on_startup: Any = None, on_shutdown: Any = None,
@@ -26693,6 +26821,8 @@ class FastAPI:
         self.openapi_url = openapi_url
         self.docs_url = docs_url
         self.redoc_url = redoc_url
+        self.swagger_ui_oauth2_redirect_url = \
+            swagger_ui_oauth2_redirect_url
         self.debug = bool(debug)
         self.root_path = root_path
         self.state = State()
@@ -26780,6 +26910,15 @@ class FastAPI:
         self.user_middleware.insert(
             0, Middleware(middleware_class, *args, **kwargs))
 
+    def middleware(self, middleware_type: str) -> Any:
+        if middleware_type != "http":
+            raise ValueError(
+                "Currently only 'http' middleware is supported")
+        def decorator(func: Any) -> Any:
+            self.add_middleware(BaseHTTPMiddleware, dispatch=func)
+            return func
+        return decorator
+
     def add_exception_handler(self, exc_class_or_status: Any,
                               handler: Any) -> None:
         self.exception_handlers[exc_class_or_status] = handler
@@ -26809,13 +26948,14 @@ class FastAPI:
     # -- OpenAPI / docs ------------------------------------------
     def _setup_docs(self) -> None:
         app = self
-        if self.openapi_url:
-            async def openapi_endpoint(request: Any) -> Any:
-                return JSONResponse(app.openapi())
-            self.add_api_route(self.openapi_url, openapi_endpoint,
-                               methods=["GET"],
-                               include_in_schema=False,
-                               name="openapi")
+        if not self.openapi_url:
+            return
+        async def openapi_endpoint(request: Any) -> Any:
+            return JSONResponse(app.openapi())
+        self.add_api_route(self.openapi_url, openapi_endpoint,
+                           methods=["GET"],
+                           include_in_schema=False,
+                           name="openapi")
         if self.docs_url:
             async def docs_endpoint(request: Any) -> Any:
                 return HTMLResponse(_docs_html(app))
@@ -26823,6 +26963,13 @@ class FastAPI:
                                methods=["GET"],
                                include_in_schema=False,
                                name="swagger_ui_html")
+            async def oauth2_redirect_endpoint(request: Any) -> Any:
+                return HTMLResponse(_oauth2_redirect_html())
+            self.add_api_route(
+                self.swagger_ui_oauth2_redirect_url,
+                oauth2_redirect_endpoint, methods=["GET"],
+                include_in_schema=False,
+                name="swagger_ui_redirect")
         if self.redoc_url:
             async def redoc_endpoint(request: Any) -> Any:
                 return HTMLResponse(_redoc_html(app))
@@ -27207,6 +27354,14 @@ def _docs_html(app: Any) -> str:
         str(app.openapi_url) +
         "', dom_id: '#swagger-ui'})</script>"
         "</body></html>")
+
+
+def _oauth2_redirect_html() -> str:
+    return ("<!DOCTYPE html><html><head><title>Swagger UI: "
+            "OAuth2 Redirect</title></head><body>"
+            "<script>'use strict';"
+            "window.opener.swaggerUIRedirectOauth2(window.location);"
+            "window.close();</script></body></html>")
 
 
 def _redoc_html(app: Any) -> str:
@@ -29727,7 +29882,7 @@ class Flask:
                 if "Allow" not in resp.headers:
                     resp.headers["Allow"] = ", ".join(allowed)
             return resp
-        raise HTTPException(404)
+        raise _WzNotFound()
 
     def full_dispatch_request(self, req: Any) -> Any:
         # session load (unsigned cookie, documented)
@@ -33504,7 +33659,7 @@ _ASYNCIO = r'''
 #   the loop, exactly as a blocking call in a task would.
 # - open_connection/start_server are real nonblocking TCP;
 #   ssl= is not supported there (use the ssl shim directly).
-# - No subprocess transports, signal handlers on the loop,
+# - No signal handlers on the loop,
 #   or debug mode.  TaskGroup raises the first child exception
 #   instead of an ExceptionGroup.
 # - Awaiting a suspension point outside a running task (no
@@ -33535,7 +33690,11 @@ __all__ = ["run", "sleep", "create_task", "ensure_future",
            "Server", "open_connection", "start_server",
            "iscoroutine", "iscoroutinefunction",
            "isasyncgenfunction", "current_task", "all_tasks",
-           "to_thread", "FIRST_COMPLETED", "FIRST_EXCEPTION",
+           "to_thread", "create_subprocess_exec",
+           "create_subprocess_shell", "Process", "subprocess",
+           "run_coroutine_threadsafe", "wrap_future",
+           "exceptions",
+           "FIRST_COMPLETED", "FIRST_EXCEPTION",
            "ALL_COMPLETED"]
 
 FIRST_COMPLETED = "FIRST_COMPLETED"
@@ -35220,6 +35379,381 @@ def _run_sync(coro: Any) -> Any:
         _current_loop._run_until(task)
         return task.result()
     return run(coro)
+
+# ---- asyncio.subprocess ----
+# Real child processes via the subprocess shim (fork/exec/pipes).
+# communicate()/wait() poll with short sleeps so wait_for
+# timeouts and cancellation are delivered; stdout/stderr are
+# StreamReader-like (read/readline/readexactly/at_eof) and
+# stdin is StreamWriter-like (write/drain/close).
+import os as _os
+import subprocess as _subprocess
+
+
+class _ProcessReader:
+    def __init__(self, fd: int):
+        self._fd = fd
+        self._buf = b""
+        self._eof = False
+        _os.set_blocking(fd, False)
+
+    def at_eof(self) -> bool:
+        return self._eof and len(self._buf) == 0
+
+    def _try_fill(self) -> bool:
+        if self._eof:
+            return False
+        try:
+            data: Any = _os.read(self._fd, 65536)
+        except BlockingIOError:
+            return False
+        if not data:
+            self._eof = True
+            return False
+        self._buf = self._buf + data
+        return True
+
+    async def _fill_some(self) -> None:
+        while not self._eof:
+            if self._try_fill():
+                return
+            _suspend(("fd", self._fd, 1))
+
+    async def read(self, n: int = -1) -> bytes:
+        if n == 0:
+            return b""
+        if n < 0:
+            while not self._eof:
+                await self._fill_some()
+            data = self._buf
+            self._buf = b""
+            return data
+        if not self._buf and not self._eof:
+            await self._fill_some()
+        data = self._buf[:n]
+        self._buf = self._buf[n:]
+        return data
+
+    async def readline(self) -> bytes:
+        while b"\n" not in self._buf and not self._eof:
+            await self._fill_some()
+        idx = self._buf.find(b"\n")
+        if idx < 0:
+            data = self._buf
+            self._buf = b""
+            return data
+        data = self._buf[:idx + 1]
+        self._buf = self._buf[idx + 1:]
+        return data
+
+    async def readexactly(self, n: int) -> bytes:
+        while len(self._buf) < n and not self._eof:
+            await self._fill_some()
+        if len(self._buf) < n:
+            data = self._buf
+            self._buf = b""
+            raise IncompleteReadError(data, n)
+        data = self._buf[:n]
+        self._buf = self._buf[n:]
+        return data
+
+    async def readuntil(self, separator: bytes = b"\n") -> bytes:
+        while separator not in self._buf and not self._eof:
+            await self._fill_some()
+        idx = self._buf.find(separator)
+        if idx < 0:
+            data = self._buf
+            self._buf = b""
+            raise IncompleteReadError(data, None)
+        end = idx + len(separator)
+        data = self._buf[:end]
+        self._buf = self._buf[end:]
+        return data
+
+
+class _ProcessWriter:
+    def __init__(self, fd: int):
+        self._fd = fd
+        self._buffer = b""
+        self._closing = False
+        self._closed = False
+        _os.set_blocking(fd, False)
+
+    def _flush(self) -> None:
+        while self._buffer and not self._closed:
+            try:
+                sent: int = _os.write(self._fd, self._buffer)
+            except BlockingIOError:
+                return
+            except BrokenPipeError:
+                self._buffer = b""
+                return
+            if sent == 0:
+                return
+            self._buffer = self._buffer[sent:]
+
+    def write(self, data: bytes) -> None:
+        if self._closing:
+            raise ConnectionError("write after close")
+        self._buffer = self._buffer + bytes(data)
+        self._flush()
+
+    def writelines(self, data: Any) -> None:
+        for chunk in data:
+            self.write(chunk)
+
+    async def drain(self) -> None:
+        while self._buffer:
+            self._flush()
+            if self._buffer:
+                _suspend(("fd", self._fd, 0))
+
+    def close(self) -> None:
+        self._closing = True
+        self._flush()
+        if not self._buffer and not self._closed:
+            self._closed = True
+            try:
+                _os.close(self._fd)
+            except OSError:
+                pass
+
+    async def wait_closed(self) -> None:
+        await self.drain()
+        self.close()
+
+    def is_closing(self) -> bool:
+        return self._closing
+
+
+class Process:
+    def __init__(self, proc: Any):
+        self._proc: Any = proc
+        self.pid: int = proc.pid
+        self.stdin: Any = None
+        self.stdout: Any = None
+        self.stderr: Any = None
+        if proc.stdin is not None:
+            self.stdin = _ProcessWriter(proc.stdin.fileno())
+        if proc.stdout is not None:
+            self.stdout = _ProcessReader(proc.stdout.fileno())
+        if proc.stderr is not None:
+            self.stderr = _ProcessReader(proc.stderr.fileno())
+
+    @property
+    def returncode(self) -> Any:
+        return self._proc.poll()
+
+    def send_signal(self, signal: int) -> None:
+        self._proc.send_signal(signal)
+
+    def terminate(self) -> None:
+        self._proc.terminate()
+
+    def kill(self) -> None:
+        self._proc.kill()
+
+    async def wait(self) -> int:
+        while True:
+            code: Any = self._proc.poll()
+            if code is not None:
+                return int(code)
+            await sleep(0.005)
+
+    async def communicate(self, input: Any = None) -> Any:
+        if input is not None:
+            if self.stdin is None:
+                raise ValueError(
+                    "Cannot send input to process "
+                    "without stdin pipe")
+            self.stdin.write(bytes(input))
+        if self.stdin is not None:
+            self.stdin._closing = True
+        out: Any = None
+        err: Any = None
+        while True:
+            progress = False
+            if self.stdin is not None and not self.stdin._closed:
+                before = len(self.stdin._buffer)
+                self.stdin._flush()
+                if len(self.stdin._buffer) != before:
+                    progress = True
+                if not self.stdin._buffer:
+                    self.stdin.close()
+            if self.stdout is not None and not self.stdout._eof:
+                if self.stdout._try_fill():
+                    progress = True
+            if self.stderr is not None and not self.stderr._eof:
+                if self.stderr._try_fill():
+                    progress = True
+            readers_done = (
+                (self.stdout is None or self.stdout._eof) and
+                (self.stderr is None or self.stderr._eof))
+            writer_done = (self.stdin is None or
+                           self.stdin._closed)
+            if readers_done and writer_done:
+                break
+            if not progress:
+                await sleep(0.002)
+        if self.stdout is not None:
+            out = self.stdout._buf
+            self.stdout._buf = b""
+        if self.stderr is not None:
+            err = self.stderr._buf
+            self.stderr._buf = b""
+        await self.wait()
+        return (out, err)
+
+
+async def create_subprocess_exec(program: Any, *args: Any,
+                                 stdin: Any = None,
+                                 stdout: Any = None,
+                                 stderr: Any = None,
+                                 cwd: Any = None,
+                                 env: Any = None,
+                                 limit: Any = None,
+                                 **kwargs: Any) -> Any:
+    argv: list = [str(program)]
+    for arg in args:
+        argv.append(str(arg))
+    proc: Any = _subprocess.Popen(
+        argv, stdin=stdin, stdout=stdout, stderr=stderr,
+        cwd=cwd, env=env, **kwargs)
+    return Process(proc)
+
+
+async def create_subprocess_shell(cmd: Any,
+                                  stdin: Any = None,
+                                  stdout: Any = None,
+                                  stderr: Any = None,
+                                  cwd: Any = None,
+                                  env: Any = None,
+                                  limit: Any = None,
+                                  **kwargs: Any) -> Any:
+    proc: Any = _subprocess.Popen(
+        str(cmd), shell=True, stdin=stdin, stdout=stdout,
+        stderr=stderr, cwd=cwd, env=env, **kwargs)
+    return Process(proc)
+
+
+class _SubprocessNamespace:
+    PIPE = -1
+    STDOUT = -2
+    DEVNULL = -3
+
+    def __init__(self):
+        self.Process: Any = Process
+        self.PIPE: int = -1
+        self.STDOUT: int = -2
+        self.DEVNULL: int = -3
+
+
+subprocess: Any = _SubprocessNamespace()
+
+
+class _ConcurrentFuture:
+    """concurrent.futures.Future-shaped wrapper returned by
+    run_coroutine_threadsafe (single-threaded: the coroutine
+    runs as a Task on the given loop when that loop runs;
+    result() drives the loop if it is not running)."""
+
+    def __init__(self, task: Any, loop: Any):
+        self._task: Any = task
+        self._loop: Any = loop
+        self._callbacks: list = []
+        task.add_done_callback(self._done)
+
+    def _done(self, task: Any) -> None:
+        callbacks: list = self._callbacks
+        self._callbacks = []
+        for cb in callbacks:
+            cb(self)
+
+    def done(self) -> bool:
+        return self._task.done()
+
+    def cancelled(self) -> bool:
+        return self._task.cancelled()
+
+    def running(self) -> bool:
+        return not self._task.done()
+
+    def cancel(self) -> bool:
+        return self._task.cancel()
+
+    def result(self, timeout: Any = None) -> Any:
+        if not self._task.done():
+            if timeout is not None:
+                raise TimeoutError()
+            if self._loop is not None and \
+                    not self._loop._running:
+                self._loop._running = True
+                try:
+                    self._loop._run_until(self._task)
+                finally:
+                    self._loop._running = False
+            else:
+                raise TimeoutError()
+        return self._task.result()
+
+    def exception(self, timeout: Any = None) -> Any:
+        if not self._task.done():
+            self.result(timeout)
+        return self._task.exception()
+
+    def add_done_callback(self, fn: Any) -> None:
+        if self._task.done():
+            fn(self)
+        else:
+            self._callbacks.append(fn)
+
+
+def run_coroutine_threadsafe(coro: Any, loop: Any) -> Any:
+    if loop is None:
+        loop = get_event_loop()
+    task: Any = ensure_future(coro, loop=loop)
+    return _ConcurrentFuture(task, loop)
+
+
+def wrap_future(future: Any, loop: Any = None) -> Any:
+    if isinstance(future, Future):
+        return future
+    if loop is None:
+        try:
+            loop = get_running_loop()
+        except RuntimeError:
+            loop = get_event_loop()
+    wrapped: Any = Future(loop)
+
+    def _copy_state(source: Any) -> None:
+        if wrapped.done():
+            return
+        if source.cancelled():
+            wrapped.cancel()
+            return
+        exc: Any = source.exception()
+        if exc is not None:
+            wrapped.set_exception(exc)
+        else:
+            wrapped.set_result(source.result())
+
+    if future.done():
+        _copy_state(future)
+    else:
+        future.add_done_callback(_copy_state)
+    return wrapped
+
+
+class _ExceptionsNamespace:
+    def __init__(self):
+        self.CancelledError: Any = CancelledError
+        self.TimeoutError: Any = TimeoutError
+        self.InvalidStateError: Any = InvalidStateError
+        self.IncompleteReadError: Any = IncompleteReadError
+        self.LimitOverrunError: Any = LimitOverrunError
+
+
+exceptions: Any = _ExceptionsNamespace()
 '''
 
 _BUILTINS = r'''
@@ -36060,6 +36594,22 @@ class Handlers:
 
 class Signals:
     pass
+'''
+
+_ASYNCIO_SUBPROCESS = r'''
+# asyncio.subprocess subset (embedded pyaot shim).
+from typing import Any
+
+from asyncio import Process
+
+PIPE = -1
+STDOUT = -2
+DEVNULL = -3
+'''
+
+_ASYNCIO_EXCEPTIONS = r'''
+# asyncio.exceptions subset (embedded pyaot shim).
+from asyncio import CancelledError, TimeoutError, InvalidStateError, IncompleteReadError, LimitOverrunError
 '''
 
 _ASYNCIO_RUNNERS = r'''
@@ -39589,6 +40139,2996 @@ __all__ = ["Request", "Response", "abort"]
 '''
 
 
+_HEADROOM = r'''
+# headroom stub (embedded pyaot shim, standalone): the real
+# headroom-ai package is not available standalone; compress()
+# raises clearly instead of faking compression.  g4f's
+# integration is fail-open and catches this.
+from typing import Any
+
+
+def compress(messages: Any, **kwargs) -> Any:
+    raise NotImplementedError(
+        "headroom stub: prompt compression is not available "
+        "standalone (install headroom-ai and use --ffi)")
+
+
+__all__ = ["compress"]
+'''
+
+_GPT4ALL = r'''
+# gpt4all stub (embedded pyaot shim, standalone): local model
+# inference is not available standalone; construction raises
+# clearly instead of faking generation.
+from typing import Any
+
+
+class GPT4All:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "gpt4all stub: local model inference is not "
+            "available standalone (install gpt4all and use --ffi)")
+
+    @staticmethod
+    def download_model(model_name: Any = None,
+                       model_path: Any = None, **kwargs) -> Any:
+        raise NotImplementedError(
+            "gpt4all stub: model download is not available "
+            "standalone (install gpt4all and use --ffi)")
+
+
+__all__ = ["GPT4All"]
+'''
+
+_LANGCHAIN_COMMUNITY = r'''
+# langchain_community stub (embedded pyaot shim, standalone).
+from typing import Any
+
+__all__: Any = []
+'''
+
+_LANGCHAIN_CHAT_MODELS = r'''
+# langchain_community.chat_models stub (standalone).
+from typing import Any
+
+__all__: Any = []
+'''
+
+_LANGCHAIN_OPENAI = r'''
+# langchain_community.chat_models.openai stub (standalone):
+# ChatOpenAI is subclassable so integration modules compile;
+# constructing/using it raises clearly.
+from typing import Any
+
+
+class BaseMessage:
+    content: Any = ""
+    role: Any = ""
+
+    def __init__(self, content: Any = "", **kwargs):
+        self.content = content
+        for key in kwargs:
+            setattr(self, key, kwargs[key])
+
+
+def convert_message_to_dict(message: Any) -> Any:
+    raise NotImplementedError(
+        "langchain_community stub: convert_message_to_dict is "
+        "not available standalone (use --ffi)")
+
+
+class ChatOpenAI:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "langchain_community stub: ChatOpenAI is not "
+            "available standalone (use --ffi)")
+
+
+__all__ = ["ChatOpenAI", "BaseMessage", "convert_message_to_dict"]
+'''
+
+_PYDANTIC_AI = r'''
+# pydantic_ai stub (embedded pyaot shim, standalone): message
+# part containers store their fields; model inference raises
+# clearly instead of faking responses.
+from typing import Any
+
+
+class ModelResponsePart:
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        for key in kwargs:
+            setattr(self, key, kwargs[key])
+
+
+class ThinkingPart(ModelResponsePart):
+    id: Any = None
+    content: Any = ""
+    provider_name: Any = None
+
+    def __init__(self, content: Any = "", id: Any = None,
+                 provider_name: Any = None, **kwargs):
+        self.content = content
+        self.id = id
+        self.provider_name = provider_name
+        for key in kwargs:
+            setattr(self, key, kwargs[key])
+
+
+class TextPart(ModelResponsePart):
+    content: Any = ""
+
+    def __init__(self, content: Any = "", **kwargs):
+        self.content = content
+        for key in kwargs:
+            setattr(self, key, kwargs[key])
+
+
+class ToolCallPart(ModelResponsePart):
+    tool_name: Any = ""
+    args: Any = None
+    tool_call_id: Any = None
+
+    def __init__(self, tool_name: Any = "", args: Any = None,
+                 tool_call_id: Any = None, **kwargs):
+        self.tool_name = tool_name
+        self.args = args
+        self.tool_call_id = tool_call_id
+        for key in kwargs:
+            setattr(self, key, kwargs[key])
+
+
+__all__ = ["ModelResponsePart", "ThinkingPart", "TextPart",
+           "ToolCallPart"]
+'''
+
+_PYDANTIC_AI_USAGE = r'''
+# pydantic_ai.usage stub (standalone): token counts stored.
+from typing import Any
+
+
+class RequestUsage:
+    input_tokens: Any = 0
+    output_tokens: Any = 0
+
+    def __init__(self, input_tokens: Any = 0,
+                 output_tokens: Any = 0, **kwargs):
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        for key in kwargs:
+            setattr(self, key, kwargs[key])
+
+
+__all__ = ["RequestUsage"]
+'''
+
+_PYDANTIC_AI_MODELS = r'''
+# pydantic_ai.models stub (standalone).
+from typing import Any
+
+KnownModelName = str
+
+
+class Model:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pydantic_ai stub: Model is not available "
+            "standalone (use --ffi)")
+
+
+class ModelResponse:
+    parts: Any = None
+    usage: Any = None
+    model_name: Any = None
+    timestamp: Any = None
+    provider_details: Any = None
+    provider_response_id: Any = None
+    provider_name: Any = None
+    finish_reason: Any = None
+
+    def __init__(self, parts: Any = None, usage: Any = None,
+                 model_name: Any = None, timestamp: Any = None,
+                 provider_details: Any = None,
+                 provider_response_id: Any = None,
+                 provider_name: Any = None,
+                 finish_reason: Any = None, **kwargs):
+        self.parts = parts
+        self.usage = usage
+        self.model_name = model_name
+        self.timestamp = timestamp
+        self.provider_details = provider_details
+        self.provider_response_id = provider_response_id
+        self.provider_name = provider_name
+        self.finish_reason = finish_reason
+        for key in kwargs:
+            setattr(self, key, kwargs[key])
+
+
+def infer_model(model: Any, **kwargs) -> Any:
+    raise NotImplementedError(
+        "pydantic_ai stub: infer_model is not available "
+        "standalone (use --ffi)")
+
+
+__all__ = ["Model", "ModelResponse", "KnownModelName",
+           "infer_model"]
+'''
+
+_PYDANTIC_AI_OPENAI = r'''
+# pydantic_ai.models.openai stub (standalone): OpenAIChatModel
+# is subclassable so integration modules compile; the base
+# constructor raises clearly.
+import datetime
+from typing import Any
+
+OpenAISystemPromptRole = str
+NOT_GIVEN: Any = None
+
+
+def _now_utc() -> Any:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def replace(obj: Any, **changes) -> Any:
+    for key in changes:
+        setattr(obj, key, changes[key])
+    return obj
+
+
+def split_content_into_text_and_thinking(content: Any,
+                                         thinking_tags: Any = None) -> Any:
+    raise NotImplementedError(
+        "pydantic_ai stub: split_content_into_text_and_thinking "
+        "is not available standalone (use --ffi)")
+
+
+class OpenAIChatModel:
+    profile: Any = None
+    system: Any = None
+
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pydantic_ai stub: OpenAIChatModel is not "
+            "available standalone (use --ffi)")
+
+
+__all__ = ["OpenAIChatModel", "OpenAISystemPromptRole",
+           "_now_utc", "split_content_into_text_and_thinking",
+           "replace", "NOT_GIVEN"]
+'''
+
+
+_YARL = r'''
+# yarl subset (embedded pyaot shim, standalone): URL parsing and
+# manipulation (scheme/host/port/path/query/fragment, joinpath,
+# with_*, update_query, origin, parent/name/suffix) plus a
+# multidict-style query view.  Limits: no IDNA/punycode encoding,
+# no strict validation, query_string drops the distinction
+# between "?flag" and "?flag=", cache_* are no-ops.
+from typing import Any
+from urllib.parse import parse_qsl, quote, unquote, urlencode
+from urllib.parse import urljoin, urlsplit
+
+__version__ = "0.1-pyaot-shim"
+__all__ = ["URL", "SimpleQuery", "QueryVariable", "Query",
+           "cache_clear", "cache_configure", "cache_info",
+           "query_to_pairs"]
+
+SimpleQuery = Any
+QueryVariable = Any
+Query = Any
+
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443,
+                  "ftp": 21}
+_PATH_SAFE = "/:@!$&'()*+,;=~%"
+_USER_SAFE = "!$&'()*+,;=~%"
+
+
+def cache_clear():
+    pass
+
+
+def cache_configure(*args, **kwargs):
+    pass
+
+
+def cache_info() -> Any:
+    return {"hits": 0, "misses": 0, "currsize": 0, "maxsize": 0}
+
+
+def query_to_pairs(query_string):
+    return parse_qsl(str(query_string), keep_blank_values=True)
+
+
+def _pairs_from(query) -> list:
+    if query is None:
+        return []
+    if isinstance(query, str):
+        return parse_qsl(query, keep_blank_values=True)
+    if isinstance(query, dict):
+        pairs = []
+        for key in query:
+            value = query[key]
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    pairs.append((str(key), str(item)))
+            else:
+                pairs.append((str(key), str(value)))
+        return pairs
+    pairs = []
+    for item in query:
+        pairs.append((str(item[0]), str(item[1])))
+    return pairs
+
+
+def _normalize_path(path: str) -> str:
+    if not path.startswith("/"):
+        return path
+    trailing = path.endswith("/") or path.endswith("/.") \
+        or path.endswith("/..")
+    out = []
+    for segment in path.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(segment)
+    result = "/" + "/".join(out)
+    if trailing and not result.endswith("/"):
+        result += "/"
+    return result
+
+
+class _Query:
+    _pairs: list = []
+
+    def __init__(self, pairs):
+        self._pairs = list(pairs)
+
+    def items(self) -> list:
+        return list(self._pairs)
+
+    def keys(self) -> list:
+        result = []
+        for pair in self._pairs:
+            if pair[0] not in result:
+                result.append(pair[0])
+        return result
+
+    def values(self) -> list:
+        return [pair[1] for pair in self._pairs]
+
+    def get(self, key, default=None) -> Any:
+        for pair in self._pairs:
+            if pair[0] == key:
+                return pair[1]
+        return default
+
+    def getone(self, key, default=None) -> Any:
+        return self.get(key, default)
+
+    def getall(self, key, default=None) -> Any:
+        result = [pair[1] for pair in self._pairs
+                  if pair[0] == key]
+        if not result:
+            if default is not None:
+                return default
+            raise KeyError(key)
+        return result
+
+    def __getitem__(self, key):
+        for pair in self._pairs:
+            if pair[0] == key:
+                return pair[1]
+        raise KeyError(key)
+
+    def __contains__(self, key) -> bool:
+        for pair in self._pairs:
+            if pair[0] == key:
+                return True
+        return False
+
+    def __len__(self) -> int:
+        return len(self._pairs)
+
+    def __iter__(self):
+        return iter(self.keys())
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, _Query):
+            return self._pairs == other._pairs
+        if isinstance(other, dict):
+            mine = {}
+            for pair in self._pairs:
+                mine[pair[0]] = pair[1]
+            return mine == other
+        return False
+
+    def __repr__(self) -> str:
+        inner = ", ".join(repr(pair[0]) + ": " + repr(pair[1])
+                          for pair in self._pairs)
+        return "<MultiDictProxy(" + inner + ")>"
+
+
+class URL:
+    _scheme: str = ""
+    _user: Any = None
+    _password: Any = None
+    _host: Any = None
+    _port: Any = None
+    _raw_path: str = ""
+    _query_pairs: list = []
+    _has_query: bool = False
+    _fragment: str = ""
+    _has_fragment: bool = False
+    _has_authority: bool = False
+
+    def __init__(self, url: Any = "", encoded: bool = False,
+                 strict: bool = True):
+        self._scheme = ""
+        self._user = None
+        self._password = None
+        self._host = None
+        self._port = None
+        self._raw_path = ""
+        self._query_pairs = []
+        self._has_query = False
+        self._fragment = ""
+        self._has_fragment = False
+        self._has_authority = False
+        if isinstance(url, URL):
+            self._copy_from(url)
+            return
+        if isinstance(url, bytes):
+            text = url.decode("utf-8")
+        else:
+            text = str(url)
+        parts = urlsplit(text)
+        self._scheme = parts.scheme
+        rest = text
+        if self._scheme:
+            rest = text[len(self._scheme) + 1:]
+        self._has_authority = rest.startswith("//")
+        netloc = parts.netloc
+        if netloc:
+            self._has_authority = True
+            hostport = netloc
+            if "@" in netloc:
+                userinfo, _sep, hostport = netloc.rpartition("@")
+                if ":" in userinfo:
+                    user, _c, password = userinfo.partition(":")
+                    self._user = unquote(user)
+                    self._password = unquote(password)
+                else:
+                    self._user = unquote(userinfo)
+            if hostport.startswith("["):
+                end = hostport.find("]")
+                self._host = hostport[1:end].lower()
+                tail = hostport[end + 1:]
+                if tail.startswith(":") and tail[1:].isdigit():
+                    self._port = int(tail[1:])
+            elif ":" in hostport:
+                host, _c, port = hostport.rpartition(":")
+                self._host = unquote(host).lower()
+                if port.isdigit():
+                    self._port = int(port)
+            else:
+                self._host = unquote(hostport).lower()
+        raw_path = parts.path
+        if not encoded:
+            raw_path = quote(raw_path, safe=_PATH_SAFE)
+        self._raw_path = _normalize_path(raw_path)
+        self._query_pairs = parse_qsl(parts.query,
+                                      keep_blank_values=True)
+        self._has_query = "?" in text.split("#")[0]
+        self._fragment = unquote(parts.fragment)
+        self._has_fragment = "#" in text
+
+    def _copy_from(self, other):
+        self._scheme = other._scheme
+        self._user = other._user
+        self._password = other._password
+        self._host = other._host
+        self._port = other._port
+        self._raw_path = other._raw_path
+        self._query_pairs = list(other._query_pairs)
+        self._has_query = other._has_query
+        self._fragment = other._fragment
+        self._has_fragment = other._has_fragment
+        self._has_authority = other._has_authority
+
+    def _clone(self):
+        result = URL("")
+        result._copy_from(self)
+        return result
+
+    @classmethod
+    def build(cls, scheme: Any = None, authority: Any = None,
+              user: Any = None, password: Any = None,
+              host: Any = None, port: Any = None,
+              path: Any = None, query: Any = None,
+              fragment: Any = None, encoded: bool = False) -> Any:
+        if host is not None and path and not str(path).startswith("/"):
+            raise ValueError(
+                "Path in a URL with authority should start with "
+                "a slash ('/') if set")
+        result = URL("")
+        result._scheme = str(scheme).lower() if scheme else ""
+        result._user = user
+        result._password = password
+        result._host = str(host).lower() if host else None
+        result._port = port
+        result._has_authority = host is not None \
+            or authority is not None
+        if authority is not None and host is None:
+            parsed = URL("//" + str(authority))
+            result._user = parsed._user
+            result._password = parsed._password
+            result._host = parsed._host
+            result._port = parsed._port
+        if path:
+            raw = str(path) if encoded else quote(
+                str(path), safe=_PATH_SAFE)
+            result._raw_path = _normalize_path(raw)
+        if query is not None:
+            result._query_pairs = _pairs_from(query)
+            result._has_query = True
+        if fragment is not None:
+            result._fragment = str(fragment)
+            result._has_fragment = True
+        return result
+
+    @property
+    def scheme(self) -> str:
+        return str(self._scheme)
+
+    @property
+    def host(self) -> Any:
+        return self._host
+
+    @property
+    def raw_host(self) -> Any:
+        return self._host
+
+    @property
+    def port(self) -> Any:
+        if self._port is not None:
+            return self._port
+        if self._scheme in _DEFAULT_PORTS:
+            return _DEFAULT_PORTS[self._scheme]
+        return None
+
+    @property
+    def user(self) -> Any:
+        return self._user
+
+    @property
+    def raw_user(self) -> Any:
+        if self._user is None:
+            return None
+        return quote(self._user, safe=_USER_SAFE)
+
+    @property
+    def password(self) -> Any:
+        return self._password
+
+    @property
+    def raw_password(self) -> Any:
+        if self._password is None:
+            return None
+        return quote(self._password, safe=_USER_SAFE)
+
+    def _authority(self, raw: bool) -> str:
+        out: str = ""
+        if self._user is not None:
+            out += quote(str(self._user), safe=_USER_SAFE) if raw \
+                else str(self._user)
+            if self._password is not None:
+                out += ":" + (quote(str(self._password),
+                                    safe=_USER_SAFE) if raw
+                              else str(self._password))
+            out += "@"
+        if self._host:
+            if ":" in str(self._host):
+                out += "[" + str(self._host) + "]"
+            else:
+                out += str(self._host)
+        if self._port is not None and \
+                self._port != _DEFAULT_PORTS.get(self._scheme):
+            out += ":" + str(self._port)
+        return out
+
+    @property
+    def authority(self) -> str:
+        return str(self._authority(False))
+
+    @property
+    def raw_authority(self) -> str:
+        return str(self._authority(True))
+
+    @property
+    def raw_path(self) -> str:
+        if self._raw_path:
+            return str(self._raw_path)
+        return "/" if self._host else ""
+
+    @property
+    def path(self) -> str:
+        return unquote(self.raw_path)
+
+    @property
+    def query(self):
+        return _Query(self._query_pairs)
+
+    @property
+    def query_string(self) -> str:
+        return "&".join(pair[0] + "=" + pair[1]
+                        for pair in self._query_pairs)
+
+    @property
+    def raw_query_string(self) -> str:
+        return urlencode(self._query_pairs)
+
+    @property
+    def path_qs(self) -> str:
+        if self._query_pairs:
+            return self.path + "?" + self.query_string
+        return self.path
+
+    @property
+    def fragment(self) -> str:
+        return str(self._fragment)
+
+    @property
+    def raw_fragment(self) -> str:
+        return quote(self._fragment, safe=_PATH_SAFE + "?")
+
+    @property
+    def name(self) -> str:
+        path = self.path
+        if "/" in path:
+            return path.rpartition("/")[2]
+        return path
+
+    @property
+    def raw_name(self) -> str:
+        raw = self.raw_path
+        if "/" in raw:
+            return raw.rpartition("/")[2]
+        return raw
+
+    @property
+    def suffix(self) -> str:
+        name = self.name
+        dot = name.rfind(".")
+        if dot <= 0:
+            return ""
+        return name[dot:]
+
+    @property
+    def suffixes(self) -> tuple:
+        name = self.name
+        result = []
+        while True:
+            dot = name.rfind(".")
+            if dot <= 0:
+                break
+            result.insert(0, name[dot:])
+            name = name[:dot]
+        return tuple(result)
+
+    @property
+    def parts(self) -> tuple:
+        path = self.path
+        if not path:
+            return ()
+        if path.startswith("/"):
+            segments = [s for s in path.split("/") if s]
+            return tuple(["/"] + segments)
+        return tuple(path.split("/"))
+
+    @property
+    def parent(self) -> Any:
+        result = self._clone()
+        result._query_pairs = []
+        result._has_query = False
+        result._fragment = ""
+        result._has_fragment = False
+        path = self.path
+        if path in ("", "/"):
+            return result
+        trimmed = path.rstrip("/")
+        if "/" in trimmed:
+            parent_path = trimmed.rpartition("/")[0]
+            if not parent_path and path.startswith("/"):
+                parent_path = "/"
+        else:
+            parent_path = ""
+        result._raw_path = _normalize_path(
+            quote(parent_path, safe=_PATH_SAFE))
+        return result
+
+    def is_absolute(self) -> bool:
+        return bool(self._scheme)
+
+    def is_default_port(self) -> bool:
+        default = _DEFAULT_PORTS.get(self._scheme)
+        return default is not None and self.port == default
+
+    def origin(self) -> Any:
+        if not self._scheme or not self._host:
+            raise ValueError("URL should be absolute")
+        result = self._clone()
+        result._user = None
+        result._password = None
+        result._raw_path = ""
+        result._query_pairs = []
+        result._has_query = False
+        result._fragment = ""
+        result._has_fragment = False
+        return result
+
+    def with_scheme(self, scheme) -> Any:
+        result = self._clone()
+        result._scheme = str(scheme).lower()
+        return result
+
+    def with_host(self, host) -> Any:
+        result = self._clone()
+        result._host = str(host).lower() if host else None
+        result._has_authority = True
+        return result
+
+    def with_port(self, port: Any) -> Any:
+        result = self._clone()
+        result._port = port
+        return result
+
+    def with_user(self, user: Any) -> Any:
+        result = self._clone()
+        result._user = user
+        if user is None:
+            result._password = None
+        return result
+
+    def with_password(self, password: Any) -> Any:
+        result = self._clone()
+        result._password = password
+        return result
+
+    def with_path(self, path, encoded: bool = False) -> Any:
+        result = self._clone()
+        raw = str(path) if encoded else quote(
+            str(path), safe=_PATH_SAFE)
+        result._raw_path = _normalize_path(raw)
+        result._query_pairs = []
+        result._has_query = False
+        result._fragment = ""
+        result._has_fragment = False
+        return result
+
+    def with_name(self, name) -> Any:
+        if "/" in str(name):
+            raise ValueError(
+                "Invalid name '" + str(name) + "'")
+        parent = self.parent
+        return parent.joinpath(str(name))
+
+    def with_suffix(self, suffix) -> Any:
+        name = self.name
+        dot = name.rfind(".")
+        stem = name[:dot] if dot > 0 else name
+        return self.with_name(stem + str(suffix))
+
+    def with_query(self, query: Any = None, **kwargs) -> Any:
+        result = self._clone()
+        result._query_pairs = _pairs_from(query) + \
+            [(str(k), str(v)) for k, v in kwargs.items()]
+        result._has_query = query is not None or bool(kwargs)
+        return result
+
+    def update_query(self, query: Any = None, **kwargs):
+        updates = _pairs_from(query) + \
+            [(str(k), str(v)) for k, v in kwargs.items()]
+        result = self._clone()
+        pairs = list(result._query_pairs)
+        for update in updates:
+            key = update[0]
+            value = update[1]
+            replaced = False
+            new_pairs = []
+            for pair in pairs:
+                if pair[0] == key:
+                    if not replaced:
+                        new_pairs.append((key, value))
+                        replaced = True
+                else:
+                    new_pairs.append(pair)
+            if not replaced:
+                new_pairs.append((key, value))
+            pairs = new_pairs
+        result._query_pairs = pairs
+        result._has_query = True
+        return result
+
+    def without_query_params(self, *names) -> Any:
+        drop = []
+        for name in names:
+            if isinstance(name, (list, tuple, set)):
+                for item in name:
+                    drop.append(str(item))
+            else:
+                drop.append(str(name))
+        result = self._clone()
+        result._query_pairs = [
+            pair for pair in self._query_pairs
+            if pair[0] not in drop]
+        result._has_query = bool(result._query_pairs)
+        return result
+
+    def with_fragment(self, fragment: Any) -> Any:
+        result = self._clone()
+        if fragment is None:
+            result._fragment = ""
+            result._has_fragment = False
+        else:
+            result._fragment = str(fragment)
+            result._has_fragment = True
+        return result
+
+    def joinpath(self, *parts, encoded: bool = False) -> Any:
+        result = self._clone()
+        result._query_pairs = []
+        result._has_query = False
+        result._fragment = ""
+        result._has_fragment = False
+        raw = result._raw_path
+        for part in parts:
+            text = str(part)
+            if text.startswith("/"):
+                raise ValueError(
+                    "Appending path '" + text
+                    + "' starting from slash is forbidden")
+            if not raw and result._host:
+                raw = "/"
+            if raw and not raw.endswith("/"):
+                raw += "/"
+            raw += text if encoded else quote(
+                text, safe=_PATH_SAFE)
+        result._raw_path = _normalize_path(raw)
+        return result
+
+    def __truediv__(self, other) -> Any:
+        return self.joinpath(other)
+
+    def join(self, other) -> Any:
+        return URL(urljoin(str(self), str(other)))
+
+    def __str__(self) -> str:
+        out: str = ""
+        if self._scheme:
+            out += str(self._scheme) + ":"
+        if self._has_authority or self._host:
+            out += "//" + str(self._authority(True))
+        raw: str = str(self._raw_path)
+        if raw and self._host and not raw.startswith("/"):
+            raw = "/" + raw
+        out += raw
+        if self._has_query or self._query_pairs:
+            out += "?" + str(self.raw_query_string)
+        if self._has_fragment or self._fragment:
+            out += "#" + str(self.raw_fragment)
+        return str(out)
+
+    def __repr__(self) -> str:
+        return "URL(" + repr(str(self)) + ")"
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, URL):
+            return str(self) == str(other)
+        return False
+
+    def __hash__(self) -> int:
+        return hash(str(self))
+'''
+
+
+
+_KEYWORD = r'''
+# keyword subset (embedded pyaot shim).
+from typing import Any
+
+kwlist = [
+    "False", "None", "True", "and", "as", "assert", "async",
+    "await", "break", "class", "continue", "def", "del", "elif",
+    "else", "except", "finally", "for", "from", "global", "if",
+    "import", "in", "is", "lambda", "nonlocal", "not", "or",
+    "pass", "raise", "return", "try", "while", "with", "yield",
+]
+softkwlist = ["_", "case", "match", "type"]
+
+
+def iskeyword(s: Any) -> bool:
+    return s in kwlist
+
+
+def issoftkeyword(s: Any) -> bool:
+    return s in softkwlist
+'''
+
+_ITERTOOLS = r'''
+# itertools subset (embedded pyaot shim): lazy generator
+# implementations of the standard combinatoric/iterator tools.
+# tee() buffers through lists (documented subset: the tee
+# iterators share one materialized cache).
+from typing import Any
+
+
+def count(start: Any = 0, step: Any = 1) -> Any:
+    value = start
+    while True:
+        yield value
+        value = value + step
+
+
+def cycle(iterable: Any) -> Any:
+    saved: Any = []
+    for item in iterable:
+        saved.append(item)
+        yield item
+    while saved:
+        for item in saved:
+            yield item
+
+
+def repeat(obj: Any, times: Any = None) -> Any:
+    if times is None:
+        while True:
+            yield obj
+    else:
+        for _i in range(times):
+            yield obj
+
+
+class chain:
+    def __init__(self, *iterables: Any):
+        self._iterables: Any = list(iterables)
+        self._index = 0
+        self._current: Any = None
+
+    @classmethod
+    def from_iterable(cls, iterables: Any) -> Any:
+        return cls(*list(iterables))
+
+    def __iter__(self) -> Any:
+        return self
+
+    def __next__(self) -> Any:
+        while True:
+            if self._current is None:
+                if self._index >= len(self._iterables):
+                    raise StopIteration
+                self._current = iter(self._iterables[self._index])
+                self._index += 1
+            try:
+                return next(self._current)
+            except StopIteration:
+                self._current = None
+
+
+def compress(data: Any, selectors: Any) -> Any:
+    for item, keep in zip(data, selectors):
+        if keep:
+            yield item
+
+
+def dropwhile(predicate: Any, iterable: Any) -> Any:
+    iterator = iter(iterable)
+    for item in iterator:
+        if not predicate(item):
+            yield item
+            break
+    for item in iterator:
+        yield item
+
+
+def takewhile(predicate: Any, iterable: Any) -> Any:
+    for item in iterable:
+        if predicate(item):
+            yield item
+        else:
+            break
+
+
+def filterfalse(predicate: Any, iterable: Any) -> Any:
+    if predicate is None:
+        for item in iterable:
+            if not item:
+                yield item
+    else:
+        for item in iterable:
+            if not predicate(item):
+                yield item
+
+
+def islice(iterable: Any, *args: Any) -> Any:
+    if len(args) == 1:
+        start = 0
+        stop = args[0]
+        step = 1
+    elif len(args) == 2:
+        start = args[0]
+        stop = args[1]
+        step = 1
+    elif len(args) == 3:
+        start = args[0]
+        stop = args[1]
+        step = args[2]
+    else:
+        raise TypeError("islice expected 2 or 3 arguments")
+    if step is None:
+        step = 1
+    index = 0
+    for item in iterable:
+        if stop is not None and index >= stop:
+            break
+        if index >= start and (index - start) % step == 0:
+            yield item
+        index += 1
+
+
+def starmap(function: Any, iterable: Any) -> Any:
+    for args in iterable:
+        yield function(*args)
+
+
+def zip_longest(*iterables: Any, fillvalue: Any = None) -> Any:
+    iterators: Any = [iter(it) for it in iterables]
+    active = len(iterators)
+    while active:
+        row: Any = []
+        for index in range(len(iterators)):
+            iterator = iterators[index]
+            if iterator is None:
+                row.append(fillvalue)
+                continue
+            try:
+                row.append(next(iterator))
+            except StopIteration:
+                iterators[index] = None
+                active -= 1
+                row.append(fillvalue)
+        if active:
+            yield tuple(row)
+
+
+def accumulate(iterable: Any, func: Any = None,
+               initial: Any = None) -> Any:
+    iterator = iter(iterable)
+    if initial is None:
+        try:
+            total = next(iterator)
+        except StopIteration:
+            return
+    else:
+        total = initial
+        yield total
+        if func is None:
+            for item in iterator:
+                total = total + item
+                yield total
+            return
+        for item in iterator:
+            total = func(total, item)
+            yield total
+        return
+    yield total
+    if func is None:
+        for item in iterator:
+            total = total + item
+            yield total
+    else:
+        for item in iterator:
+            total = func(total, item)
+            yield total
+
+
+def product(*iterables: Any, repeat: int = 1) -> Any:
+    pools: Any = [list(it) for it in iterables] * repeat
+    result: Any = [[]]
+    for pool in pools:
+        grown: Any = []
+        for prefix in result:
+            for item in pool:
+                grown.append(prefix + [item])
+        result = grown
+    for row in result:
+        yield tuple(row)
+
+
+def permutations(iterable: Any, r: Any = None) -> Any:
+    pool = list(iterable)
+    n = len(pool)
+    if r is None:
+        r = n
+    if r > n:
+        return
+    indices = list(range(n))
+    cycles = list(range(n, n - r, -1))
+    yield tuple([pool[i] for i in indices[:r]])
+    while n:
+        done = True
+        for i in range(r - 1, -1, -1):
+            cycles[i] -= 1
+            if cycles[i] == 0:
+                moved = indices[i]
+                rest = indices[i + 1:] + [moved]
+                indices = indices[:i] + rest
+                cycles[i] = n - i
+            else:
+                j = cycles[i]
+                tmp = indices[i]
+                indices[i] = indices[n - j]
+                indices[n - j] = tmp
+                yield tuple([pool[k] for k in indices[:r]])
+                done = False
+                break
+        if done:
+            return
+
+
+def combinations(iterable: Any, r: int) -> Any:
+    pool = list(iterable)
+    n = len(pool)
+    if r > n:
+        return
+    indices = list(range(r))
+    yield tuple([pool[i] for i in indices])
+    while True:
+        advanced = False
+        for i in range(r - 1, -1, -1):
+            if indices[i] != i + n - r:
+                indices[i] += 1
+                for j in range(i + 1, r):
+                    indices[j] = indices[j - 1] + 1
+                yield tuple([pool[k] for k in indices])
+                advanced = True
+                break
+        if not advanced:
+            return
+
+
+def combinations_with_replacement(iterable: Any, r: int) -> Any:
+    pool = list(iterable)
+    n = len(pool)
+    if not n and r:
+        return
+    indices = [0] * r
+    yield tuple([pool[i] for i in indices])
+    while True:
+        advanced = False
+        for i in range(r - 1, -1, -1):
+            if indices[i] != n - 1:
+                value = indices[i] + 1
+                for j in range(i, r):
+                    indices[j] = value
+                yield tuple([pool[k] for k in indices])
+                advanced = True
+                break
+        if not advanced:
+            return
+
+
+class _Grouper:
+    def __init__(self, parent: Any, key: Any):
+        self._parent: Any = parent
+        self._key: Any = key
+
+    def __iter__(self) -> Any:
+        return self
+
+    def __next__(self) -> Any:
+        parent = self._parent
+        while parent._current_key == self._key and \
+                not parent._exhausted:
+            value = parent._current_value
+            parent._advance()
+            return value
+        raise StopIteration
+
+
+class _GroupBy:
+    def __init__(self, iterable: Any, key: Any):
+        self._iterator: Any = iter(iterable)
+        self._keyfunc: Any = key
+        self._current_key: Any = None
+        self._current_value: Any = None
+        self._exhausted = False
+        self._started = False
+        self._target_key: Any = None
+
+    def _advance(self) -> None:
+        try:
+            self._current_value = next(self._iterator)
+        except StopIteration:
+            self._exhausted = True
+            self._current_key = None
+            return
+        if self._keyfunc is None:
+            self._current_key = self._current_value
+        else:
+            self._current_key = self._keyfunc(self._current_value)
+
+    def __iter__(self) -> Any:
+        return self
+
+    def __next__(self) -> Any:
+        if not self._started:
+            self._started = True
+            self._advance()
+        while not self._exhausted and \
+                self._current_key == self._target_key:
+            self._advance()
+        if self._exhausted:
+            raise StopIteration
+        self._target_key = self._current_key
+        return (self._current_key,
+                _Grouper(self, self._current_key))
+
+
+def groupby(iterable: Any, key: Any = None) -> Any:
+    return _GroupBy(iterable, key)
+
+
+class _Tee:
+    def __init__(self, cache: Any, source: Any):
+        self._cache: Any = cache
+        self._source: Any = source
+        self._index = 0
+
+    def __iter__(self) -> Any:
+        return self
+
+    def __next__(self) -> Any:
+        if self._index < len(self._cache):
+            value = self._cache[self._index]
+            self._index += 1
+            return value
+        value = next(self._source)
+        self._cache.append(value)
+        self._index += 1
+        return value
+
+
+def tee(iterable: Any, n: int = 2) -> Any:
+    cache: Any = []
+    source = iter(iterable)
+    return tuple(_Tee(cache, source) for _i in range(n))
+
+
+def pairwise(iterable: Any) -> Any:
+    iterator = iter(iterable)
+    try:
+        previous = next(iterator)
+    except StopIteration:
+        return
+    for item in iterator:
+        yield (previous, item)
+        previous = item
+
+
+def batched(iterable: Any, n: int) -> Any:
+    if n < 1:
+        raise ValueError("n must be at least one")
+    batch: Any = []
+    for item in iterable:
+        batch.append(item)
+        if len(batch) == n:
+            yield tuple(batch)
+            batch = []
+    if batch:
+        yield tuple(batch)
+'''
+
+_TEXTWRAP = r'''
+# textwrap subset (embedded pyaot shim): wrap/fill/shorten/
+# dedent/indent and a TextWrapper with the common options.
+# Subset limits: no hyphen breaking or long-word chunking beyond
+# break_long_words splitting at the width boundary.
+from typing import Any
+
+
+def _common_prefix(lines: Any) -> str:
+    prefix = None
+    for line in lines:
+        stripped = line.lstrip(" \t")
+        if not stripped:
+            continue
+        indent = line[:len(line) - len(stripped)]
+        if prefix is None:
+            prefix = indent
+            continue
+        limit = min(len(prefix), len(indent))
+        index = 0
+        while index < limit and prefix[index] == indent[index]:
+            index += 1
+        prefix = prefix[:index]
+        if not prefix:
+            break
+    return prefix or ""
+
+
+def dedent(text: str) -> str:
+    lines = text.split("\n")
+    prefix = _common_prefix(lines)
+    if not prefix:
+        return text
+    result: Any = []
+    for line in lines:
+        if line.startswith(prefix):
+            result.append(line[len(prefix):])
+        else:
+            result.append(line.lstrip(" \t"))
+    return "\n".join(result)
+
+
+def indent(text: str, prefix: Any,
+           predicate: Any = None) -> str:
+    lines = text.split("\n")
+    result: Any = []
+    for index in range(len(lines)):
+        line = lines[index]
+        if index == len(lines) - 1 and not line:
+            result.append(line)
+            continue
+        add = predicate(line) if predicate is not None \
+            else bool(line.strip())
+        if add:
+            head = prefix(line) if callable(prefix) else prefix
+            result.append(str(head) + line)
+        else:
+            result.append(line)
+    return "\n".join(result)
+
+
+class TextWrapper:
+    def __init__(self, width: int = 70,
+                 initial_indent: str = "",
+                 subsequent_indent: str = "",
+                 expand_tabs: bool = True, replace_whitespace: bool = True,
+                 fix_sentence_endings: bool = False,
+                 break_long_words: bool = True,
+                 drop_whitespace: bool = True,
+                 break_on_hyphens: bool = True,
+                 tabsize: int = 8, max_lines: Any = None,
+                 placeholder: str = " [...]"):
+        self.width = width
+        self.initial_indent = initial_indent
+        self.subsequent_indent = subsequent_indent
+        self.expand_tabs = expand_tabs
+        self.replace_whitespace = replace_whitespace
+        self.fix_sentence_endings = fix_sentence_endings
+        self.break_long_words = break_long_words
+        self.drop_whitespace = drop_whitespace
+        self.break_on_hyphens = break_on_hyphens
+        self.tabsize = tabsize
+        self.max_lines = max_lines
+        self.placeholder = placeholder
+
+    def wrap(self, text: str) -> Any:
+        if self.expand_tabs:
+            expanded: Any = []
+            column = 0
+            for char in text:
+                if char == "\t":
+                    spaces = self.tabsize - (column % self.tabsize) \
+                        if self.tabsize > 0 else 0
+                    expanded.append(" " * spaces)
+                    column += spaces
+                elif char == "\n" or char == "\r":
+                    expanded.append(char)
+                    column = 0
+                else:
+                    expanded.append(char)
+                    column += 1
+            text = "".join(expanded)
+        if self.replace_whitespace:
+            for char in "\t\n\v\f\r":
+                text = text.replace(char, " ")
+        words: Any = []
+        for word in text.split(" "):
+            if word:
+                words.append(word)
+            elif not self.drop_whitespace:
+                words.append(word)
+        lines: Any = []
+        current = self.initial_indent
+        indent_text = self.initial_indent
+        for word in words:
+            while True:
+                available = self.width - len(current)
+                separator = "" if current == indent_text else " "
+                if len(separator) + len(word) <= available:
+                    current = current + separator + word
+                    break
+                if current != indent_text:
+                    lines.append(current)
+                    indent_text = self.subsequent_indent
+                    current = indent_text
+                    continue
+                if self.break_long_words and available > 0:
+                    current = current + word[:available]
+                    word = word[available:]
+                    lines.append(current)
+                    indent_text = self.subsequent_indent
+                    current = indent_text
+                    continue
+                current = current + separator + word
+                break
+        if current.strip() or not lines:
+            if words or current:
+                lines.append(current)
+        if self.max_lines is not None and \
+                len(lines) > self.max_lines:
+            lines = lines[:self.max_lines]
+            if lines:
+                last = lines[-1]
+                room = self.width - len(self.placeholder)
+                if len(last) > room:
+                    last = last[:room].rstrip()
+                lines[-1] = last + self.placeholder
+        return lines
+
+    def fill(self, text: str) -> str:
+        return "\n".join(self.wrap(text))
+
+
+def wrap(text: str, width: int = 70, **kwargs: Any) -> Any:
+    return TextWrapper(width=width, **kwargs).wrap(text)
+
+
+def fill(text: str, width: int = 70, **kwargs: Any) -> str:
+    return TextWrapper(width=width, **kwargs).fill(text)
+
+
+def shorten(text: str, width: int, **kwargs: Any) -> str:
+    placeholder = kwargs.get("placeholder", " [...]")
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= width:
+        return collapsed
+    wrapper = TextWrapper(width=width, max_lines=1,
+                          placeholder=placeholder)
+    lines = wrapper.wrap(collapsed)
+    return lines[0] if lines else ""
+'''
+
+_STRUCT = r'''
+# struct subset (embedded pyaot shim): pack/unpack/calcsize/
+# pack_into/unpack_from/Struct for the standard format chars
+# x c b B h H i I l L q Q n N e f d s p P with <>=!@ byte
+# orders (@ uses x86_64 alignment).  Floats are encoded/decoded
+# as IEEE 754 by hand.
+import math
+from typing import Any
+
+
+class error(Exception):
+    pass
+
+
+_SIZES = {
+    "x": 1, "c": 1, "b": 1, "B": 1, "h": 2, "H": 2, "i": 4,
+    "I": 4, "l": 8, "L": 8, "q": 8, "Q": 8, "n": 8, "N": 8,
+    "e": 2, "f": 4, "d": 8, "P": 8,
+}
+_SIGNED = {"b": True, "h": True, "i": True, "l": True,
+           "q": True, "n": True}
+
+
+def _parse(fmt: Any) -> Any:
+    text = fmt.decode("ascii") if isinstance(fmt, bytes) else str(fmt)
+    order = "@"
+    index = 0
+    if text and text[0] in "@=<>!":
+        order = text[0]
+        index = 1
+    items: Any = []
+    while index < len(text):
+        char = text[index]
+        if char in " \t":
+            index += 1
+            continue
+        count_text = ""
+        while index < len(text) and text[index].isdigit():
+            count_text += text[index]
+            index += 1
+        if index >= len(text):
+            raise error("repeat count given without format specifier")
+        char = text[index]
+        index += 1
+        if char not in _SIZES and char not in "sp":
+            raise error("bad char in struct format")
+        count = int(count_text) if count_text else 1
+        items.append((count, char))
+    return (order, items)
+
+
+def _align(offset: int, size: int, order: str) -> int:
+    if order != "@" or size <= 1:
+        return offset
+    alignment = size if size <= 8 else 8
+    remainder = offset % alignment
+    if remainder:
+        return offset + (alignment - remainder)
+    return offset
+
+
+def calcsize(fmt: Any) -> int:
+    order, items = _parse(fmt)
+    offset = 0
+    for pair in items:
+        count = pair[0]
+        char = pair[1]
+        if char in "sp":
+            offset += count
+            continue
+        size = _SIZES[char]
+        for _i in range(count):
+            offset = _align(offset, size, order) + size
+    return offset
+
+
+def _float_bits(value: float, exp_bits: int, mant_bits: int) -> int:
+    total = 1 + exp_bits + mant_bits
+    sign = 0
+    number = float(value)
+    if math.copysign(1.0, number) < 0:
+        sign = 1
+        number = -number
+    bias = (1 << (exp_bits - 1)) - 1
+    if math.isnan(number):
+        exponent = (1 << exp_bits) - 1
+        mantissa = 1 << (mant_bits - 1)
+    elif math.isinf(number):
+        exponent = (1 << exp_bits) - 1
+        mantissa = 0
+    elif number == 0.0:
+        exponent = 0
+        mantissa = 0
+    else:
+        fraction, power = math.frexp(number)
+        exponent = power - 1 + bias
+        if exponent >= (1 << exp_bits) - 1:
+            exponent = (1 << exp_bits) - 1
+            mantissa = 0
+        elif exponent <= 0:
+            shift = 1 - exponent
+            mantissa = int(round(
+                fraction * 2.0 * (1 << mant_bits) / (1 << shift))) \
+                if shift < 64 else 0
+            exponent = 0
+            if mantissa >= (1 << mant_bits):
+                exponent = 1
+                mantissa = 0
+        else:
+            mantissa = int(round(
+                (fraction * 2.0 - 1.0) * (1 << mant_bits)))
+            if mantissa >= (1 << mant_bits):
+                mantissa = 0
+                exponent += 1
+    return (sign << (total - 1)) | (exponent << mant_bits) | mantissa
+
+
+def _bits_float(bits: int, exp_bits: int, mant_bits: int) -> float:
+    sign = -1.0 if bits >> (exp_bits + mant_bits) else 1.0
+    exponent = (bits >> mant_bits) & ((1 << exp_bits) - 1)
+    mantissa = bits & ((1 << mant_bits) - 1)
+    bias = (1 << (exp_bits - 1)) - 1
+    if exponent == (1 << exp_bits) - 1:
+        if mantissa:
+            return math.nan
+        return sign * math.inf
+    if exponent == 0:
+        if mantissa == 0:
+            return sign * 0.0
+        return sign * (mantissa / (1 << mant_bits)) * \
+            math.ldexp(1.0, 1 - bias)
+    return sign * (1.0 + mantissa / (1 << mant_bits)) * \
+        math.ldexp(1.0, exponent - bias)
+
+
+def _pack_one(char: str, value: Any, order: str) -> bytes:
+    if char == "c":
+        data = bytes(value)
+        if len(data) != 1:
+            raise error("char format requires a bytes object of length 1")
+        return data
+    if char in "efd":
+        if char == "e":
+            bits = _float_bits(value, 5, 10)
+            size = 2
+        elif char == "f":
+            bits = _float_bits(value, 8, 23)
+            size = 4
+        else:
+            bits = _float_bits(value, 11, 52)
+            size = 8
+        return bits.to_bytes(size, "little" if order in "<=@"
+                             else "big")
+    size = _SIZES[char]
+    signed = char in _SIGNED
+    number = int(value)
+    limit = 1 << (size * 8 - (1 if signed else 0))
+    if signed:
+        if number < -limit or number >= limit:
+            raise error("'" + char + "' format requires " +
+                        str(-limit) + " <= number <= " +
+                        str(limit - 1))
+    elif number < 0 or number >= (1 << (size * 8)):
+        raise error("'" + char + "' format requires 0 <= number <= " +
+                    str((1 << (size * 8)) - 1))
+    return number.to_bytes(size, "little" if order in "<=@"
+                           else "big", signed=signed)
+
+
+def pack(fmt: Any, *values: Any) -> bytes:
+    order, items = _parse(fmt)
+    chunks: Any = []
+    offset = 0
+    index = 0
+    for pair in items:
+        count = pair[0]
+        char = pair[1]
+        if char == "x":
+            chunks.append(b"\x00" * count)
+            offset += count
+            continue
+        if char in "sp":
+            if index >= len(values):
+                raise error("pack expected more items")
+            data = bytes(values[index])
+            index += 1
+            if char == "s":
+                data = data[:count]
+                data = data + b"\x00" * (count - len(data))
+            else:
+                body = data[:max(count - 1, 0)]
+                data = bytes([len(body)]) + body
+                data = data + b"\x00" * (count - len(data))
+            chunks.append(data)
+            offset += count
+            continue
+        size = _SIZES[char]
+        for _i in range(count):
+            aligned = _align(offset, size, order)
+            if aligned > offset:
+                chunks.append(b"\x00" * (aligned - offset))
+                offset = aligned
+            if index >= len(values):
+                raise error("pack expected more items")
+            chunks.append(_pack_one(char, values[index], order))
+            index += 1
+            offset += size
+    if index != len(values):
+        raise error("pack expected fewer items")
+    result = b""
+    for chunk in chunks:
+        result += chunk
+    return result
+
+
+def _unpack_one(char: str, data: bytes, order: str) -> Any:
+    if char == "c":
+        return data[:1]
+    endian = "little" if order in "<=@" else "big"
+    if char in "efd":
+        bits = int.from_bytes(data, endian)
+        if char == "e":
+            return _bits_float(bits, 5, 10)
+        if char == "f":
+            return _bits_float(bits, 8, 23)
+        return _bits_float(bits, 11, 52)
+    return int.from_bytes(data, endian, signed=char in _SIGNED)
+
+
+def unpack_from(fmt: Any, buffer: Any, offset: int = 0) -> Any:
+    order, items = _parse(fmt)
+    data = bytes(buffer)
+    if offset < 0:
+        offset = len(data) + offset
+    needed = calcsize(fmt)
+    if offset + needed > len(data):
+        raise error("unpack_from requires a buffer of at least " +
+                    str(needed) + " bytes")
+    values: Any = []
+    position = offset
+    for pair in items:
+        count = pair[0]
+        char = pair[1]
+        if char == "x":
+            position += count
+            continue
+        if char in "sp":
+            chunk = data[position:position + count]
+            position += count
+            if char == "s":
+                values.append(chunk)
+            else:
+                length = chunk[0] if chunk else 0
+                values.append(chunk[1:1 + length])
+            continue
+        size = _SIZES[char]
+        for _i in range(count):
+            aligned = _align(position - offset, size, order) + offset
+            position = aligned
+            values.append(_unpack_one(
+                char, data[position:position + size], order))
+            position += size
+    return tuple(values)
+
+
+def unpack(fmt: Any, buffer: Any) -> Any:
+    if len(bytes(buffer)) != calcsize(fmt):
+        raise error("unpack requires a buffer of " +
+                    str(calcsize(fmt)) + " bytes")
+    return unpack_from(fmt, buffer, 0)
+
+
+def pack_into(fmt: Any, buffer: Any, offset: int,
+              *values: Any) -> None:
+    data = pack(fmt, *values)
+    if offset < 0:
+        offset = len(buffer) + offset
+    buffer[offset:offset + len(data)] = data
+
+
+class Struct:
+    def __init__(self, fmt: Any):
+        self.format: Any = fmt
+        self.size = calcsize(fmt)
+
+    def pack(self, *values: Any) -> bytes:
+        return pack(self.format, *values)
+
+    def unpack(self, buffer: Any) -> Any:
+        return unpack(self.format, buffer)
+
+    def unpack_from(self, buffer: Any, offset: int = 0) -> Any:
+        return unpack_from(self.format, buffer, offset)
+
+    def pack_into(self, buffer: Any, offset: int,
+                  *values: Any) -> None:
+        pack_into(self.format, buffer, offset, *values)
+
+    def iter_unpack(self, buffer: Any) -> Any:
+        data = bytes(buffer)
+        if self.size == 0 or len(data) % self.size:
+            raise error("iterative unpacking requires a multiple of " +
+                        str(self.size) + " bytes")
+        offset = 0
+        while offset < len(data):
+            yield unpack_from(self.format, data, offset)
+            offset += self.size
+'''
+
+_LOCALE = r'''
+# locale subset (embedded pyaot shim): C/POSIX locale only.
+# setlocale accepts ""/"C"/"POSIX" (and returns them); other
+# locales raise locale.Error instead of faking collation rules.
+from typing import Any
+
+LC_CTYPE = 0
+LC_NUMERIC = 1
+LC_TIME = 2
+LC_COLLATE = 3
+LC_MONETARY = 4
+LC_MESSAGES = 5
+LC_ALL = 6
+CHAR_MAX = 127
+
+
+class Error(Exception):
+    pass
+
+
+_current = "C"
+
+
+def setlocale(category: Any, locale: Any = None) -> str:
+    global _current
+    if locale is None:
+        return _current
+    name = str(locale)
+    if name in ("", "C", "POSIX", "C.UTF-8", "en_US.UTF-8",
+                "en_US.utf8"):
+        _current = "C" if name in ("", "C", "POSIX") else name
+        return _current
+    raise Error("unsupported locale setting")
+
+
+def getlocale(category: Any = LC_CTYPE) -> Any:
+    return (None, None)
+
+
+def getdefaultlocale(envvars: Any = None) -> Any:
+    return (None, None)
+
+
+def getencoding() -> str:
+    return "UTF-8"
+
+
+def localeconv() -> Any:
+    return {
+        "decimal_point": ".", "thousands_sep": "",
+        "grouping": [], "int_curr_symbol": "",
+        "currency_symbol": "", "mon_decimal_point": "",
+        "mon_thousands_sep": "", "mon_grouping": [],
+        "positive_sign": "", "negative_sign": "-",
+        "int_frac_digits": 127, "frac_digits": 127,
+        "p_cs_precedes": 127, "p_sep_by_space": 127,
+        "n_cs_precedes": 127, "n_sep_by_space": 127,
+        "p_sign_posn": 127, "n_sign_posn": 127,
+    }
+
+
+def strxfrm(s: str) -> str:
+    return s
+
+
+def strcoll(a: str, b: str) -> int:
+    if a < b:
+        return -1
+    if a > b:
+        return 1
+    return 0
+
+
+def format_string(format: str, val: Any, grouping: bool = False,
+                  monetary: bool = False) -> str:
+    return format % val
+
+
+def currency(val: Any, symbol: bool = True, grouping: bool = False,
+             international: bool = False) -> str:
+    return format_string("%.2f", val)
+
+
+def normalize(localename: str) -> str:
+    return localename
+
+
+def resetlocale(category: Any = LC_ALL) -> None:
+    setlocale(category, "C")
+'''
+
+_REPRLIB = r'''
+# reprlib subset (embedded pyaot shim).
+from typing import Any
+import builtins
+
+
+class Repr:
+    def __init__(self):
+        self.maxlevel = 6
+        self.maxtuple = 6
+        self.maxdict = 4
+        self.maxarray = 5
+        self.maxlong = 40
+        self.maxstring = 30
+        self.maxother = 30
+
+    def repr(self, obj: Any) -> str:
+        return self._repr(obj, self.maxlevel)
+
+    def _truncate(self, text: str, limit: int) -> str:
+        if len(text) <= limit:
+            return text
+        keep = max(limit - 3, 0)
+        return text[:keep] + "..."
+
+    def _repr(self, obj: Any, level: int) -> str:
+        if isinstance(obj, (list, tuple, set, frozenset)):
+            if not obj:
+                return builtins.repr(obj)
+            if level <= 0:
+                if isinstance(obj, list):
+                    return "[...]"
+                if isinstance(obj, tuple):
+                    return "(...)"
+                return "{...}"
+            items = list(obj)
+            limit = self.maxarray if isinstance(obj, (set, frozenset)) \
+                else self.maxtuple
+            shown = [self._repr(item, level - 1)
+                     for item in items[:limit]]
+            if len(items) > limit:
+                shown.append("...")
+            body = ", ".join(shown)
+            if isinstance(obj, list):
+                return "[" + body + "]"
+            if isinstance(obj, tuple):
+                if len(items) == 1:
+                    body += ","
+                return "(" + body + ")"
+            if isinstance(obj, frozenset):
+                return "frozenset({" + body + "})"
+            return "{" + body + "}"
+        if isinstance(obj, dict):
+            if not obj:
+                return "{}"
+            if level <= 0:
+                return "{...}"
+            items = list(obj.items())
+            shown = [self._repr(k, level - 1) + ": " +
+                     self._repr(v, level - 1)
+                     for k, v in items[:self.maxdict]]
+            if len(items) > self.maxdict:
+                shown.append("...")
+            return "{" + ", ".join(shown) + "}"
+        if isinstance(obj, str):
+            text = builtins.repr(obj)
+            if len(text) > self.maxstring:
+                keep = self.maxstring - 3
+                left = keep // 2
+                right = keep - left
+                return text[:left] + "..." + text[-right:]
+            return text
+        if isinstance(obj, int) and not isinstance(obj, bool):
+            return self._truncate(builtins.repr(obj), self.maxlong)
+        return self._truncate(builtins.repr(obj), self.maxother)
+
+    __call__ = repr
+
+
+aRepr = Repr()
+
+
+def repr(obj: Any) -> str:
+    return aRepr.repr(obj)
+
+
+def recursive_repr(fillvalue: str = "...") -> Any:
+    def decorator(func: Any) -> Any:
+        def wrapper(self: Any) -> str:
+            return func(self)
+        return wrapper
+    return decorator
+'''
+
+_PPRINT = r'''
+# pprint subset (embedded pyaot shim).
+from typing import Any
+
+
+def _format(obj: Any, indent: int, width: int, depth: Any,
+            sort_dicts: bool, level: int) -> str:
+    if depth is not None and level >= depth:
+        return "..."
+    if isinstance(obj, dict):
+        if not obj:
+            return "{}"
+        items = list(obj.items())
+        if sort_dicts:
+            try:
+                items = sorted(items, key=lambda pair: pair[0])
+            except Exception:
+                pass
+        parts = [repr(k) + ": " + _format(
+            v, indent, width, depth, sort_dicts, level + 1)
+            for k, v in items]
+        single = "{" + ", ".join(parts) + "}"
+        if len(single) + level * indent <= width:
+            return single
+        pad = " " * (indent * (level + 1))
+        closing = " " * (indent * level)
+        return ("{\n" + pad +
+                (",\n" + pad).join(parts) +
+                "\n" + closing + "}")
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        if not obj:
+            return repr(obj)
+        items = list(obj)
+        parts = [_format(item, indent, width, depth, sort_dicts,
+                         level + 1) for item in items]
+        if isinstance(obj, list):
+            opening, closing_char = "[", "]"
+        elif isinstance(obj, tuple):
+            opening, closing_char = "(", ")"
+            if len(items) == 1:
+                parts[0] = parts[0] + ","
+        elif isinstance(obj, frozenset):
+            opening, closing_char = "frozenset({", "})"
+        else:
+            opening, closing_char = "{", "}"
+        single = opening + ", ".join(parts) + closing_char
+        if len(single) + level * indent <= width:
+            return single
+        pad = " " * (indent * (level + 1))
+        closing = " " * (indent * level)
+        return (opening + "\n" + pad +
+                (",\n" + pad).join(parts) +
+                "\n" + closing + closing_char)
+    return repr(obj)
+
+
+def pformat(obj: Any, indent: int = 1, width: int = 80,
+            depth: Any = None, compact: bool = False,
+            sort_dicts: bool = True, underscore_numbers: bool = False) -> str:
+    return _format(obj, indent, width, depth, sort_dicts, 0)
+
+
+def pprint(obj: Any, stream: Any = None, indent: int = 1,
+           width: int = 80, depth: Any = None,
+           compact: bool = False, sort_dicts: bool = True,
+           underscore_numbers: bool = False) -> None:
+    text = pformat(obj, indent=indent, width=width, depth=depth,
+                   compact=compact, sort_dicts=sort_dicts)
+    if stream is None:
+        print(text)
+    else:
+        stream.write(text + "\n")
+
+
+def saferepr(obj: Any) -> str:
+    try:
+        return repr(obj)
+    except Exception:
+        return "<" + type(obj).__name__ + " object>"
+
+
+def isreadable(obj: Any) -> bool:
+    return isinstance(obj, (str, int, float, bool, type(None),
+                            list, tuple, dict, set))
+
+
+def isrecursive(obj: Any) -> bool:
+    return False
+
+
+class PrettyPrinter:
+    def __init__(self, indent: int = 1, width: int = 80,
+                 depth: Any = None, stream: Any = None,
+                 compact: bool = False, sort_dicts: bool = True,
+                 underscore_numbers: bool = False):
+        self.indent = indent
+        self.width = width
+        self.depth = depth
+        self.stream: Any = stream
+        self.compact = compact
+        self.sort_dicts = sort_dicts
+
+    def pformat(self, obj: Any) -> str:
+        return pformat(obj, indent=self.indent, width=self.width,
+                       depth=self.depth, sort_dicts=self.sort_dicts)
+
+    def pprint(self, obj: Any) -> None:
+        pprint(obj, stream=self.stream, indent=self.indent,
+               width=self.width, depth=self.depth,
+               sort_dicts=self.sort_dicts)
+
+    def format(self, obj: Any, context: Any, maxlevels: int,
+               level: int) -> Any:
+        return (pformat(obj, indent=self.indent, width=self.width),
+                True, False)
+'''
+
+_DECIMAL = r'''
+# decimal subset (embedded pyaot shim): exact base-10 arithmetic
+# with an integer coefficient and exponent. Context precision is
+# honoured for division; rounding modes are the common ones.
+# Not a full General Decimal Arithmetic implementation (no
+# transcendental methods, no signals/traps beyond basic errors).
+from typing import Any
+
+
+class DecimalException(ArithmeticError):
+    pass
+
+
+class InvalidOperation(DecimalException):
+    pass
+
+
+class DivisionByZero(DecimalException, ZeroDivisionError):
+    pass
+
+
+class Overflow(DecimalException):
+    pass
+
+
+class Underflow(DecimalException):
+    pass
+
+
+class Inexact(DecimalException):
+    pass
+
+
+class Rounded(DecimalException):
+    pass
+
+
+class Subnormal(DecimalException):
+    pass
+
+
+class Clamped(DecimalException):
+    pass
+
+
+class FloatOperation(DecimalException):
+    pass
+
+
+ROUND_DOWN = "ROUND_DOWN"
+ROUND_HALF_UP = "ROUND_HALF_UP"
+ROUND_HALF_EVEN = "ROUND_HALF_EVEN"
+ROUND_CEILING = "ROUND_CEILING"
+ROUND_FLOOR = "ROUND_FLOOR"
+ROUND_UP = "ROUND_UP"
+ROUND_HALF_DOWN = "ROUND_HALF_DOWN"
+ROUND_05UP = "ROUND_05UP"
+
+MAX_EMAX = 999999
+MIN_EMIN = -999999
+MAX_PREC = 999999999999999999
+
+
+class Context:
+    def __init__(self, prec: int = 28,
+                 rounding: str = ROUND_HALF_EVEN,
+                 Emin: int = -999999, Emax: int = 999999,
+                 capitals: int = 1, clamp: int = 0,
+                 flags: Any = None, traps: Any = None):
+        self.prec = prec
+        self.rounding = rounding
+        self.Emin = Emin
+        self.Emax = Emax
+        self.capitals = capitals
+        self.clamp = clamp
+        self.flags: Any = flags if flags is not None else {}
+        self.traps: Any = traps if traps is not None else {}
+
+    def copy(self) -> Any:
+        return Context(self.prec, self.rounding, self.Emin,
+                       self.Emax, self.capitals, self.clamp)
+
+    def create_decimal(self, num: Any = "0") -> Any:
+        return Decimal(num)
+
+    def create_decimal_from_float(self, f: float) -> Any:
+        return Decimal.from_float(f)
+
+
+DefaultContext = Context()
+BasicContext = Context(prec=9, rounding=ROUND_HALF_UP)
+ExtendedContext = Context(prec=9, rounding=ROUND_HALF_EVEN)
+_context = Context()
+
+
+def getcontext() -> Any:
+    return _context
+
+
+def setcontext(context: Any) -> None:
+    global _context
+    _context = context
+
+
+def localcontext(ctx: Any = None) -> Any:
+    class _Local:
+        def __enter__(self) -> Any:
+            self.saved: Any = getcontext()
+            setcontext(ctx.copy() if ctx is not None
+                       else self.saved.copy())
+            return getcontext()
+
+        def __exit__(self, *args: Any) -> bool:
+            setcontext(self.saved)
+            return False
+    return _Local()
+
+
+def _parse(text: str) -> Any:
+    s = text.strip().replace("_", "")
+    sign = 1
+    if s.startswith("+"):
+        s = s[1:]
+    elif s.startswith("-"):
+        sign = -1
+        s = s[1:]
+    lower = s.lower()
+    if lower in ("inf", "infinity"):
+        return (sign, None, "inf")
+    if lower == "nan" or lower == "snan":
+        return (sign, None, "nan")
+    exp = 0
+    if "e" in lower:
+        mant, _, epart = lower.partition("e")
+        exp = int(epart)
+        s = mant
+    if "." in s:
+        whole, _, frac = s.partition(".")
+        digits = whole + frac
+        exp -= len(frac)
+    else:
+        digits = s
+    if not digits.isdigit():
+        raise InvalidOperation("Invalid literal for Decimal: "
+                               + repr(text))
+    return (sign, int(digits), exp)
+
+
+class DecimalTuple:
+    def __init__(self, sign: int, digits: Any, exponent: Any):
+        self._items: Any = (sign, digits, exponent)
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._items[index]
+
+    def __iter__(self) -> Any:
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return 3
+
+    def __eq__(self, other: Any) -> Any:
+        if isinstance(other, DecimalTuple):
+            return self._items == other._items
+        return self._items == other
+
+    @property
+    def sign(self) -> int:
+        return self[0]
+
+    @property
+    def digits(self) -> Any:
+        return self[1]
+
+    @property
+    def exponent(self) -> Any:
+        return self[2]
+
+    def __repr__(self) -> str:
+        return ("DecimalTuple(sign=" + repr(self[0]) +
+                ", digits=" + repr(self[1]) +
+                ", exponent=" + repr(self[2]) + ")")
+
+
+class Decimal:
+    def __init__(self, value: Any = "0", context: Any = None):
+        self._sign = 1
+        self._coef = 0
+        self._exp = 0
+        self._special: Any = None
+        if isinstance(value, Decimal):
+            self._sign = value._sign
+            self._coef = value._coef
+            self._exp = value._exp
+            self._special = value._special
+        elif isinstance(value, bool) or isinstance(value, int):
+            v = int(value)
+            self._sign = -1 if v < 0 else 1
+            self._coef = abs(v)
+        elif isinstance(value, float):
+            other = Decimal.from_float(value)
+            self._sign = other._sign
+            self._coef = other._coef
+            self._exp = other._exp
+            self._special = other._special
+        elif isinstance(value, tuple):
+            sign, digits, exp = value
+            self._sign = -1 if sign else 1
+            coef = 0
+            for d in digits:
+                coef = coef * 10 + int(d)
+            self._coef = coef
+            self._exp = int(exp)
+        else:
+            sign, coef, exp = _parse(str(value))
+            self._sign = sign
+            if coef is None:
+                self._special = exp
+                self._coef = 0
+                self._exp = 0
+            else:
+                self._coef = coef
+                self._exp = exp
+
+    @classmethod
+    def from_float(cls, f: float) -> Any:
+        if f != f:
+            return cls("NaN")
+        if f == float("inf"):
+            return cls("Infinity")
+        if f == float("-inf"):
+            return cls("-Infinity")
+        # repr gives the shortest round-trip decimal; exact binary
+        # expansion (CPython from_float) is not reproduced.
+        return cls(repr(f))
+
+    def _make(self, sign: int, coef: int, exp: int) -> Any:
+        out = Decimal(0)
+        out._sign = sign
+        out._coef = coef
+        out._exp = exp
+        out._special = None
+        return out
+
+    def as_integer_ratio(self) -> Any:
+        if self._special is not None:
+            raise ValueError("cannot convert " + self._special)
+        if self._exp >= 0:
+            return (self._sign * self._coef * 10 ** self._exp, 1)
+        return (self._sign * self._coef, 10 ** (-self._exp))
+
+    def as_tuple(self) -> Any:
+        if self._special == "inf":
+            return (0 if self._sign > 0 else 1, (0,), "F")
+        if self._special == "nan":
+            return (0, (0,), "n")
+        digits = tuple([int(c) for c in str(self._coef)])
+        return DecimalTuple(0 if self._sign > 0 else 1, digits,
+                            self._exp)
+
+    def is_finite(self) -> bool:
+        return self._special is None
+
+    def is_infinite(self) -> bool:
+        return self._special == "inf"
+
+    def is_nan(self) -> bool:
+        return self._special == "nan"
+
+    def is_zero(self) -> bool:
+        return self._special is None and self._coef == 0
+
+    def is_signed(self) -> bool:
+        return self._sign < 0
+
+    def is_integer(self) -> bool:
+        if self._special is not None:
+            return False
+        if self._exp >= 0:
+            return True
+        return self._coef % (10 ** (-self._exp)) == 0
+
+    def adjusted(self) -> int:
+        if self._coef == 0:
+            return 0
+        return self._exp + len(str(self._coef)) - 1
+
+    def normalize(self, context: Any = None) -> Any:
+        coef, exp = self._coef, self._exp
+        while coef and coef % 10 == 0:
+            coef //= 10
+            exp += 1
+        return self._make(self._sign, coef, exp)
+
+    def copy_abs(self) -> Any:
+        out = Decimal(self)
+        out._sign = 1
+        return out
+
+    def copy_negate(self) -> Any:
+        out = Decimal(self)
+        out._sign = -out._sign
+        return out
+
+    def copy_sign(self, other: Any) -> Any:
+        out = Decimal(self)
+        out._sign = Decimal(other)._sign
+        return out
+
+    def __abs__(self) -> Any:
+        return self.copy_abs()
+
+    def __neg__(self) -> Any:
+        return self.copy_negate()
+
+    def __pos__(self) -> Any:
+        return Decimal(self)
+
+    def _aligned(self, other: Any) -> Any:
+        exp = min(self._exp, other._exp)
+        a = self._sign * self._coef * 10 ** (self._exp - exp)
+        b = other._sign * other._coef * 10 ** (other._exp - exp)
+        return (a, b, exp)
+
+    def _from_signed(self, value: int, exp: int) -> Any:
+        return self._make(-1 if value < 0 else 1, abs(value), exp)
+
+    def __add__(self, other: Any) -> Any:
+        if not isinstance(other, (Decimal, int)):
+            return NotImplemented
+        other = Decimal(other)
+        if self._special or other._special:
+            raise InvalidOperation("addition with special value")
+        a, b, exp = self._aligned(other)
+        return self._from_signed(a + b, exp)
+
+    __radd__ = __add__
+
+    def __sub__(self, other: Any) -> Any:
+        if not isinstance(other, (Decimal, int)):
+            return NotImplemented
+        return self + (-Decimal(other))
+
+    def __rsub__(self, other: Any) -> Any:
+        if not isinstance(other, (Decimal, int)):
+            return NotImplemented
+        return Decimal(other) - self
+
+    def __mul__(self, other: Any) -> Any:
+        if not isinstance(other, (Decimal, int)):
+            return NotImplemented
+        other = Decimal(other)
+        if self._special or other._special:
+            raise InvalidOperation("multiplication with special")
+        return self._make(self._sign * other._sign,
+                          self._coef * other._coef,
+                          self._exp + other._exp)
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, other: Any) -> Any:
+        if not isinstance(other, (Decimal, int)):
+            return NotImplemented
+        other = Decimal(other)
+        if other._coef == 0:
+            raise DivisionByZero("division by zero")
+        prec = getcontext().prec
+        # scale so the quotient has prec+2 significant digits
+        num = self._coef
+        den = other._coef
+        scale = prec + 2 + len(str(den)) - len(str(num))
+        if scale >= 0:
+            q, r = divmod(num * 10 ** scale, den)
+            exp = self._exp - other._exp - scale
+        else:
+            q, r = divmod(num, den * 10 ** (-scale))
+            exp = self._exp - other._exp - scale
+        while len(str(q)) > prec:
+            q, r = divmod(q, 10)
+            exp += 1
+            if r >= 5:
+                q += 1
+        result = self._make(self._sign * other._sign, q, exp)
+        return result.normalize()
+
+    def __rtruediv__(self, other: Any) -> Any:
+        if not isinstance(other, (Decimal, int)):
+            return NotImplemented
+        return Decimal(other) / self
+
+    def __floordiv__(self, other: Any) -> Any:
+        if not isinstance(other, (Decimal, int)):
+            return NotImplemented
+        other = Decimal(other)
+        if other._coef == 0:
+            raise DivisionByZero("division by zero")
+        q = int(self / other)
+        return Decimal(q)
+
+    def __mod__(self, other: Any) -> Any:
+        if not isinstance(other, (Decimal, int)):
+            return NotImplemented
+        other = Decimal(other)
+        if other._coef == 0:
+            raise DivisionByZero("division by zero")
+        return self - other * (self // other)
+
+    def __pow__(self, other: Any) -> Any:
+        if isinstance(other, int) and other >= 0:
+            result = Decimal(1)
+            for _ in range(other):
+                result = result * self
+            return result
+        return Decimal(str(float(self) ** float(other)))
+
+    def _cmp(self, other: Any) -> Any:
+        if not isinstance(other, (Decimal, int, float)):
+            return NotImplemented
+        other = Decimal(other) if not isinstance(other, float) \
+            else Decimal.from_float(other)
+        if self._special == "nan" or other._special == "nan":
+            raise InvalidOperation("comparison with NaN")
+        a, b, _exp = self._aligned(other)
+        if a < b:
+            return -1
+        if a > b:
+            return 1
+        return 0
+
+    def __eq__(self, other: Any) -> Any:
+        try:
+            return self._cmp(other) == 0
+        except InvalidOperation:
+            return False
+
+    def __ne__(self, other: Any) -> Any:
+        eq = self.__eq__(other)
+        if eq is NotImplemented:
+            return eq
+        return not eq
+
+    def __lt__(self, other: Any) -> Any:
+        return self._cmp(other) < 0
+
+    def __le__(self, other: Any) -> Any:
+        return self._cmp(other) <= 0
+
+    def __gt__(self, other: Any) -> Any:
+        return self._cmp(other) > 0
+
+    def __ge__(self, other: Any) -> Any:
+        return self._cmp(other) >= 0
+
+    def __hash__(self) -> int:
+        if self.is_integer():
+            return hash(int(self))
+        return hash(float(self))
+
+    def __bool__(self) -> bool:
+        return self._special is not None or self._coef != 0
+
+    def __int__(self) -> int:
+        if self._special is not None:
+            raise ValueError("cannot convert " + self._special)
+        if self._exp >= 0:
+            return self._sign * self._coef * 10 ** self._exp
+        return self._sign * (self._coef // 10 ** (-self._exp))
+
+    __trunc__ = __int__
+
+    def __float__(self) -> float:
+        if self._special == "inf":
+            return float("inf") * self._sign
+        if self._special == "nan":
+            return float("nan")
+        return float(str(self))
+
+    def __floor__(self) -> int:
+        value = int(self)
+        if self._sign < 0 and not self.is_integer():
+            return value - 1
+        return value
+
+    def __ceil__(self) -> int:
+        value = int(self)
+        if self._sign > 0 and not self.is_integer():
+            return value + 1
+        return value
+
+    def quantize(self, exp: Any, rounding: Any = None,
+                 context: Any = None) -> Any:
+        target = Decimal(exp)._exp
+        mode = rounding or getcontext().rounding
+        if self._exp == target:
+            return Decimal(self)
+        if self._exp > target:
+            return self._make(self._sign,
+                              self._coef * 10 ** (self._exp - target),
+                              target)
+        drop = target - self._exp
+        divisor = 10 ** drop
+        q, r = divmod(self._coef, divisor)
+        twice = 2 * r
+        bump = False
+        if mode == ROUND_HALF_UP:
+            bump = twice >= divisor
+        elif mode == ROUND_HALF_EVEN:
+            bump = twice > divisor or (twice == divisor
+                                       and q % 2 == 1)
+        elif mode == ROUND_HALF_DOWN:
+            bump = twice > divisor
+        elif mode == ROUND_UP:
+            bump = r > 0
+        elif mode == ROUND_CEILING:
+            bump = r > 0 and self._sign > 0
+        elif mode == ROUND_FLOOR:
+            bump = r > 0 and self._sign < 0
+        if bump:
+            q += 1
+        return self._make(self._sign, q, target)
+
+    def to_integral_value(self, rounding: Any = None,
+                          context: Any = None) -> Any:
+        return self.quantize(Decimal(1), rounding=rounding)
+
+    to_integral_exact = to_integral_value
+
+    def scaleb(self, other: Any, context: Any = None) -> Any:
+        return self._make(self._sign, self._coef,
+                          self._exp + int(other))
+
+    def shift(self, other: Any, context: Any = None) -> Any:
+        return self.scaleb(other)
+
+    def rotate(self, other: Any, context: Any = None) -> Any:
+        raise InvalidOperation("rotate not supported in shim")
+
+    def sqrt(self, context: Any = None) -> Any:
+        import math
+        return Decimal(str(math.sqrt(float(self))))
+
+    def exp(self, context: Any = None) -> Any:
+        import math
+        return Decimal(str(math.exp(float(self))))
+
+    def ln(self, context: Any = None) -> Any:
+        import math
+        return Decimal(str(math.log(float(self))))
+
+    def log10(self, context: Any = None) -> Any:
+        import math
+        return Decimal(str(math.log10(float(self))))
+
+    def __str__(self) -> str:
+        if self._special == "inf":
+            return "-Infinity" if self._sign < 0 else "Infinity"
+        if self._special == "nan":
+            return "NaN"
+        digits = str(self._coef)
+        sign = "-" if self._sign < 0 else ""
+        if self._exp == 0:
+            return sign + digits
+        if self._exp > 0:
+            return (sign + digits[0] +
+                    ("." + digits[1:] if len(digits) > 1 else "") +
+                    "E+" + str(self.adjusted()))
+        point = len(digits) + self._exp
+        if point > 0:
+            return sign + digits[:point] + "." + digits[point:]
+        if self.adjusted() >= -6:
+            return sign + "0." + "0" * (-point) + digits
+        return (sign + digits[0] +
+                ("." + digits[1:] if len(digits) > 1 else "") +
+                "E" + str(self.adjusted()))
+
+    def __repr__(self) -> str:
+        return "Decimal('" + str(self) + "')"
+
+'''
+
+_ARRAY = r'''
+# array subset (embedded pyaot shim).
+import struct
+from typing import Any
+
+typecodes = "bBuhHiIlLqQfd"
+_SIZES = {"b": 1, "B": 1, "u": 2, "h": 2, "H": 2, "i": 4,
+          "I": 4, "l": 8, "L": 8, "q": 8, "Q": 8, "f": 4,
+          "d": 8}
+
+
+class array:
+    def __init__(self, typecode: str, initializer: Any = None):
+        if typecode not in _SIZES:
+            raise ValueError("bad typecode (must be b, B, u, h, "
+                             "H, i, I, l, L, q, Q, f or d)")
+        self.typecode = typecode
+        self.itemsize = _SIZES[typecode]
+        self._items: Any = []
+        if initializer is not None:
+            if isinstance(initializer, (bytes, bytearray)):
+                self.frombytes(bytes(initializer))
+            else:
+                self.extend(initializer)
+
+    def _check(self, value: Any) -> Any:
+        if self.typecode in "fd":
+            return float(value)
+        return int(value)
+
+    def append(self, value: Any) -> None:
+        self._items.append(self._check(value))
+
+    def extend(self, values: Any) -> None:
+        for value in values:
+            self.append(value)
+
+    def insert(self, index: int, value: Any) -> None:
+        self._items.insert(index, self._check(value))
+
+    def remove(self, value: Any) -> None:
+        self._items.remove(value)
+
+    def pop(self, index: int = -1) -> Any:
+        return self._items.pop(index)
+
+    def index(self, value: Any, start: int = 0,
+              stop: Any = None) -> int:
+        return self._items.index(value, start,
+                                 len(self._items) if stop is None
+                                 else stop)
+
+    def count(self, value: Any) -> int:
+        return self._items.count(value)
+
+    def reverse(self) -> None:
+        self._items.reverse()
+
+    def byteswap(self) -> None:
+        data = self.tobytes()
+        size = self.itemsize
+        out = bytearray()
+        for i in range(0, len(data), size):
+            out.extend(data[i:i + size][::-1])
+        self._items = []
+        self.frombytes(bytes(out))
+
+    def tobytes(self) -> bytes:
+        if not self._items:
+            return b""
+        fmt = "<" + self.typecode * len(self._items)
+        return struct.pack(fmt, *self._items)
+
+    def frombytes(self, data: bytes) -> None:
+        if len(data) % self.itemsize:
+            raise ValueError("bytes length not a multiple of "
+                             "item size")
+        count = len(data) // self.itemsize
+        if count:
+            values = struct.unpack(
+                "<" + self.typecode * count, data)
+            self._items.extend(values)
+
+    def tolist(self) -> Any:
+        return list(self._items)
+
+    def fromlist(self, values: Any) -> None:
+        self.extend(values)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self) -> Any:
+        return iter(self._items)
+
+    def __getitem__(self, index: Any) -> Any:
+        if isinstance(index, slice):
+            out = array(self.typecode)
+            out._items = self._items[index]
+            return out
+        return self._items[index]
+
+    def __setitem__(self, index: Any, value: Any) -> None:
+        if isinstance(index, slice):
+            self._items[index] = [self._check(v) for v in value]
+        else:
+            self._items[index] = self._check(value)
+
+    def __delitem__(self, index: Any) -> None:
+        del self._items[index]
+
+    def __contains__(self, value: Any) -> bool:
+        return value in self._items
+
+    def __add__(self, other: Any) -> Any:
+        out = array(self.typecode, self._items)
+        out.extend(other)
+        return out
+
+    def __iadd__(self, other: Any) -> Any:
+        self.extend(other)
+        return self
+
+    def __mul__(self, count: int) -> Any:
+        return array(self.typecode, self._items * count)
+
+    __rmul__ = __mul__
+
+    def __eq__(self, other: Any) -> Any:
+        if isinstance(other, array):
+            return (self.typecode == other.typecode and
+                    self._items == other._items)
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        if not self._items:
+            return "array('" + self.typecode + "')"
+        return ("array('" + self.typecode + "', " +
+                repr(self._items) + ")")
+
+    def buffer_info(self) -> Any:
+        return (0, len(self._items))
+'''
+
+_CODECS = r'''
+# codecs subset (embedded pyaot shim).
+import base64
+from typing import Any
+
+BOM_UTF8 = b"\xef\xbb\xbf"
+BOM_UTF16_LE = b"\xff\xfe"
+BOM_UTF16_BE = b"\xfe\xff"
+BOM_UTF32_LE = b"\xff\xfe\x00\x00"
+BOM_UTF32_BE = b"\x00\x00\xfe\xff"
+BOM_UTF16 = BOM_UTF16_LE
+BOM_UTF32 = BOM_UTF32_LE
+BOM = BOM_UTF16_LE
+
+
+def _norm(encoding: str) -> str:
+    return encoding.lower().replace("_", "-")
+
+
+def encode(obj: Any, encoding: str = "utf-8",
+           errors: str = "strict") -> Any:
+    name = _norm(encoding)
+    if name in ("hex", "hex-codec"):
+        return bytes(obj).hex().encode("ascii")
+    if name in ("base64", "base64-codec"):
+        return base64.b64encode(bytes(obj))
+    if name in ("rot13", "rot-13"):
+        import codecs as _self
+        text = str(obj)
+        out = []
+        for ch in text:
+            if "a" <= ch <= "z":
+                out.append(chr((ord(ch) - 97 + 13) % 26 + 97))
+            elif "A" <= ch <= "Z":
+                out.append(chr((ord(ch) - 65 + 13) % 26 + 65))
+            else:
+                out.append(ch)
+        return "".join(out)
+    return str(obj).encode(encoding, errors)
+
+
+def decode(obj: Any, encoding: str = "utf-8",
+           errors: str = "strict") -> Any:
+    name = _norm(encoding)
+    if name in ("hex", "hex-codec"):
+        return bytes.fromhex(bytes(obj).decode("ascii"))
+    if name in ("base64", "base64-codec"):
+        return base64.b64decode(bytes(obj))
+    if name in ("rot13", "rot-13"):
+        return encode(obj, encoding, errors)
+    return bytes(obj).decode(encoding, errors)
+
+
+def lookup(encoding: str) -> Any:
+    name = _norm(encoding)
+    known = ("utf-8", "utf8", "ascii", "us-ascii", "latin-1",
+             "iso-8859-1", "utf-16", "utf-16-le", "utf-16-be",
+             "utf-32", "hex", "base64", "rot13")
+    if name not in known:
+        raise LookupError("unknown encoding: " + encoding)
+
+    class _Info:
+        pass
+    info = _Info()
+    info.name = name
+    info.encode = lambda obj, errors="strict": (
+        encode(obj, encoding, errors), len(obj))
+    info.decode = lambda obj, errors="strict": (
+        decode(obj, encoding, errors), len(obj))
+    return info
+
+
+def getencoder(encoding: str) -> Any:
+    return lookup(encoding).encode
+
+
+def getdecoder(encoding: str) -> Any:
+    return lookup(encoding).decode
+
+
+def getreader(encoding: str) -> Any:
+    raise NotImplementedError(
+        "codecs.getreader is not supported in the pyaot shim")
+
+
+def getwriter(encoding: str) -> Any:
+    raise NotImplementedError(
+        "codecs.getwriter is not supported in the pyaot shim")
+
+
+def open(filename: str, mode: str = "r", encoding: Any = None,
+         errors: str = "strict", buffering: int = -1) -> Any:
+    import builtins
+    return builtins.open(filename, mode, encoding=encoding,
+                         errors=errors)
+
+
+class CodecInfo:
+    def __init__(self, encode: Any, decode: Any,
+                 name: str = "unknown"):
+        self.encode = encode
+        self.decode = decode
+        self.name = name
+
+
+class IncrementalEncoder:
+    def __init__(self, errors: str = "strict"):
+        self.errors = errors
+
+    def encode(self, input: Any, final: bool = False) -> bytes:
+        return str(input).encode("utf-8", self.errors)
+
+    def reset(self) -> None:
+        pass
+
+    def getstate(self) -> Any:
+        return 0
+
+    def setstate(self, state: Any) -> None:
+        pass
+
+
+class IncrementalDecoder:
+    def __init__(self, errors: str = "strict"):
+        self.errors = errors
+        self._buffer = b""
+
+    def decode(self, input: Any, final: bool = False) -> str:
+        data = self._buffer + bytes(input)
+        if final:
+            self._buffer = b""
+            return data.decode("utf-8", self.errors)
+        # hold back a trailing incomplete UTF-8 sequence
+        cut = len(data)
+        for back in range(1, 5):
+            if cut - back < 0:
+                break
+            byte = data[cut - back]
+            if byte >= 0xC0:
+                need = 2 if byte < 0xE0 else 3 if byte < 0xF0 else 4
+                if back < need:
+                    cut = cut - back
+                break
+            if byte < 0x80:
+                break
+        self._buffer = data[cut:]
+        return data[:cut].decode("utf-8", self.errors)
+
+    def reset(self) -> None:
+        self._buffer = b""
+
+    def getstate(self) -> Any:
+        return (self._buffer, 0)
+
+    def setstate(self, state: Any) -> None:
+        self._buffer = state[0]
+
+
+def getincrementalencoder(encoding: str) -> Any:
+    lookup(encoding)
+    return IncrementalEncoder
+
+
+def getincrementaldecoder(encoding: str) -> Any:
+    lookup(encoding)
+    return IncrementalDecoder
+
+
+def register(search_function: Any) -> None:
+    pass
+
+
+def escape_encode(obj: Any, errors: str = "strict") -> Any:
+    return (bytes(obj), len(obj))
+
+
+def escape_decode(obj: Any, errors: str = "strict") -> Any:
+    return (bytes(obj), len(obj))
+
+
+def charmap_encode(input: Any, errors: str = "strict",
+                   mapping: Any = None) -> Any:
+    return encode(input, "latin-1", errors)
+
+
+def charmap_decode(input: Any, errors: str = "strict",
+                   mapping: Any = None) -> Any:
+    return decode(input, "latin-1", errors)
+'''
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -39667,6 +43207,7 @@ SHIM_SOURCES = {
     "starlette.exceptions": _STARLETTE_EXCEPTIONS,
     "starlette.middleware": _STARLETTE_MIDDLEWARE,
     "starlette.middleware.cors": _STARLETTE_MIDDLEWARE_CORS,
+    "starlette.middleware.base": _STARLETTE_MIDDLEWARE_BASE,
     "starlette.requests": _STARLETTE_REQUESTS,
     "starlette.responses": _STARLETTE_RESPONSES,
     "starlette.routing": _STARLETTE_ROUTING,
@@ -39697,6 +43238,8 @@ SHIM_SOURCES = {
     "bs4": _BS4,
     "asyncio": _ASYNCIO,
     "asyncio.runners": _ASYNCIO_RUNNERS,
+    "asyncio.subprocess": _ASYNCIO_SUBPROCESS,
+    "asyncio.exceptions": _ASYNCIO_EXCEPTIONS,
     "builtins": _BUILTINS,
     "signal": _SIGNAL,
     "cryptography": _CRYPTOGRAPHY,
@@ -39739,4 +43282,24 @@ SHIM_SOURCES = {
     "werkzeug.security": _WERKZEUG_SECURITY,
     "werkzeug.urls": _WERKZEUG_URLS,
     "werkzeug.routing": _WERKZEUG_ROUTING,
+    "headroom": _HEADROOM,
+    "gpt4all": _GPT4ALL,
+    "langchain_community": _LANGCHAIN_COMMUNITY,
+    "langchain_community.chat_models": _LANGCHAIN_CHAT_MODELS,
+    "langchain_community.chat_models.openai": _LANGCHAIN_OPENAI,
+    "pydantic_ai": _PYDANTIC_AI,
+    "pydantic_ai.usage": _PYDANTIC_AI_USAGE,
+    "pydantic_ai.models": _PYDANTIC_AI_MODELS,
+    "pydantic_ai.models.openai": _PYDANTIC_AI_OPENAI,
+    "yarl": _YARL,
+    "keyword": _KEYWORD,
+    "itertools": _ITERTOOLS,
+    "textwrap": _TEXTWRAP,
+    "struct": _STRUCT,
+    "locale": _LOCALE,
+    "reprlib": _REPRLIB,
+    "pprint": _PPRINT,
+    "decimal": _DECIMAL,
+    "array": _ARRAY,
+    "codecs": _CODECS,
 }
