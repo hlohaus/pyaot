@@ -1343,6 +1343,11 @@ class ClassInfo:
     metaclass_key: object = None
     metaclass_name: object = None
     class_keywords: list = field(default_factory=list)
+    conditional: bool = False   # defined under if/try/for/while/with
+    unknown_bases: list = field(default_factory=list)  # base names
+    # not defined in the program (conditional class only): the
+    # class shell compiles with no base, and executing the class
+    # statement raises NameError like CPython would.
 
     @property
     def struct_name(self):
@@ -1366,6 +1371,11 @@ class Module:
     lazy_from_imports: dict = field(default_factory=dict)  # bind -> (module, name) via module __getattr__
     foreign_classes: set = field(default_factory=set)  # --ffi subclasses
     function_imports: dict = field(default_factory=dict)  # bind -> fn name
+    class_aliases: dict = field(default_factory=dict)  # public name ->
+    # synthetic class name in this module, for duplicate/conditional
+    # class definitions renamed by _prepare_conditional_defs; lets
+    # later `class Sub(Public)` resolve to the effective definition
+    # even though the public name itself is an Any alias at runtime.
     is_namespace: bool = False  # PEP 420 namespace package (no __init__.py)
 
     @property
@@ -6685,6 +6695,10 @@ static PYAOT_UNUSED const char *const *py_any_class_bases = NULL;
 static PYAOT_UNUSED const int *py_any_class_has_dict = NULL;
 static PYAOT_UNUSED int py_any_class_count = 0;
 const char *const *py_any_subclass_tids = NULL;
+/* Per-tid builtin container base ("dict"/"list"/"str"/"set" or
+   NULL) for classes subclassing a builtin container, so
+   isinstance(my_dict, dict) works through Any. */
+static PYAOT_UNUSED const char *const *py_any_builtin_bases = NULL;
 /* Generated dispatch hooks (NULL when the program has no classes
    needing them); installed by main() before module init runs. */
 static PYAOT_UNUSED char *(*py_any_class_str_hook)(void *, int) = NULL;
@@ -8011,6 +8025,13 @@ static PYAOT_UNUSED int py_any_isinstance_builtin(PyAny *a,
                                                   const char *name) {
     a = py_any_or_none(a);
     if (strcmp(name, "object") == 0) return 1;
+    if (a->tag == PY_ANY_CLASS && a->p && py_any_builtin_bases) {
+        int tid = *(int *)a->p;
+        if (tid > 0 && tid < py_any_class_count &&
+                py_any_builtin_bases[tid] &&
+                strcmp(py_any_builtin_bases[tid], name) == 0)
+            return 1;
+    }
     if (strcmp(name, "int") == 0)
         return a->tag == PY_ANY_INT || a->tag == PY_ANY_BOOL;
     if (strcmp(name, "bool") == 0) return a->tag == PY_ANY_BOOL;
@@ -8027,6 +8048,13 @@ static PYAOT_UNUSED int py_any_isinstance_builtin(PyAny *a,
     if (strcmp(name, "type") == 0)
         return a->tag == PY_ANY_TYPEOBJ || a->tag == PY_ANY_CLASSOBJ;
     if (strcmp(name, "NoneType") == 0) return a->tag == PY_ANY_NONE;
+    if (a->tag == PY_ANY_CLASS && a->p && py_any_builtin_bases) {
+        int tid = *(int *)a->p;
+        if (tid > 0 && tid < py_any_class_count &&
+                py_any_builtin_bases[tid] &&
+                strcmp(py_any_builtin_bases[tid], name) == 0)
+            return 1;
+    }
     if (a->tag == PY_ANY_EXC)
         return py_exc_name_matches(a->s ? a->s : "Exception", name);
     return 0;
@@ -9986,6 +10014,18 @@ static PYAOT_UNUSED PyAny *py_any_call_typeobj(const char *name,
             for (long long i = 0; i < n; i++)
                 py_any_setitem(r, py_any_dict_key_at(a0, i),
                                py_any_dict_value_at(a0, i));
+        } else if (a0 && py_any_hasattr(a0, "keys")) {
+            /* Mapping protocol: dict(mapping) and
+               dict(dict-subclass instance) read through
+               keys() + __getitem__, like CPython. */
+            PyAny *keys_fn = py_any_getattr(a0, "keys");
+            PyAny *keys = py_any_call(keys_fn, py_list_new(),
+                                      NULL);
+            List *items = py_any_iter_list(keys);
+            for (long long i = 0; i < items->len; i++) {
+                PyAny *k = (PyAny *)items->data[i].p;
+                py_any_setitem(r, k, py_any_getitem(a0, k));
+            }
         } else if (a0) {
             List *items = py_any_iter_list(a0);
             for (long long i = 0; i < items->len; i++) {
@@ -10593,6 +10633,42 @@ PyAny *py_dynclass_construct(PyAny *cls, List *args, Dict *kwargs) {
         if (!obj) py_die("MemoryError");
         inst = py_any_classval(obj);
         py_dyn_set(obj, "__pyaot_dynclass__", cls);
+    }
+    /* Class attributes from the dynamic namespace that shadow
+       native base fields (e.g. type("NotFound", (HTTPException,),
+       {"code": 404, "description": ...})): initialize the native
+       fields from them before __init__ runs, otherwise the field
+       defaults (None) shadow the class attributes on every
+       access path.  __init__ assignments still win. */
+    if (py_any_class_setattr_hook && inst && inst->p) {
+        /* bases first, then own attrs (own wins) */
+        PyAny *stack[64];
+        int sp = 0;
+        stack[sp++] = cls;
+        PyAny *order[64];
+        int on = 0;
+        while (sp > 0 && on < 64) {
+            PyAny *c = stack[--sp];
+            if (!c || !c->p) continue;
+            order[on++] = c;
+            PyDynClass *d = (PyDynClass *)c->p;
+            for (long long b = 0; b < d->bases->len && sp < 64; b++)
+                stack[sp++] = (PyAny *)d->bases->data[b].p;
+        }
+        for (int oi = on - 1; oi >= 0; oi--) {
+            PyDynClass *d = (PyDynClass *)order[oi]->p;
+            for (long long i = 0; i < d->attrs->len; i++) {
+                const char *an = d->attrs->data[i].key;
+                PyAny *av = (PyAny *)d->attrs->data[i].p;
+                if (!an || !av) continue;
+                if (an[0] == '_' && an[1] == '_') continue;
+                if (av->tag == PY_ANY_FUNCTION ||
+                        av->tag == PY_ANY_BOUND_METHOD ||
+                        av->tag == PY_ANY_BOUND_DYN)
+                    continue;
+                (void)py_any_class_setattr_hook(inst->p, an, av);
+            }
+        }
     }
     /* __init__: dynamic namespace first, then the native base
        implementation through the method-call hook (so overrides
@@ -24263,6 +24339,14 @@ class Compiler:
         import_binds = set(module.imports) | set(module.from_imports) \
             | set(module.lazy_from_imports)
         duplicates |= {n for n in conditional if n in import_binds}
+        # A class definition shadowing an import binding is a
+        # duplicate even when unconditional: the self-shadowing
+        # pattern `from pydantic import BaseModel` followed by
+        # `class BaseModel(BaseModel): ...`, where the base must
+        # resolve to the imported class, not to itself.
+        duplicates |= {stmt.name for stmt, _cond in defs
+                       if isinstance(stmt, ast.ClassDef)
+                       and stmt.name in import_binds}
         for stmt, _cond in defs:
             stmt._pyaot_module_def = True
         if not duplicates:
@@ -24279,7 +24363,40 @@ class Compiler:
             module.from_imports.pop(n, None)
             module.lazy_from_imports.pop(n, None)
 
-        def transform(stmts):
+        def import_available(public):
+            """True if the competing import binding is known to
+            succeed standalone (shim/local module), so an
+            except-ImportError fallback definition is dead code
+            and the import is the effective previous binding.
+            An import discovery skipped (unavailable optional
+            dependency) has no saved binding and is not available.
+            Under --ffi a foreign import may succeed at runtime;
+            treat it as available (the fallback is then the
+            approximation, as before)."""
+            if public in saved_lazy:
+                return True
+            if public in saved_from:
+                target = saved_from[public][0]
+                return target in self.modules or \
+                    target in SHIM_SOURCES or \
+                    target in SHIM_MODULES or \
+                    is_foreign_module(target)
+            if public in saved_imports:
+                target = saved_imports[public]
+                return target in self.modules or \
+                    target in SHIM_SOURCES or \
+                    target in SHIM_MODULES or \
+                    is_foreign_module(target)
+            return False
+
+        # Effective previous synthetic binding per duplicate name,
+        # in source order, for rewriting self-shadowing bases
+        # (`class BaseModel(BaseModel)`) and bases naming another
+        # duplicate definition to the definition that is live at
+        # that point.
+        prev_binding = {}
+
+        def transform(stmts, cond=False, in_except=False):
             out = []
             for stmt in stmts:
                 if isinstance(stmt, (ast.FunctionDef,
@@ -24287,8 +24404,23 @@ class Compiler:
                                      ast.ClassDef)) and \
                         stmt.name in duplicates:
                     public = stmt.name
+                    if isinstance(stmt, ast.ClassDef):
+                        for base in stmt.bases:
+                            if isinstance(base, ast.Name) and \
+                                    base.id in prev_binding:
+                                base.id = prev_binding[base.id]
                     stmt.name = self._synthetic_name(module, public)
                     stmt._pyaot_module_def = True
+                    if isinstance(stmt, ast.ClassDef):
+                        # An except-fallback class competing with
+                        # an import known to succeed never binds;
+                        # every other definition (unconditional,
+                        # or conditional with no live import) is
+                        # the effective binding for later bases.
+                        if not (in_except and
+                                import_available(public)):
+                            prev_binding[public] = stmt.name
+                            module.class_aliases[public] = stmt.name
                     out.append(stmt)
                     out.append(self._ast_assign(
                         self._ast_name(public, stmt, ast.Store()),
@@ -24332,6 +24464,9 @@ class Compiler:
                                      saved_from[public][0])):
                             module.module_vars.setdefault(
                                 synthetic, "any")
+                        if import_available(public):
+                            prev_binding[public] = synthetic
+                            module.class_aliases[public] = synthetic
                         renamed.append((public, synthetic))
                     out.append(stmt)
                     for public, synthetic in renamed:
@@ -24347,13 +24482,20 @@ class Compiler:
                 if isinstance(stmt, (ast.If, ast.Try, ast.For,
                                      ast.AsyncFor, ast.While,
                                      ast.With, ast.AsyncWith)):
-                    stmt.body = transform(stmt.body)
+                    stmt.body = transform(stmt.body, cond=True,
+                                          in_except=in_except)
                     if getattr(stmt, "orelse", None):
-                        stmt.orelse = transform(stmt.orelse)
+                        stmt.orelse = transform(stmt.orelse,
+                                                cond=True,
+                                                in_except=in_except)
                     if getattr(stmt, "finalbody", None):
-                        stmt.finalbody = transform(stmt.finalbody)
+                        stmt.finalbody = transform(
+                            stmt.finalbody, cond=True,
+                            in_except=in_except)
                     for handler in getattr(stmt, "handlers", []):
-                        handler.body = transform(handler.body)
+                        handler.body = transform(handler.body,
+                                                 cond=True,
+                                                 in_except=True)
                 out.append(stmt)
             return out
 
@@ -26814,7 +26956,12 @@ class Compiler:
                 "Crypto", "Crypto.Cipher", "Crypto.Util",
                 "Crypto.Util.Padding", "Crypto.PublicKey",
                 "Crypto.Signature", "Crypto.Hash",
-                "Crypto.Random", "typing_extensions"):
+                "Crypto.Random", "typing_extensions",
+                "werkzeug", "werkzeug.exceptions",
+                "werkzeug.datastructures", "werkzeug.utils",
+                "werkzeug.wrappers", "werkzeug.serving",
+                "werkzeug.security", "werkzeug.urls",
+                "werkzeug.routing"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -27196,6 +27343,19 @@ class Compiler:
         re-exported by an intermediate module)."""
         if name in module.classes:
             return f"{module.prefix}.{name}"
+        if name in module.class_aliases:
+            # Duplicate/conditional definition renamed to a
+            # synthetic class (or synthetic import binding): the
+            # public name is an Any alias at runtime, but bases
+            # and isinstance checks resolve to the effective
+            # definition recorded by _prepare_conditional_defs.
+            seen = _seen or set()
+            marker = (module.name, name)
+            if marker in seen:
+                return None
+            seen.add(marker)
+            return self.resolve_class_name(
+                module, module.class_aliases[name], seen)
         if name in module.from_imports:
             target, orig = module.from_imports[name]
             if target in self.modules:
@@ -27254,6 +27414,7 @@ class Compiler:
                 # when bases are resolved)
             key = f"{module.prefix}.{stmt.name}"
             info = ClassInfo(key=key, module=module, name=stmt.name, node=stmt)
+            info.conditional = _cond
             info.metaclass_name = metaclass_name
             info.is_dataclass = is_dataclass
             info.tid = self._next_tid
@@ -27335,6 +27496,46 @@ class Compiler:
                             "subclassing a foreign (FFI) class is not "
                             "supported in pyaot; wrap it by composition "
                             "instead", base)
+                    if info.conditional and not self.ffi:
+                        # Conditional class whose base is not a
+                        # class defined in this program: the
+                        # optional-dependency pattern
+                        #   if has_curl_cffi:
+                        #       class FormData(CurlMime): ...
+                        #   else:
+                        #       class FormData: ...
+                        # where CurlMime's import was skipped as
+                        # unavailable standalone.  Compile the
+                        # shell with no base; executing the class
+                        # statement raises NameError like CPython
+                        # (the name really is not defined), so the
+                        # branch that runs standalone is the
+                        # fallback.  A base name bound to a module
+                        # variable (dynamic class value) is not
+                        # guessed at here.
+                        root = base
+                        while isinstance(root, ast.Attribute):
+                            root = root.value
+                        if isinstance(root, ast.Name) and \
+                                root.id not in module.module_vars:
+                            if isinstance(base, ast.Name) and \
+                                    base.id not in module.imports \
+                                    and base.id not in \
+                                    module.from_imports:
+                                msg = (f"NameError: name "
+                                       f"{base.id!r} is not defined")
+                            elif isinstance(base, ast.Attribute) \
+                                    and root.id not in \
+                                    module.imports and \
+                                    root.id not in \
+                                    module.from_imports:
+                                msg = (f"NameError: name "
+                                       f"{root.id!r} is not defined")
+                            else:
+                                msg = ("TypeError: bases must be "
+                                       "types")
+                            info.unknown_bases.append(msg)
+                            continue
                     raise CompileError(
                         "base class must be a class defined in this program "
                         "or a builtin exception", base)
@@ -30792,27 +30993,25 @@ class Compiler:
                                     fn.name)
                             assigned[param] = sub
                         named = tuple(params + list(fn.kwonly))
+                        # Iterate keys, not .items(): unpacking
+                        # Any tuples in a comprehension target
+                        # does not bind the elements (the source
+                        # may be an Any-typed **kwargs dict).
                         filtered = ast.copy_location(ast.DictComp(
                             key=ast.Name(id="_pyaot_k",
                                          ctx=ast.Load()),
-                            value=ast.Name(id="_pyaot_v",
-                                           ctx=ast.Load()),
+                            value=ast.Subscript(
+                                value=ast.Name(id=src,
+                                               ctx=ast.Load()),
+                                slice=ast.Name(id="_pyaot_k",
+                                               ctx=ast.Load()),
+                                ctx=ast.Load()),
                             generators=[ast.comprehension(
-                                target=ast.Tuple(
-                                    elts=[ast.Name(
-                                              id="_pyaot_k",
-                                              ctx=ast.Store()),
-                                          ast.Name(
-                                              id="_pyaot_v",
-                                              ctx=ast.Store())],
+                                target=ast.Name(
+                                    id="_pyaot_k",
                                     ctx=ast.Store()),
-                                iter=ast.Call(
-                                    func=ast.Attribute(
-                                        value=ast.Name(
-                                            id=src, ctx=ast.Load()),
-                                        attr="items",
-                                        ctx=ast.Load()),
-                                    args=[], keywords=[]),
+                                iter=ast.Name(id=src,
+                                              ctx=ast.Load()),
                                 ifs=[ast.Compare(
                                     left=ast.Name(
                                         id="_pyaot_k",
@@ -35955,6 +36154,26 @@ class CodeGenerator:
             self.lines.append(
                 f"static const char *const _py_any_subclass_tids"
                 f"[{max_tid + 1}] = {{{', '.join(subtids)}}};")
+            builtin_bases = []
+            for tid in range(max_tid + 1):
+                base_name = "NULL"
+                if tid in by_tid:
+                    for key in by_tid[tid].mro:
+                        binfo = c.classes[key]
+                        if binfo.module.name == \
+                                "_pyaot_builtin_bases" and \
+                                binfo.name in ("_DictBase",
+                                               "_ListBase",
+                                               "_StrBase",
+                                               "_SetBase"):
+                            base_name = c_escape(
+                                binfo.name[1:-4].lower())
+                            break
+                builtin_bases.append(base_name)
+            self.lines.append(
+                f"static const char *const _py_any_builtin_bases"
+                f"[{max_tid + 1}] = "
+                f"{{{', '.join(builtin_bases)}}};")
             if c.ffi:
                 bases = [
                     c_escape(",".join(str(c.classes[key].tid)
@@ -36058,6 +36277,8 @@ class CodeGenerator:
             self.emit(1, f"py_any_class_count = {max_tid + 1};")
             self.emit(1, "py_any_subclass_tids = "
                          "_py_any_subclass_tids;")
+            self.emit(1, "py_any_builtin_bases = "
+                         "_py_any_builtin_bases;")
             if c.ffi:
                 self.emit(1, "py_any_class_bases = _py_any_class_bases;")
             self.emit(1, f"py_class_dyn_table = (Dict **)calloc("
@@ -36377,6 +36598,30 @@ class CodeGenerator:
         self.lines.append(
             self.super_dispatch_signature(after, attr, method) + " {")
         self.emit(1, "(void)v_cls;")
+        # Classmethod/staticmethod super() calls have no instance
+        # (v_self is NULL); dispatch by the class name instead,
+        # e.g. super().model_construct(...) inside a classmethod.
+        for sub in sorted(c.classes.values(), key=lambda i: i.tid):
+            if after not in sub.mro:
+                continue
+            defining, impl = c.find_method_after(after, sub.key, attr)
+            if impl is None or not (impl.is_classmethod
+                                    or impl.is_static):
+                continue
+            self_arg = [c_escape(sub.name)] \
+                if impl.is_classmethod else []
+            args = self.dispatch_args(method, impl, self_arg)
+            call = f"{impl.c_name}({args})"
+            if method.return_type != "void":
+                call = "return " + self.cast(call, impl.return_type,
+                                              method.return_type)
+                self.emit(1, f"if (!v_self && v_cls && "
+                             f"strcmp(v_cls, {c_escape(sub.name)})"
+                             f" == 0) {{ {call}; }}")
+            else:
+                self.emit(1, f"if (!v_self && v_cls && "
+                             f"strcmp(v_cls, {c_escape(sub.name)})"
+                             f" == 0) {{ {call}; return; }}")
         self.emit(1, "switch (v_self ? *(int *)v_self : 0) {")
         for sub in sorted(c.classes.values(), key=lambda i: i.tid):
             if after not in sub.mro:
@@ -37627,6 +37872,13 @@ class CodeGenerator:
             # Names assigned earlier in the body resolve to the class
             # variable (class namespace), shadowing module globals.
             info = scope.module.classes[node.name]
+            for _msg in info.unknown_bases:
+                # Conditional class with a base that is not
+                # defined in this program (unavailable optional
+                # dependency): CPython raises when the class
+                # statement executes; the fallback branch is the
+                # one that runs standalone.
+                self.emit(indent, f"py_die({c_escape(_msg)});")
             renames = {}
             body_methods = {id(m.node): m for m in info.methods.values()
                             if m.node is not None}
@@ -38571,7 +38823,13 @@ class CodeGenerator:
                     param, f"g_default_{fn.c_name}_{param}")
         ordered = [codes[p] for p in (fn.params[1:] if skip_self else fn.params)]
         if fn.vararg:
-            elem_t = list_elem_type(fn.param_types[fn.vararg])
+            # Inference may widen a *args/**kwargs parameter to
+            # Any (e.g. dispatch conversions); the packed
+            # list/dict must then hold Any elements and be
+            # passed as an Any value, not as a raw List*/Dict*.
+            vararg_any = fn.param_types[fn.vararg] == "any"
+            elem_t = "any" if vararg_any else \
+                list_elem_type(fn.param_types[fn.vararg])
             suffix = list_suffix(elem_t)
             tmp = self.temp("args")
             self.extra_decl(f"List *{tmp};")
@@ -38605,10 +38863,15 @@ class CodeGenerator:
                         f"py_list_extend({tmp}, "
                         f"{self.cast(code, t, 'list:any')})")
             parts.append(tmp)
-            ordered.append("(" + ", ".join(parts) + ")")
+            packed = "(" + ", ".join(parts) + ")"
+            if vararg_any:
+                packed = self.cast(packed, "list:any", "any")
+            ordered.append(packed)
         ordered.extend(codes[p] for p in fn.kwonly)
         if fn.kwarg:
-            value_t = dict_value_type(fn.param_types[fn.kwarg])
+            kwarg_any = fn.param_types[fn.kwarg] == "any"
+            value_t = "any" if kwarg_any else \
+                dict_value_type(fn.param_types[fn.kwarg])
             suffix = {"float": "f", "str": "s"}.get(
                 value_t, "p" if value_t in ("any", "foreign", "unknown")
                 or is_class(value_t) or is_list(value_t)
@@ -38634,9 +38897,16 @@ class CodeGenerator:
                 if t == "foreign":
                     desc = "dict(str;" + (self.ffi_descriptor(value_t) or "foreign") + ")"
                     code = f"(Dict *)pyffi_to_slot({code}, {c_escape(desc)}).p"
+                elif kwarg_any and not is_dict(t):
+                    code = self.cast(code, t, "dict(str;any)")
+                elif kwarg_any and dict_value_type(t) != "any":
+                    code = self.cast(code, t, "dict(str;any)")
                 parts.append(f"py_dict_update({tmp}, {code})")
             parts.append(tmp)
-            ordered.append("(" + ", ".join(parts) + ")")
+            packed = "(" + ", ".join(parts) + ")"
+            if kwarg_any:
+                packed = self.cast(packed, "dict(str;any)", "any")
+            ordered.append(packed)
         return ordered
 
     def _elem_code(self, list_code, idx_code, elem_t):
@@ -43071,6 +43341,14 @@ class CodeGenerator:
                         "int", "float", "bool", "str", "list", "dict",
                         "set", "tuple", "bytes", "bytearray") and \
                         not c.resolve_class_name(module, sup_node.id):
+                    if sup_node.id in ("dict", "list", "str",
+                                       "set"):
+                        want = f"_{sup_node.id.capitalize()}Base"
+                        if any(c.classes[key].module.name ==
+                               "_pyaot_builtin_bases" and
+                               c.classes[key].name == want
+                               for key in c.classes[sub_key].mro):
+                            result = 1
                     continue
                 if isinstance(sup_node, ast.Name) and \
                         sup_node.id in EXCEPTIONS and \
@@ -43184,8 +43462,19 @@ class CodeGenerator:
                         "set", "frozenset", "tuple", "object", "bytes",
                         "bytearray", "complex"):
                     bn = cls_node.id
+                    builtin_base = False
+                    if is_class(obj_t) and bn in (
+                            "dict", "list", "str", "set"):
+                        want = f"_{bn.capitalize()}Base"
+                        builtin_base = any(
+                            c.classes[key].module.name ==
+                            "_pyaot_builtin_bases" and
+                            c.classes[key].name == want
+                            for key in
+                            c.classes[class_key(obj_t)].mro)
                     match = (
-                        bn == "object"
+                        builtin_base
+                        or bn == "object"
                         or (bn == "bytes" and obj_t == "bytes")
                         or (bn == "bytearray" and obj_t == "bytearray")
                         or (bn == "int" and obj_t in ("int", "bool"))
@@ -43466,6 +43755,36 @@ class CodeGenerator:
                     f"{res} = {default_cast}; else py_reraise(py_exc_msg, py_exc_obj, py_exc_value, py_exc_has_value); }} "
                     f"{res}; }})"), result_t
         if name in ("getattr", "hasattr", "setattr", "delattr"):
+            if name in ("getattr", "hasattr") and \
+                    c.is_super_call(node.args[0]) and \
+                    isinstance(node.args[1], ast.Constant) and \
+                    isinstance(node.args[1].value, str):
+                # hasattr(super(), "model_construct"): the super
+                # proxy is not a runtime value standalone, but
+                # attribute existence after the owner class in
+                # the MRO is known statically.
+                _attr = node.args[1].value
+                _after, _start, _sn, _ca, _d, _method = \
+                    c.super_method(scope, node.args[0], _attr)
+                _exists = _method is not None or \
+                    c.find_class_var_after(_after, _start,
+                                           _attr) is not None
+                if name == "hasattr":
+                    return ("1" if _exists else "0"), "bool"
+                if not _exists:
+                    if len(node.args) == 3:
+                        return self.gen_expr(node.args[2], scope)
+                    return (f"(py_die({c_escape('AttributeError: ' + chr(39) + 'super' + chr(39) + ' object has no attribute ' + repr(_attr))}), "
+                            f"py_any_none())"), "any"
+                if _method is not None and not _method.is_property:
+                    raise CompileError(
+                        "getattr(super(), ...) returning a bound "
+                        "method is not supported; call "
+                        f"super().{_attr}(...) directly", node)
+                _fake = ast.Attribute(value=node.args[0],
+                                      attr=_attr)
+                ast.copy_location(_fake, node)
+                return self.gen_expr(_fake, scope)
             obj_code, obj_t = self.gen_expr(node.args[0], scope)
             ac, at = self.gen_expr(node.args[1], scope)
             attr_code = self.cast(ac, at, "str")
@@ -43925,7 +44244,34 @@ class CodeGenerator:
             if types[0] == "foreign":
                 return (f"(Dict *)pyffi_to_slot({codes[0]}, "
                         f"\"dict(foreign;foreign)\").p"), make_dict("foreign", "foreign")
-            return f"py_dict_copy({codes[0]})", types[0]
+            if is_dict(types[0]) and not node.keywords:
+                return f"py_dict_copy({codes[0]})", types[0]
+            # dict(mapping) / dict(dict-subclass instance) /
+            # dict(iterable-of-pairs) / dict(d, k=v): route
+            # through the Any builtin, which implements the
+            # mapping protocol.  Treating a class instance
+            # pointer as a Dict* here segfaulted.
+            atmp = self.temp("anyargs")
+            ktmp = self.temp("anykwargs")
+            self.extra_decl(f"List *{atmp};")
+            self.extra_decl(f"Dict *{ktmp};")
+            parts = [f"({atmp} = py_list_new())",
+                     f"py_list_append_p({atmp}, "
+                     f"(void *)({self.cast(codes[0], types[0], 'any')}))",
+                     f"({ktmp} = py_dict_new_kind(2))"]
+            for kw in node.keywords:
+                if kw.arg is None:
+                    kc, kt = self.gen_expr(kw.value, scope)
+                    parts.append(
+                        f"py_any_kwargs_update({ktmp}, "
+                        f"{self.cast(kc, kt, 'any')})")
+                else:
+                    vc, vt = self.gen_expr(kw.value, scope)
+                    parts.append(
+                        f"py_dict_set_sp({ktmp}, {c_escape(kw.arg)}, "
+                        f"(void *)({self.cast(vc, vt, 'any')}))")
+            return (f"py_any_call_builtin_fn(\"dict\", "
+                    f"({', '.join(parts + [atmp])}), {ktmp})"), "any"
         if name == "len":
             if types[0] == "range":
                 return f"py_range_len({codes[0]})", "int"

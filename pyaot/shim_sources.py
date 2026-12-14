@@ -22412,10 +22412,11 @@ def run_coro(coro: Any) -> Any:
     # asyncio.run(any_coro) does not drive an Any-typed coroutine
     # in standalone pyaot; wrapping it in an async def that awaits
     # it does (verified).  Under CPython this is equivalent.
-    fn = getattr(asyncio, "_run_sync", None)
-    if fn is not None:
-        return fn(_drive(coro))
-    return asyncio.run(_drive(coro))
+    try:
+        from asyncio import _run_sync
+    except ImportError:
+        return asyncio.run(_drive(coro))
+    return _run_sync(_drive(coro))
 
 
 async def call_maybe_async(fn: Any, args: Any = None,
@@ -26015,7 +26016,7 @@ class Router:
             await send({"type": "websocket.close", "code": 1008,
                         "reason": ""})
             return
-        raise HTTPException(404)
+        raise _WzNotFound()
 '''
 
 _STARLETTE_STATICFILES = r'''
@@ -27513,6 +27514,11 @@ import sys
 from typing import Any
 
 import _pyaot_webcore as _webcore
+from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import NotFound as _WzNotFound
+from werkzeug.exceptions import abort as _wz_abort
+from werkzeug.exceptions import default_exceptions as _wz_exceptions
+from werkzeug.wrappers import Response as _WzResponse
 
 __version__ = "0.1-pyaot-shim"
 
@@ -27831,28 +27837,17 @@ def escape(s) -> Any:
 
 
 # ---------------------------------------------------------------- exceptions
-class HTTPException(Exception):
-    def __init__(self, code: Any = 500, description: Any = None, response: Any = None):
-        self.code = int(code)
-        self.description = description or _status_text(self.code)
-        self.response = response
-        super().__init__(str(self.code) + " " + self.description)
-
-    def get_response(self, environ=None):
-        if self.response is not None:
-            return self.response
-        body = ("<!doctype html><title>" + str(self.code) + " " +
-                _status_text(self.code) + "</title><h1>" +
-                _status_text(self.code) + "</h1><p>" +
-                str(escape(self.description)) + "</p>")
-        return Response(body, status=self.code,
-                        content_type="text/html; charset=utf-8")
+# HTTPException is werkzeug's (imported above), so
+# `except werkzeug.exceptions.NotFound` catches flask
+# abort(404)/send_from_directory failures, like real Flask.
 
 
 def abort(code: Any, description: Any = None, **kwargs):
     if isinstance(code, Response):
-        raise HTTPException(code.status_code, description, response=code)
-    raise HTTPException(code, description)
+        exc = HTTPException(description, response=code)
+        exc.code = code.status_code
+        raise exc
+    _wz_abort(code, description)
 
 
 # ---------------------------------------------------------------- files
@@ -28651,6 +28646,10 @@ def make_response(*args) -> Any:
 def _to_response(value: Any) -> Any:
     if isinstance(value, Response):
         return value
+    if isinstance(value, _WzResponse):
+        return Response(value.get_data(), status=value.status_code,
+                        headers=value.headers.items(),
+                        content_type=value.content_type)
     if value is None:
         return Response("")
     if isinstance(value, tuple):
@@ -28677,13 +28676,13 @@ def _to_response(value: Any) -> Any:
     return Response(str(value), content_type="text/html; charset=utf-8")
 
 
-def safe_join(directory, *paths):
+def safe_join(directory: str, *paths: str) -> Any:
     base = os.path.abspath(directory)
     target = base
     for p in paths:
         target = os.path.join(target, str(p).lstrip("/"))
     target = os.path.abspath(target)
-    if target != base and not target.startswith(base + os.sep):
+    if target != base and not target.startswith(base + "/"):
         return None
     return target
 
@@ -29497,6 +29496,32 @@ class _Logger:
 
 
 # ---------------------------------------------------------------- flask app
+class _FlaskContext:
+    app: Any = None
+    path: Any = "/"
+    method: Any = "GET"
+
+    def __init__(self, app: Any, path: Any = "/",
+                 method: Any = "GET"):
+        self.app = app
+        self.path = path
+        self.method = method
+
+    def __enter__(self):
+        request.method = self.method
+        request.path = self.path
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def push(self):
+        return self.__enter__()
+
+    def pop(self, *args):
+        return None
+
+
 class Flask:
     def __init__(self, import_name, static_url_path=None,
                  static_folder="static", template_folder="templates",
@@ -29665,7 +29690,7 @@ class Flask:
                 self.config.get("PROPAGATE_EXCEPTIONS"):
             raise exc
         sys.stderr.write("flask shim: unhandled " + repr(exc) + "\n")
-        return HTTPException(500).get_response()
+        return _wz_exceptions[500]().get_response()
 
     def dispatch_request(self, req: Any) -> Any:
         allowed = []
@@ -29694,11 +29719,11 @@ class Flask:
             resp.headers["Allow"] = ", ".join(allowed + ["OPTIONS"])
             return resp
         if allowed:
-            resp = HTTPException(405).get_response()
+            resp = _wz_exceptions[405]().get_response()
             resp.headers["Allow"] = ", ".join(allowed)
-            handler = self._find_handler(HTTPException(405))
+            handler = self._find_handler(_wz_exceptions[405]())
             if handler is not None:
-                resp = _to_response(handler(HTTPException(405)))
+                resp = _to_response(handler(_wz_exceptions[405]()))
                 if "Allow" not in resp.headers:
                     resp.headers["Allow"] = ", ".join(allowed)
             return resp
@@ -29867,6 +29892,18 @@ class Flask:
     # -- test client / run ---------------------------------------------------
     def test_client(self, use_cookies=True, **kwargs):
         return _TestClient(self, use_cookies=use_cookies)
+
+    def app_context(self):
+        return _FlaskContext(self)
+
+    def test_request_context(self, path="/", method="GET",
+                             **kwargs):
+        return _FlaskContext(self, path, method)
+
+    def request_context(self, environ):
+        return _FlaskContext(
+            self, environ.get("PATH_INFO", "/"),
+            environ.get("REQUEST_METHOD", "GET"))
 
     def run(self, host=None, port=None, debug=None, threaded=False,
             processes=1, use_reloader=False, **options):
@@ -31435,11 +31472,12 @@ class ASGIMiddleware:
             elif message.get("type") == "http.response.body":
                 out["chunks"].append(message.get("body", b"") or b"")
 
-        _run_sync = getattr(asyncio, "_run_sync", None)
-        if _run_sync is not None:
-            _run_sync(self.app(scope, receive, send))
-        else:
+        try:
+            from asyncio import _run_sync
+        except ImportError:
             asyncio.run(self.app(scope, receive, send))
+        else:
+            _run_sync(self.app(scope, receive, send))
         headers = []
         for pair in out["headers"]:
             headers.append((pair[0].decode("utf-8", "replace"),
@@ -36031,9 +36069,11 @@ from typing import Any
 
 def _cancel_all_tasks(loop: Any) -> None:
     import asyncio as _asyncio
-    fn = getattr(_asyncio, "_cancel_all_tasks", None)
-    if fn is not None:
-        fn(loop)
+    try:
+        from asyncio import _cancel_all_tasks as _cancel
+    except ImportError:
+        return
+    _cancel(loop)
 
 
 class Runner:
@@ -38406,6 +38446,1149 @@ def get_origin(tp: Any) -> Any:
     return None
 '''
 
+_WERKZEUG_EXCEPTIONS = r'''
+# werkzeug.exceptions subset (embedded pyaot shim, standalone).
+# HTTPException hierarchy + abort(); get_response() builds a
+# werkzeug.wrappers.Response.  Limits: no SansIO response
+# protocol beyond get_response()/get_body()/get_headers().
+from typing import Any
+
+_STATUS = {
+    400: ("Bad Request", "The browser (or proxy) sent a request that this server could not understand."),
+    401: ("Unauthorized", "The server could not verify that you are authorized to access the URL requested. You either supplied the wrong credentials (e.g. a bad password), or your browser doesn't understand how to supply the credentials required."),
+    403: ("Forbidden", "You don't have the permission to access the requested resource. It is either read-protected or not readable by the server."),
+    404: ("Not Found", "The requested URL was not found on the server. If you entered the URL manually please check your spelling and try again."),
+    405: ("Method Not Allowed", "The method is not allowed for the requested URL."),
+    406: ("Not Acceptable", "The resource identified by the request is only capable of generating response entities which have content characteristics not acceptable according to the accept headers sent in the request."),
+    408: ("Request Timeout", "The server closed the network connection because the browser didn't finish the request within the specified time."),
+    409: ("Conflict", "A conflict happened while processing the request. The resource might have been modified while the request was being processed."),
+    410: ("Gone", "The requested URL is no longer available on this server and there is no forwarding address. If you followed a link from a foreign page, please contact the author of this page."),
+    411: ("Length Required", "A request with this method requires a valid Content-Length header."),
+    412: ("Precondition Failed", "The precondition on the request for the URL failed positive evaluation."),
+    413: ("Request Entity Too Large", "The data value transmitted exceeds the capacity limit."),
+    414: ("Request URI Too Long", "The length of the requested URL exceeds the capacity limit for this server. The request cannot be processed."),
+    415: ("Unsupported Media Type", "The server does not support the media type transmitted in the request."),
+    416: ("Requested Range Not Satisfiable", "The server cannot provide the requested byte range."),
+    417: ("Expectation Failed", "The server could not meet the requirements of the Expect header."),
+    418: ("I'm a teapot", "This server is a teapot, not a coffee machine."),
+    422: ("Unprocessable Entity", "The request was well-formed but was unable to be followed due to semantic errors."),
+    423: ("Locked", "The resource that is being accessed is locked."),
+    424: ("Failed Dependency", "The method could not be performed on the resource because the requested action depended on another action and that action failed."),
+    428: ("Precondition Required", "This request is required to be conditional; try using If-Match or If-Unmodified-Since."),
+    429: ("Too Many Requests", "This user has exceeded an allotted request count. Try again later."),
+    431: ("Request Header Fields Too Large", "One or more header fields exceeds the maximum size."),
+    451: ("Unavailable For Legal Reasons", "Unavailable for legal reasons."),
+    500: ("Internal Server Error", "The server encountered an internal error and was unable to complete your request. Either the server is overloaded or there is an error in the application."),
+    501: ("Not Implemented", "The server does not support the action requested by the browser."),
+    502: ("Bad Gateway", "The proxy server received an invalid response from an upstream server."),
+    503: ("Service Unavailable", "The server is temporarily unable to service your request due to maintenance downtime or capacity problems. Please try again later."),
+    504: ("Gateway Timeout", "The connection to an upstream server timed out."),
+    505: ("HTTP Version Not Supported", "The server does not support the HTTP protocol version used in the request."),
+}
+
+
+class HTTPException(Exception):
+    code = 500
+    name = "Internal Server Error"
+    description = _STATUS[500][1]
+
+    def __init__(self, description: Any = None, response: Any = None):
+        if description is not None:
+            self.description = description
+        self.response = response
+        super().__init__(str(self.code) + " " + self.name + ": " +
+                         str(self.description))
+
+    def get_body(self, environ=None, scope=None):
+        return ("<!doctype html>\n<html lang=en>\n<title>" +
+                str(self.code) + " " + self.name + "</title>\n<h1>" +
+                self.name + "</h1>\n<p>" + str(self.description) +
+                "</p>\n")
+
+    def get_headers(self, environ=None, scope=None):
+        return [("Content-Type", "text/html; charset=utf-8")]
+
+    def get_response(self, environ=None, scope=None):
+        if self.response is not None:
+            return self.response
+        from werkzeug.wrappers import Response
+        return Response(self.get_body(environ), status=self.code,
+                        headers=self.get_headers(environ))
+
+    def __call__(self, environ, start_response):
+        response = self.get_response(environ)
+        return response(environ, start_response)
+
+
+def _make(cls_name, code):
+    name, description = _STATUS[code]
+    return type(cls_name, (HTTPException,),
+                {"code": code, "name": name,
+                 "description": description})
+
+
+BadRequest = _make("BadRequest", 400)
+Unauthorized = _make("Unauthorized", 401)
+Forbidden = _make("Forbidden", 403)
+NotFound = _make("NotFound", 404)
+MethodNotAllowed = _make("MethodNotAllowed", 405)
+NotAcceptable = _make("NotAcceptable", 406)
+RequestTimeout = _make("RequestTimeout", 408)
+Conflict = _make("Conflict", 409)
+Gone = _make("Gone", 410)
+LengthRequired = _make("LengthRequired", 411)
+PreconditionFailed = _make("PreconditionFailed", 412)
+RequestEntityTooLarge = _make("RequestEntityTooLarge", 413)
+RequestURITooLong = _make("RequestURITooLong", 414)
+UnsupportedMediaType = _make("UnsupportedMediaType", 415)
+RequestedRangeNotSatisfiable = _make("RequestedRangeNotSatisfiable", 416)
+ExpectationFailed = _make("ExpectationFailed", 417)
+ImATeapot = _make("ImATeapot", 418)
+UnprocessableEntity = _make("UnprocessableEntity", 422)
+Locked = _make("Locked", 423)
+FailedDependency = _make("FailedDependency", 424)
+PreconditionRequired = _make("PreconditionRequired", 428)
+TooManyRequests = _make("TooManyRequests", 429)
+RequestHeaderFieldsTooLarge = _make("RequestHeaderFieldsTooLarge", 431)
+UnavailableForLegalReasons = _make("UnavailableForLegalReasons", 451)
+InternalServerError = _make("InternalServerError", 500)
+NotImplemented = _make("NotImplemented", 501)
+BadGateway = _make("BadGateway", 502)
+ServiceUnavailable = _make("ServiceUnavailable", 503)
+GatewayTimeout = _make("GatewayTimeout", 504)
+HTTPVersionNotSupported = _make("HTTPVersionNotSupported", 505)
+
+default_exceptions = {
+    400: BadRequest, 401: Unauthorized, 403: Forbidden,
+    404: NotFound, 405: MethodNotAllowed, 406: NotAcceptable,
+    408: RequestTimeout, 409: Conflict, 410: Gone,
+    411: LengthRequired, 412: PreconditionFailed,
+    413: RequestEntityTooLarge, 414: RequestURITooLong,
+    415: UnsupportedMediaType,
+    416: RequestedRangeNotSatisfiable,
+    417: ExpectationFailed, 418: ImATeapot,
+    422: UnprocessableEntity, 423: Locked,
+    424: FailedDependency, 428: PreconditionRequired,
+    429: TooManyRequests, 431: RequestHeaderFieldsTooLarge,
+    451: UnavailableForLegalReasons,
+    500: InternalServerError, 501: NotImplemented,
+    502: BadGateway, 503: ServiceUnavailable,
+    504: GatewayTimeout, 505: HTTPVersionNotSupported,
+}
+
+
+def abort(status: Any, *args, **kwargs):
+    if isinstance(status, HTTPException):
+        raise status
+    if isinstance(status, int):
+        cls = default_exceptions.get(status)
+        if cls is None:
+            exc = HTTPException(*args, **kwargs)
+            exc.code = status
+            raise exc
+        raise cls(*args, **kwargs)
+    raise HTTPException(status, *args, **kwargs)
+'''
+
+_WERKZEUG_DATASTRUCTURES = r'''
+# werkzeug.datastructures subset (embedded pyaot shim).
+from typing import Any
+
+
+class MultiDict:
+    """Ordered multi-value mapping (werkzeug subset)."""
+
+    def __init__(self, mapping: Any = None):
+        self._items = []
+        if mapping is not None:
+            self.update(mapping)
+
+    def add(self, key, value):
+        self._items.append([key, value])
+
+    def __getitem__(self, key):
+        for pair in self._items:
+            if pair[0] == key:
+                return pair[1]
+        raise KeyError(key)
+
+    def __setitem__(self, key, value):
+        self.pop(key, None)
+        self._items.append([key, value])
+
+    def __delitem__(self, key):
+        found = False
+        kept = []
+        for pair in self._items:
+            if pair[0] == key:
+                found = True
+            else:
+                kept.append(pair)
+        if not found:
+            raise KeyError(key)
+        self._items = kept
+
+    def __contains__(self, key):
+        for pair in self._items:
+            if pair[0] == key:
+                return True
+        return False
+
+    def __len__(self):
+        return len(self._items)
+
+    def __iter__(self):
+        seen = []
+        for pair in self._items:
+            if pair[0] not in seen:
+                seen.append(pair[0])
+        return iter(seen)
+
+    def __bool__(self):
+        return len(self._items) > 0
+
+    def get(self, key, default=None, type=None):
+        for pair in self._items:
+            if pair[0] == key:
+                if type is not None:
+                    try:
+                        return type(pair[1])
+                    except Exception:
+                        return default
+                return pair[1]
+        return default
+
+    def getlist(self, key, type=None):
+        result = []
+        for pair in self._items:
+            if pair[0] == key:
+                if type is not None:
+                    try:
+                        result.append(type(pair[1]))
+                    except Exception:
+                        pass
+                else:
+                    result.append(pair[1])
+        return result
+
+    def setlist(self, key, values):
+        self.pop(key, None)
+        for value in values:
+            self.add(key, value)
+
+    def setdefault(self, key, default=None):
+        if key in self:
+            return self[key]
+        self.add(key, default)
+        return default
+
+    def pop(self, key, default=None):
+        values = self.getlist(key)
+        if not values:
+            return default
+        del self[key]
+        return values[0]
+
+    def poplist(self, key):
+        values = self.getlist(key)
+        if values:
+            del self[key]
+        return values
+
+    def keys(self):
+        return list(self.__iter__())
+
+    def values(self):
+        return [self[key] for key in self.keys()]
+
+    def items(self, multi=False):
+        if multi:
+            return [(pair[0], pair[1]) for pair in self._items]
+        return [(key, self[key]) for key in self.keys()]
+
+    def lists(self):
+        return [(key, self.getlist(key)) for key in self.keys()]
+
+    def update(self, mapping=None, **kwargs):
+        if mapping is not None:
+            if isinstance(mapping, MultiDict):
+                for pair in mapping._items:
+                    self.add(pair[0], pair[1])
+            elif isinstance(mapping, dict):
+                for key in mapping:
+                    self.add(key, mapping[key])
+            else:
+                for pair in mapping:
+                    self.add(pair[0], pair[1])
+        for key in kwargs:
+            self.add(key, kwargs[key])
+
+    def clear(self):
+        self._items = []
+
+    def copy(self):
+        return MultiDict(self)
+
+    def to_dict(self, flat=True):
+        if flat:
+            return {key: self[key] for key in self.keys()}
+        return {key: self.getlist(key) for key in self.keys()}
+
+    def __repr__(self):
+        return "MultiDict(" + repr(self._items) + ")"
+
+
+class ImmutableMultiDict(MultiDict):
+    def _immutable(self, *args, **kwargs):
+        raise TypeError("ImmutableMultiDict is immutable")
+
+    __setitem__ = _immutable
+    __delitem__ = _immutable
+    add = _immutable
+    setlist = _immutable
+    setdefault = _immutable
+    pop = _immutable
+    poplist = _immutable
+    update = _immutable
+    clear = _immutable
+
+    def copy(self):
+        return MultiDict(self)
+
+
+class CombinedMultiDict(MultiDict):
+    def __init__(self, dicts: Any = None):
+        self._items = []
+        for d in (dicts or []):
+            self.update(d)
+
+
+class Headers:
+    """Case-insensitive multi-value headers (werkzeug subset)."""
+
+    def __init__(self, pairs: Any = None):
+        self._items = []
+        if pairs is not None:
+            if isinstance(pairs, dict):
+                for key in pairs:
+                    self.add(key, pairs[key])
+            elif isinstance(pairs, Headers):
+                for pair in pairs._items:
+                    self._items.append([pair[0], pair[1]])
+            else:
+                for pair in pairs:
+                    self.add(pair[0], pair[1])
+
+    def add(self, key, value):
+        self._items.append([str(key), str(value)])
+
+    def __getitem__(self, key):
+        value = self.get(key)
+        if value is None:
+            raise KeyError(key)
+        return value
+
+    def __setitem__(self, key, value):
+        self.remove(key)
+        self.add(key, value)
+
+    def __delitem__(self, key):
+        if key not in self:
+            raise KeyError(key)
+        self.remove(key)
+
+    def __contains__(self, key):
+        return self.get(key) is not None
+
+    def __len__(self):
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self.keys())
+
+    def get(self, key, default=None, type=None):
+        lowered = str(key).lower()
+        for pair in self._items:
+            if pair[0].lower() == lowered:
+                if type is not None:
+                    try:
+                        return type(pair[1])
+                    except Exception:
+                        return default
+                return pair[1]
+        return default
+
+    def getlist(self, key, type=None):
+        lowered = str(key).lower()
+        result = []
+        for pair in self._items:
+            if pair[0].lower() == lowered:
+                result.append(pair[1] if type is None
+                              else type(pair[1]))
+        return result
+
+    def remove(self, key):
+        lowered = str(key).lower()
+        self._items = [pair for pair in self._items
+                       if pair[0].lower() != lowered]
+
+    def setdefault(self, key, default=None):
+        if key in self:
+            return self[key]
+        self.add(key, default)
+        return default
+
+    def keys(self):
+        seen = []
+        for pair in self._items:
+            if pair[0] not in seen:
+                seen.append(pair[0])
+        return seen
+
+    def values(self):
+        return [pair[1] for pair in self._items]
+
+    def items(self):
+        return [(pair[0], pair[1]) for pair in self._items]
+
+    def to_wsgi_list(self):
+        return self.items()
+
+    def __repr__(self):
+        return "Headers(" + repr(self._items) + ")"
+
+
+class EnvironHeaders(Headers):
+    pass
+
+
+class FileStorage:
+    def __init__(self, stream: Any = None, filename: Any = None,
+                 name: Any = None, content_type: Any = None,
+                 headers: Any = None):
+        if stream is None:
+            import io
+            stream = io.BytesIO(b"")
+        self.stream = stream
+        self.filename = filename or ""
+        self.name = name or ""
+        self.content_type = content_type or "application/octet-stream"
+        self.headers = headers if headers is not None else Headers()
+
+    @property
+    def mimetype(self):
+        return self.content_type.split(";")[0].strip()
+
+    def read(self, size=-1):
+        return self.stream.read(size)
+
+    def seek(self, pos, whence=0):
+        return self.stream.seek(pos, whence)
+
+    def tell(self):
+        return self.stream.tell()
+
+    def save(self, dst, buffer_size=16384):
+        if isinstance(dst, str):
+            f = open(dst, "wb")
+            try:
+                self.stream.seek(0)
+                while True:
+                    chunk = self.stream.read(buffer_size)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            finally:
+                f.close()
+        else:
+            self.stream.seek(0)
+            while True:
+                chunk = self.stream.read(buffer_size)
+                if not chunk:
+                    break
+                dst.write(chunk)
+
+    def close(self):
+        try:
+            self.stream.close()
+        except Exception:
+            pass
+
+    def __repr__(self):
+        return "FileStorage(" + repr(self.filename) + ")"
+'''
+
+_WERKZEUG_UTILS = r'''
+# werkzeug.utils subset (embedded pyaot shim).
+import os
+import re
+from typing import Any
+
+_filename_ascii_strip_re = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def secure_filename(filename):
+    filename = str(filename).encode("ascii", "ignore") \
+        .decode("ascii")
+    filename = filename.replace("/", " ").replace("\\", " ")
+    filename = "_".join(filename.split())
+    filename = re.sub(r"[^A-Za-z0-9._-]", "", filename)
+    filename = filename.strip("._")
+    return filename
+
+def redirect(location, code=302):
+    from werkzeug.wrappers import Response
+    response = Response(
+        "<!doctype html>\n<html lang=en>\n<title>Redirecting...</title>\n"
+        "<h1>Redirecting...</h1>\n<p>You should be redirected "
+        "automatically to the target URL: <a href=\"" + str(location) +
+        "\">" + str(location) + "</a>. If not, click the link.\n",
+        status=code, content_type="text/html; charset=utf-8")
+    response.headers["Location"] = str(location)
+    return response
+
+
+def send_file(path_or_file, mimetype=None, as_attachment=False,
+              download_name=None, **kwargs):
+    from werkzeug.wrappers import Response
+    if isinstance(path_or_file, str):
+        f = open(path_or_file, "rb")
+        try:
+            data = f.read()
+        finally:
+            f.close()
+        name = download_name or os.path.basename(path_or_file)
+    else:
+        data = path_or_file.read()
+        name = download_name or "file"
+    response = Response(data, content_type=mimetype or
+                        "application/octet-stream")
+    if as_attachment:
+        response.headers["Content-Disposition"] = \
+            "attachment; filename=" + str(name)
+    return response
+
+
+def send_from_directory(directory, path, **kwargs):
+    from werkzeug.exceptions import NotFound
+    full = os.path.join(str(directory), str(path))
+    if not os.path.isfile(full):
+        raise NotFound()
+    return send_file(full, **kwargs)
+
+
+def import_string(import_name, silent=False):
+    raise NotImplementedError(
+        "pyaot werkzeug shim: import_string is not supported "
+        "standalone (no dynamic module loading)")
+
+
+def find_modules(import_path, include_packages=False, recursive=False):
+    return []
+
+
+def escape(s):
+    text = str(s)
+    text = text.replace("&", "&amp;").replace("<", "&lt;")
+    text = text.replace(">", "&gt;").replace('"', "&#34;")
+    return text.replace("'", "&#39;")
+
+
+class cached_property:
+    def __init__(self, func):
+        self.func = func
+        self.__name__ = getattr(func, "__name__", "cached_property")
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        value = self.func(obj)
+        setattr(obj, self.__name__, value)
+        return value
+'''
+
+_WERKZEUG_WRAPPERS = r'''
+# werkzeug.wrappers subset (embedded pyaot shim): WSGI
+# Request/Response.  Sequential, buffered bodies.
+import io
+import json
+from typing import Any
+from urllib.parse import parse_qsl
+
+from werkzeug.datastructures import Headers, MultiDict
+
+_STATUS_TEXT = {
+    200: "OK", 201: "Created", 202: "Accepted",
+    204: "No Content", 301: "Moved Permanently",
+    302: "Found", 303: "See Other", 304: "Not Modified",
+    307: "Temporary Redirect", 308: "Permanent Redirect",
+    400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+    404: "Not Found", 405: "Method Not Allowed",
+    500: "Internal Server Error", 501: "Not Implemented",
+    502: "Bad Gateway", 503: "Service Unavailable",
+    504: "Gateway Timeout",
+}
+
+
+class Response:
+    default_mimetype = "text/plain"
+
+    def __init__(self, response: Any = None, status: Any = None,
+                 headers: Any = None, mimetype: Any = None,
+                 content_type: Any = None):
+        if isinstance(status, str):
+            self.status_code = int(status.split(" ")[0])
+        else:
+            self.status_code = int(status) if status is not None \
+                else 200
+        self.headers = Headers(headers)
+        if response is None:
+            body = b""
+        elif isinstance(response, bytes):
+            body = response
+        elif isinstance(response, str):
+            body = response.encode("utf-8")
+        else:
+            chunks = []
+            for chunk in response:
+                if isinstance(chunk, str):
+                    chunks.append(chunk.encode("utf-8"))
+                else:
+                    chunks.append(bytes(chunk))
+            body = b"".join(chunks)
+        self._body = body
+        ctype = content_type or mimetype
+        if ctype is None:
+            ctype = self.default_mimetype
+        if ";" not in ctype and (ctype.startswith("text/") or
+                                  ctype == "application/json"):
+            ctype = ctype + "; charset=utf-8"
+        if "Content-Type" not in self.headers:
+            self.headers["Content-Type"] = ctype
+
+    @property
+    def status(self):
+        return str(self.status_code) + " " + _STATUS_TEXT.get(
+            self.status_code, "Unknown")
+
+    @status.setter
+    def status(self, value):
+        if isinstance(value, str):
+            self.status_code = int(value.split(" ")[0])
+        else:
+            self.status_code = int(value)
+
+    @property
+    def content_type(self):
+        return self.headers.get("Content-Type", "")
+
+    @content_type.setter
+    def content_type(self, value):
+        self.headers["Content-Type"] = value
+
+    @property
+    def mimetype(self):
+        return self.content_type.split(";")[0].strip()
+
+    @property
+    def data(self):
+        return self._body
+
+    @data.setter
+    def data(self, value):
+        if isinstance(value, str):
+            self._body = value.encode("utf-8")
+        else:
+            self._body = bytes(value)
+
+    def get_data(self, as_text=False):
+        if as_text:
+            return self._body.decode("utf-8")
+        return self._body
+
+    def set_data(self, value):
+        self.data = value
+
+    @property
+    def response(self):
+        return [self._body]
+
+    def get_json(self, force=False, silent=False):
+        try:
+            return json.loads(self._body.decode("utf-8"))
+        except Exception:
+            if silent:
+                return None
+            raise
+
+    def __call__(self, environ, start_response):
+        headers = self.headers.items()
+        headers.append(("Content-Length", str(len(self._body))))
+        start_response(self.status, headers)
+        return [self._body]
+
+    def __repr__(self):
+        return "<Response " + str(self.status_code) + ">"
+
+
+class Request:
+    def __init__(self, environ: Any = None, populate_request=True,
+                 shallow=False):
+        self.environ = environ if environ is not None else {}
+        self.method = self.environ.get("REQUEST_METHOD", "GET")
+        self.path = self.environ.get("PATH_INFO", "/")
+        self.query_string = self.environ.get("QUERY_STRING", "")
+        if isinstance(self.query_string, str):
+            qs = self.query_string
+        else:
+            qs = bytes(self.query_string).decode("utf-8")
+        self.args = MultiDict(parse_qsl(qs, keep_blank_values=True))
+        self.headers = Headers()
+        for key in self.environ:
+            if key.startswith("HTTP_"):
+                name = key[5:].replace("_", "-").title()
+                self.headers.add(name, str(self.environ[key]))
+        if self.environ.get("CONTENT_TYPE"):
+            self.headers["Content-Type"] = \
+                str(self.environ["CONTENT_TYPE"])
+        self.content_type = self.environ.get("CONTENT_TYPE")
+        length = self.environ.get("CONTENT_LENGTH")
+        self.content_length = int(length) if length else None
+        self._body = None
+        self.form = MultiDict()
+        self.files = MultiDict()
+        self.cookies = {}
+        cookie = self.headers.get("Cookie", "")
+        for part in cookie.split(";"):
+            part = part.strip()
+            if "=" in part:
+                name, value = part.split("=", 1)
+                self.cookies[name.strip()] = value.strip()
+
+    @property
+    def host(self):
+        return self.headers.get("Host", "")
+
+    @property
+    def url(self):
+        scheme = self.environ.get("wsgi.url_scheme", "http")
+        result = scheme + "://" + self.host + self.path
+        if self.query_string:
+            result = result + "?" + str(self.query_string)
+        return result
+
+    @property
+    def full_path(self):
+        if self.query_string:
+            return self.path + "?" + str(self.query_string)
+        return self.path
+
+    def get_data(self, cache=True, as_text=False):
+        if self._body is None:
+            stream = self.environ.get("wsgi.input")
+            if stream is None:
+                self._body = b""
+            elif self.content_length:
+                self._body = stream.read(self.content_length)
+            else:
+                self._body = stream.read()
+            if isinstance(self._body, str):
+                self._body = self._body.encode("utf-8")
+            ctype = self.content_type or ""
+            if ctype.startswith(
+                    "application/x-www-form-urlencoded"):
+                self.form = MultiDict(parse_qsl(
+                    self._body.decode("utf-8"),
+                    keep_blank_values=True))
+        if as_text:
+            return self._body.decode("utf-8")
+        return self._body
+
+    @property
+    def data(self):
+        return self.get_data()
+
+    def get_json(self, force=False, silent=False):
+        try:
+            return json.loads(self.get_data(as_text=True))
+        except Exception:
+            if silent:
+                return None
+            raise
+
+    @property
+    def json(self):
+        return self.get_json(silent=True)
+
+    @property
+    def is_json(self):
+        return (self.content_type or "").startswith(
+            "application/json")
+
+    def __repr__(self):
+        return ("<Request " + self.method + " " + self.path + ">")
+'''
+
+_WERKZEUG_SERVING = r'''
+# werkzeug.serving subset (embedded pyaot shim): sequential
+# WSGI serving over http.server.  No reloader/debugger/threads.
+from typing import Any
+
+
+def run_simple(hostname, port, application, use_reloader=False,
+               use_debugger=False, threaded=False, processes=1,
+               **options):
+    import io
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def _handle(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+            path, _, query = self.path.partition("?")
+            environ = {
+                "REQUEST_METHOD": self.command,
+                "PATH_INFO": path,
+                "QUERY_STRING": query,
+                "CONTENT_TYPE": self.headers.get(
+                    "Content-Type", ""),
+                "CONTENT_LENGTH": str(length),
+                "SERVER_NAME": hostname,
+                "SERVER_PORT": str(port),
+                "wsgi.input": io.BytesIO(body),
+                "wsgi.url_scheme": "http",
+            }
+            for key in self.headers:
+                environ["HTTP_" + key.upper().replace("-", "_")] = \
+                    self.headers[key]
+            captured = {}
+
+            def start_response(status, headers, exc_info=None):
+                captured["status"] = status
+                captured["headers"] = headers
+
+            chunks = application(environ, start_response)
+            data = b"".join(
+                chunk if isinstance(chunk, bytes)
+                else str(chunk).encode("utf-8")
+                for chunk in chunks)
+            self.send_response(
+                int(captured["status"].split(" ")[0]))
+            for pair in captured["headers"]:
+                self.send_header(pair[0], pair[1])
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = _handle
+        do_POST = _handle
+        do_PUT = _handle
+        do_DELETE = _handle
+        do_HEAD = _handle
+        do_PATCH = _handle
+        do_OPTIONS = _handle
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer((hostname, int(port)), Handler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+def make_server(host, port, app, threaded=False, processes=1,
+                request_handler=None, passthrough_errors=False,
+                ssl_context=None):
+    raise NotImplementedError(
+        "pyaot werkzeug shim: make_server is not supported; "
+        "use run_simple")
+'''
+
+_WERKZEUG_SECURITY = r'''
+# werkzeug.security subset (embedded pyaot shim): pbkdf2
+# password hashing in werkzeug's format, safe_join.
+import hmac
+import os
+from typing import Any
+
+
+def _pbkdf2(hash_name, password, salt, iterations):
+    # RFC 2898 PBKDF2 over the hmac shim (hashlib.pbkdf2_hmac
+    # is not in the native hashlib shim).
+    sizes = {"md5": 16, "sha1": 20, "sha224": 28, "sha256": 32,
+             "sha384": 48, "sha512": 64}
+    dklen = sizes[hash_name]
+    result = b""
+    block = 1
+    while len(result) < dklen:
+        u = hmac.digest(password,
+                        salt + block.to_bytes(4, "big"), hash_name)
+        t = bytearray(u)
+        for _i in range(iterations - 1):
+            u = hmac.digest(password, u, hash_name)
+            for j in range(len(t)):
+                t[j] = t[j] ^ u[j]
+        result = result + bytes(t)
+        block = block + 1
+    return result[:dklen]
+
+
+def generate_password_hash(password, method="pbkdf2:sha256",
+                           salt_length=16):
+    if method.startswith("pbkdf2:"):
+        hash_name = method.split(":", 1)[1]
+        iterations = 600000
+        if ":" in hash_name:
+            parts = hash_name.split(":")
+            hash_name = parts[0]
+            iterations = int(parts[1])
+    else:
+        raise ValueError(
+            "pyaot werkzeug shim: unsupported hash method " +
+            repr(method))
+    salt = os.urandom(salt_length).hex()[:salt_length]
+    digest = _pbkdf2(hash_name, str(password).encode("utf-8"),
+                     salt.encode("utf-8"), iterations)
+    return ("pbkdf2:" + hash_name + ":" + str(iterations) +
+            "$" + salt + "$" + digest.hex())
+
+
+def check_password_hash(pwhash, password):
+    try:
+        method, salt, hashval = str(pwhash).split("$", 2)
+        parts = method.split(":")
+        if parts[0] != "pbkdf2":
+            return False
+        iterations = int(parts[2]) if len(parts) > 2 else 600000
+        digest = _pbkdf2(parts[1],
+                         str(password).encode("utf-8"),
+                         salt.encode("utf-8"), iterations)
+        return hmac.compare_digest(digest.hex(), hashval)
+    except Exception:
+        return False
+
+
+def safe_join(directory: str, *pathnames: str) -> Any:
+    base = os.path.abspath(str(directory))
+    final = base
+    for part in pathnames:
+        final = os.path.join(final, str(part).lstrip("/"))
+    final = os.path.abspath(final)
+    if final != base and not final.startswith(base + "/"):
+        return None
+    return final
+'''
+
+_WERKZEUG_URLS = r'''
+# werkzeug.urls subset (embedded pyaot shim).
+from typing import Any
+from urllib.parse import quote as _quote
+from urllib.parse import unquote as _unquote
+from urllib.parse import urlencode as _urlencode
+from urllib.parse import urlparse
+
+
+def url_quote(obj, charset="utf-8", safe="/:", errors="strict"):
+    return _quote(str(obj), safe=safe)
+
+
+def url_unquote(s, charset="utf-8", errors="replace"):
+    return _unquote(str(s))
+
+
+def url_encode(obj, charset="utf-8", sort=False, key=None):
+    if isinstance(obj, dict):
+        items = [(k, obj[k]) for k in obj]
+    else:
+        items = list(obj)
+    if sort:
+        items = sorted(items, key=key)
+    return _urlencode(items)
+
+
+def url_decode(s, charset="utf-8", decode_keys=False,
+               include_empty=True, errors="replace", separator="&"):
+    from werkzeug.datastructures import MultiDict
+    from urllib.parse import parse_qsl
+    return MultiDict(parse_qsl(str(s),
+                               keep_blank_values=include_empty))
+
+
+def url_parse(url, scheme=None, allow_fragments=True):
+    return urlparse(str(url), scheme=scheme or "",
+                    allow_fragments=allow_fragments)
+
+
+def url_join(base, url, allow_fragments=True):
+    from urllib.parse import urljoin
+    return urljoin(str(base), str(url),
+                   allow_fragments=allow_fragments)
+'''
+
+_WERKZEUG_ROUTING = r'''
+# werkzeug.routing subset (embedded pyaot shim): Rule/Map with
+# <converter:name> segments, matched in registration order.
+# Limits: no host matching, no redirect rules, no weights.
+import re
+from typing import Any
+
+from werkzeug.exceptions import MethodNotAllowed, NotFound
+
+_CONVERTERS = {
+    "string": "[^/]+",
+    "int": "[0-9]+",
+    "float": "[0-9]+\\.[0-9]+",
+    "path": ".+",
+    "uuid": "[0-9a-fA-F-]{36}",
+    "any": "[^/]+",
+    "default": "[^/]+",
+}
+
+
+def _convert(converter, raw) -> Any:
+    if converter == "int":
+        return int(raw)
+    if converter == "float":
+        return float(raw)
+    return raw
+
+
+class Rule:
+    rule: str = ''
+    endpoint: Any = None
+    methods: Any = None
+    _converters: list = []
+    _regex: str = ''
+    _last_args: Any = None
+
+    def __init__(self, string, endpoint=None, methods=None,
+                 **kwargs):
+        self.rule = string
+        self.endpoint = endpoint
+        self.methods = methods
+        pattern = ""
+        self._converters = []
+        pos = 0
+        while pos < len(string):
+            start = string.find("<", pos)
+            if start < 0:
+                pattern = pattern + re.escape(string[pos:])
+                break
+            pattern = pattern + re.escape(string[pos:start])
+            end = string.find(">", start)
+            spec = string[start + 1:end]
+            if ":" in spec:
+                converter, name = spec.split(":", 1)
+            else:
+                converter, name = "default", spec
+            regex = _CONVERTERS.get(
+                converter, _CONVERTERS["default"])
+            pattern = pattern + "(?P<" + name + ">" + regex + ")"
+            self._converters.append((name, converter))
+            pos = end + 1
+        self._regex = "^" + pattern + "$"
+
+    def _match_path(self, path: str) -> bool:
+        # Returns bool and stores args on _last_args: returning
+        # dict-or-None through Any dispatch is unreliable.
+        found = re.match(self._regex, path)
+        if found is None:
+            self._last_args = None
+            return False
+        result = {}
+        groups = found.groupdict()
+        for name, converter in self._converters:
+            result[name] = _convert(converter, groups[name])
+        self._last_args = result
+        return True
+
+    def __repr__(self):
+        return "Rule(" + repr(self.rule) + ")"
+
+
+class Map:
+    _rules: list = []
+
+    def __init__(self, rules: Any = None, **kwargs):
+        self._rules = list(rules or [])
+
+    def add(self, rule):
+        self._rules.append(rule)
+
+    def bind(self, server_name, script_name=None, subdomain=None,
+             url_scheme="http", default_method="GET",
+             path_info=None, query_args=None) -> Any:
+        return MapAdapter(self, path_info or "/",
+                          default_method)
+
+    def bind_to_environ(self, environ, server_name=None,
+                        subdomain=None):
+        return MapAdapter(
+            self, environ.get("PATH_INFO", "/"),
+            environ.get("REQUEST_METHOD", "GET"))
+
+
+class MapAdapter:
+    _map: Any = None
+    path_info: Any = None
+    method: Any = None
+
+    def __init__(self, url_map, path_info, method):
+        self._map = url_map
+        self.path_info = path_info
+        self.method = method
+
+    def match(self, path_info=None, method=None,
+              return_rule=False, query_args=None) -> Any:
+        path = path_info if path_info is not None \
+            else self.path_info
+        verb = method if method is not None else self.method
+        path_matched = False
+        for rule in self._map._rules:
+            if not rule._match_path(path):
+                continue
+            args = rule._last_args
+            path_matched = True
+            if rule.methods is not None and \
+                    verb not in rule.methods:
+                continue
+            if return_rule:
+                return rule, args
+            return rule.endpoint, args
+        if path_matched:
+            raise MethodNotAllowed()
+        raise NotFound()
+
+    def build(self, endpoint, values=None, method=None,
+              force_external=False):
+        values = values or {}
+        for rule in self._map._rules:
+            if rule.endpoint != endpoint:
+                continue
+            result = rule.rule
+            for name, func in rule._converters:
+                start = result.find("<")
+                end = result.find(">", start)
+                result = (result[:start] +
+                          str(values.get(name, "")) +
+                          result[end + 1:])
+            return result
+        raise KeyError(endpoint)
+'''
+
+_WERKZEUG = r'''
+# werkzeug subset (embedded pyaot shim, standalone).
+from werkzeug.wrappers import Request, Response
+from werkzeug.exceptions import abort
+
+__version__ = "0.1-pyaot-shim"
+__all__ = ["Request", "Response", "abort"]
+'''
+
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -38547,4 +39730,13 @@ SHIM_SOURCES = {
     "Crypto.Hash": _CRYPTO_HASH,
     "Crypto.Random": _CRYPTO_RANDOM,
     "typing_extensions": _TYPING_EXTENSIONS,
+    "werkzeug": _WERKZEUG,
+    "werkzeug.exceptions": _WERKZEUG_EXCEPTIONS,
+    "werkzeug.datastructures": _WERKZEUG_DATASTRUCTURES,
+    "werkzeug.utils": _WERKZEUG_UTILS,
+    "werkzeug.wrappers": _WERKZEUG_WRAPPERS,
+    "werkzeug.serving": _WERKZEUG_SERVING,
+    "werkzeug.security": _WERKZEUG_SECURITY,
+    "werkzeug.urls": _WERKZEUG_URLS,
+    "werkzeug.routing": _WERKZEUG_ROUTING,
 }
