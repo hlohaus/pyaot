@@ -2356,18 +2356,18 @@ is impractical because each entry point re-infers its whole
 dependency graph). Dependency `.py` files: sampled every 50th file in the venv
 site-packages (102 files, excluding g4f) with
 `tools/recount.py --stub` standalone:
-**20/102 compile** (jobs=2, 2026-12-15 after the
-`rich` subset, the `IPython` stub and the `winreg`
-stub; was 20/102 after the `numba` passthrough —
-sample alignment shifts as venv contents and the root
-list change, so headlines are not directly comparable).
-`IPython`, `pip._vendor.rich` and `winreg` no longer
-block anything in the sample; the files they unblocked
-hit the next wall. Top remaining blocker: `traitlets`
-19 (reached through `IPython.core.formatters`), then
-`openpyxl.tests` 4, triples (`numpy`, `mmap`, `js`).
-Most of the rest are native-extension walls
-(`torch`, `pydantic_core`, `onnxruntime`, ...).
+**24/102 compile** (jobs=2, 2026-12-15 after the
+`traitlets` subset, the real `mmap` shim and the
+`openpyxl`/`openpyxl.tests` stub; was 20/102 after the
+`rich` subset — sample alignment shifts as venv contents
+and the root list change, so headlines are not directly
+comparable). `traitlets`, `mmap` and `openpyxl` no
+longer block anything in the sample; the files they
+unblocked hit the next wall. Top remaining blocker:
+`python_calamine` 17, then `getpass` 4, triples
+(`onnx`, `pydantic_core._pydantic_core`). Most of the
+rest are native-extension walls (`torch`,
+`pydantic_core`, `onnxruntime`, ...).
 Compiling *all* g4f + deps files is not reached; the remaining
 walls are compile time per entry point and the dynamic
 approximations documented above. No g4f speedup is claimed:
