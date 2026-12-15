@@ -484,15 +484,19 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `iterdir`/`glob`/`rglob` return sorted lists, not generators;
     `open()` supports path-like objects whose `__fspath__` returns
     `str`; `WindowsPath` raises `NotImplementedError`.
+    `Path.info` and `pathlib.types.PathInfo` (3.14 API) are
+    included: lazy cached stat/lstat snapshot with
+    `exists`/`is_dir`/`is_file`/`is_symlink`
+    (`follow_symlinks` keyword).
   - `datetime`: `timedelta`, `date`, `time`, `datetime`, `tzinfo`,
     fixed-offset `timezone` (incl. `timezone.utc`), arithmetic
     (incl. date/datetime subtraction), comparisons, `isoformat`/
     `fromisoformat`, `strftime`, `strptime` (via the `time` shim),
     `timestamp`/`fromtimestamp`, `now`/`today`/`utcnow`,
-    `astimezone` for fixed offsets, `isocalendar`. Limits: no
-    zoneinfo/DST rules (`astimezone()` uses the local offset);
+    `astimezone` for fixed offsets and rule-based tzinfo
+    (zoneinfo), `isocalendar`. Limits:
     `replace(tzinfo=None)` keeps the existing tzinfo instead of
-    clearing it; `fold` is stored but does not affect conversions.
+    clearing it; `fold` does not affect wall-time arithmetic.
   - `io`: `StringIO`/`BytesIO` (`read`/`write`/`readline`/
     `readlines`/`seek`/`tell`/`getvalue`/`truncate`/iteration),
     `SEEK_SET`/`SEEK_CUR`/`SEEK_END`, `UnsupportedOperation`.
@@ -744,10 +748,36 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `mktime_tz` (RFC 2822, optional weekday, 2/4-digit years,
     named/numeric zones, comments stripped),
     `parseaddr`/`formataddr`/`getaddresses`, `make_msgid`,
-    `quote`. `email.message`: basic `Message` (case-insensitive
-    multi-value headers, payload, `walk`/`is_multipart`,
-    `as_string`, content-type/params/filename/charset); no MIME
-    parsing/generation standalone.
+    `quote`. `email.policy`/`parser`/`message`/`feedparser`/
+    `generator`/`header`/`headerregistry`/`charset`/`encoders`/
+    `contentmanager`/`iterators`/`base64mime`/`quoprimime` and
+    `email.mime.*`: `Policy`/`EmailPolicy`/`Compat32` (instances
+    `default`/`SMTP`/`SMTPUTF8`/`HTTP`/`compat32`/`strict`,
+    `clone`, header store/fetch/source parsing, folding),
+    `Message`/`EmailMessage`/`MIMEPart` (header mapping,
+    `get_content`/`set_content`, `add_alternative`/
+    `add_related`/`add_attachment`, `get_body`, `iter_parts`/
+    `iter_attachments`, multipart `walk`, `as_string`/
+    `as_bytes`), `Parser`/`BytesParser`/`HeaderParser`/
+    `FeedParser` (folded headers, unixfrom, nested multipart,
+    preamble/epilogue, `message/rfc822`, defects),
+    `Address`/`Group` and typed headers (`.addresses`/`.groups`,
+    `.datetime`, `.params`, `.content_type`, RFC 2047 decoding),
+    `Header`/`decode_header`/`make_header`, and
+    `MIMEText`/`MIMEMultipart`/`MIMEApplication`/`MIMEImage`/
+    `MIMEAudio`/`MIMEMessage`. Limits: header values delegate
+    `str` behaviour but are not `str` subclasses standalone;
+    address parsing covers common mailbox/group forms (route
+    addresses simplified); folding approximates CPython's
+    common output.
+  - `select`: real `poll(2)`/`epoll(7)` (native primitives):
+    `select.select` over poll (int fds and `fileno()` objects,
+    original objects returned, `FD_SETSIZE` range check kept),
+    `select.poll` and `select.epoll` (register/modify/
+    unregister, edge-triggered, `ipoll`, context manager),
+    `POLL*`/`EPOLL*` constants, `error = OSError`. Limits: no
+    kqueue/devpoll; epoll raises `OSError(ENOSYS)` off Linux;
+    timeouts rounded to whole milliseconds.
   - `concurrent.futures`: `Future` (real state machine,
     callbacks, cancel-while-pending) and a **sequential**
     `ThreadPoolExecutor` (work runs immediately in the submitting
@@ -801,9 +831,10 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     filenames, CRC/size verification, `is_zipfile`. Limits:
     the archive is buffered in memory and written on `close()`
     (a file object is rewritten from offset 0);
-    `ZIP_BZIP2`/`ZIP_LZMA` raise `RuntimeError` (missing
-    bz2/lzma module, as in a CPython built without them);
-    encrypted entries raise `RuntimeError`; multi-disk
+    `ZIP_BZIP2`/`ZIP_LZMA` read/write via the bz2/lzma
+    shims (ZIP LZMA header + raw LZMA1 stream, like
+    CPython); encrypted entries raise `RuntimeError`;
+    multi-disk
     archives raise `BadZipFile`. Under `--ffi` the real
     stdlib is used for `zlib`, `gzip`, and `zipfile`.
   - `difflib`: `SequenceMatcher` (Ratcliff-Obershelp with
@@ -1096,6 +1127,431 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     finder/loader classes, `PathFinder.find_spec` over
     compiled modules; dynamic loading of `.py`/`.so` files
     standalone raises `NotImplementedError`.
+  - `heapq`: heappush/pop/replace/pushpop/heapify,
+    nlargest/nsmallest (with `key=`), lazy `merge`
+    (reverse merge of non-numeric keys is materialised).
+    `concurrent.interpreters`: stub — main interpreter
+    introspection works, `create()`/`exec()` raise
+    `NotImplementedError`. `brotli` (+ `_brotli`): real
+    compression via system libbrotli dlopen through the
+    ctypes shim (no link dependency; `brotli.error` if the
+    library is absent); `Compressor`/`Decompressor` buffer
+    and run the one-shot C API, decompressed output is
+    capped at 64 MiB (shim used in both modes, since it
+    already calls the real library). `heapq` /
+    `concurrent.interpreters` use the real modules under
+    `--ffi`.
+  - `lxml.etree` / `lxml.html` (standalone; real lxml under
+    `--ffi`): real XML parsing over the ElementTree shim and
+    HTML parsing over the html.parser shim, `_Element` /
+    `ElementBase` (subclassable, incl.
+    `ElementNamespaceClassLookup` custom element classes),
+    `getparent`/`getroottree`, `nsmap`/`prefix`,
+    `addprevious`/`addnext`/`replace`/`drop_tree`/`drop_tag`,
+    find/findall, an XPath subset (`/`, `//`, `./`, `.//`,
+    `*`, `prefix:tag` with `namespaces=`, `[@attr]`,
+    `[@attr='v']`, `[n]`, `[last()]`, `contains()`,
+    `text()=`, child/parent/ancestor/descendant/sibling
+    axes, union, trailing `/text()` and `/@attr`,
+    `count()`/`string()`/`boolean()`), a cssselect subset,
+    `tostring` (pretty_print/xml_declaration/encoding/method),
+    `ElementTree` parse/write, `iterparse`, `XMLParser` /
+    `HTMLParser` (`remove_blank_text`; `recover` does a
+    simple close-open-tags repair), `Comment` /
+    `ProcessingInstruction` / `CDATA` / `QName` / `xmlfile`,
+    and `lxml.html` `HtmlElement` (`text_content`, `classes`,
+    `find_class`, `get_element_by_id`, `iterlinks`,
+    `fragment_fromstring`). Limits: no XSLT/XMLSchema/RelaxNG/
+    DTD validation/XInclude (raise `NotImplementedError`),
+    namespace declarations are collected document-wide onto
+    the root `nsmap`, `sourceline` is 0, XPath/cssselect are
+    the subsets above. `cffi` (+ `_cffi_backend`): stub —
+    imports and `FFI()` construction work so optional-cffi
+    code compiles, `cdef`/`dlopen`/`set_source`/`verify` and
+    backend construction raise `NotImplementedError`; use
+    the `ctypes` shim standalone or real cffi under `--ffi`.
+  - `multiprocessing` (standalone; real module under
+    `--ffi`): real fork-based `Process` (target/args inherited
+    through fork, so closures work; subclass `run()` too),
+    `Queue`/`SimpleQueue`/`JoinableQueue` and `Pipe`/
+    `Connection` passing pickle-framed objects over pipes,
+    `Pool` (`map`/`imap`/`imap_unordered`/`starmap`/`apply`/
+    `apply_async`/`map_async`; workers are forked per call,
+    initializer runs in each worker, results/exceptions come
+    back pickled), `Lock`/`RLock`/`Semaphore`/
+    `BoundedSemaphore`/`Event`/`Condition`/`Barrier` and
+    `Value`/`Array` backed by an unlinked temporary file
+    shared across fork (`flock` via the ctypes shim), and a
+    `Manager` serving `dict`/`list` proxies from a forked
+    process. Limits: fork start method only (`spawn` raises
+    `ValueError`), Pool worker state does not persist between
+    calls, `Queue.qsize()` is approximate, other Manager
+    proxy types and `shared_memory` are not provided.
+    `h2` (+ `connection`/`config`/`events`/`exceptions`/
+    `settings`/`stream`): stub — imports, event/exception
+    types and setting codes work so optional HTTP/2 code
+    compiles, constructing `H2Connection`/`H2Configuration`
+    raises `NotImplementedError`; real h2 under `--ffi`.
+    `xml.sax` (+ `handler`/`saxutils`/`xmlreader`),
+    `xml.dom`/`xml.dom.minidom`, `xml.parsers.expat` and
+    `xml.etree.cElementTree`: real SAX event dispatch, DOM
+    tree (`Document`/`Element`/`Text`, `getElementsByTagName`,
+    `toxml`/`toprettyxml`) and expat-style handlers over the
+    ElementTree shim parser; namespace prefixes are not
+    preserved (local names reported), no DTD/external
+    entities, expat input is buffered until the final
+    `Parse` call.
+  - `et_xmlfile` (standalone; real package under `--ffi`):
+    incremental XML writer with the `lxml.etree.xmlfile`
+    shape openpyxl uses — `xmlfile(out)` context manager,
+    `.element(tag, attrib, nsmap)` context manager,
+    `.write(str | Element)`, namespace declarations emitted
+    where a prefix first appears in scope. Limits: no
+    buffered-mode distinction, no HTML mode.
+    `pip` (+ `pip._internal`): stub — imports work so code
+    probing for pip compiles, `main()` raises
+    `NotImplementedError`; real pip under `--ffi`.
+  - `numpy` (+ `numpy.random`, `numpy.linalg`; standalone,
+    real numpy under `--ffi`): sound pure-Python subset —
+    `ndarray` over a flat list (contiguous, copy semantics,
+    no views/strides aliasing), `array`/`asarray`/`zeros`/
+    `ones`/`full`/`empty`/`arange`/`linspace`/`eye`/`diag`,
+    elementwise arithmetic with basic broadcasting,
+    `matmul`/`dot` (1-D/2-D), indexing/slicing/bool-mask,
+    `reshape`/`transpose`/`flatten`, `sum`/`mean`/`min`/
+    `max`/`std`/`var`/`prod`/`cumsum` with `axis`,
+    `argmin`/`argmax`/`argsort`/`sort`/`unique`/`where`/
+    `concatenate`/`stack`/`clip`, `sqrt`/`exp`/`log`/
+    `sin`/`cos` ufuncs, `tolist`/`astype`/`copy`, common
+    numeric `dtype`s, `numpy.random` legacy + `default_rng`
+    (sequences differ from real numpy), `numpy.linalg`
+    `norm`/`det`/`inv`/`solve` for small dense matrices.
+    Limits: no BLAS/SIMD, structured/record dtypes,
+    `datetime64`, FFT, or `eig`/`svd`/`qr` (raise
+    `NotImplementedError`); comparison operators are
+    coerced to bool by the compiler, so `a > 2` raises via
+    `__bool__` — use `np.greater`/`less`/`equal`/
+    `not_equal`/`greater_equal`/`less_equal`; float
+    formatting in `repr`/`str` is Python's; performance is
+    interpreted-loop speed.
+  - `pandas` (+ `pandas.core`/`core.frame`/`core.series`/
+    `core.indexes.base`/`errors`, `pandas._libs.*` stubs;
+    standalone, real pandas under `--ffi`): sound
+    pure-Python subset — `Index`/`Series`/`DataFrame` over
+    column lists, construction from dicts / list-of-dicts /
+    list-of-lists, column + mask + `loc`/`iloc` selection,
+    `head`/`tail`, `describe`, `sum`/`mean`/`min`/`max`/
+    `std`/`var`/`median`/`count`/`nunique`/`value_counts`,
+    `sort_values`/`sort_index`, `groupby` aggregations,
+    `dropna`/`fillna`, `drop`/`rename`/`assign`/
+    `reset_index`/`set_index`/`drop_duplicates`,
+    `concat`/`merge` (inner/left/right/outer),
+    `read_csv`/`read_table` over the `csv` shim with
+    int/float/str inference, `to_csv`/`to_dict`/`to_json`.
+    `numpy._core.*`/`numpy.core.*` aliases re-export the
+    numpy shim surface. Limits: no
+    datetime64/timedelta/categorical/sparse dtypes (raise
+    `NotImplementedError`), no MultiIndex, pivot/resample/
+    rolling, or Excel/parquet/SQL IO; `pandas._libs.*`
+    native kernels are stubs that raise on use; repr is a
+    plain aligned table, not pandas' exact formatting;
+    comparison operators are coerced to bool by the
+    compiler, so `df[df["a"] > 1]` raises via `__bool__` —
+    use `df[df["a"].gt(1)]`; performance is list-loop speed.
+  - `zoneinfo` (standalone, real module under `--ffi`):
+    `ZoneInfo` with real TZif parsing (v1-v4, 64-bit
+    transitions) of the system tzdata under `TZPATH`,
+    PEP 495 fold/gap handling, POSIX TZ footer rules after
+    the last recorded transition, `from_file`,
+    `available_timezones`, `reset_tzpath`, `clear_cache`,
+    `ZoneInfoNotFoundError`; validated against CPython over
+    all 498 zones (offsets/names/dst/fold, historical and
+    footer years). Limits: system tzdata only (no `tzdata`
+    package fallback); `ZoneInfo(key)` is not
+    identity-cached standalone, so equality/hash are by key
+    and `is` between two constructions is `False`.
+  - `pydoc` (standalone, real module under `--ffi`):
+    `render_doc`/`help`/`doc` with CPython's `TextDoc`
+    format (backspace-bolded headings; `plaintext` renderer
+    without), `getdoc`/`splitdoc`/`describe`/`isdata`/
+    `synopsis`, for function values (signatures from the
+    compiler's parameter metadata), class objects (methods/
+    class vars from `__dict__`, MRO groups) and module
+    objects. Limits: string module names cannot be located
+    standalone (`render_doc("os")` raises `ImportError`;
+    pass the object), `locate`/`writedoc`/`HTMLDoc` raise
+    `NotImplementedError`, `apropos` returns `[]`, no pager
+    or interactive help; a method whose first parameter is
+    not named `self` is shown under "Static methods".
+  - `pyarrow` (+ `compute`/`parquet`/`ipc`/`fs`/`dataset`/
+    `types`/`lib`/`csv`/`json`/`feather`/`flight`/`memory`/
+    `error`; stub standalone, real package under `--ffi`):
+    imports, subclassable stub classes and the real
+    exception hierarchy (`ArrowInvalid(ValueError)`, …);
+    constructing or calling anything raises
+    `NotImplementedError` — no Arrow behaviour is faked.
+  - `tarfile` (standalone, real module under `--ffi`):
+    real ustar/GNU/PAX reading and writing (buffered in
+    memory like `zipfile`), plain/gzip/bzip2/xz archives
+    (`r:*` autodetects all four; `compresslevel`/`preset`
+    honoured),
+    `TarInfo`/`add`/`addfile`/`gettarinfo`,
+    `extract`/`extractall`/`extractfile`, GNU
+    longname/longlink and PAX extended headers, base-256
+    numeric fields on read, `data`/`tar`/`fully_trusted`
+    extraction filters. Limits: sparse files,
+    multi-volume archives and device/fifo extraction
+    raise; stream modes are accepted but buffered;
+    extraction strips absolute/parent components unless
+    `fully_trusted` is given. `dis` (standalone, real
+    module under `--ffi`): the CPython 3.12 opcode tables
+    (`opname`/`opmap`/`has*`/`cmp_op`, named opcode
+    constants, `Instruction`/`Positions`) are real data;
+    disassembly entry points raise `NotImplementedError`
+    — a native binary has no CPython bytecode, and none
+    is faked. `gc` (standalone, real module under
+    `--ffi`): the control surface is real
+    (enable/disable, thresholds, debug flags, callbacks,
+    `collect()` reporting 0 — there is no cyclic collector
+    or tracked-object graph standalone);
+    `get_objects`/`get_referrers`/`get_referents`/
+    `is_tracked` raise `NotImplementedError`.
+    `simplejson` (+ `decoder`/`encoder`/`scanner`;
+    standalone, real package under `--ffi`): real
+    encoder/decoder with the simplejson options
+    (`ignore_nan` — NaN/Infinity encode as `null` by
+    default, `use_decimal`, `namedtuple_as_object`,
+    `tuple_as_array`, `int_as_string_bitcount`,
+    `item_sort_key`, `for_json`, `parse_float`/`parse_int`/
+    `parse_constant`, `object_hook`/`object_pairs_hook`).
+    Limits: circular references are caught by a recursion
+    depth cap; `__version__` is `"0+pyaot"`.
+  - `bz2` (+ `_bz2`) / `lzma` (+ `_lzma`) (standalone,
+    real modules under `--ffi`): real compression via the
+    system libbz2/liblzma dlopen through the ctypes shim
+    (streaming `BZ2_bzCompress`/`lzma_code` over manually
+    laid-out 64-bit stream structs, no link dependency;
+    clear `OSError`/`LZMAError` if the library is absent).
+    `compress`/`decompress` (multi-stream, trailing junk
+    ignored like CPython), `BZ2Compressor`/
+    `BZ2Decompressor` and `LZMACompressor`/
+    `LZMADecompressor` (`eof`/`unused_data`/`needs_input`/
+    `max_length`), `BZ2File`/`LZMAFile` and `open` binary
+    and text; lzma `FORMAT_XZ`/`FORMAT_ALONE`/
+    `FORMAT_RAW`/`FORMAT_AUTO`, integrity checks, presets
+    (incl. `PRESET_EXTREME`) and filter chains
+    (LZMA1/LZMA2/delta/BCJ), `is_check_supported`.
+    Byte-identical output to CPython (same libraries),
+    cross-validated both directions. Limits: 64-bit only;
+    file reading decompresses the whole stream into memory
+    (like the gzip shim); `tarfile` bzip2/xz and `zipfile`
+    `ZIP_BZIP2`/`ZIP_LZMA` are wired through these shims.
+  - `scipy` (+ `optimize`/`stats`/`sparse`/`sparse.linalg`/
+    `sparse.csgraph`/`linalg`/`signal`/`special`/
+    `integrate`/`interpolate`/`ndimage`/`io`/`fft`/
+    `spatial`/`spatial.transform`/`spatial.distance`/
+    `cluster`/`cluster.vq`/`cluster.hierarchy`/
+    `constants`/`misc`/`_lib`), `numexpr`, and
+    `onnxruntime` (+ `capi`/`backend`/`quantization`/
+    `transformers`/`tools`/`datasets`; stubs standalone,
+    real packages under `--ffi`): imports, subclassable
+    stub classes (the union of the submodules' common
+    names, same source reused) and real exception types
+    (`scipy.linalg.LinAlgError`, `numexpr.NumExprError`,
+    `onnxruntime.RuntimeException`, …); constructing or
+    calling anything raises `NotImplementedError` — no
+    numerical/ML behaviour is faked. `__version__` is
+    `"0+pyaot"`.
+  - `multidict` (+ `multidict._multidict`; standalone,
+    real package under `--ffi`): `MultiDict`/`CIMultiDict`
+    over an ordered pair list (`add`/`extend`/`update`/
+    `merge`, `getall`/`getone`/`popall`/`popone`,
+    `setdefault`, `to_dict`, case-insensitive keys for
+    `CIMultiDict`), `MultiDictProxy`/`CIMultiDictProxy`,
+    `istr`, `MultiMapping`/`MutableMultiMapping`.
+    Limits: `keys()`/`values()`/`items()` return lists,
+    not live views; `__version__` is `"0+pyaot"`.
+    `numpy.linalg._umath_linalg` aliases the
+    `numpy.linalg` shim (`det`/`inv`/`solve`; LAPACK
+    kernels `eig`/`svd`/`qr`/`cholesky`/`lstsq`/`slogdet`
+    raise `NotImplementedError`). The `pandas._libs.*`
+    stub now covers every submodule (`tslibs.fields`/
+    `tslibs.base`/`byteswap`/`sas`/`tslib`/`_cyutility`
+    included) with the union of names from pandas'
+    `.pyi` stubs.
+  - `numba` (+ `core.*`/`typed`/`types`/`cuda`/`extending`
+    submodules; standalone, real package under `--ffi`):
+    passthrough — `jit`/`njit`/`cfunc`/`vectorize`/
+    `guvectorize`/`stencil`/`generated_jit` return the plain
+    function unchanged (pyaot already compiles it natively;
+    signatures/options accepted and ignored), `prange` is
+    serial `range`, `objmode` is a no-op context manager,
+    `cuda.is_available()` is `False`. Limits:
+    `vectorize`/`guvectorize` return the scalar function,
+    not a ufunc; `typed.Dict`/`typed.List` raise
+    `NotImplementedError`. `torch` (+ `nn`/`nn.functional`/
+    `optim`/`utils.data`/`cuda`/`jit`/`autograd`/
+    `distributed`/`amp`/`onnx`; stub standalone, real
+    package under `--ffi`): imports/subclassing work,
+    `dtype`/`device` value objects, `cuda.is_available()`
+    is `False`, `no_grad`/`inference_mode` no-op context
+    managers/decorators; constructing tensors/modules or
+    calling compute functions raises `NotImplementedError`.
+    `typing_extensions` expanded to the full construct
+    surface (`Annotated`/`Literal`/`Final`/`Self`/
+    `NotRequired`/`Required`/`ReadOnly`/`TypeGuard`/
+    `TypeIs`/…, `TypeVar`/`ParamSpec`/`NewType`/
+    `TypeAliasType`, `final`/`override`/`overload`/
+    `deprecated`/`runtime_checkable` passthrough
+    decorators, `cast`/`assert_type`/`reveal_type`
+    identity, `sentinel`, `Doc`, `Format`). Limits:
+    `get_origin`/`get_args` return `None`/`()`,
+    `evaluate_forward_ref` raises.
+  - `rich` (+ `console`/`text`/`table`/`panel`/`rule`/
+    `tree`/`progress`/`syntax`/`markdown`/`json`/
+    `columns`/`align`/`padding`/`style`/`theme`/`color`/
+    `segment`/`box`/`emoji`/`traceback`/`logging`/
+    `pretty`/`live`/`status`/`layout`/`prompt`/… and
+    `pip._vendor.rich.*`; standalone, real package under
+    `--ffi`): real rendering — `Console` markup to ANSI
+    on terminals (stripped otherwise), `Text`, `Table`,
+    `Panel`, `Rule`, `Tree`, `Progress`, `Syntax` (plain,
+    no pygments highlighting), `Markdown`, `JSON`,
+    `Columns`, `Align`, `Padding`, box constants,
+    `traceback.install` no-op, `RichHandler`. Rendering
+    verified byte-identical against pip's vendored rich
+    for the common surface. Limits: no Live/layout/
+    screen/pager interactivity (Live renders once on
+    exit, Status is a no-op context), small emoji table,
+    cell width counts code points (no East-Asian wide
+    handling), highlighters do not colour numbers/URLs.
+    `IPython` (+ `display`/`core.*`/`terminal.*`; stub
+    standalone, real package under `--ffi`):
+    `get_ipython()` returns `None` (no shell standalone),
+    `display()` prints, display objects carry their data,
+    magic registration decorators pass through; starting
+    a shell/`embed()` raises `NotImplementedError`.
+    `winreg`/`_winreg` (stub standalone, real module
+    under `--ffi` on Windows): constants carry their real
+    Windows values; every registry operation raises
+    `NotImplementedError`.
+  - `traitlets` (+ `config`/`utils.bunch`/
+    `utils.importstring`/`log`; standalone, real package
+    under `--ffi`): real trait descriptors with validation
+    (`Int`/`Float`/`Bool`/`Unicode`/`Enum`/`List`/`Dict`/
+    `Instance`/`Type`/`Union`/…), `@default`/`@validate`/
+    `@observe`, change notification with
+    `hold_trait_notifications`, `link`/`directional_link`,
+    `Bunch`, `Config`/`Configurable`/
+    `SingletonConfigurable`/`Application` (CLI
+    `--Class.trait=value` and aliases). Limits: config
+    file loaders raise `NotImplementedError`, `add_traits`
+    is instance-level only, help text is abbreviated.
+    `mmap` (standalone, real module under `--ffi`): real
+    POSIX memory mapping via libc `mmap`/`munmap`/`msync`/
+    `madvise` (dlopen through the ctypes shim, no link
+    dependency) — file-backed and anonymous mappings,
+    read/write/seek/find, slicing, `flush`/`move`/
+    `resize`, read-only mappings raise `TypeError` on
+    write like CPython. Limits: no Windows tagname, no
+    buffer-protocol export (`memoryview(m)` unsupported).
+    `openpyxl`/`openpyxl.tests` (stub standalone, real
+    package under `--ffi`): imports and exception types
+    work; constructing a `Workbook` or calling
+    `load_workbook` raises `NotImplementedError`.
+  - `defusedxml` (+ `common`/`ElementTree`/
+    `cElementTree`/`minidom`/`sax`/`lxml`; standalone,
+    real package under `--ffi`): `parse`/`fromstring`/
+    `iterparse`/`parseString` over the ElementTree/
+    minidom/sax/lxml shims with defusedxml's
+    `forbid_dtd`/`forbid_entities`/`forbid_external`
+    checks (DOCTYPE prolog scan; the xml shims never
+    expand entities or fetch external references, and an
+    external DTD identifier alone is allowed like real
+    defusedxml). `defuse_stdlib()` raises
+    `NotSupportedError` (compiled imports cannot be
+    monkey-patched). `six` (+ `six.moves`; standalone,
+    real package under `--ffi`): Python-3 side —
+    type aliases, `ensure_binary`/`ensure_str`/
+    `ensure_text`, `iterkeys`/`itervalues`/`iteritems`,
+    `next`/`advance_iterator`, `reraise`/`raise_from`,
+    `wraps`, `print_`, and `six.moves` aliases onto the
+    stdlib shims (`tkinter`/`xmlrpc`/`socketserver`/
+    `urllib.robotparser` are `None`, no shim yet).
+    `add_metaclass`/`with_metaclass` raise
+    `NotImplementedError` (dynamic metaclass class
+    rebuilding is outside the static class model; class
+    decorators other than `@dataclass` are compile
+    errors anyway).
+  - `urllib3` (+ `exceptions`/`util`/`util.retry`/
+    `util.url`/`util.timeout`/`fields`/`filepost`/
+    `response`/`poolmanager`/`connectionpool`;
+    standalone, real package under `--ffi`): real
+    HTTP/HTTPS over the `http.client` shim —
+    `PoolManager`/`ProxyManager`/`HTTPConnectionPool`/
+    `HTTPSConnectionPool`, `urllib3.request` (incl.
+    `json=`), redirects, `Retry` (status forcelist +
+    connect-error retries with backoff), `Timeout`,
+    `parse_url`/`Url`, multipart `fields=`/
+    `encode_multipart_formdata`, `HTTPResponse`
+    (`data`/`json()`/`stream()`/`headers`).
+    Limits: no connection pooling/reuse (each request
+    opens a new connection), no HTTP/2, no proxy
+    CONNECT tunnelling (`ProxyManager` https raises
+    `ProxyError`; http proxying sends absolute URI).
+  - `anyio` (+ `abc`/`to_thread`/`from_thread`/
+    `lowlevel`; standalone, real package under
+    `--ffi`): over the asyncio shim loop — `run`,
+    `sleep`, `create_task_group`/`TaskGroup`
+    (`start_soon`/`start`), `CancelScope`,
+    `move_on_after`/`fail_after` (+`_at` forms),
+    `Event`/`Lock`/`Semaphore`/`CapacityLimiter`,
+    memory object streams (`send`/`receive`,
+    `WouldBlock`/`EndOfStream`), `to_thread.run_sync`,
+    `get_cancelled_exc_class`. Limits: asyncio backend
+    only (no trio), `to_thread` runs inline in the loop
+    thread, `from_thread` raises `NotImplementedError`,
+    TaskGroup raises the first child exception instead
+    of an `ExceptionGroup`.
+  - `csv` (standalone; real module under `--ffi`):
+    `reader`/`writer`/`DictReader`/`DictWriter`, dialects
+    (`excel`/`excel-tab`/`unix`, register/get/list/
+    unregister), `Sniffer` (`sniff`/`has_header`), quoting
+    modes incl. `QUOTE_NONNUMERIC`, `escapechar`/
+    `doublequote`/`skipinitialspace`/`strict`,
+    `field_size_limit`. Limits: the reader materialises
+    its input iterable at construction (no incremental
+    streaming; quoted embedded newlines work), `Sniffer`
+    is a delimiter/header heuristic subset.
+    `unittest` (+ `mock`/`case`/`result`/`suite`/`loader`/
+    `runner`/`main`/`signals`/`util`/`async_case`;
+    standalone, real package under `--ffi`): `TestCase`
+    assert* family, `setUp`/`tearDown`/`addCleanup`,
+    `subTest`, skip/expectedFailure decorators,
+    `TestSuite`, `TestLoader` discovery over class
+    `__dict__`/`__mro__` (the compiler now records own
+    methods in class `__dict__`), `TextTestRunner`,
+    `FunctionTestCase`, `IsolatedAsyncioTestCase`, and
+    `unittest.mock` (`Mock`/`MagicMock` child mocks, call
+    recording, `side_effect`, `call`/`ANY`,
+    `patch`/`patch.object`/`patch.dict`, `mock_open`).
+    Limits: `unittest.main()` needs explicit `module=`
+    standalone (no `__main__` discovery), failure output
+    has no traceback, `assertLogs`/`assertWarns` and
+    `create_autospec` raise `NotImplementedError`,
+    `spec=` is not enforced, and monkeypatching a
+    compiled function/method does not affect static
+    dispatch (patch data attributes, or use `--ffi`).
+    `encodings` (+ `aliases` and common codec submodules;
+    standalone, real package under `--ffi`): full alias
+    table, `normalize_encoding`, `search_function`, and
+    real encode/decode (via `codecs.encode`/`decode` too)
+    for utf-8/16/32, ascii, latin-1, single-byte charmap
+    encodings (cp1252, iso8859-*, koi8-*, mac_*, ...),
+    `unicode_escape`, `punycode`, `idna`. Limits:
+    multibyte CJK encodings raise `LookupError`
+    standalone; `str.encode()`/`bytes.decode()` in
+    compiled code do not route through the shim.
   - `errno`: Linux errno constants + `errorcode` dict.
     `glob`: `glob`/`iglob`/`escape` with recursive `**`,
     `root_dir`, `include_hidden` (results unsorted, as in
@@ -1820,7 +2276,13 @@ indent level 0); `json.loads` without an annotated target returns
 runtime `None` check. `fn(*args)`, `fn(**kwargs)`, and combined
 forwarding to fixed-parameter functions work when the source is a
 variable, with runtime arity/key/duplicate checks (messages
-approximate CPython's). Unknown container elements are stored as
+approximate CPython's). A splatted parameter is bound as `Any`
+and converted (checked) to the parameter type at the call, so
+splatting a typed dict (e.g. `dict[str, int]`) into a signature
+with `Any = None` parameters binds `None` for absent keys, not
+the mapping value type's zero; absent keys read the precomputed
+default object (evaluated in the defining module), not a
+re-evaluation of the default expression in the caller. Unknown container elements are stored as
 `Any`. Only the standard streams cross the FFI as native files;
 other files must stay foreign. Dynamic/undefined module names
 become `Any` module variables with defined-ness flags, so reads
@@ -1892,21 +2354,21 @@ real packages, via `--ffi`/`--bundle`). `--ffi` sampled every
 6th file **44/44** compile (2026-12-12; a full `--ffi` recount
 is impractical because each entry point re-infers its whole
 dependency graph). Dependency `.py` files: sampled every 50th file in the venv
-site-packages (102 files, top-level package roots excluding
-g4f) with `tools/recount.py --stub` standalone:
-**9/102 compile** (jobs=2, 2026-12-15 after the
-`annotationlib`/`trio`-stub/`importlib.machinery` shims; the
-sample alignment shifts as the venv contents change, so the
-count is not directly comparable to the previous 5/102).
-`annotationlib`/`trio`/`importlib` no longer block anything
-in the sample.
-Top remaining blockers in the sample: `numpy` 33/102
-(native extension), `pandas` 9, `email`/`pip` 5 each,
-`_cffi_backend`/`pathlib` 3 each, then pairs and singletons.
+site-packages (102 files, excluding g4f) with
+`tools/recount.py --stub` standalone:
+**20/102 compile** (jobs=2, 2026-12-15 after the
+`rich` subset, the `IPython` stub and the `winreg`
+stub; was 20/102 after the `numba` passthrough —
+sample alignment shifts as venv contents and the root
+list change, so headlines are not directly comparable).
+`IPython`, `pip._vendor.rich` and `winreg` no longer
+block anything in the sample; the files they unblocked
+hit the next wall. Top remaining blocker: `traitlets`
+19 (reached through `IPython.core.formatters`), then
+`openpyxl.tests` 4, triples (`numpy`, `mmap`, `js`).
 Most of the rest are native-extension walls
-(`_cffi_backend`, `lxml.etree`, `pandas._libs.*`, …) or
-missing stdlib shims (`email.policy`, `pathlib.types`,
-`select`, …). Compiling *all* g4f + deps files is not reached; the remaining
+(`torch`, `pydantic_core`, `onnxruntime`, ...).
+Compiling *all* g4f + deps files is not reached; the remaining
 walls are compile time per entry point and the dynamic
 approximations documented above. No g4f speedup is claimed:
 g4f's real cost is network-bound provider calls.
@@ -2245,7 +2707,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto/werkzeug/keyword/itertools/textwrap/struct/locale/decimal/array/codecs/pprint/reprlib/yarl/starlette.middleware.base/enum/ast/token/tokenize/optparse/fractions/numbers/calendar/linecache/contextvars/bisect/pickle/copyreg/ctypes/colorsys/exceptiongroup/email.errors/sysconfig/pytest-stub/errno/glob/_thread/azure-stub/unicodedata/pty/stat/queue/configparser/asyncio.events/annotationlib/trio-stub/importlib.machinery) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto/werkzeug/keyword/itertools/textwrap/struct/locale/decimal/array/codecs/pprint/reprlib/yarl/starlette.middleware.base/enum/ast/token/tokenize/optparse/fractions/numbers/calendar/linecache/contextvars/bisect/pickle/copyreg/ctypes/colorsys/exceptiongroup/email.errors/sysconfig/pytest-stub/errno/glob/_thread/azure-stub/unicodedata/pty/stat/queue/configparser/asyncio.events/annotationlib/trio-stub/importlib.machinery/email.policy+parser+feedparser+generator+header+headerregistry+charset+encoders+contentmanager+iterators+mime/pathlib.types/select/heapq/concurrent.interpreters-stub/brotli/lxml.etree+lxml.html/cffi-stub/multiprocessing/h2-stub/xml.sax+xml.dom+xml.parsers.expat/et_xmlfile/pip-stub/numpy+numpy.random+numpy.linalg+numpy._core/pandas+pandas._libs-stub/zoneinfo/pydoc/pyarrow-stub/tarfile/dis/gc/simplejson/bz2/lzma/scipy-stub/numexpr-stub/onnxruntime-stub) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone `exec`/`eval`/`compile` compile and raise `NotImplementedError` at runtime (no Python runtime); `globals()`/`locals()`/`vars()` return an empty snapshot dict |
 | dynamic class creation `type(name, bases, dict)` | partial | runtime subclass of a native base in both modes (attrs/methods override, instantiation, isinstance/issubclass, classmethod cls); foreign base under `--ffi` makes a real CPython class; lambda namespace methods do not bind self |

@@ -88,7 +88,17 @@ def check_program(path, tmp):
             "from Crypto", "import Crypto",
             "from werkzeug", "import werkzeug",
             "from yarl", "import yarl",
-            "from azure", "import azure")):
+            "from azure", "import azure",
+            "from lxml", "import lxml",
+            "from cffi", "import cffi", "import numpy",
+            "from numpy", "import et_xmlfile",
+            "from et_xmlfile", "import defusedxml",
+            "from defusedxml", "import six",
+            "from six", "import urllib3",
+            "from urllib3", "import anyio",
+            "from anyio", "import pandas",
+            "from pandas", "import multidict",
+            "from multidict")):
         venv = os.path.expanduser(
             "~/workspace/gpt4free-test/.venv/bin/python")
         if os.path.isfile(venv):
@@ -118,7 +128,8 @@ def check_ffi_program(path, tmp):
     interp = sys.executable
     if any(pkg in source for pkg in
            ("aiohttp", "requests", "fastapi", "flask", "pydantic",
-            "cryptography", "bs4", "Crypto", "werkzeug")):
+            "cryptography", "bs4", "Crypto", "werkzeug",
+            "lxml", "cffi")):
         venv = os.path.expanduser(
             "~/workspace/gpt4free-test/.venv/bin/python")
         if os.path.isfile(venv):
