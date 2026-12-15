@@ -526,12 +526,23 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     objects exist in compiled programs). Under `--ffi`, imports use
     CPython's `inspect` instead; support for native callable
     introspection remains limited.
-  - `threading`: `Lock`/`RLock`/`Event`/`Semaphore`/
-    `BoundedSemaphore` with exact single-threaded semantics,
-    `current_thread`/`main_thread`/`active_count`/`get_ident`.
-    `Thread.start()` raises `RuntimeError` — concurrency is not
-    faked; `Event.wait()` with no timeout on an unset event raises
-    instead of deadlocking.
+  - `threading` + `_thread`: real OS threads (pthread)
+    serialised by a GIL, like CPython — threads interleave
+    when one blocks in `time.sleep()`, a lock acquire, `join`,
+    or `poll`; CPU-bound code does not preempt (no switch
+    interval) and blocking socket recv/accept holds the GIL.
+    `Thread`/`Timer`/`Lock`/`RLock`/`Event`/`Semaphore`/
+    `BoundedSemaphore`/`Condition`/`Barrier`/`local`,
+    `current_thread`/`main_thread`/`active_count`/
+    `enumerate`/`get_ident`/`get_native_id`/`stack_size`;
+    `_thread.start_new_thread`/`allocate_lock`/`exit`/
+    `interrupt_main`/`_count`. Non-daemon threads are joined
+    at program exit; an unhandled exception in a thread is
+    printed to stderr and the process continues, as in
+    CPython. `Condition`/`Event`/`Semaphore`/`Barrier` poll
+    with short sleeps. Limits: thread idents are synthetic
+    (main is 1), `threading.excepthook` raises
+    `NotImplementedError`.
   - `shutil`: `which` (returns `""` instead of `None` when not
     found), `copyfile`, `copymode`, `copystat`, `copy`, `copy2`,
     `copytree(dirs_exist_ok=)`, `rmtree(ignore_errors=)`, `move`,
@@ -1066,6 +1077,73 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     `__del__`), `WinDLL`/`OleDLL` raise `OSError`, attribute
     names colliding with builtins (e.g. `libc.abs`) need
     `libc["abs"]`, and `use_errno` is best-effort.
+  - `annotationlib` (standalone; real module under `--ffi`
+    on Python 3.14+): `Format`, `ForwardRef`,
+    `get_annotations`, `type_repr`, `annotations_to_string`,
+    `call_annotate_function`,
+    `get_annotate_from_class_namespace`. Limits: annotations
+    are the compiled `__annotations__` dicts (string
+    annotations stay strings for `VALUE`); `eval_str` and
+    `ForwardRef.evaluate()` raise `NotImplementedError`.
+    `trio` (+ `trio.abc`/`lowlevel`/`from_thread`/
+    `to_thread`/`socket`/`testing`): stub — imports and
+    subclassing `trio.abc` bases work so optional-trio code
+    compiles, calling/constructing anything raises
+    `NotImplementedError`; exception types are real. Real
+    trio is used under `--ffi`. `importlib.machinery` /
+    `readers` / `simple` / `_bootstrap` /
+    `_bootstrap_external` / `_abc`: suffix constants,
+    finder/loader classes, `PathFinder.find_spec` over
+    compiled modules; dynamic loading of `.py`/`.so` files
+    standalone raises `NotImplementedError`.
+  - `errno`: Linux errno constants + `errorcode` dict.
+    `glob`: `glob`/`iglob`/`escape` with recursive `**`,
+    `root_dir`, `include_hidden` (results unsorted, as in
+    CPython); `dir_fd` raises `NotImplementedError`, bytes
+    pathnames are decoded as UTF-8. `azure` (+ `azure.core`,
+    `azure.identity`, `azure.ai.documentintelligence`,
+    `azure.ai.contentunderstanding`): stub — imports work so
+    optional-dependency code compiles, constructing or
+    calling anything raises `NotImplementedError`; the real
+    packages are used under `--ffi`.
+  - `unicodedata` (standalone; real module under `--ffi`):
+    `lookup`/`name`/`category`/`bidirectional`/`combining`/
+    `east_asian_width`/`mirrored`/`decomposition`/`digit`/
+    `decimal`/`numeric`/`normalize` (NFC/NFD/NFKC/NFKD)/
+    `is_normalized`/`unidata_version` with real Unicode 15.0.0
+    data for every codepoint (property runs, decomposition +
+    composition exclusions, front-coded explicit names;
+    CJK/Khitan/Nushu and Hangul names algorithmic; `lookup`
+    also accepts formal name aliases and named sequences),
+    packed as varints + DEFLATE + base85 (~184 KB blob,
+    decoded lazily section by section). Limits: `ucd_3_2_0`
+    and the `UCD` type are not provided; data is fixed at
+    Unicode 15.0.0; character arguments are decoded from the
+    byte-oriented UTF-8 `str` model, so U+0000 cannot be
+    represented (`lookup("NULL")` returns `""`). `pty` (standalone; real module under
+    `--ffi`): real POSIX `openpty`/`fork`/`spawn` (plus
+    deprecated `master_open`/`slave_open`, `CHILD`,
+    `STDIN_FILENO`/`STDOUT_FILENO`/`STDERR_FILENO`) over libc
+    `openpty`/`login_tty` via the `ctypes` shim (the `os` shim
+    has no `openpty`/`login_tty`/`execlp`; `spawn` does its
+    own PATH search + `execve` and raw-mode stdin via libc
+    termios). Limits: POSIX/glibc only (`libc.so.6`, then
+    `libutil.so.1`); no `tty`/`termios` re-exports
+    (`setraw`/`tcgetattr`/`tcsetattr`).
+  - `stat`: Linux mode constants, `S_IS*`/`S_IFMT`/`S_IMODE`,
+    `filemode`. `queue`: thread-safe `Queue`/`LifoQueue`/
+    `PriorityQueue`/`SimpleQueue` with blocking `get`/`put`
+    (polling under a lock, like the threading shim),
+    `task_done`/`join`, `Empty`/`Full`. `configparser`:
+    `ConfigParser`/`RawConfigParser` with defaults,
+    basic `%(name)s` and extended `${name}` interpolation,
+    `SectionProxy`, typed getters, `read`/`read_string`/
+    `read_dict`/`write`; converters are stored but
+    `get<name>` accessors are not synthesised.
+    `asyncio.events`: re-exports the asyncio shim's
+    event-loop API (`AbstractEventLoop`, `Handle`,
+    `TimerHandle`, `get_event_loop`/`get_running_loop`/
+    policy functions). Real modules under `--ffi`.
   - `colorsys`, `exceptiongroup`, `email.errors`,
     `sysconfig` (standalone; real modules under `--ffi`):
     `colorsys` full rgb<->yiq/hls/hsv API with CPython
@@ -1814,14 +1892,21 @@ real packages, via `--ffi`/`--bundle`). `--ffi` sampled every
 6th file **44/44** compile (2026-12-12; a full `--ffi` recount
 is impractical because each entry point re-infers its whole
 dependency graph). Dependency `.py` files: sampled every 50th file in the venv
-site-packages (107 files) with `tools/recount.py --stub`
-standalone: **16/107 compile** (wall 55.2 s, jobs=2,
-2026-12-14 after the `pickle`/`ctypes`/`colorsys`/
-`exceptiongroup`/`email.errors`/`sysconfig`/`pytest`-stub
-shims; previous sample 5/102 before them). Top remaining
-blockers in the sample: `numpy` 30/107 (native extension),
-`lxml` 5, `errno`/`gpt4all`/`glob` 4 each, `_thread`/`azure`
-3 each, then singletons. Compiling *all* g4f + deps files is not reached; the remaining
+site-packages (102 files, top-level package roots excluding
+g4f) with `tools/recount.py --stub` standalone:
+**9/102 compile** (jobs=2, 2026-12-15 after the
+`annotationlib`/`trio`-stub/`importlib.machinery` shims; the
+sample alignment shifts as the venv contents change, so the
+count is not directly comparable to the previous 5/102).
+`annotationlib`/`trio`/`importlib` no longer block anything
+in the sample.
+Top remaining blockers in the sample: `numpy` 33/102
+(native extension), `pandas` 9, `email`/`pip` 5 each,
+`_cffi_backend`/`pathlib` 3 each, then pairs and singletons.
+Most of the rest are native-extension walls
+(`_cffi_backend`, `lxml.etree`, `pandas._libs.*`, …) or
+missing stdlib shims (`email.policy`, `pathlib.types`,
+`select`, …). Compiling *all* g4f + deps files is not reached; the remaining
 walls are compile time per entry point and the dynamic
 approximations documented above. No g4f speedup is claimed:
 g4f's real cost is network-bound provider calls.
@@ -1975,6 +2060,52 @@ list-of-pairs and `doseq=True`; slice assignment on `Any`
 bytearray/list values; `str()`/`repr()` of a class instance
 whose `__str__`/`__repr__` return type widened to `Any`.
 
+#### Standalone g4f API serving (models + chat/completions)
+
+Validated 2026-12-14 with g4f 9.2.2 package source next to a
+`uvicorn.run(create_app(), workers=1)` entry, compiled standalone
+(default `-O2`, no `--ffi`, no `--bundle`): 37,416,472 B ELF PIE,
+`ldd` only libm/libc, startup to first `GET /v1/models` 1.07 s,
+RSS 117,624 KiB after the requests below. The chat provider was a
+local OpenAI-compatible mock upstream (`provider:
+http://127.0.0.1:18099/v1`), so the full native path API ->
+custom provider -> aiohttp-shim HTTP -> mock -> JSON/SSE ran
+offline. Results, compared with CPython in the g4f[slim] venv
+against the same mock:
+
+| request | native | CPython |
+|---|---|---|
+| `GET /v1/models` | 200, 15,012 B, 194 models, first ids `auto`, `gpt-oss-120b`, `nemotron-3.5-super-vl-120b-a12b`, `gemini-3.5-flash-lite`, `free` | 200, 15,027 B, same 194 models and first ids |
+| `POST /v1/chat/completions` | 200, `Hello from mock`, provider `127001:18099`, finish_reason `stop` | 200, same content/provider/finish_reason, usage 3/3/6 |
+| streaming chat | 200 SSE chunks `Hello`, ` from`, ` mock`, stop chunk, `[DONE]` | 200, same chunks/stop/`[DONE]`, usage 5/3/8 in stop chunk |
+| unknown provider | 404 `{"error": {"message": "Request execution failed"}}` | 404, identical body |
+
+Known deviation: native chat/streaming responses carry
+`"usage": null` where CPython carries the usage object (the
+usage chunk reaches the client layer; it is lost constructing
+the completion model). Models body is 15 B smaller than
+CPython's. Fixes driven by this validation, each with a
+CPython-diffed test: optional imports of missing packages raise
+`ModuleNotFoundError` at runtime instead of failing compilation;
+unpacking `dict.get` with unknown value type; captured `cls` in
+nested closures and dynamic-subclass `cls.attr`/method access;
+`dict.fromkeys`; FastAPI pydantic body-model construction
+(annotation objects, closure endpoint parameter metadata,
+scalar parameters not filled from the JSON body); class
+`__mro__`/`__annotations__`/`__dict__` for pydantic field
+discovery; instance attributes shadowing class variables;
+type-alias annotations (`Messages = List[Message]`); dict
+merge/`**kwargs` representation; Optional typed parameters
+keeping `None`; aiohttp `TraceConfig` callbacks and
+`ClientTimeout(0)`; package re-exports shadowing same-named
+submodules (`from .raise_for_status import raise_for_status`);
+augmented assignment on dynamic attributes
+(`provider.live += 1`); bare `dict`/`list` annotations keeping
+`Any` elements; `json.loads` accepting bytes; nested closures
+capturing an enclosing closure's `self`; `Path` annotations
+accepting `PosixPath` values; any-keyed dict keys in typed
+`json.dumps`.
+
 ### Performance: caching, dead-code elimination, measurements
 
 The `cc` step is cached by content hash: the key is the exact
@@ -2114,7 +2245,7 @@ never silent miscompilation). "Support every language feature" is
 | `isinstance` / `issubclass` | supported | user classes (incl. multiple inheritance), builtin types, builtin exceptions, tuples |
 | local imports / packages / relative imports | supported | incl. circular imports with CPython partial-initialization semantics, PEP 420 namespace packages (no `__init__.py`, e.g. `g4f/Provider/extra/`) |
 | star imports, function-level imports | partial | function/method/nested-function imports initialize at call time (name must not be used outside the importing top-level function/class); local star imports with __all__/public names, foreign/shim star imports unsupported |
-| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto/werkzeug/keyword/itertools/textwrap/struct/locale/decimal/array/codecs/pprint/reprlib/yarl/starlette.middleware.base/enum/ast/token/tokenize/optparse/fractions/numbers/calendar/linecache/contextvars/bisect/pickle/copyreg/ctypes/colorsys/exceptiongroup/email.errors/sysconfig/pytest-stub) | partial | only listed modules/functions; see shim section |
+| stdlib shims (json/os/time/random/uuid/sys/base64/math/cmath/re/hashlib/warnings/html/logging/urllib/pathlib/datetime/io/string/abc/argparse/inspect/threading/shutil/functools/contextlib/platform/binascii/secrets/copy/types/mimetypes/subprocess/socket/http/operator/ipaddress/atexit/importlib/weakref/webbrowser/xml.etree.ElementTree/collections/tempfile/email/concurrent.futures/hmac/shlex/traceback/fnmatch/posixpath/zlib/gzip/zipfile/difflib/aiohttp-client/requests/ssl/starlette/fastapi/flask/uvicorn/pydantic/a2wsgi/markitdown-stub/bs4/builtins/signal/asyncio-extras/cryptography/Crypto/werkzeug/keyword/itertools/textwrap/struct/locale/decimal/array/codecs/pprint/reprlib/yarl/starlette.middleware.base/enum/ast/token/tokenize/optparse/fractions/numbers/calendar/linecache/contextvars/bisect/pickle/copyreg/ctypes/colorsys/exceptiongroup/email.errors/sysconfig/pytest-stub/errno/glob/_thread/azure-stub/unicodedata/pty/stat/queue/configparser/asyncio.events/annotationlib/trio-stub/importlib.machinery) | partial | only listed modules/functions; see shim section |
 | other stdlib + third-party packages | partial | unsupported standalone; with `--ffi` foreign imports, foreign subclassing and foreign decorators via embedded CPython (see FFI section) |
 | `eval`/`exec`/`compile` of arbitrary code | partial | under `--ffi` via embedded CPython with real semantics incl. globals/locals dicts (native dict written back) and code objects; standalone `exec`/`eval`/`compile` compile and raise `NotImplementedError` at runtime (no Python runtime); `globals()`/`locals()`/`vars()` return an empty snapshot dict |
 | dynamic class creation `type(name, bases, dict)` | partial | runtime subclass of a native base in both modes (attrs/methods override, instantiation, isinstance/issubclass, classmethod cls); foreign base under `--ffi` makes a real CPython class; lambda namespace methods do not bind self |

@@ -87,7 +87,8 @@ def check_program(path, tmp):
             "from cryptography", "import cryptography",
             "from Crypto", "import Crypto",
             "from werkzeug", "import werkzeug",
-            "from yarl", "import yarl")):
+            "from yarl", "import yarl",
+            "from azure", "import azure")):
         venv = os.path.expanduser(
             "~/workspace/gpt4free-test/.venv/bin/python")
         if os.path.isfile(venv):

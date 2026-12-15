@@ -3807,7 +3807,7 @@ _ABC = '# abc subset (embedded pyaot shim).\n# @abstractmethod is recognised by 
 
 _LOGGING = '# logging subset (embedded pyaot shim).\n# Supported: getLogger hierarchy/propagation, Logger\n# debug/info/warning/error/critical/exception/log with %-args,\n# basicConfig, Formatter (%-style; {-style basic), Handler /\n# StreamHandler / FileHandler / NullHandler, Filter, levels,\n# LoggerAdapter, disable, getLevelName/addLevelName.\n# Limits (documented deviations):\n# - %-args to one Logger method must have one consistent static\n#   type across calls in a program (pyaot static typing).\n# - StreamHandler stream must be a real file (sys.stdout,\n#   sys.stderr, open(...)); io.StringIO is a compile-time type\n#   error. Use FileHandler or stream=sys.stdout for capture.\n# - LogRecord pathname/filename/module/lineno/funcName are\n#   ""/0 (no caller introspection); thread/process are 0/pid.\n# - exc_info formatting is "TypeName: message" (no traceback).\n# - dictConfig/fileConfig and custom handler classes defined by\n#   subclassing Handler work for emit(), but handler filters must\n#   be Filter instances (callables are a type error).\nimport os\nimport sys\nimport time\nfrom typing import Any\n\nCRITICAL = 50\nFATAL = CRITICAL\nERROR = 40\nWARNING = 30\nWARN = WARNING\nINFO = 20\nDEBUG = 10\nNOTSET = 0\n\nBASIC_FORMAT = "%(levelname)s:%(name)s:%(message)s"\n\n_level_names: dict[int, str] = {\n    CRITICAL: "CRITICAL", ERROR: "ERROR", WARNING: "WARNING",\n    INFO: "INFO", DEBUG: "DEBUG", NOTSET: "NOTSET",\n}\n_name_levels: dict[str, int] = {\n    "CRITICAL": CRITICAL, "FATAL": CRITICAL, "ERROR": ERROR,\n    "WARNING": WARNING, "WARN": WARNING, "INFO": INFO,\n    "DEBUG": DEBUG, "NOTSET": NOTSET,\n}\n\nraiseExceptions = True\n\n\ndef getLevelName(level: int):\n    if level in _level_names:\n        return _level_names[level]\n    return "Level " + str(level)\n\n\ndef addLevelName(level: int, levelName: str):\n    _level_names[level] = levelName\n    _name_levels[levelName] = level\n\n\ndef _check_level(level: int):\n    return level\n\n\nclass LogRecord:\n    def __init__(self, name: str, level: int, pathname: str,\n                 lineno: int, msg: str, args: list, exc_info: tuple[str, str, str]):\n        self.name = name\n        self.levelno = level\n        self.levelname = getLevelName(level)\n        self.pathname = pathname\n        self.filename = pathname\n        self.module = ""\n        self.lineno = lineno\n        self.funcName = ""\n        self.msg = msg\n        self.args: list = args\n        self.exc_info: tuple[str, str, str] = exc_info\n        self.exc_text: str = None\n        self.stack_info: str = None\n        self.created = time.time()\n        self.msecs = (self.created - int(self.created)) * 1000.0\n        self.relativeCreated = 0.0\n        self.thread = 0\n        self.threadName = "MainThread"\n        self.process = os.getpid()\n        self.processName = "MainProcess"\n        self.message = self.getMessage()\n\n    def getMessage(self):\n        # Logger._log pre-formats %-args into msg (record.args is\n        # empty); a directly constructed LogRecord returns msg as-is.\n        return self.msg\n\n\nclass Filter:\n    def __init__(self, name: str = ""):\n        self.name = name\n\n    def filter(self, record: LogRecord):\n        if self.name == "":\n            return True\n        return record.name == self.name or record.name.startswith(\n            self.name + ".")\n\n\nclass Formatter:\n    def __init__(self, fmt: str = None, datefmt: str = None,\n                 style: str = "%", validate: bool = True):\n        if style not in ("%", "{"):\n            raise ValueError("Style must be one of: %,{")\n        self._fmt = fmt\n        self.datefmt = datefmt\n        self._style = style\n\n    def usesTime(self):\n        return self._fmt is not None and "asctime" in self._fmt\n\n    def formatTime(self, record: LogRecord, datefmt: str = None):\n        fmt = datefmt if datefmt is not None else self.datefmt\n        if fmt is not None:\n            return time.strftime(fmt, time.localtime(record.created))\n        base = time.strftime("%Y-%m-%d %H:%M:%S",\n                             time.localtime(record.created))\n        return base + ",%03d" % int(record.msecs)\n\n    def formatException(self, exc_info: tuple[str, str, str]):\n        # No traceback is available in compiled programs.\n        if exc_info[0] == "None":\n            return ""\n        if exc_info[1]:\n            return exc_info[0] + ": " + exc_info[1]\n        return exc_info[0]\n\n    def formatStack(self, stack_info: str):\n        return stack_info\n\n    def _field(self, record: LogRecord, name: str, spec: str):\n        # spec like "s", "d", "03d", ".3f", "-10s"\n        if name in ("name", "levelname", "message", "pathname",\n                    "filename", "module", "funcName", "threadName",\n                    "processName", "asctime"):\n            if name == "message":\n                value = record.getMessage()\n            elif name == "asctime":\n                value = self.formatTime(record)\n            elif name == "name":\n                value = record.name\n            elif name == "levelname":\n                value = record.levelname\n            elif name == "pathname":\n                value = record.pathname\n            elif name == "filename":\n                value = record.filename\n            elif name == "module":\n                value = record.module\n            elif name == "funcName":\n                value = record.funcName\n            elif name == "threadName":\n                value = record.threadName\n            else:\n                value = record.processName\n            return ("%" + spec) % value\n        if name in ("levelno", "lineno", "thread", "process"):\n            if name == "levelno":\n                ivalue = record.levelno\n            elif name == "lineno":\n                ivalue = record.lineno\n            elif name == "thread":\n                ivalue = record.thread\n            else:\n                ivalue = record.process\n            return ("%" + spec) % ivalue\n        if name in ("created", "msecs", "relativeCreated"):\n            if name == "created":\n                fvalue = record.created\n            elif name == "msecs":\n                fvalue = record.msecs\n            else:\n                fvalue = record.relativeCreated\n            return ("%" + spec) % fvalue\n        raise KeyError(name)\n\n    def format(self, record: LogRecord):\n        record.message = record.getMessage()\n        if self._fmt is None:\n            result = record.message\n        elif self._style == "{":\n            result = self._format_brace(record)\n        else:\n            result = self._format_percent(record)\n        if record.exc_info is not None and record.exc_info[0] != "None":\n            if record.exc_text is None:\n                record.exc_text = self.formatException(record.exc_info)\n            if record.exc_text:\n                if result.endswith("\\n"):\n                    result = result + record.exc_text\n                else:\n                    result = result + "\\n" + record.exc_text\n        if record.stack_info:\n            if result.endswith("\\n"):\n                result = result + record.stack_info\n            else:\n                result = result + "\\n" + record.stack_info\n        return result\n\n    def _format_percent(self, record: LogRecord):\n        fmt = self._fmt\n        out = ""\n        i = 0\n        while i < len(fmt):\n            if fmt[i] != "%":\n                out += fmt[i]\n                i += 1\n                continue\n            if i + 1 < len(fmt) and fmt[i + 1] == "%":\n                out += "%"\n                i += 2\n                continue\n            if i + 1 < len(fmt) and fmt[i + 1] == "(":\n                close = fmt.find(")", i + 2)\n                if close < 0:\n                    raise ValueError("incomplete format key")\n                name = fmt[i + 2:close]\n                j = close + 1\n                spec = ""\n                while j < len(fmt) and fmt[j] in "#0- +":\n                    spec += fmt[j]\n                    j += 1\n                while j < len(fmt) and fmt[j].isdigit():\n                    spec += fmt[j]\n                    j += 1\n                if j < len(fmt) and fmt[j] == ".":\n                    spec += fmt[j]\n                    j += 1\n                    while j < len(fmt) and fmt[j].isdigit():\n                        spec += fmt[j]\n                        j += 1\n                if j >= len(fmt):\n                    raise ValueError("incomplete format")\n                spec += fmt[j]\n                out += self._field(record, name, spec)\n                i = j + 1\n                continue\n            raise ValueError("unsupported format string in logging "\n                             "Formatter: " + fmt)\n        return out\n\n    def _format_brace(self, record: LogRecord):\n        fmt = self._fmt\n        out = ""\n        i = 0\n        while i < len(fmt):\n            if fmt[i] == "{":\n                close = fmt.find("}", i + 1)\n                if close < 0:\n                    raise ValueError("incomplete format")\n                inner = fmt[i + 1:close]\n                name, _sep, spec = inner.partition(":")\n                out += self._field(record, name, spec if spec else "s")\n                i = close + 1\n            elif fmt[i] == "}" and i + 1 < len(fmt) and fmt[i + 1] == "}":\n                out += "}"\n                i += 2\n            else:\n                out += fmt[i]\n                i += 1\n        return out\n\n\nclass Handler:\n    def __init__(self, level: int = NOTSET):\n        self.level = level\n        self.formatter: Formatter = None\n        self.filters: list[Filter] = []\n        self.name: str = None\n\n    def setLevel(self, level: int):\n        self.level = level\n\n    def setFormatter(self, formatter: Formatter):\n        self.formatter = formatter\n\n    def addFilter(self, flt: Filter):\n        if flt not in self.filters:\n            self.filters.append(flt)\n\n    def removeFilter(self, flt: Filter):\n        if flt in self.filters:\n            self.filters.remove(flt)\n\n    def filter(self, record: LogRecord):\n        for f in self.filters:\n            if not f.filter(record):\n                return False\n        return True\n\n    def format(self, record: LogRecord):\n        if self.formatter is not None:\n            return self.formatter.format(record)\n        return _default_formatter.format(record)\n\n    def emit(self, record: LogRecord):\n        raise NotImplementedError(\n            "emit must be implemented by Handler subclasses")\n\n    def handle(self, record: LogRecord):\n        if self.filter(record):\n            self.emit(record)\n            return True\n        return False\n\n    def flush(self):\n        pass\n\n    def close(self):\n        pass\n\n    def acquire(self):\n        pass\n\n    def release(self):\n        pass\n\n\n_default_formatter = Formatter()\n\n\nclass StreamHandler(Handler):\n    def __init__(self, stream = None):\n        super().__init__(NOTSET)\n        self.stream = stream if stream is not None else sys.stderr\n        self.terminator = "\\n"\n\n    def emit(self, record: LogRecord):\n        msg = self.format(record)\n        self.stream.write(msg + self.terminator)\n        self.flush()\n\n    def flush(self):\n        self.stream.flush()\n\n    def setStream(self, stream=sys.stderr):\n        old = self.stream\n        self.stream = stream\n        return old\n\n\nclass FileHandler(StreamHandler):\n    def __init__(self, filename: str, mode: str = "a",\n                 encoding: str = None, delay: bool = False,\n                 errors: str = None):\n        self.baseFilename = os.path.abspath(filename)\n        self.mode = mode\n        self.encoding = encoding\n        self.delay = delay\n        self._opened = False\n        stream = None\n        if not delay:\n            stream = open(self.baseFilename, mode)\n            self._opened = True\n        super().__init__(stream if stream is not None else sys.stderr)\n        if delay:\n            self.stream = None\n\n    def emit(self, record: LogRecord):\n        if not self._opened:\n            self.stream = open(self.baseFilename, self.mode)\n            self._opened = True\n        msg = self.format(record)\n        self.stream.write(msg + self.terminator)\n        self.flush()\n\n    def flush(self):\n        if self._opened:\n            self.stream.flush()\n\n    def close(self):\n        if self._opened:\n            self.stream.close()\n            self._opened = False\n\n\nclass NullHandler(Handler):\n    def __init__(self, level: int = NOTSET):\n        super().__init__(level)\n\n    def emit(self, record: LogRecord):\n        pass\n\n    def handle(self, record: LogRecord):\n        return True\n\n\nclass Logger:\n    def __init__(self, name: str, level: int = NOTSET):\n        self.name = name\n        self.level = level\n        self.parent: Logger = None\n        self.propagate = True\n        self.handlers: list[Handler] = []\n        self.disabled = False\n        self.filters: list[Filter] = []\n\n    def setLevel(self, level: int):\n        self.level = level\n\n    def getEffectiveLevel(self):\n        logger: Logger = self\n        while logger is not None:\n            if logger.level != NOTSET:\n                return logger.level\n            logger = logger.parent\n        return NOTSET\n\n    def isEnabledFor(self, level: int):\n        if _disable_level >= level:\n            return False\n        return level >= self.getEffectiveLevel()\n\n    def addHandler(self, handler: Handler):\n        if handler not in self.handlers:\n            self.handlers.append(handler)\n\n    def removeHandler(self, handler: Handler):\n        if handler in self.handlers:\n            self.handlers.remove(handler)\n\n    def hasHandlers(self):\n        logger: Logger = self\n        while logger is not None:\n            if logger.handlers:\n                return True\n            if not logger.propagate:\n                return False\n            logger = logger.parent\n        return False\n\n    def addFilter(self, flt: Filter):\n        if flt not in self.filters:\n            self.filters.append(flt)\n\n    def removeFilter(self, flt: Filter):\n        if flt in self.filters:\n            self.filters.remove(flt)\n\n    def filter(self, record: LogRecord):\n        for f in self.filters:\n            if not f.filter(record):\n                return False\n        return True\n\n    def callHandlers(self, record: LogRecord):\n        logger: Logger = self\n        found = 0\n        while logger is not None:\n            for handler in logger.handlers:\n                found += 1\n                if record.levelno >= handler.level:\n                    handler.handle(record)\n            if not logger.propagate:\n                break\n            logger = logger.parent\n        if found == 0 and _last_resort is not None:\n            if record.levelno >= _last_resort.level:\n                _last_resort.handle(record)\n\n    def handle(self, record: LogRecord):\n        if self.filter(record):\n            self.callHandlers(record)\n\n    def makeRecord(self, name: str, level: int, fn: str, lno: int,\n                   msg: str, args: list, exc_info: tuple[str, str, str]):\n        return LogRecord(name, level, fn, lno, msg, args, exc_info)\n\n    def _log(self, level: int, msg: Any, args: list,\n             exc_info: tuple[str, str, str], extra: dict[str, str]):\n        # Format %-args here (record.args is then empty; documented)\n        # so int/float args keep their type for %d/%f.\n        message = str(msg) % tuple(args) if args else str(msg)\n        record = self.makeRecord(self.name, level, "", 0, message, [],\n                                 exc_info)\n        if extra is not None:\n            for key, value in extra.items():\n                if key == "message":\n                    record.message = value\n        self.handle(record)\n\n    def log(self, level: int, msg: Any, *args,\n            exc_info: tuple[str, str, str] = None, stack_info: bool = False,\n            extra: dict[str, str] = None):\n        if self.isEnabledFor(level):\n            self._log(level, msg, list(args), exc_info, extra)\n\n    def debug(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(DEBUG):\n            self._log(DEBUG, msg, list(args), exc_info, extra)\n\n    def info(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(INFO):\n            self._log(INFO, msg, list(args), exc_info, extra)\n\n    def warning(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(WARNING):\n            self._log(WARNING, msg, list(args), exc_info, extra)\n\n    def warn(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(WARNING):\n            self._log(WARNING, msg, list(args), exc_info, extra)\n\n    def error(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(ERROR):\n            self._log(ERROR, msg, list(args), exc_info, extra)\n\n    def critical(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                 stack_info: bool = False, extra: dict[str, str] = None):\n        if self.isEnabledFor(CRITICAL):\n            self._log(CRITICAL, msg, list(args), exc_info, extra)\n\n    def exception(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                  stack_info: bool = False, extra: dict[str, str] = None):\n        if exc_info is None:\n            exc_info = sys.exc_info()\n        if self.isEnabledFor(ERROR):\n            self._log(ERROR, msg, list(args), exc_info, extra)\n\n    def findCaller(self, stack_info: bool = False):\n        # No caller introspection in compiled programs.\n        return ("", 0, "", "")\n\n    def getChild(self, suffix: str):\n        if self.name == "root":\n            return getLogger(suffix)\n        return getLogger(self.name + "." + suffix)\n\n    def __repr__(self):\n        return ("<Logger " + self.name + " ("\n                + getLevelName(self.getEffectiveLevel()) + ")>")\n\n\nclass RootLogger(Logger):\n    def __init__(self, level: int):\n        super().__init__("root", level)\n\n\nclass LoggerAdapter:\n    def __init__(self, logger: Logger, extra: dict[str, str]):\n        self.logger = logger\n        self.extra: dict[str, str] = extra\n\n    def process(self, msg: str, kwargs: dict):\n        return (msg, kwargs)\n\n    def debug(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(DEBUG):\n            self.logger._log(DEBUG, msg, list(args), exc_info, extra)\n\n    def info(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(INFO):\n            self.logger._log(INFO, msg, list(args), exc_info, extra)\n\n    def warning(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(WARNING):\n            self.logger._log(WARNING, msg, list(args), exc_info, extra)\n\n    def error(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(ERROR):\n            self.logger._log(ERROR, msg, list(args), exc_info, extra)\n\n    def critical(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                 stack_info: bool = False, extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(CRITICAL):\n            self.logger._log(CRITICAL, msg, list(args), exc_info, extra)\n\n    def exception(self, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n                  stack_info: bool = False, extra: dict[str, str] = None):\n        if exc_info is None:\n            exc_info = sys.exc_info()\n        if self.logger.isEnabledFor(ERROR):\n            self.logger._log(ERROR, msg, list(args), exc_info, extra)\n\n    def log(self, level: int, msg: Any, *args,\n            exc_info: tuple[str, str, str] = None, stack_info: bool = False,\n            extra: dict[str, str] = None):\n        if self.logger.isEnabledFor(level):\n            self.logger._log(level, msg, list(args), exc_info, extra)\n\n    def isEnabledFor(self, level: int):\n        return self.logger.isEnabledFor(level)\n\n    def getEffectiveLevel(self):\n        return self.logger.getEffectiveLevel()\n\n    def setLevel(self, level: int):\n        self.logger.setLevel(level)\n\n    def hasHandlers(self):\n        return self.logger.hasHandlers()\n\n\n_root = RootLogger(WARNING)\n_loggers: dict[str, Logger] = {"root": _root}\n_disable_level = 0\n_last_resort = StreamHandler(sys.stderr)\n_last_resort.setLevel(WARNING)\n\n\ndef getLogger(name: str = None):\n    global _loggers\n    if name is None or name == "root":\n        return _root\n    if name in _loggers:\n        return _loggers[name]\n    logger = Logger(name)\n    _loggers[name] = logger\n    # parent: nearest existing ancestor, creating placeholders by\n    # linking through intermediate names as they appear\n    parent_name = name.rpartition(".")[0]\n    while parent_name != "" and parent_name not in _loggers:\n        parent_name = parent_name.rpartition(".")[0]\n    if parent_name == "":\n        logger.parent = _root\n    else:\n        logger.parent = _loggers[parent_name]\n    # adopt existing children whose parent was a farther ancestor\n    for other_name, other in _loggers.items():\n        if other_name == name or other_name == "root":\n            continue\n        if other_name.startswith(name + "."):\n            rest = other_name[len(name) + 1:]\n            if "." not in rest:\n                other.parent = logger\n    return logger\n\n\ndef disable(level: int = CRITICAL):\n    global _disable_level\n    _disable_level = level\n\n\ndef basicConfig(filename: str = None, filemode: str = "a",\n                format: str = None, datefmt: str = None,\n                style: str = "%", level: int = -1,\n                stream = None, handlers: list[Handler] = None,\n                force: bool = False, encoding: str = None,\n                errors: str = None):\n    if handlers is not None and (filename is not None\n                                 or stream is not None):\n        raise ValueError("\'stream\' or \'filename\' should not be "\n                         "specified together with \'handlers\'")\n    if len(_root.handlers) > 0 and not force:\n        return\n    if force:\n        for handler in _root.handlers:\n            handler.close()\n        _root.handlers = []\n    if handlers is not None:\n        for handler in handlers:\n            _root.addHandler(handler)\n    elif filename is not None:\n        handler = FileHandler(filename, filemode, encoding)\n        _root.addHandler(handler)\n    elif stream is not None:\n        _root.addHandler(StreamHandler(stream))\n    else:\n        _root.addHandler(StreamHandler(sys.stderr))\n    if format is not None or datefmt is not None:\n        formatter = Formatter(format if format is not None\n                              else BASIC_FORMAT, datefmt, style)\n        for handler in _root.handlers:\n            if handler.formatter is None:\n                handler.setFormatter(formatter)\n    if level >= 0:\n        _root.setLevel(level)\n\n\ndef debug(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n          stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(DEBUG):\n        _root._log(DEBUG, msg, list(args), exc_info, extra)\n\n\ndef info(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n         stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(INFO):\n        _root._log(INFO, msg, list(args), exc_info, extra)\n\n\ndef warning(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n            stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(WARNING):\n        _root._log(WARNING, msg, list(args), exc_info, extra)\n\n\ndef warn(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n         stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(WARNING):\n        _root._log(WARNING, msg, list(args), exc_info, extra)\n\n\ndef error(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n          stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(ERROR):\n        _root._log(ERROR, msg, list(args), exc_info, extra)\n\n\ndef critical(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n             stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(CRITICAL):\n        _root._log(CRITICAL, msg, list(args), exc_info, extra)\n\n\ndef exception(msg: Any, *args, exc_info: tuple[str, str, str] = None,\n              stack_info: bool = False, extra: dict[str, str] = None):\n    if exc_info is None:\n        exc_info = sys.exc_info()\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(ERROR):\n        _root._log(ERROR, msg, list(args), exc_info, extra)\n\n\ndef log(level: int, msg: Any, *args, exc_info: tuple[str, str, str] = None,\n        stack_info: bool = False, extra: dict[str, str] = None):\n    if len(_root.handlers) == 0:\n        basicConfig()\n    if _root.isEnabledFor(level):\n        _root._log(level, msg, list(args), exc_info, extra)\n\n\ndef shutdown():\n    for logger in _loggers.values():\n        for handler in logger.handlers:\n            handler.flush()\n'
 
-_PATHLIB = '# pathlib subset (embedded pyaot shim), POSIX semantics.\n# Limits: Path(*args) arguments must have one static type (all str\n# or all Path); .parts and .parents return lists (CPython: tuple /\n# sequence); iterdir/glob/rglob return sorted lists (CPython:\n# generators, arbitrary order); Path.open() is text mode only\n# (use read_bytes/write_bytes for binary); WindowsPath raises\n# NotImplementedError. open(Path(...)) is not supported by the\n# compiler -- use Path.open()/read_text() or str(path).\nimport os\n\n\ndef _normalize(s: str):\n    # PurePosixPath normalization: collapse redundant separators and\n    # "." components, keep leading "//" (exactly two), keep "..".\n    if s == "":\n        return "."\n    leading = 0\n    while leading < len(s) and s[leading] == "/":\n        leading += 1\n    if leading == 2:\n        prefix = "//"\n    elif leading >= 1:\n        prefix = "/"\n    else:\n        prefix = ""\n    parts: list[str] = []\n    for part in s.split("/"):\n        if part == "" or part == ".":\n            continue\n        parts.append(part)\n    if not parts:\n        return prefix if prefix else "."\n    return prefix + "/".join(parts)\n\n\ndef _join_str(base: str, other: str):\n    if other.startswith("/"):\n        return _normalize(other)\n    if base == ".":\n        return _normalize(other)\n    return _normalize(base + other if base.endswith("/") else base + "/" + other)\n\n\ndef _glob_listdir(path: str):\n    try:\n        return os.listdir(path)\n    except OSError:\n        return []\n\n\ndef _glob_match(name: str, pattern: str):\n    # fnmatch-style match for one path segment: *, ?, [seq], [!seq]\n    return _match_here(name, 0, pattern, 0)\n\n\ndef _match_here(name: str, ni: int, pattern: str, pi: int):\n    while pi < len(pattern):\n        pc = pattern[pi]\n        if pc == "*":\n            while pi < len(pattern) and pattern[pi] == "*":\n                pi += 1\n            if pi == len(pattern):\n                return True\n            for k in range(ni, len(name) + 1):\n                if _match_here(name, k, pattern, pi):\n                    return True\n            return False\n        if ni >= len(name):\n            return False\n        if pc == "?":\n            ni += 1\n            pi += 1\n            continue\n        if pc == "[":\n            j = pi + 1\n            negated = False\n            if j < len(pattern) and pattern[j] in "!^":\n                negated = True\n                j += 1\n            matched = False\n            first = True\n            while j < len(pattern) and (pattern[j] != "]" or first):\n                first = False\n                if j + 2 < len(pattern) and pattern[j + 1] == "-" \\\n                        and pattern[j + 2] != "]":\n                    if pattern[j] <= name[ni] <= pattern[j + 2]:\n                        matched = True\n                    j += 3\n                else:\n                    if pattern[j] == name[ni]:\n                        matched = True\n                    j += 1\n            if j >= len(pattern):\n                if name[ni] != "[":\n                    return False\n                ni += 1\n                pi += 1\n                continue\n            if matched == negated:\n                return False\n            ni += 1\n            pi = j + 1\n            continue\n        if name[ni] != pc:\n            return False\n        ni += 1\n        pi += 1\n    return ni == len(name)\n\n\nclass StatResult:\n    def __init__(self, fields: tuple[int, int, int, int, int, int, int, int, int, int], path: str):\n        self.st_mode = fields[0]\n        self.st_ino = fields[1]\n        self.st_dev = fields[2]\n        self.st_nlink = fields[3]\n        self.st_uid = fields[4]\n        self.st_gid = fields[5]\n        self.st_size = fields[6]\n        self.st_atime = os.path.getatime(path)\n        self.st_mtime = os.path.getmtime(path)\n        self.st_ctime = os.path.getctime(path)\n        self.st_atime_ns = int(self.st_atime * 1000000000)\n        self.st_mtime_ns = int(self.st_mtime * 1000000000)\n        self.st_ctime_ns = int(self.st_ctime * 1000000000)\n\n\nclass PurePosixPath:\n    def __init__(self, *args: str):\n        result = ""\n        for arg in args:\n            part = str(arg)\n            if result == "":\n                result = part\n            else:\n                result = _join_str(result, part)\n        self._s = _normalize(result)\n\n    def __str__(self):\n        return self._s\n\n    def __repr__(self):\n        return "PurePosixPath(" + repr(self._s) + ")"\n\n    def __fspath__(self):\n        return self._s\n\n    def as_posix(self):\n        return self._s\n\n    def __eq__(self, other: PurePosixPath):\n        return self._s == other._s\n\n    def __hash__(self):\n        return hash(self._s)\n\n    def __lt__(self, other: PurePosixPath):\n        return self._s < other._s\n\n    def __le__(self, other: PurePosixPath):\n        return self._s <= other._s\n\n    def __gt__(self, other: PurePosixPath):\n        return self._s > other._s\n\n    def __ge__(self, other: PurePosixPath):\n        return self._s >= other._s\n\n    def __truediv__(self, other: str):\n        return PurePosixPath(_join_str(self._s, str(other)))\n\n    def joinpath(self, *args: str):\n        result = self._s\n        for arg in args:\n            result = _join_str(result, str(arg))\n        return PurePosixPath(result)\n\n    @property\n    def anchor(self):\n        if self._s.startswith("//"):\n            return "//"\n        if self._s.startswith("/"):\n            return "/"\n        return ""\n\n    @property\n    def drive(self):\n        return ""\n\n    @property\n    def root(self):\n        return self.anchor\n\n    @property\n    def parts(self):\n        result: list[str] = []\n        anchor = self.anchor\n        rest = self._s[len(anchor):]\n        if anchor != "":\n            result.append(anchor)\n        if rest != "" and rest != ".":\n            for part in rest.split("/"):\n                result.append(part)\n        return result\n\n    @property\n    def name(self):\n        if self._s in ("/", "//", "."):\n            return ""\n        return self._s.rpartition("/")[2]\n\n    @property\n    def suffix(self):\n        name = self.name\n        dot = name.rfind(".")\n        if dot <= 0:\n            return ""\n        return name[dot:]\n\n    @property\n    def suffixes(self):\n        name = self.name\n        result: list[str] = []\n        if name.startswith("."):\n            name = name[1:]\n        if "." not in name:\n            return result\n        for part in name.split(".")[1:]:\n            result.append("." + part)\n        return result\n\n    @property\n    def stem(self):\n        name = self.name\n        suffix = self.suffix\n        if suffix != "":\n            return name[:len(name) - len(suffix)]\n        return name\n\n    @property\n    def parent(self):\n        if self._s in ("/", "//"):\n            return PurePosixPath(self._s)\n        if "/" not in self._s:\n            return PurePosixPath(".")\n        head = self._s.rpartition("/")[0]\n        if head == "":\n            head = "/"\n        return PurePosixPath(head)\n\n    @property\n    def parents(self):\n        result: list = []\n        current = self.parent\n        while True:\n            result.append(current)\n            parent = current.parent\n            if parent._s == current._s:\n                break\n            current = parent\n        return result\n\n    def is_absolute(self):\n        return self._s.startswith("/")\n\n    def with_name(self, name: str):\n        if self.name == "":\n            raise ValueError("PurePosixPath has an empty name")\n        if "/" in name or name in ("", ".", ".."):\n            raise ValueError("Invalid name " + repr(name))\n        parent = self.parent._s\n        if parent == ".":\n            return PurePosixPath(name)\n        return PurePosixPath(_join_str(parent, name))\n\n    def with_stem(self, stem: str):\n        return self.with_name(stem + self.suffix)\n\n    def with_suffix(self, suffix: str):\n        if self.name == "":\n            raise ValueError("PurePosixPath has an empty name")\n        if suffix != "" and (not suffix.startswith(".")\n                             or "/" in suffix):\n            raise ValueError("Invalid suffix " + repr(suffix))\n        return self.with_name(self.stem + suffix)\n\n    def relative_to(self, other: str, walk_up: bool = False):\n        other_s = _normalize(str(other))\n        if self._s == other_s:\n            return PurePosixPath(".")\n        prefix = other_s if other_s.endswith("/") else other_s + "/"\n        if other_s == ".":\n            if self.is_absolute():\n                raise ValueError(repr(self._s)\n                                 + " is not in the subpath of \'.\'")\n            return PurePosixPath(self._s)\n        if self._s.startswith(prefix):\n            return PurePosixPath(self._s[len(prefix):])\n        if walk_up:\n            # count components to walk up from other to common prefix\n            self_parts = self.parts\n            other_parts = PurePosixPath(other_s).parts\n            common = 0\n            while common < len(self_parts) and common < len(other_parts) \\\n                    and self_parts[common] == other_parts[common]:\n                common += 1\n            ups = len(other_parts) - common\n            rest = self_parts[common:]\n            pieces: list[str] = []\n            for _i in range(ups):\n                pieces.append("..")\n            for part in rest:\n                if part not in ("/", "//"):\n                    pieces.append(part)\n            if len(pieces) == 0:\n                return PurePosixPath(".")\n            return PurePosixPath("/".join(pieces))\n        raise ValueError(repr(self._s) + " is not in the subpath of "\n                         + repr(other_s))\n\n    def is_relative_to(self, other: str):\n        try:\n            self.relative_to(other)\n            return True\n        except ValueError:\n            return False\n\n    def match(self, pattern: str):\n        # Match against the rightmost parts, CPython-style for the\n        # common cases (no ** crossing except a leading **/).\n        pat_parts = [p for p in pattern.split("/") if p not in ("", ".")]\n        name_parts = [p for p in self.parts if p not in ("/", "//")]\n        if len(pat_parts) > 0 and pat_parts[0] == "**":\n            pat_parts = pat_parts[1:]\n            if len(pat_parts) == 0:\n                return True\n            for start in range(len(name_parts)):\n                if self._match_parts(name_parts[start:], pat_parts):\n                    return True\n            return False\n        if len(pat_parts) > len(name_parts):\n            return False\n        return self._match_parts(\n            name_parts[len(name_parts) - len(pat_parts):], pat_parts)\n\n    def _match_parts(self, name_parts: list, pat_parts: list):\n        if len(name_parts) != len(pat_parts):\n            return False\n        for name, pattern in zip(name_parts, pat_parts):\n            if not _glob_match(name, pattern):\n                return False\n        return True\n\n\nclass PosixPath(PurePosixPath):\n    def __repr__(self):\n        return "PosixPath(" + repr(self._s) + ")"\n\n    def __truediv__(self, other: str):\n        return PosixPath(_join_str(self._s, str(other)))\n\n    def joinpath(self, *args: str):\n        result = self._s\n        for arg in args:\n            result = _join_str(result, str(arg))\n        return PosixPath(result)\n\n    @property\n    def parent(self):\n        if self._s in ("/", "//"):\n            return PosixPath(self._s)\n        if "/" not in self._s:\n            return PosixPath(".")\n        head = self._s.rpartition("/")[0]\n        if head == "":\n            head = "/"\n        return PosixPath(head)\n\n    @property\n    def parents(self):\n        result: list = []\n        current = self.parent\n        while True:\n            result.append(current)\n            parent = current.parent\n            if parent._s == current._s:\n                break\n            current = parent\n        return result\n\n    def with_name(self, name: str):\n        if self.name == "":\n            raise ValueError("PosixPath has an empty name")\n        if "/" in name or name in ("", ".", ".."):\n            raise ValueError("Invalid name " + repr(name))\n        parent = self.parent._s\n        if parent == ".":\n            return PosixPath(name)\n        return PosixPath(_join_str(parent, name))\n\n    def with_stem(self, stem: str):\n        return self.with_name(stem + self.suffix)\n\n    def with_suffix(self, suffix: str):\n        if self.name == "":\n            raise ValueError("PosixPath has an empty name")\n        if suffix != "" and (not suffix.startswith(".")\n                             or "/" in suffix):\n            raise ValueError("Invalid suffix " + repr(suffix))\n        return self.with_name(self.stem + suffix)\n\n    def relative_to(self, other: str, walk_up: bool = False):\n        result = PurePosixPath(self._s).relative_to(other, walk_up)\n        return PosixPath(result._s)\n\n    @classmethod\n    def cwd(cls):\n        return PosixPath(os.getcwd())\n\n    @classmethod\n    def home(cls):\n        return PosixPath(os.path.expanduser("~"))\n\n    def exists(self):\n        return os.path.exists(self._s)\n\n    def is_file(self):\n        return os.path.isfile(self._s)\n\n    def is_dir(self):\n        return os.path.isdir(self._s)\n\n    def is_symlink(self):\n        return os.path.islink(self._s)\n\n    def is_mount(self):\n        return self._s == "/" or self._s == "//"\n\n    def stat(self):\n        return StatResult(os.stat(self._s), self._s)\n\n    def lstat(self):\n        return StatResult(os.lstat(self._s), self._s)\n\n    def open(self, mode: str = "r", buffering: int = -1,\n             encoding: str = None, errors: str = None,\n             newline: str = None):\n        # Text mode only (documented); binary via read/write_bytes.\n        if "b" in mode:\n            raise ValueError(\n                "pyaot: Path.open() binary mode is not supported; "\n                "use read_bytes()/write_bytes()")\n        return open(self._s, mode)\n\n    def read_text(self, encoding: str = None, errors: str = None,\n                  newline: str = None):\n        f = open(self._s, "r")\n        data = f.read()\n        f.close()\n        return data\n\n    def write_text(self, data: str, encoding: str = None,\n                   errors: str = None, newline: str = None):\n        f = open(self._s, "w")\n        f.write(data)\n        f.close()\n        return len(data)\n\n    def read_bytes(self):\n        f = open(self._s, "rb")\n        data = f.read()\n        f.close()\n        return data\n\n    def write_bytes(self, data: bytes):\n        f = open(self._s, "wb")\n        f.write(data)\n        f.close()\n        return len(data)\n\n    def mkdir(self, mode: int = 511, parents: bool = False,\n              exist_ok: bool = False):\n        if parents:\n            os.makedirs(self._s, exist_ok=exist_ok)\n        elif exist_ok and os.path.isdir(self._s):\n            pass\n        else:\n            os.mkdir(self._s)\n\n    def touch(self, mode: int = 438, exist_ok: bool = True):\n        if os.path.exists(self._s):\n            if not exist_ok:\n                raise FileExistsError(\n                    "[Errno 17] File exists: " + repr(self._s))\n            os.utime(self._s)\n        else:\n            f = open(self._s, "a")\n            f.close()\n\n    def unlink(self, missing_ok: bool = False):\n        if missing_ok and not os.path.exists(self._s) \\\n                and not os.path.islink(self._s):\n            return\n        os.unlink(self._s)\n\n    def rmdir(self):\n        os.rmdir(self._s)\n\n    def rename(self, target: str):\n        os.rename(self._s, str(target))\n        return PosixPath(str(target))\n\n    def replace(self, target: str):\n        os.replace(self._s, str(target))\n        return PosixPath(str(target))\n\n    def symlink_to(self, target: str, target_is_directory: bool = False):\n        os.symlink(str(target), self._s)\n\n    def readlink(self):\n        return PosixPath(os.readlink(self._s))\n\n    def resolve(self, strict: bool = False):\n        if strict and not os.path.exists(self._s):\n            raise FileNotFoundError(\n                "[Errno 2] No such file or directory: " + repr(self._s))\n        return PosixPath(os.path.realpath(self._s))\n\n    def absolute(self):\n        if self.is_absolute():\n            return PosixPath(self._s)\n        return PosixPath(os.getcwd() + "/" + self._s)\n\n    def expanduser(self):\n        return PosixPath(os.path.expanduser(self._s))\n\n    def samefile(self, other: str):\n        mine = os.stat(self._s)\n        theirs = os.stat(str(other))\n        return mine[1] == theirs[1] and mine[2] == theirs[2]\n\n    def chmod(self, mode: int):\n        os.chmod(self._s, mode)\n\n    def iterdir(self):\n        result: list[PosixPath] = []\n        for name in os.listdir(self._s):\n            result.append(PosixPath(_join_str(self._s, name)))\n        result.sort(key=lambda p: p._s)\n        return result\n\n    def glob(self, pattern: str):\n        result: list[PosixPath] = []\n        self._glob_into(pattern.split("/"), self._s, result)\n        result.sort(key=lambda p: p._s)\n        return result\n\n    def rglob(self, pattern: str):\n        return self.glob("**/" + pattern)\n\n    def _glob_into(self, segments: list[str], base: str, result: list[PosixPath]):\n        if not segments:\n            result.append(PosixPath(base))\n            return\n        segment = segments[0]\n        rest = segments[1:]\n        if segment == "**":\n            # zero directories\n            self._glob_into(rest, base, result)\n            # one or more directories\n            if os.path.isdir(base):\n                for name in _glob_listdir(base):\n                    child = _join_str(base, name)\n                    if os.path.isdir(child) and not os.path.islink(child):\n                        self._glob_into(segments, child, result)\n            return\n        if "*" in segment or "?" in segment or "[" in segment:\n            if not os.path.isdir(base):\n                return\n            for name in _glob_listdir(base):\n                if _glob_match(name, segment):\n                    child = _join_str(base, name)\n                    if rest:\n                        if os.path.isdir(child):\n                            self._glob_into(rest, child, result)\n                    else:\n                        result.append(PosixPath(child))\n            return\n        child = _join_str(base, segment)\n        if rest:\n            if os.path.isdir(child):\n                self._glob_into(rest, child, result)\n        elif os.path.exists(child) or os.path.islink(child):\n            result.append(PosixPath(child))\n\n\nclass Path(PosixPath):\n    pass\n\n\nclass PurePath(PurePosixPath):\n    pass\n\n\nclass PureWindowsPath:\n    def __init__(self, *args: str):\n        raise NotImplementedError(\n            "pyaot: pathlib Windows paths are not supported "\n            "(POSIX only)")\n\n\nclass WindowsPath:\n    def __init__(self, *args: str):\n        raise NotImplementedError(\n            "pyaot: pathlib Windows paths are not supported "\n            "(POSIX only)")\n'
+_PATHLIB = '# pathlib subset (embedded pyaot shim), POSIX semantics.\n# Limits: Path(*args) arguments must have one static type (all str\n# or all Path); .parts and .parents return lists (CPython: tuple /\n# sequence); iterdir/glob/rglob return sorted lists (CPython:\n# generators, arbitrary order); Path.open() is text mode only\n# (use read_bytes/write_bytes for binary); WindowsPath raises\n# NotImplementedError. open(Path(...)) is not supported by the\n# compiler -- use Path.open()/read_text() or str(path).\nimport os\n\n\ndef _normalize(s: str):\n    # PurePosixPath normalization: collapse redundant separators and\n    # "." components, keep leading "//" (exactly two), keep "..".\n    if s == "":\n        return "."\n    leading = 0\n    while leading < len(s) and s[leading] == "/":\n        leading += 1\n    if leading == 2:\n        prefix = "//"\n    elif leading >= 1:\n        prefix = "/"\n    else:\n        prefix = ""\n    parts: list[str] = []\n    for part in s.split("/"):\n        if part == "" or part == ".":\n            continue\n        parts.append(part)\n    if not parts:\n        return prefix if prefix else "."\n    return prefix + "/".join(parts)\n\n\ndef _join_str(base: str, other: str):\n    if other.startswith("/"):\n        return _normalize(other)\n    if base == ".":\n        return _normalize(other)\n    return _normalize(base + other if base.endswith("/") else base + "/" + other)\n\n\ndef _glob_listdir(path: str):\n    try:\n        return os.listdir(path)\n    except OSError:\n        return []\n\n\ndef _glob_match(name: str, pattern: str):\n    # fnmatch-style match for one path segment: *, ?, [seq], [!seq]\n    return _match_here(name, 0, pattern, 0)\n\n\ndef _match_here(name: str, ni: int, pattern: str, pi: int):\n    while pi < len(pattern):\n        pc = pattern[pi]\n        if pc == "*":\n            while pi < len(pattern) and pattern[pi] == "*":\n                pi += 1\n            if pi == len(pattern):\n                return True\n            for k in range(ni, len(name) + 1):\n                if _match_here(name, k, pattern, pi):\n                    return True\n            return False\n        if ni >= len(name):\n            return False\n        if pc == "?":\n            ni += 1\n            pi += 1\n            continue\n        if pc == "[":\n            j = pi + 1\n            negated = False\n            if j < len(pattern) and pattern[j] in "!^":\n                negated = True\n                j += 1\n            matched = False\n            first = True\n            while j < len(pattern) and (pattern[j] != "]" or first):\n                first = False\n                if j + 2 < len(pattern) and pattern[j + 1] == "-" \\\n                        and pattern[j + 2] != "]":\n                    if pattern[j] <= name[ni] <= pattern[j + 2]:\n                        matched = True\n                    j += 3\n                else:\n                    if pattern[j] == name[ni]:\n                        matched = True\n                    j += 1\n            if j >= len(pattern):\n                if name[ni] != "[":\n                    return False\n                ni += 1\n                pi += 1\n                continue\n            if matched == negated:\n                return False\n            ni += 1\n            pi = j + 1\n            continue\n        if name[ni] != pc:\n            return False\n        ni += 1\n        pi += 1\n    return ni == len(name)\n\n\nclass StatResult:\n    def __init__(self, fields: tuple[int, int, int, int, int, int, int, int, int, int], path: str):\n        self.st_mode = fields[0]\n        self.st_ino = fields[1]\n        self.st_dev = fields[2]\n        self.st_nlink = fields[3]\n        self.st_uid = fields[4]\n        self.st_gid = fields[5]\n        self.st_size = fields[6]\n        self.st_atime = os.path.getatime(path)\n        self.st_mtime = os.path.getmtime(path)\n        self.st_ctime = os.path.getctime(path)\n        self.st_atime_ns = int(self.st_atime * 1000000000)\n        self.st_mtime_ns = int(self.st_mtime * 1000000000)\n        self.st_ctime_ns = int(self.st_ctime * 1000000000)\n\n\nclass PurePosixPath:\n    def __init__(self, *args: str):\n        result = ""\n        for arg in args:\n            part = str(arg)\n            if result == "":\n                result = part\n            else:\n                result = _join_str(result, part)\n        self._s = _normalize(result)\n\n    def __str__(self):\n        return self._s\n\n    def __repr__(self):\n        return "PurePosixPath(" + repr(self._s) + ")"\n\n    def __fspath__(self):\n        return self._s\n\n    def as_posix(self):\n        return self._s\n\n    def __eq__(self, other: PurePosixPath):\n        return self._s == other._s\n\n    def __hash__(self):\n        return hash(self._s)\n\n    def __lt__(self, other: PurePosixPath):\n        return self._s < other._s\n\n    def __le__(self, other: PurePosixPath):\n        return self._s <= other._s\n\n    def __gt__(self, other: PurePosixPath):\n        return self._s > other._s\n\n    def __ge__(self, other: PurePosixPath):\n        return self._s >= other._s\n\n    def __truediv__(self, other: str):\n        return PurePosixPath(_join_str(self._s, str(other)))\n\n    def joinpath(self, *args: str):\n        result = self._s\n        for arg in args:\n            result = _join_str(result, str(arg))\n        return PurePosixPath(result)\n\n    @property\n    def anchor(self):\n        if self._s.startswith("//"):\n            return "//"\n        if self._s.startswith("/"):\n            return "/"\n        return ""\n\n    @property\n    def drive(self):\n        return ""\n\n    @property\n    def root(self):\n        return self.anchor\n\n    @property\n    def parts(self):\n        result: list[str] = []\n        anchor = self.anchor\n        rest = self._s[len(anchor):]\n        if anchor != "":\n            result.append(anchor)\n        if rest != "" and rest != ".":\n            for part in rest.split("/"):\n                result.append(part)\n        return result\n\n    @property\n    def name(self):\n        if self._s in ("/", "//", "."):\n            return ""\n        return self._s.rpartition("/")[2]\n\n    @property\n    def suffix(self):\n        name = self.name\n        dot = name.rfind(".")\n        if dot <= 0:\n            return ""\n        return name[dot:]\n\n    @property\n    def suffixes(self):\n        name = self.name\n        result: list[str] = []\n        if name.startswith("."):\n            name = name[1:]\n        if "." not in name:\n            return result\n        for part in name.split(".")[1:]:\n            result.append("." + part)\n        return result\n\n    @property\n    def stem(self):\n        name = self.name\n        suffix = self.suffix\n        if suffix != "":\n            return name[:len(name) - len(suffix)]\n        return name\n\n    @property\n    def parent(self):\n        if self._s in ("/", "//"):\n            return PurePosixPath(self._s)\n        if "/" not in self._s:\n            return PurePosixPath(".")\n        head = self._s.rpartition("/")[0]\n        if head == "":\n            head = "/"\n        return PurePosixPath(head)\n\n    @property\n    def parents(self):\n        result: list = []\n        current = self.parent\n        while True:\n            result.append(current)\n            parent = current.parent\n            if parent._s == current._s:\n                break\n            current = parent\n        return result\n\n    def is_absolute(self):\n        return self._s.startswith("/")\n\n    def with_name(self, name: str):\n        if self.name == "":\n            raise ValueError("PurePosixPath has an empty name")\n        if "/" in name or name in ("", ".", ".."):\n            raise ValueError("Invalid name " + repr(name))\n        parent = self.parent._s\n        if parent == ".":\n            return PurePosixPath(name)\n        return PurePosixPath(_join_str(parent, name))\n\n    def with_stem(self, stem: str):\n        return self.with_name(stem + self.suffix)\n\n    def with_suffix(self, suffix: str):\n        if self.name == "":\n            raise ValueError("PurePosixPath has an empty name")\n        if suffix != "" and (not suffix.startswith(".")\n                             or "/" in suffix):\n            raise ValueError("Invalid suffix " + repr(suffix))\n        return self.with_name(self.stem + suffix)\n\n    def relative_to(self, other: str, walk_up: bool = False):\n        other_s = _normalize(str(other))\n        if self._s == other_s:\n            return PurePosixPath(".")\n        prefix = other_s if other_s.endswith("/") else other_s + "/"\n        if other_s == ".":\n            if self.is_absolute():\n                raise ValueError(repr(self._s)\n                                 + " is not in the subpath of \'.\'")\n            return PurePosixPath(self._s)\n        if self._s.startswith(prefix):\n            return PurePosixPath(self._s[len(prefix):])\n        if walk_up:\n            # count components to walk up from other to common prefix\n            self_parts = self.parts\n            other_parts = PurePosixPath(other_s).parts\n            common = 0\n            while common < len(self_parts) and common < len(other_parts) \\\n                    and self_parts[common] == other_parts[common]:\n                common += 1\n            ups = len(other_parts) - common\n            rest = self_parts[common:]\n            pieces: list[str] = []\n            for _i in range(ups):\n                pieces.append("..")\n            for part in rest:\n                if part not in ("/", "//"):\n                    pieces.append(part)\n            if len(pieces) == 0:\n                return PurePosixPath(".")\n            return PurePosixPath("/".join(pieces))\n        raise ValueError(repr(self._s) + " is not in the subpath of "\n                         + repr(other_s))\n\n    def is_relative_to(self, other: str):\n        try:\n            self.relative_to(other)\n            return True\n        except ValueError:\n            return False\n\n    def match(self, pattern: str):\n        # Match against the rightmost parts, CPython-style for the\n        # common cases (no ** crossing except a leading **/).\n        pat_parts = [p for p in pattern.split("/") if p not in ("", ".")]\n        name_parts = [p for p in self.parts if p not in ("/", "//")]\n        if len(pat_parts) > 0 and pat_parts[0] == "**":\n            pat_parts = pat_parts[1:]\n            if len(pat_parts) == 0:\n                return True\n            for start in range(len(name_parts)):\n                if self._match_parts(name_parts[start:], pat_parts):\n                    return True\n            return False\n        if len(pat_parts) > len(name_parts):\n            return False\n        return self._match_parts(\n            name_parts[len(name_parts) - len(pat_parts):], pat_parts)\n\n    def _match_parts(self, name_parts: list, pat_parts: list):\n        if len(name_parts) != len(pat_parts):\n            return False\n        for name, pattern in zip(name_parts, pat_parts):\n            if not _glob_match(name, pattern):\n                return False\n        return True\n\n\nclass PathInfo:\n    # Cached file-type info (pathlib.types.PathInfo, 3.14);\n    # one stat/lstat snapshot, taken lazily on first use.\n    def __init__(self, path: str = None):\n        self._path = None if path is None else str(path)\n        self._stat = None\n        self._lstat = None\n        self._tried = False\n\n    def _load(self):\n        if self._tried:\n            return\n        self._tried = True\n        if self._path is None:\n            return\n        try:\n            self._lstat = os.lstat(self._path)\n        except OSError:\n            self._lstat = None\n            return\n        try:\n            self._stat = os.stat(self._path)\n        except OSError:\n            self._stat = None\n\n    def exists(self, *, follow_symlinks: bool = True):\n        self._load()\n        if follow_symlinks:\n            return self._stat is not None\n        return self._lstat is not None\n\n    def is_dir(self, *, follow_symlinks: bool = True):\n        self._load()\n        st = self._stat if follow_symlinks else self._lstat\n        return st is not None and (st[0] & 61440) == 16384\n\n    def is_file(self, *, follow_symlinks: bool = True):\n        self._load()\n        st = self._stat if follow_symlinks else self._lstat\n        return st is not None and (st[0] & 61440) == 32768\n\n    def is_symlink(self):\n        self._load()\n        return self._lstat is not None \\\n            and (self._lstat[0] & 61440) == 40960\n\n\nclass PosixPath(PurePosixPath):\n    def __repr__(self):\n        return "PosixPath(" + repr(self._s) + ")"\n\n    def __truediv__(self, other: str):\n        return PosixPath(_join_str(self._s, str(other)))\n\n    def joinpath(self, *args: str):\n        result = self._s\n        for arg in args:\n            result = _join_str(result, str(arg))\n        return PosixPath(result)\n\n    @property\n    def parent(self):\n        if self._s in ("/", "//"):\n            return PosixPath(self._s)\n        if "/" not in self._s:\n            return PosixPath(".")\n        head = self._s.rpartition("/")[0]\n        if head == "":\n            head = "/"\n        return PosixPath(head)\n\n    @property\n    def parents(self):\n        result: list = []\n        current = self.parent\n        while True:\n            result.append(current)\n            parent = current.parent\n            if parent._s == current._s:\n                break\n            current = parent\n        return result\n\n    def with_name(self, name: str):\n        if self.name == "":\n            raise ValueError("PosixPath has an empty name")\n        if "/" in name or name in ("", ".", ".."):\n            raise ValueError("Invalid name " + repr(name))\n        parent = self.parent._s\n        if parent == ".":\n            return PosixPath(name)\n        return PosixPath(_join_str(parent, name))\n\n    def with_stem(self, stem: str):\n        return self.with_name(stem + self.suffix)\n\n    def with_suffix(self, suffix: str):\n        if self.name == "":\n            raise ValueError("PosixPath has an empty name")\n        if suffix != "" and (not suffix.startswith(".")\n                             or "/" in suffix):\n            raise ValueError("Invalid suffix " + repr(suffix))\n        return self.with_name(self.stem + suffix)\n\n    def relative_to(self, other: str, walk_up: bool = False):\n        result = PurePosixPath(self._s).relative_to(other, walk_up)\n        return PosixPath(result._s)\n\n    @classmethod\n    def cwd(cls):\n        return PosixPath(os.getcwd())\n\n    @classmethod\n    def home(cls):\n        return PosixPath(os.path.expanduser("~"))\n\n    @property\n    def info(self):\n        return PathInfo(self._s)\n\n    def exists(self):\n        return os.path.exists(self._s)\n\n    def is_file(self):\n        return os.path.isfile(self._s)\n\n    def is_dir(self):\n        return os.path.isdir(self._s)\n\n    def is_symlink(self):\n        return os.path.islink(self._s)\n\n    def is_mount(self):\n        return self._s == "/" or self._s == "//"\n\n    def stat(self):\n        return StatResult(os.stat(self._s), self._s)\n\n    def lstat(self):\n        return StatResult(os.lstat(self._s), self._s)\n\n    def open(self, mode: str = "r", buffering: int = -1,\n             encoding: str = None, errors: str = None,\n             newline: str = None):\n        # Text mode only (documented); binary via read/write_bytes.\n        if "b" in mode:\n            raise ValueError(\n                "pyaot: Path.open() binary mode is not supported; "\n                "use read_bytes()/write_bytes()")\n        return open(self._s, mode)\n\n    def read_text(self, encoding: str = None, errors: str = None,\n                  newline: str = None):\n        f = open(self._s, "r")\n        data = f.read()\n        f.close()\n        return data\n\n    def write_text(self, data: str, encoding: str = None,\n                   errors: str = None, newline: str = None):\n        f = open(self._s, "w")\n        f.write(data)\n        f.close()\n        return len(data)\n\n    def read_bytes(self):\n        f = open(self._s, "rb")\n        data = f.read()\n        f.close()\n        return data\n\n    def write_bytes(self, data: bytes):\n        f = open(self._s, "wb")\n        f.write(data)\n        f.close()\n        return len(data)\n\n    def mkdir(self, mode: int = 511, parents: bool = False,\n              exist_ok: bool = False):\n        if parents:\n            os.makedirs(self._s, exist_ok=exist_ok)\n        elif exist_ok and os.path.isdir(self._s):\n            pass\n        else:\n            os.mkdir(self._s)\n\n    def touch(self, mode: int = 438, exist_ok: bool = True):\n        if os.path.exists(self._s):\n            if not exist_ok:\n                raise FileExistsError(\n                    "[Errno 17] File exists: " + repr(self._s))\n            os.utime(self._s)\n        else:\n            f = open(self._s, "a")\n            f.close()\n\n    def unlink(self, missing_ok: bool = False):\n        if missing_ok and not os.path.exists(self._s) \\\n                and not os.path.islink(self._s):\n            return\n        os.unlink(self._s)\n\n    def rmdir(self):\n        os.rmdir(self._s)\n\n    def rename(self, target: str):\n        os.rename(self._s, str(target))\n        return PosixPath(str(target))\n\n    def replace(self, target: str):\n        os.replace(self._s, str(target))\n        return PosixPath(str(target))\n\n    def symlink_to(self, target: str, target_is_directory: bool = False):\n        os.symlink(str(target), self._s)\n\n    def readlink(self):\n        return PosixPath(os.readlink(self._s))\n\n    def resolve(self, strict: bool = False):\n        if strict and not os.path.exists(self._s):\n            raise FileNotFoundError(\n                "[Errno 2] No such file or directory: " + repr(self._s))\n        return PosixPath(os.path.realpath(self._s))\n\n    def absolute(self):\n        if self.is_absolute():\n            return PosixPath(self._s)\n        return PosixPath(os.getcwd() + "/" + self._s)\n\n    def expanduser(self):\n        return PosixPath(os.path.expanduser(self._s))\n\n    def samefile(self, other: str):\n        mine = os.stat(self._s)\n        theirs = os.stat(str(other))\n        return mine[1] == theirs[1] and mine[2] == theirs[2]\n\n    def chmod(self, mode: int):\n        os.chmod(self._s, mode)\n\n    def iterdir(self):\n        result: list[PosixPath] = []\n        for name in os.listdir(self._s):\n            result.append(PosixPath(_join_str(self._s, name)))\n        result.sort(key=lambda p: p._s)\n        return result\n\n    def glob(self, pattern: str):\n        result: list[PosixPath] = []\n        self._glob_into(pattern.split("/"), self._s, result)\n        result.sort(key=lambda p: p._s)\n        return result\n\n    def rglob(self, pattern: str):\n        return self.glob("**/" + pattern)\n\n    def _glob_into(self, segments: list[str], base: str, result: list[PosixPath]):\n        if not segments:\n            result.append(PosixPath(base))\n            return\n        segment = segments[0]\n        rest = segments[1:]\n        if segment == "**":\n            # zero directories\n            self._glob_into(rest, base, result)\n            # one or more directories\n            if os.path.isdir(base):\n                for name in _glob_listdir(base):\n                    child = _join_str(base, name)\n                    if os.path.isdir(child) and not os.path.islink(child):\n                        self._glob_into(segments, child, result)\n            return\n        if "*" in segment or "?" in segment or "[" in segment:\n            if not os.path.isdir(base):\n                return\n            for name in _glob_listdir(base):\n                if _glob_match(name, segment):\n                    child = _join_str(base, name)\n                    if rest:\n                        if os.path.isdir(child):\n                            self._glob_into(rest, child, result)\n                    else:\n                        result.append(PosixPath(child))\n            return\n        child = _join_str(base, segment)\n        if rest:\n            if os.path.isdir(child):\n                self._glob_into(rest, child, result)\n        elif os.path.exists(child) or os.path.islink(child):\n            result.append(PosixPath(child))\n\n\nclass Path(PosixPath):\n    pass\n\n\nclass PurePath(PurePosixPath):\n    pass\n\n\nclass PureWindowsPath:\n    def __init__(self, *args: str):\n        raise NotImplementedError(\n            "pyaot: pathlib Windows paths are not supported "\n            "(POSIX only)")\n\n\nclass WindowsPath:\n    def __init__(self, *args: str):\n        raise NotImplementedError(\n            "pyaot: pathlib Windows paths are not supported "\n            "(POSIX only)")\n'
 
 _DATETIME = '# datetime subset (embedded pyaot shim).\n# Supported: timedelta, date, time, datetime, tzinfo, timezone\n# (fixed offset), arithmetic, comparisons, isoformat/fromisoformat,\n# strftime (via time shim), timestamp/fromtimestamp, now/today/\n# utcnow, astimezone for fixed-offset tzinfo.\n# Limits: strptime supports %Y %m %d %H %M %S %f %z %Z %j %p %I\n# %a %A %b %B %% only; no zoneinfo/DST rules (astimezone() with no\n# argument uses the local offset from time.localtime); fold is\n# stored but does not affect conversions.\nimport time as _time\n\nMINYEAR = 1\nMAXYEAR = 9999\n\n\ndef _is_leap(year: int):\n    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)\n\n\ndef _days_in_month(year: int, month: int):\n    if month == 2:\n        return 29 if _is_leap(year) else 28\n    if month in (4, 6, 9, 11):\n        return 30\n    return 31\n\n\ndef _days_before_year(year: int):\n    y = year - 1\n    return y * 365 + y // 4 - y // 100 + y // 400\n\n\ndef _days_before_month(year: int, month: int):\n    total = 0\n    m = 1\n    while m < month:\n        total += _days_in_month(year, m)\n        m += 1\n    return total\n\n\ndef _ymd_to_ordinal(year: int, month: int, day: int):\n    return (_days_before_year(year) + _days_before_month(year, month)\n            + day)\n\n\ndef _ordinal_to_ymd(ordinal: int):\n    # ordinal 1 = 0001-01-01\n    year = (ordinal - 1) // 366 + 1\n    while _days_before_year(year + 1) < ordinal:\n        year += 1\n    while _days_before_year(year) >= ordinal:\n        year -= 1\n    day_of_year = ordinal - _days_before_year(year)\n    month = 1\n    while day_of_year > _days_in_month(year, month):\n        day_of_year -= _days_in_month(year, month)\n        month += 1\n    return (year, month, day_of_year)\n\n\ndef _check_date(year: int, month: int, day: int):\n    if not 1 <= year <= 9999:\n        raise ValueError("year " + str(year) + " is out of range")\n    if not 1 <= month <= 12:\n        raise ValueError("month must be in 1..12")\n    if not 1 <= day <= _days_in_month(year, month):\n        raise ValueError("day is out of range for month")\n\n\ndef _check_time(hour: int, minute: int, second: int, microsecond: int):\n    if not 0 <= hour <= 23:\n        raise ValueError("hour must be in 0..23")\n    if not 0 <= minute <= 59:\n        raise ValueError("minute must be in 0..59")\n    if not 0 <= second <= 59:\n        raise ValueError("second must be in 0..59")\n    if not 0 <= microsecond <= 999999:\n        raise ValueError("microsecond must be in 0..999999")\n\n\ndef _format_offset(offset_seconds: int):\n    sign = "+" if offset_seconds >= 0 else "-"\n    total = abs(offset_seconds)\n    hours = total // 3600\n    minutes = (total % 3600) // 60\n    seconds = total % 60\n    result = sign + "%02d:%02d" % (hours, minutes)\n    if seconds:\n        result += ":%02d" % seconds\n    return result\n\n\nclass tzinfo:\n    def utcoffset(self, dt):\n        return None\n\n    def dst(self, dt):\n        return None\n\n    def tzname(self, dt):\n        return None\n\n    def fromutc(self, dt):\n        raise NotImplementedError(\n            "tzinfo.fromutc() must be overridden")\n\n\nclass timedelta:\n    def __init__(self, days: float = 0, seconds: float = 0,\n                 microseconds: float = 0, milliseconds: float = 0,\n                 minutes: float = 0, hours: float = 0,\n                 weeks: float = 0):\n        # Split whole days first so timedelta.max/min do not\n        # overflow 64-bit microseconds.\n        day_float = days + weeks * 7\n        whole_days = int(day_float)\n        frac_seconds = (day_float - whole_days) * 86400\n        total_us = int(round(\n            (frac_seconds + hours * 3600 + minutes * 60 + seconds)\n            * 1000000 + milliseconds * 1000 + microseconds))\n        day_us = 86400 * 1000000\n        extra_days = total_us // day_us\n        remainder = total_us - extra_days * day_us\n        self._days = whole_days + extra_days\n        self._seconds = remainder // 1000000\n        self._microseconds = remainder % 1000000\n        if not -999999999 <= self._days <= 999999999:\n            raise OverflowError(\n                "days=" + str(self._days)\n                + "; must have magnitude <= 999999999")\n\n    @property\n    def days(self):\n        return self._days\n\n    @property\n    def seconds(self):\n        return self._seconds\n\n    @property\n    def microseconds(self):\n        return self._microseconds\n\n    def total_seconds(self):\n        return ((self._days * 86400 + self._seconds)\n                + self._microseconds / 1000000.0)\n\n    def _total_us(self):\n        return ((self._days * 86400 + self._seconds) * 1000000\n                + self._microseconds)\n\n    def __add__(self, other: timedelta):\n        return timedelta(microseconds=self._total_us()\n                         + other._total_us())\n\n    def __sub__(self, other: timedelta):\n        return timedelta(microseconds=self._total_us()\n                         - other._total_us())\n\n    def __mul__(self, other: float):\n        return timedelta(microseconds=int(round(\n            self._total_us() * other)))\n\n    def __rmul__(self, other: float):\n        return timedelta(microseconds=int(round(\n            self._total_us() * other)))\n\n    def __truediv__(self, other: float):\n        return timedelta(microseconds=int(round(\n            self._total_us() / other)))\n\n    def __truediv_timedelta(self, other: timedelta):\n        return self._total_us() / other._total_us()\n\n    def __floordiv__(self, other: timedelta):\n        return self._total_us() // other._total_us()\n\n    def __mod__(self, other: timedelta):\n        return timedelta(microseconds=self._total_us()\n                         % other._total_us())\n\n    def __neg__(self):\n        return timedelta(microseconds=-self._total_us())\n\n    def __pos__(self):\n        return timedelta(microseconds=self._total_us())\n\n    def __abs__(self):\n        return timedelta(microseconds=abs(self._total_us()))\n\n    def __bool__(self):\n        return self._days != 0 or self._seconds != 0 \\\n            or self._microseconds != 0\n\n    def _cmp(self, other: timedelta):\n        if self._days != other._days:\n            return -1 if self._days < other._days else 1\n        if self._seconds != other._seconds:\n            return -1 if self._seconds < other._seconds else 1\n        if self._microseconds != other._microseconds:\n            return -1 if self._microseconds < other._microseconds else 1\n        return 0\n\n    def __eq__(self, other: timedelta):\n        return self._cmp(other) == 0\n\n    def __lt__(self, other: timedelta):\n        return self._cmp(other) < 0\n\n    def __le__(self, other: timedelta):\n        return self._cmp(other) <= 0\n\n    def __gt__(self, other: timedelta):\n        return self._cmp(other) > 0\n\n    def __ge__(self, other: timedelta):\n        return self._cmp(other) >= 0\n\n    def __hash__(self):\n        return hash((self._days, self._seconds, self._microseconds))\n\n    def __str__(self):\n        hours = self._seconds // 3600\n        minutes = (self._seconds % 3600) // 60\n        seconds = self._seconds % 60\n        result = ""\n        if self._days:\n            result += str(self._days) + " day"\n            if abs(self._days) != 1:\n                result += "s"\n            result += ", "\n        result += str(hours) + ":%02d:%02d" % (minutes, seconds)\n        if self._microseconds:\n            result += ".%06d" % self._microseconds\n        return result\n\n    def __repr__(self):\n        parts: list[str] = []\n        if self._days:\n            parts.append("days=" + str(self._days))\n        if self._seconds:\n            parts.append("seconds=" + str(self._seconds))\n        if self._microseconds:\n            parts.append("microseconds=" + str(self._microseconds))\n        if not parts:\n            parts.append("0")\n        return "datetime.timedelta(" + ", ".join(parts) + ")"\n\n\ntimedelta.min = timedelta(days=-999999999)\ntimedelta.max = timedelta(days=999999999, hours=23, minutes=59,\n                          seconds=59, microseconds=999999)\ntimedelta.resolution = timedelta(microseconds=1)\n\n\nclass timezone(tzinfo):\n    def __init__(self, offset: timedelta, name: str = None):\n        total = offset.total_seconds()\n        if not -86400 < total < 86400:\n            raise ValueError(\n                "offset must be a timedelta strictly between "\n                "-timedelta(hours=24) and timedelta(hours=24).")\n        self._offset = offset\n        self._name = name\n\n    def utcoffset(self, dt):\n        return self._offset\n\n    def dst(self, dt):\n        return None\n\n    def tzname(self, dt):\n        if self._name is not None:\n            return self._name\n        offset_seconds = int(self._offset.total_seconds())\n        if offset_seconds == 0:\n            return "UTC"\n        return "UTC" + _format_offset(offset_seconds)\n\n    def fromutc(self, dt: datetime):\n        return dt + self._offset\n\n    def __str__(self):\n        return self.tzname(None)\n\n    def __eq__(self, other: timezone):\n        return self._offset == other._offset\n\n    def __hash__(self):\n        return hash(self._offset)\n\n    def __repr__(self):\n        if self._offset.total_seconds() == 0:\n            return "datetime.timezone.utc"\n        return ("datetime.timezone(" + repr(self._offset) + ")")\n\n\ntimezone.utc = timezone(timedelta(0))\n\n\nclass IsoCalendarDate:\n    def __init__(self, year: int, week: int, weekday: int):\n        self.year = year\n        self.week = week\n        self.weekday = weekday\n\n    def __getitem__(self, index: int):\n        return [self.year, self.week, self.weekday][index]\n\n    def __len__(self):\n        return 3\n\n    def __eq__(self, other: IsoCalendarDate):\n        return (self.year == other.year and self.week == other.week\n                and self.weekday == other.weekday)\n\n    def __repr__(self):\n        return ("datetime.IsoCalendarDate(year=" + str(self.year)\n                + ", week=" + str(self.week)\n                + ", weekday=" + str(self.weekday) + ")")\n\n\nclass date:\n    def __init__(self, year: int, month: int, day: int):\n        _check_date(year, month, day)\n        self._year = year\n        self._month = month\n        self._day = day\n\n    @property\n    def year(self):\n        return self._year\n\n    @property\n    def month(self):\n        return self._month\n\n    @property\n    def day(self):\n        return self._day\n\n    @classmethod\n    def today(cls):\n        parts = _time.localtime()\n        return date(parts[0], parts[1], parts[2])\n\n    @classmethod\n    def fromtimestamp(cls, timestamp: float):\n        parts = _time.localtime(timestamp)\n        return date(parts[0], parts[1], parts[2])\n\n    @classmethod\n    def fromordinal(cls, ordinal: int):\n        if not 1 <= ordinal <= 3652059:\n            raise ValueError("ordinal must be >= 1")\n        year, month, day = _ordinal_to_ymd(ordinal)\n        return date(year, month, day)\n\n    @classmethod\n    def fromisoformat(cls, date_string: str):\n        text = date_string.strip()\n        if len(text) == 8 and text.isdigit():\n            return date(int(text[0:4]), int(text[4:6]), int(text[6:8]))\n        parts = text.split("-")\n        if len(parts) != 3:\n            raise ValueError("Invalid isoformat string: "\n                             + repr(date_string))\n        return date(int(parts[0]), int(parts[1]), int(parts[2]))\n\n    def toordinal(self):\n        return _ymd_to_ordinal(self._year, self._month, self._day)\n\n    def weekday(self):\n        return (self.toordinal() - 1) % 7\n\n    def isoweekday(self):\n        return self.weekday() + 1\n\n    def isocalendar(self):\n        # ISO year/week/day via the Thursday rule\n        ordinal = self.toordinal()\n        thursday = ordinal + (3 - self.weekday())\n        iso_year = _ordinal_to_ymd(thursday)[0]\n        jan1 = _ymd_to_ordinal(iso_year, 1, 1)\n        week = (thursday - jan1) // 7 + 1\n        return IsoCalendarDate(iso_year, week, self.isoweekday())\n\n    def isoformat(self):\n        return "%04d-%02d-%02d" % (self._year, self._month, self._day)\n\n    def __str__(self):\n        return self.isoformat()\n\n    def __repr__(self):\n        return ("datetime.date(" + str(self._year) + ", "\n                + str(self._month) + ", " + str(self._day) + ")")\n\n    def ctime(self):\n        return _time.asctime(self.timetuple())\n\n    def timetuple(self):\n        return (self._year, self._month, self._day, 0, 0, 0,\n                self.weekday(),\n                self.toordinal() - _days_before_year(self._year), -1)\n\n    def strftime(self, format: str):\n        return _time.strftime(format, self.timetuple())\n\n    def replace(self, year: int = -1, month: int = -1, day: int = -1):\n        return date(self._year if year < 0 else year,\n                    self._month if month < 0 else month,\n                    self._day if day < 0 else day)\n\n    def __add__(self, other: timedelta):\n        return date.fromordinal(self.toordinal() + other.days)\n\n    def __sub__(self, other: timedelta):\n        return date.fromordinal(self.toordinal() - other.days)\n\n    def __sub_date(self, other: date):\n        return timedelta(days=self.toordinal() - other.toordinal())\n\n    def __sub_datetime(self, other):\n        raise TypeError(\n            "unsupported operand type(s) for -: \'datetime.date\' "\n            "and \'datetime.datetime\'")\n\n    def __eq__(self, other: date):\n        return self.toordinal() == other.toordinal()\n\n    def __lt__(self, other: date):\n        return self.toordinal() < other.toordinal()\n\n    def __le__(self, other: date):\n        return self.toordinal() <= other.toordinal()\n\n    def __gt__(self, other: date):\n        return self.toordinal() > other.toordinal()\n\n    def __ge__(self, other: date):\n        return self.toordinal() >= other.toordinal()\n\n    def __hash__(self):\n        return hash(self.toordinal())\n\n\ndate.min = date(1, 1, 1)\ndate.max = date(9999, 12, 31)\ndate.resolution = timedelta(days=1)\n\n\nclass time:\n    def __init__(self, hour: int = 0, minute: int = 0,\n                 second: int = 0, microsecond: int = 0,\n                 tzinfo: timezone = None, fold: int = 0):\n        _check_time(hour, minute, second, microsecond)\n        if fold not in (0, 1):\n            raise ValueError("fold must be either 0 or 1")\n        self._hour = hour\n        self._minute = minute\n        self._second = second\n        self._microsecond = microsecond\n        self._tzinfo = tzinfo\n        self._fold = fold\n\n    @property\n    def hour(self):\n        return self._hour\n\n    @property\n    def minute(self):\n        return self._minute\n\n    @property\n    def second(self):\n        return self._second\n\n    @property\n    def microsecond(self):\n        return self._microsecond\n\n    @property\n    def tzinfo(self):\n        return self._tzinfo\n\n    @property\n    def fold(self):\n        return self._fold\n\n    def utcoffset(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.utcoffset(None)\n\n    def dst(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.dst(None)\n\n    def tzname(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.tzname(None)\n\n    def isoformat(self, timespec: str = "auto"):\n        result = "%02d:%02d:%02d" % (self._hour, self._minute,\n                                     self._second)\n        if timespec == "auto":\n            if self._microsecond:\n                result += ".%06d" % self._microsecond\n        elif timespec == "microseconds":\n            result += ".%06d" % self._microsecond\n        elif timespec == "milliseconds":\n            result += ".%03d" % (self._microsecond // 1000)\n        elif timespec == "seconds":\n            pass\n        elif timespec == "minutes":\n            result = result[:5]\n        elif timespec == "hours":\n            result = result[:2]\n        else:\n            raise ValueError("Unknown timespec value")\n        offset = self.utcoffset()\n        if offset is not None:\n            result += _format_offset(int(offset.total_seconds()))\n        return result\n\n    def __str__(self):\n        return self.isoformat()\n\n    def __repr__(self):\n        parts: list[str] = [str(self._hour), str(self._minute)]\n        if self._second or self._microsecond:\n            parts.append(str(self._second))\n        if self._microsecond:\n            parts.append(str(self._microsecond))\n        result = "datetime.time(" + ", ".join(parts)\n        if self._tzinfo is not None:\n            result += ", tzinfo=" + repr(self._tzinfo)\n        return result + ")"\n\n    def strftime(self, format: str):\n        return time_module_strftime(format, self)\n\n    def replace(self, hour: int = -1, minute: int = -1,\n                second: int = -1, microsecond: int = -1,\n                tzinfo: timezone = None, fold: int = -1):\n        # tzinfo=None keeps the existing tzinfo (documented: cannot\n        # clear tzinfo via replace in this shim)\n        return time(self._hour if hour < 0 else hour,\n                    self._minute if minute < 0 else minute,\n                    self._second if second < 0 else second,\n                    self._microsecond if microsecond < 0 else microsecond,\n                    self._tzinfo if tzinfo is None else tzinfo,\n                    self._fold if fold < 0 else fold)\n\n    @classmethod\n    def fromisoformat(cls, time_string: str):\n        parsed = _parse_iso_time(time_string.strip())\n        return time(parsed[0], parsed[1], parsed[2], parsed[3],\n                    parsed[4])\n\n    def _cmp_key(self):\n        offset = self.utcoffset()\n        base = ((self._hour * 60 + self._minute) * 60 + self._second) \\\n            * 1000000 + self._microsecond\n        if offset is None:\n            return base\n        return base - int(offset.total_seconds()) * 1000000\n\n    def __eq__(self, other: time):\n        return self._cmp_key() == other._cmp_key() \\\n            and (self.utcoffset() is None) == (other.utcoffset() is None)\n\n    def __lt__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() < other._cmp_key()\n\n    def __le__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() <= other._cmp_key()\n\n    def __gt__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() > other._cmp_key()\n\n    def __ge__(self, other: time):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware times")\n        return self._cmp_key() >= other._cmp_key()\n\n    def __hash__(self):\n        return hash(self._cmp_key())\n\n\ntime.min = time(0, 0, 0)\ntime.max = time(23, 59, 59, 999999)\ntime.resolution = timedelta(microseconds=1)\n\n\ndef time_module_strftime(format: str, t: time):\n    parts = (2000, 1, 1, t.hour, t.minute, t.second, 5, 1, -1)\n    return _time.strftime(format, parts)\n\n\ndef _parse_iso_time(text: str):\n    # returns (hour, minute, second, microsecond, tzinfo)\n    tz: timezone = None\n    body = text\n    if body.endswith("Z") or body.endswith("z"):\n        tz = timezone.utc\n        body = body[:-1]\n    else:\n        # offset sign after the time part\n        for i in range(len(body) - 1, 0, -1):\n            if body[i] in "+-":\n                offset_text = body[i:]\n                body = body[:i]\n                sign = 1 if offset_text[0] == "+" else -1\n                digits = offset_text[1:].replace(":", "")\n                if len(digits) == 2:\n                    digits += "00"\n                oh = int(digits[0:2])\n                om = int(digits[2:4]) if len(digits) >= 4 else 0\n                osec = int(digits[4:6]) if len(digits) >= 6 else 0\n                tz = timezone(timedelta(\n                    seconds=sign * (oh * 3600 + om * 60 + osec)))\n                break\n    microsecond = 0\n    if "." in body:\n        body, _sep, frac = body.partition(".")\n        frac = (frac + "000000")[:6]\n        microsecond = int(frac)\n    if ":" in body:\n        fields = body.split(":")\n        hour = int(fields[0])\n        minute = int(fields[1]) if len(fields) > 1 else 0\n        second = int(fields[2]) if len(fields) > 2 else 0\n    else:\n        digits = body\n        hour = int(digits[0:2])\n        minute = int(digits[2:4]) if len(digits) >= 4 else 0\n        second = int(digits[4:6]) if len(digits) >= 6 else 0\n    return (hour, minute, second, microsecond, tz)\n\n\nclass datetime(date):\n    def __init__(self, year: int, month: int, day: int,\n                 hour: int = 0, minute: int = 0, second: int = 0,\n                 microsecond: int = 0, tzinfo: timezone = None,\n                 fold: int = 0):\n        super().__init__(year, month, day)\n        _check_time(hour, minute, second, microsecond)\n        if fold not in (0, 1):\n            raise ValueError("fold must be either 0 or 1")\n        self._hour = hour\n        self._minute = minute\n        self._second = second\n        self._microsecond = microsecond\n        self._tzinfo = tzinfo\n        self._fold = fold\n\n    @property\n    def hour(self):\n        return self._hour\n\n    @property\n    def minute(self):\n        return self._minute\n\n    @property\n    def second(self):\n        return self._second\n\n    @property\n    def microsecond(self):\n        return self._microsecond\n\n    @property\n    def tzinfo(self):\n        return self._tzinfo\n\n    @property\n    def fold(self):\n        return self._fold\n\n    @classmethod\n    def now(cls, tz: timezone = None):\n        stamp = _time.time()\n        if tz is None:\n            parts = _time.localtime(stamp)\n            micro = int((stamp - int(stamp)) * 1000000)\n            return datetime(parts[0], parts[1], parts[2], parts[3],\n                            parts[4], parts[5], micro)\n        return datetime.fromtimestamp(stamp, tz)\n\n    @classmethod\n    def utcnow(cls):\n        parts = _time.gmtime()\n        stamp = _time.time()\n        micro = int((stamp - int(stamp)) * 1000000)\n        return datetime(parts[0], parts[1], parts[2], parts[3],\n                        parts[4], parts[5], micro)\n\n    @classmethod\n    def today(cls):\n        return datetime.now()\n\n    @classmethod\n    def fromtimestamp(cls, timestamp: float, tz: timezone = None):\n        micro = int(round((timestamp - int(timestamp)) * 1000000))\n        if micro == 1000000:\n            timestamp += 1\n            micro = 0\n        if timestamp < 0 and micro:\n            micro = 1000000 - micro\n        if tz is None:\n            parts = _time.localtime(timestamp)\n            return datetime(parts[0], parts[1], parts[2], parts[3],\n                            parts[4], parts[5], micro)\n        offset = int(tz.utcoffset(None).total_seconds())\n        parts = _time.gmtime(timestamp + offset)\n        return datetime(parts[0], parts[1], parts[2], parts[3],\n                        parts[4], parts[5], micro, tz)\n\n    @classmethod\n    def utcfromtimestamp(cls, timestamp: float):\n        return _utcfromtimestamp(timestamp)\n\n    @classmethod\n    def combine(cls, day: date, tm: time, tzinfo: timezone = None):\n        tz = tzinfo if tzinfo is not None else tm.tzinfo\n        return datetime(day.year, day.month, day.day, tm.hour,\n                        tm.minute, tm.second, tm.microsecond, tz,\n                        tm.fold)\n\n    @classmethod\n    def fromisoformat(cls, date_string: str):\n        text = date_string.strip()\n        # split date and time at T or space\n        sep_index = -1\n        for i in range(len(text)):\n            if text[i] in "T ":\n                sep_index = i\n                break\n        if sep_index < 0:\n            d = date.fromisoformat(text)\n            return datetime(d.year, d.month, d.day)\n        d = date.fromisoformat(text[:sep_index])\n        parsed = _parse_iso_time(text[sep_index + 1:])\n        return datetime(d.year, d.month, d.day, parsed[0], parsed[1],\n                        parsed[2], parsed[3], parsed[4])\n\n    @classmethod\n    def strptime(cls, date_string: str, format: str):\n        parts = _time.strptime(date_string, format)\n        return datetime(parts[0], parts[1], parts[2], parts[3],\n                        parts[4], parts[5])\n\n    def date(self):\n        return date(self._year, self._month, self._day)\n\n    def time(self):\n        return time(self._hour, self._minute, self._second,\n                    self._microsecond)\n\n    def timetz(self):\n        return time(self._hour, self._minute, self._second,\n                    self._microsecond, self._tzinfo, self._fold)\n\n    def utcoffset(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.utcoffset(self)\n\n    def dst(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.dst(self)\n\n    def tzname(self):\n        if self._tzinfo is None:\n            return None\n        return self._tzinfo.tzname(self)\n\n    def _epoch_seconds(self):\n        days = self.toordinal() - _ymd_to_ordinal(1970, 1, 1)\n        return (days * 86400 + self._hour * 3600 + self._minute * 60\n                + self._second)\n\n    def timestamp(self):\n        offset = self.utcoffset()\n        if offset is not None:\n            return (self._epoch_seconds()\n                    - offset.total_seconds()\n                    + self._microsecond / 1000000.0)\n        # naive: interpret as local time\n        parts = (self._year, self._month, self._day, self._hour,\n                 self._minute, self._second, self.weekday(),\n                 self.toordinal() - _days_before_year(self._year), -1)\n        return _time.mktime(parts) + self._microsecond / 1000000.0\n\n    def astimezone(self, tz: timezone = None):\n        if self._tzinfo is None:\n            stamp = self.timestamp()\n            if tz is None:\n                return datetime.fromtimestamp(stamp).astimezone()\n            return datetime.fromtimestamp(stamp, tz)\n        stamp = self.timestamp()\n        if tz is None:\n            parts = _time.localtime(stamp)\n            # local offset\n            utc_parts = _time.gmtime(stamp)\n            local_epoch = _ymd_to_ordinal(parts[0], parts[1], parts[2])\n            utc_epoch = _ymd_to_ordinal(utc_parts[0], utc_parts[1],\n                                        utc_parts[2])\n            offset_seconds = ((local_epoch - utc_epoch) * 86400\n                              + (parts[3] - utc_parts[3]) * 3600\n                              + (parts[4] - utc_parts[4]) * 60\n                              + (parts[5] - utc_parts[5]))\n            local_tz = timezone(timedelta(seconds=offset_seconds))\n            return datetime(parts[0], parts[1], parts[2], parts[3],\n                            parts[4], parts[5], self._microsecond,\n                            local_tz)\n        return datetime.fromtimestamp(stamp, tz)\n\n    def isoformat(self, sep: str = "T", timespec: str = "auto"):\n        result = self.date().isoformat() + sep + "%02d:%02d:%02d" % (\n            self._hour, self._minute, self._second)\n        if timespec == "auto":\n            if self._microsecond:\n                result += ".%06d" % self._microsecond\n        elif timespec == "microseconds":\n            result += ".%06d" % self._microsecond\n        elif timespec == "milliseconds":\n            result += ".%03d" % (self._microsecond // 1000)\n        elif timespec == "seconds":\n            pass\n        elif timespec == "minutes":\n            result = result[:len(result) - 3]\n        elif timespec == "hours":\n            result = result[:len(result) - 6]\n        else:\n            raise ValueError("Unknown timespec value")\n        offset = self.utcoffset()\n        if offset is not None:\n            result += _format_offset(int(offset.total_seconds()))\n        return result\n\n    def __str__(self):\n        return self.isoformat(sep=" ")\n\n    def __repr__(self):\n        parts: list[str] = [str(self._year), str(self._month),\n                            str(self._day)]\n        if self._hour or self._minute or self._second \\\n                or self._microsecond:\n            parts.append(str(self._hour))\n            parts.append(str(self._minute))\n            if self._second or self._microsecond:\n                parts.append(str(self._second))\n            if self._microsecond:\n                parts.append(str(self._microsecond))\n        result = "datetime.datetime(" + ", ".join(parts)\n        if self._tzinfo is not None:\n            result += ", tzinfo=" + repr(self._tzinfo)\n        return result + ")"\n\n    def ctime(self):\n        return _time.asctime(self.timetuple())\n\n    def timetuple(self):\n        offset = self.utcoffset()\n        dst = -1\n        if offset is not None:\n            dst = 0\n        return (self._year, self._month, self._day, self._hour,\n                self._minute, self._second, self.weekday(),\n                self.toordinal() - _days_before_year(self._year), dst)\n\n    def utctimetuple(self):\n        if self._tzinfo is None:\n            return self.timetuple()\n        utc = self.astimezone(timezone.utc)\n        return (utc.year, utc.month, utc.day, utc.hour, utc.minute,\n                utc.second, utc.weekday(),\n                utc.toordinal() - _days_before_year(utc.year), 0)\n\n    def strftime(self, format: str):\n        result = _time.strftime(format, self.timetuple())\n        # %z / %Z for aware datetimes (time shim leaves them empty\n        # or local); patch them here.\n        offset = self.utcoffset()\n        if "%z" in format:\n            if offset is None:\n                ztext = ""\n            else:\n                total = int(offset.total_seconds())\n                sign = "+" if total >= 0 else "-"\n                total = abs(total)\n                ztext = sign + "%02d%02d" % (total // 3600,\n                                             (total % 3600) // 60)\n            result = result.replace("%z", ztext)\n        if "%Z" in format:\n            name = self.tzname()\n            result = result.replace("%Z", name if name else "")\n        if "%f" in format:\n            result = result.replace("%f", "%06d" % self._microsecond)\n        return result\n\n    def replace(self, year: int = -1, month: int = -1, day: int = -1,\n                hour: int = -1, minute: int = -1, second: int = -1,\n                microsecond: int = -1, tzinfo: timezone = None,\n                fold: int = -1):\n        # tzinfo=None keeps existing tzinfo (documented limitation)\n        return datetime(\n            self._year if year < 0 else year,\n            self._month if month < 0 else month,\n            self._day if day < 0 else day,\n            self._hour if hour < 0 else hour,\n            self._minute if minute < 0 else minute,\n            self._second if second < 0 else second,\n            self._microsecond if microsecond < 0 else microsecond,\n            self._tzinfo if tzinfo is None else tzinfo,\n            self._fold if fold < 0 else fold)\n\n    def _total_us(self):\n        return (self.toordinal() * 86400 * 1000000\n                + ((self._hour * 60 + self._minute) * 60 + self._second)\n                * 1000000 + self._microsecond)\n\n    def __add__(self, other: timedelta):\n        total = self._total_us() + other._total_us()\n        return _datetime_from_us(total, self._tzinfo)\n\n    def __sub__(self, other: timedelta):\n        return _datetime_from_us(self._total_us() - other._total_us(),\n                                 self._tzinfo)\n\n    def __sub_datetime(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t subtract offset-naive and "\n                            "offset-aware datetimes")\n        return timedelta(microseconds=self._cmp_us() - other._cmp_us())\n\n    def __sub_date(self, other: date):\n        raise TypeError(\n            "unsupported operand type(s) for -: \'datetime.datetime\' "\n            "and \'datetime.date\'")\n\n    def __eq__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            return False\n        return self._cmp_us() == other._cmp_us()\n\n    def _cmp_us(self):\n        offset = self.utcoffset()\n        total = self._total_us()\n        if offset is not None:\n            total -= int(offset.total_seconds()) * 1000000\n        return total\n\n    def __lt__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() < other._cmp_us()\n\n    def __le__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() <= other._cmp_us()\n\n    def __gt__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() > other._cmp_us()\n\n    def __ge__(self, other: datetime):\n        if (self.utcoffset() is None) != (other.utcoffset() is None):\n            raise TypeError("can\'t compare offset-naive and "\n                            "offset-aware datetimes")\n        return self._cmp_us() >= other._cmp_us()\n\n    def __hash__(self):\n        return hash(self._cmp_us())\n\n\ndef _utcfromtimestamp(timestamp: float):\n    parts = _time.gmtime(timestamp)\n    micro = int(round((timestamp - int(timestamp)) * 1000000))\n    if timestamp < 0 and micro:\n        micro = 1000000 - micro\n    return datetime(parts[0], parts[1], parts[2], parts[3], parts[4],\n                    parts[5], micro)\n\n\ndef _datetime_from_us(total_us: int, tz: timezone):\n    day_us = 86400 * 1000000\n    ordinal = total_us // day_us\n    remainder = total_us - ordinal * day_us\n    year, month, day = _ordinal_to_ymd(ordinal)\n    seconds = remainder // 1000000\n    micro = remainder % 1000000\n    return datetime(year, month, day, seconds // 3600,\n                    (seconds % 3600) // 60, seconds % 60, micro, tz)\n\n\ndatetime.min = datetime(1, 1, 1)\ndatetime.max = datetime(9999, 12, 31, 23, 59, 59, 999999)\ndatetime.resolution = timedelta(microseconds=1)\n'
 
@@ -3815,7 +3815,6 @@ _ARGPARSE = '# argparse subset (embedded pyaot shim).\n# Supported: ArgumentPars
 
 _INSPECT = '# inspect subset (embedded pyaot shim).\n# Compiled programs have no runtime function/class objects beyond\n# type names, so most introspection is not statically knowable:\n# signature()/getsource()/currentframe() raise clear errors\n# instead of returning invented data. isclass() works for builtin\n# type values (int, str, ...); passing a user function/class as a\n# value is a compile-time error in pyaot generally.\n\n\nclass Parameter:\n    POSITIONAL_ONLY = 0\n    POSITIONAL_OR_KEYWORD = 1\n    VAR_POSITIONAL = 2\n    KEYWORD_ONLY = 3\n    VAR_KEYWORD = 4\n    empty = None\n\n    def __init__(self, name: str, kind: int, default: str = None,\n                 annotation: str = None):\n        self.name = name\n        self.kind = kind\n        self.default = default\n        self.annotation = annotation\n\n    def __repr__(self):\n        return self.name\n\n\nclass Signature:\n    empty = None\n\n    def __init__(self, parameters: list[Parameter] = None,\n                 return_annotation: str = None):\n        self.parameters: dict[str, Parameter] = {}\n        if parameters is not None:\n            for parameter in parameters:\n                self.parameters[parameter.name] = parameter\n        self.return_annotation = return_annotation\n\n    def __str__(self):\n        parts: list[str] = []\n        for parameter in self.parameters.values():\n            parts.append(parameter.name)\n        return "(" + ", ".join(parts) + ")"\n\n\ndef isclass(object) -> bool:\n    return True\n\n\ndef isfunction(object) -> bool:\n    return False\n\n\ndef ismethod(object) -> bool:\n    return False\n\n\ndef isbuiltin(object) -> bool:\n    return False\n\n\ndef ismodule(object) -> bool:\n    return False\n\n\ndef iscoroutinefunction(object) -> bool:\n    return False\n\n\ndef isasyncgenfunction(object) -> bool:\n    return False\n\n\ndef isgeneratorfunction(object) -> bool:\n    return False\n\n\ndef signature(obj, follow_wrapped: bool = True) -> Any:\n    raise TypeError(\n        "pyaot: inspect.signature() is not supported "\n        "(no runtime function objects in compiled programs)")\n\n\ndef getfullargspec(func) -> Any:\n    raise TypeError(\n        "pyaot: inspect.getfullargspec() is not supported "\n        "(no runtime function objects in compiled programs)")\n\n\ndef getsource(object) -> Any:\n    raise OSError(\n        "pyaot: inspect.getsource() is not supported "\n        "(source is not available in compiled programs)")\n\n\ndef getsourcelines(object) -> Any:\n    raise OSError(\n        "pyaot: inspect.getsourcelines() is not supported "\n        "(source is not available in compiled programs)")\n\n\ndef currentframe() -> Any:\n    raise NotImplementedError(\n        "pyaot: inspect.currentframe() is not supported "\n        "(no frame objects in compiled programs)")\n\n\ndef stack(context: int = 1) -> Any:\n    raise NotImplementedError(\n        "pyaot: inspect.stack() is not supported "\n        "(no frame objects in compiled programs)")\n\n\ndef getmembers(object, predicate=None) -> Any:\n    raise TypeError(\n        "pyaot: inspect.getmembers() is not supported "\n        "(no runtime objects in compiled programs)")\n'
 
-_THREADING = '# threading subset (embedded pyaot shim).\n# Compiled programs are single-threaded. Lock/RLock/Event/\n# Semaphore implement their single-threaded semantics exactly.\n# Thread.start() raises RuntimeError instead of faking\n# concurrency; Event.wait() with no timeout on an unset event\n# raises RuntimeError instead of deadlocking forever.\nimport os\n\n\nclass Lock:\n    def __init__(self):\n        self._locked = False\n\n    def acquire(self, blocking: bool = True, timeout: float = -1):\n        if self._locked:\n            if blocking:\n                raise RuntimeError(\n                    "pyaot: deadlock acquiring Lock in a "\n                    "single-threaded program")\n            return False\n        self._locked = True\n        return True\n\n    def release(self):\n        if not self._locked:\n            raise RuntimeError("release unlocked lock")\n        self._locked = False\n\n    def locked(self):\n        return self._locked\n\n    def __enter__(self):\n        return self.acquire()\n\n    def __exit__(self, exc_type: str, exc_val: str, exc_tb: str):\n        self.release()\n        return False\n\n\nclass RLock:\n    def __init__(self):\n        self._count = 0\n\n    def acquire(self, blocking: bool = True, timeout: float = -1):\n        self._count += 1\n        return True\n\n    def release(self):\n        if self._count == 0:\n            raise RuntimeError("cannot release un-acquired lock")\n        self._count -= 1\n\n    def locked(self):\n        return self._count > 0\n\n    def _is_owned(self):\n        return self._count > 0\n\n    def __enter__(self):\n        return self.acquire()\n\n    def __exit__(self, exc_type: str, exc_val: str, exc_tb: str):\n        self.release()\n        return False\n\n\nclass Event:\n    def __init__(self):\n        self._flag = False\n\n    def set(self):\n        self._flag = True\n\n    def clear(self):\n        self._flag = False\n\n    def is_set(self):\n        return self._flag\n\n    def isSet(self):\n        return self._flag\n\n    def wait(self, timeout: float = -1):\n        if self._flag:\n            return True\n        if timeout < 0:\n            raise RuntimeError(\n                "pyaot: Event.wait() would deadlock in a "\n                "single-threaded program")\n        return False\n\n\nclass Semaphore:\n    def __init__(self, value: int = 1):\n        if value < 0:\n            raise ValueError("semaphore initial value must be >= 0")\n        self._value = value\n\n    def acquire(self, blocking: bool = True, timeout: float = -1):\n        if self._value == 0:\n            if blocking and timeout < 0:\n                raise RuntimeError(\n                    "pyaot: deadlock acquiring Semaphore in a "\n                    "single-threaded program")\n            return False\n        self._value -= 1\n        return True\n\n    def release(self, n: int = 1):\n        self._value += n\n\n    def __enter__(self):\n        return self.acquire()\n\n    def __exit__(self, exc_type: str, exc_val: str, exc_tb: str):\n        self.release()\n        return False\n\n\nclass BoundedSemaphore(Semaphore):\n    def __init__(self, value: int = 1):\n        super().__init__(value)\n        self._initial = value\n\n    def release(self, n: int = 1):\n        if self._value + n > self._initial:\n            raise ValueError(\n                "Semaphore released too many times")\n        self._value += n\n\n\nclass Thread:\n    def __init__(self, group=None, target=None, name: str = None,\n                 args: tuple = (), kwargs: dict = None,\n                 daemon: bool = False):\n        self.name = name if name is not None else "Thread-1"\n        self.daemon = daemon\n        self.ident: int = None\n        self._started = False\n\n    def start(self):\n        raise RuntimeError(\n            "pyaot: threading.Thread.start() is not supported "\n            "(compiled programs are single-threaded; "\n            "concurrency is not faked)")\n\n    def run(self):\n        pass\n\n    def join(self, timeout: float = -1):\n        if not self._started:\n            raise RuntimeError("cannot join thread before it is started")\n\n    def is_alive(self):\n        return False\n\n    def isAlive(self):\n        return False\n\n    def setDaemon(self, daemonic: bool):\n        self.daemon = daemonic\n\n    def isDaemon(self):\n        return self.daemon\n\n    def getName(self):\n        return self.name\n\n    def setName(self, name: str):\n        self.name = name\n\n    def __repr__(self):\n        return ("<Thread(" + self.name + ", initial)>")\n\n\nclass Timer(Thread):\n    def __init__(self, interval: float, function=None,\n                 args: tuple = (), kwargs: dict = None):\n        super().__init__(name="Timer")\n        self.interval = interval\n\n    def cancel(self):\n        pass\n\n\n_main_thread = Thread(name="MainThread")\n\n\ndef current_thread():\n    return _main_thread\n\n\ndef main_thread():\n    return _main_thread\n\n\ndef active_count():\n    return 1\n\n\ndef enumerate():\n    return [_main_thread]\n\n\ndef get_ident():\n    return os.getpid()\n\n\ndef get_native_id():\n    return os.getpid()\n\n\ndef stack_size(size: int = 0):\n    if size != 0:\n        raise ValueError(\n            "pyaot: threading.stack_size() cannot be set "\n            "(single-threaded)")\n    return 0\n'
 
 
 _SHUTIL = r'''# shutil subset (embedded pyaot shim).
@@ -15773,13 +15772,7 @@ class TemporaryDirectory:
                 raise
 '''
 
-_EMAIL = r'''
-# email subset (embedded pyaot shim, standalone only; under
-# --ffi the real stdlib package is used).  Only the submodules
-# email.utils and email.message (basic) are provided; importing
-# other email.* submodules raises ModuleNotFoundError standalone.
-__all__: list = []
-'''
+_EMAIL = '# email subset (embedded pyaot shim, standalone only; under\n# --ffi the real stdlib package is used).  Submodules:\n# message, policy, parser, feedparser, generator, header,\n# headerregistry, charset, encoders, contentmanager,\n# iterators, utils, errors, base64mime, quoprimime, mime.*.\nfrom typing import Any\n\nfrom email import policy as _policy_module\nfrom email.parser import BytesParser, Parser\n\n__all__ = ["message_from_string", "message_from_bytes",\n           "message_from_file", "message_from_binary_file"]\n\n\ndef message_from_string(s: str, _class: Any = None, *,\n                        policy: Any = None) -> Any:\n    if policy is None:\n        policy = _policy_module.compat32\n    return Parser(_class, policy=policy).parsestr(s)\n\n\ndef message_from_bytes(s: bytes, _class: Any = None, *,\n                       policy: Any = None) -> Any:\n    if policy is None:\n        policy = _policy_module.compat32\n    return BytesParser(_class, policy=policy).parsebytes(s)\n\n\ndef message_from_file(fp: Any, _class: Any = None, *,\n                      policy: Any = None) -> Any:\n    if policy is None:\n        policy = _policy_module.compat32\n    return Parser(_class, policy=policy).parse(fp)\n\n\ndef message_from_binary_file(fp: Any, _class: Any = None, *,\n                             policy: Any = None) -> Any:\n    if policy is None:\n        policy = _policy_module.compat32\n    return BytesParser(_class, policy=policy).parse(fp)\n'
 
 _EMAIL_UTILS = r'''
 # email.utils subset (embedded pyaot shim, standalone only;
@@ -16009,211 +16002,7 @@ def make_msgid(idstring: Any = None, domain: Any = None) -> str:
     return "<" + unique + "@" + domain + ">"
 '''
 
-_EMAIL_MESSAGE = r'''
-# email.message subset (embedded pyaot shim, standalone only;
-# under --ffi the real stdlib module is used).  Basic Message:
-# header storage (case-insensitive lookup, multi-value), payload
-# get/set, walk/is_multipart for list payloads, as_string.
-# Full MIME parsing/generation is not provided standalone.
-from typing import Any
-
-__all__ = ["Message"]
-
-
-class Message:
-    def __init__(self, policy: Any = None):
-        self._names: Any = []
-        self._values: Any = []
-        self._payload: Any = None
-        self.policy: Any = policy
-        self.preamble: Any = None
-        self.epilogue: Any = None
-        self.defects: Any = []
-
-    def __setitem__(self, name: str, value: str) -> None:
-        self._names.append(name)
-        self._values.append(value)
-
-    def __getitem__(self, name: str) -> Any:
-        return self.get(name)
-
-    def __delitem__(self, name: str) -> None:
-        lower = name.lower()
-        names: Any = []
-        values: Any = []
-        for index in range(len(self._names)):
-            if self._names[index].lower() != lower:
-                names.append(self._names[index])
-                values.append(self._values[index])
-        self._names = names
-        self._values = values
-
-    def __contains__(self, name: str) -> bool:
-        lower = name.lower()
-        for n in self._names:
-            if n.lower() == lower:
-                return True
-        return False
-
-    def __len__(self) -> int:
-        return len(self._names)
-
-    def __iter__(self):
-        return list(self._names)
-
-    def keys(self) -> Any:
-        return list(self._names)
-
-    def values(self) -> Any:
-        return list(self._values)
-
-    def items(self) -> Any:
-        result: Any = []
-        for index in range(len(self._names)):
-            result.append((self._names[index],
-                           self._values[index]))
-        return result
-
-    def get(self, name: str, failobj: Any = None) -> Any:
-        lower = name.lower()
-        for index in range(len(self._names)):
-            if self._names[index].lower() == lower:
-                return self._values[index]
-        return failobj
-
-    def get_all(self, name: str, failobj: Any = None) -> Any:
-        lower = name.lower()
-        result: Any = []
-        for index in range(len(self._names)):
-            if self._names[index].lower() == lower:
-                result.append(self._values[index])
-        return result if result else failobj
-
-    def add_header(self, name: str, value: str,
-                   **params: dict[str, Any]) -> None:
-        parts = [value]
-        for key in params:
-            parts.append(key.replace("_", "-") + '="'
-                         + str(params[key]) + '"')
-        self[name] = "; ".join(parts)
-
-    def replace_header(self, name: str, value: str) -> None:
-        lower = name.lower()
-        found = False
-        names: Any = []
-        values: Any = []
-        for index in range(len(self._names)):
-            if self._names[index].lower() == lower:
-                if not found:
-                    names.append(self._names[index])
-                    values.append(value)
-                    found = True
-            else:
-                names.append(self._names[index])
-                values.append(self._values[index])
-        if not found:
-            raise KeyError(name)
-        self._names = names
-        self._values = values
-
-    def get_payload(self, i: Any = None, decode: bool = False) -> Any:
-        if i is None:
-            return self._payload
-        return self._payload[i]
-
-    def set_payload(self, payload: Any,
-                    charset: Any = None) -> None:
-        self._payload = payload
-
-    def is_multipart(self) -> bool:
-        return isinstance(self._payload, list)
-
-    def attach(self, payload: Any) -> None:
-        if self._payload is None:
-            self._payload = []
-        self._payload.append(payload)
-
-    def walk(self) -> Any:
-        yield self
-        if self.is_multipart():
-            for part in self._payload:
-                for sub in part.walk():
-                    yield sub
-
-    def get_content_type(self) -> str:
-        value = self.get("Content-Type", "text/plain")
-        return value.split(";")[0].strip().lower()
-
-    def get_content_maintype(self) -> str:
-        return self.get_content_type().split("/")[0]
-
-    def get_content_subtype(self) -> str:
-        parts = self.get_content_type().split("/")
-        return parts[1] if len(parts) > 1 else ""
-
-    def get_params(self, failobj: Any = None,
-                   header: str = "content-type",
-                   unquote: bool = True) -> Any:
-        value = self.get(header)
-        if value is None:
-            return failobj
-        parts = value.split(";")
-        result: Any = [(parts[0].strip().lower(), "")]
-        for part in parts[1:]:
-            if "=" in part:
-                key, _sep, val = part.partition("=")
-                val = val.strip()
-                if unquote and len(val) >= 2 and \
-                        val[0] == '"' and val[-1] == '"':
-                    val = val[1:-1]
-                result.append((key.strip().lower(), val))
-        return result
-
-    def get_param(self, param: str, failobj: Any = None,
-                  header: str = "content-type",
-                  unquote: bool = True) -> Any:
-        params = self.get_params(None, header, unquote)
-        if params is None:
-            return failobj
-        for pair in params[1:]:
-            if pair[0] == param.lower():
-                return pair[1]
-        return failobj
-
-    def get_filename(self, failobj: Any = None) -> Any:
-        name = self.get_param("filename", None,
-                              "content-disposition")
-        if name is not None:
-            return name
-        return self.get_param("name", failobj)
-
-    def get_charset(self) -> Any:
-        return self.get_param("charset")
-
-    def set_charset(self, charset: Any) -> None:
-        self.replace_header(
-            "Content-Type",
-            self.get_content_type() + '; charset="'
-            + str(charset) + '"')
-
-    def as_string(self, unixfrom: bool = False,
-                  maxheaderlen: int = 0,
-                  policy: Any = None) -> str:
-        lines: Any = []
-        for index in range(len(self._names)):
-            lines.append(self._names[index] + ": "
-                         + self._values[index])
-        lines.append("")
-        if self.is_multipart():
-            for part in self._payload:
-                lines.append(part.as_string())
-        elif self._payload is not None:
-            lines.append(str(self._payload))
-        return "\n".join(lines)
-
-    def __str__(self) -> str:
-        return self.as_string()
-'''
+_EMAIL_MESSAGE = '# email.message subset (embedded pyaot shim, standalone only;\n# under --ffi the real stdlib module is used).\n#\n# Message (compat32) and EmailMessage/MIMEPart (EmailPolicy):\n# header storage with policy store/fetch parsing, payload\n# get/set with base64/quoted-printable decoding, multipart\n# walk/iter_parts/iter_attachments/get_body, set_content /\n# add_alternative / add_attachment / add_related /\n# make_alternative/mixed/related, as_string/as_bytes with\n# policy folding.  Limits: header values fetched under\n# EmailPolicy are str subclasses (CPython address headers are\n# not); boundary generation is deterministic-looking random\n# like CPython\'s but not identical; set_content supports\n# text, bytes, EmailMessage and (maintype/subtype) forms.\nimport base64\nimport os\nimport re\nfrom typing import Any\n\nfrom email import policy as _policy_module\nfrom email.headerregistry import _split_params\n\n__all__ = ["Message", "EmailMessage", "MIMEPart"]\n\n\ndef _qp_decode_bytes(data: bytes) -> bytes:\n    out: Any = bytearray()\n    index = 0\n    while index < len(data):\n        byte = data[index]\n        if byte == 61:  # =\n            if index + 2 < len(data) and \\\n                    data[index + 1:index + 3].strip(b"\\r\\n") == b"":\n                # soft line break\n                index += 3\n                continue\n            if index + 2 < len(data):\n                try:\n                    out.append(int(\n                        data[index + 1:index + 3].decode(\n                            "ascii"), 16))\n                    index += 3\n                    continue\n                except Exception:\n                    pass\n            out.append(byte)\n            index += 1\n        else:\n            out.append(byte)\n            index += 1\n    return bytes(out)\n\n\ndef _qp_encode_bytes(data: bytes) -> bytes:\n    out: Any = []\n    line_len = 0\n    for byte in data:\n        if byte == 10:\n            out.append(b"\\n")\n            line_len = 0\n            continue\n        if 33 <= byte <= 126 and byte != 61:\n            chunk = bytes([byte])\n        elif byte in (9, 32):\n            chunk = bytes([byte])\n        else:\n            chunk = ("=%02X" % byte).encode("ascii")\n        if line_len + len(chunk) > 75:\n            out.append(b"=\\n")\n            line_len = 0\n        out.append(chunk)\n        line_len += len(chunk)\n    return b"".join(out)\n\n\ndef _b64_encode_lines(data: bytes) -> str:\n    encoded = base64.b64encode(data).decode("ascii")\n    lines: Any = []\n    for index in range(0, len(encoded), 76):\n        lines.append(encoded[index:index + 76])\n    return "\\n".join(lines)\n\n\ndef _make_boundary() -> str:\n    number = int.from_bytes(os.urandom(8), "little")\n    return "===============%d==" % number\n\n\nclass Message:\n    def __init__(self, policy: Any = None):\n        self._names: Any = []\n        self._values: Any = []\n        self._payload: Any = None\n        if policy is None:\n            policy = _policy_module.compat32\n        self.policy: Any = policy\n        self.preamble: Any = None\n        self.epilogue: Any = None\n        self.defects: Any = []\n        self._unixfrom: Any = None\n        self._charset: Any = None\n        self._default_type = "text/plain"\n\n    # -- unixfrom / charset / default type -------------------\n    def get_unixfrom(self) -> Any:\n        return self._unixfrom\n\n    def set_unixfrom(self, unixfrom: Any) -> None:\n        self._unixfrom = unixfrom\n\n    def get_charset(self) -> Any:\n        return self._charset\n\n    def set_charset(self, charset: Any) -> None:\n        self._charset = charset\n        if charset is None:\n            return\n        self.set_param("charset", str(charset))\n\n    def get_default_type(self) -> str:\n        return self._default_type\n\n    def set_default_type(self, ctype: str) -> None:\n        self._default_type = ctype\n\n    # -- header mapping protocol -----------------------------\n    def __setitem__(self, name: str, value: Any) -> None:\n        stored_name, stored_value = \\\n            self.policy.header_store_parse(name, value)\n        self._names.append(stored_name)\n        self._values.append(stored_value)\n\n    def __getitem__(self, name: str) -> Any:\n        return self.get(name)\n\n    def __delitem__(self, name: str) -> None:\n        lower = name.lower()\n        names: Any = []\n        values: Any = []\n        for index in range(len(self._names)):\n            if self._names[index].lower() != lower:\n                names.append(self._names[index])\n                values.append(self._values[index])\n        self._names = names\n        self._values = values\n\n    def __contains__(self, name: str) -> bool:\n        lower = name.lower()\n        for n in self._names:\n            if n.lower() == lower:\n                return True\n        return False\n\n    def __len__(self) -> int:\n        return len(self._names)\n\n    def __iter__(self) -> Any:\n        return iter(list(self._names))\n\n    def keys(self) -> Any:\n        return list(self._names)\n\n    def values(self) -> Any:\n        result: Any = []\n        for index in range(len(self._names)):\n            result.append(self.policy.header_fetch_parse(\n                self._names[index], self._values[index]))\n        return result\n\n    def items(self) -> Any:\n        result: Any = []\n        for index in range(len(self._names)):\n            result.append((self._names[index],\n                           self.policy.header_fetch_parse(\n                               self._names[index],\n                               self._values[index])))\n        return result\n\n    def raw_items(self) -> Any:\n        result: Any = []\n        for index in range(len(self._names)):\n            result.append((self._names[index],\n                           str(self._values[index])))\n        return result\n\n    def get(self, name: str, failobj: Any = None) -> Any:\n        lower = name.lower()\n        for index in range(len(self._names)):\n            if self._names[index].lower() == lower:\n                return self.policy.header_fetch_parse(\n                    self._names[index], self._values[index])\n        return failobj\n\n    def get_all(self, name: str, failobj: Any = None) -> Any:\n        lower = name.lower()\n        result: Any = []\n        for index in range(len(self._names)):\n            if self._names[index].lower() == lower:\n                result.append(self.policy.header_fetch_parse(\n                    self._names[index], self._values[index]))\n        return result if result else failobj\n\n    def add_header(self, name: str, value: str,\n                   **params: Any) -> None:\n        parts = [value]\n        for key in params:\n            parts.append(key.replace("_", "-") + \'="\'\n                         + str(params[key]) + \'"\')\n        self[name] = "; ".join(parts)\n\n    def replace_header(self, name: str, value: Any) -> None:\n        lower = name.lower()\n        found = False\n        names: Any = []\n        values: Any = []\n        for index in range(len(self._names)):\n            if self._names[index].lower() == lower:\n                if not found:\n                    _n, stored = self.policy.header_store_parse(\n                        self._names[index], value)\n                    names.append(self._names[index])\n                    values.append(stored)\n                    found = True\n            else:\n                names.append(self._names[index])\n                values.append(self._values[index])\n        if not found:\n            raise KeyError(name)\n        self._names = names\n        self._values = values\n\n    def clear(self) -> None:\n        self._names = []\n        self._values = []\n\n    def clear_content(self) -> None:\n        for name in ("Content-Type", "Content-Transfer-Encoding",\n                     "MIME-Version", "Content-Disposition"):\n            if name in self:\n                del self[name]\n        self._payload = None\n\n    # -- payload ---------------------------------------------\n    def get_payload(self, i: Any = None,\n                    decode: bool = False) -> Any:\n        if i is not None:\n            return self._payload[i]\n        if not decode:\n            return self._payload\n        if self.is_multipart():\n            return None\n        payload = self._payload\n        if payload is None:\n            return None\n        if isinstance(payload, Message):\n            return None\n        cte = self.get("Content-Transfer-Encoding", "")\n        cte = str(cte).strip().lower()\n        if isinstance(payload, bytes):\n            raw = payload\n        else:\n            raw = str(payload).encode("utf-8", "surrogateescape")\n        if cte == "base64":\n            cleaned = re.sub(rb"\\s+", b"", raw)\n            try:\n                return base64.b64decode(cleaned)\n            except Exception:\n                return raw\n        if cte in ("quoted-printable", "x-uuencode"):\n            return _qp_decode_bytes(raw)\n        return raw\n\n    def set_payload(self, payload: Any,\n                    charset: Any = None) -> None:\n        self._payload = payload\n        if charset is not None:\n            self.set_charset(charset)\n\n    def is_multipart(self) -> bool:\n        return isinstance(self._payload, list)\n\n    def attach(self, payload: Any) -> None:\n        if self._payload is None:\n            self._payload = []\n        elif not isinstance(self._payload, list):\n            raise TypeError(\n                "Attach is not valid on a non-multipart payload")\n        self._payload.append(payload)\n\n    def walk(self) -> Any:\n        yield self\n        if self.is_multipart():\n            for part in self._payload:\n                for sub in part.walk():\n                    yield sub\n        elif isinstance(self._payload, Message):\n            for sub in self._payload.walk():\n                yield sub\n\n    # -- content type helpers --------------------------------\n    def get_content_type(self) -> str:\n        value = self.get("Content-Type")\n        if value is None:\n            return self._default_type\n        main, _params = _split_params(str(value))\n        main = main.strip().lower()\n        if "/" not in main:\n            return self._default_type\n        return main\n\n    def get_content_maintype(self) -> str:\n        return self.get_content_type().split("/")[0]\n\n    def get_content_subtype(self) -> str:\n        parts = self.get_content_type().split("/")\n        return parts[1] if len(parts) > 1 else ""\n\n    def get_params(self, failobj: Any = None,\n                   header: str = "content-type",\n                   unquote: bool = True) -> Any:\n        value = self.get(header)\n        if value is None:\n            return failobj\n        main, params = _split_params(str(value))\n        result: Any = [(main.strip().lower(), "")]\n        for key in params:\n            result.append((key, params[key]))\n        return result\n\n    def get_param(self, param: str, failobj: Any = None,\n                  header: str = "content-type",\n                  unquote: bool = True) -> Any:\n        params = self.get_params(None, header, unquote)\n        if params is None:\n            return failobj\n        for pair in params[1:]:\n            if pair[0] == param.lower():\n                return pair[1]\n        return failobj\n\n    def set_param(self, param: str, value: Any,\n                  header: str = "Content-Type",\n                  requote: bool = True,\n                  charset: Any = None, language: Any = "") -> None:\n        current = self.get(header)\n        if current is None:\n            if header.lower() == "content-type":\n                current = self._default_type\n            else:\n                raise KeyError(header)\n        main, params = _split_params(str(current))\n        if value is None:\n            if param.lower() in params:\n                del params[param.lower()]\n        else:\n            params[param.lower()] = str(value)\n        parts = [main.strip()]\n        for key in params:\n            val = params[key]\n            if requote and re.search(r"[^A-Za-z0-9!#$&.+^_`|~-]",\n                                     val) is not None:\n                val = \'"\' + val.replace(\'"\', \'\\\\"\') + \'"\'\n            parts.append(key + "=" + val)\n        new_value = "; ".join(parts)\n        if header in self:\n            self.replace_header(header, new_value)\n        else:\n            self[header] = new_value\n\n    def del_param(self, param: str,\n                  header: str = "content-type",\n                  requote: bool = True) -> None:\n        if self.get(header) is None:\n            return\n        self.set_param(param, None, header, requote)\n\n    def set_type(self, ctype: str,\n                 header: str = "Content-Type",\n                 requote: bool = True) -> None:\n        current = self.get(header)\n        params: Any = {}\n        if current is not None:\n            _main, params = _split_params(str(current))\n        parts = [ctype]\n        for key in params:\n            parts.append(key + \'="\' + params[key] + \'"\')\n        new_value = "; ".join(parts)\n        if header in self:\n            self.replace_header(header, new_value)\n        else:\n            self[header] = new_value\n\n    def get_boundary(self, failobj: Any = None) -> Any:\n        return self.get_param("boundary", failobj)\n\n    def set_boundary(self, boundary: str) -> None:\n        self.set_param("boundary", boundary)\n\n    def get_filename(self, failobj: Any = None) -> Any:\n        name = self.get_param("filename", None,\n                              "content-disposition")\n        if name is not None:\n            return name\n        return self.get_param("name", failobj)\n\n    def get_content_charset(self, failobj: Any = None) -> Any:\n        charset = self.get_param("charset", failobj)\n        if charset is not None:\n            return str(charset).lower()\n        return failobj\n\n    def get_charsets(self, failobj: Any = None) -> Any:\n        result: Any = []\n        for part in self.walk():\n            result.append(part.get_content_charset(failobj))\n        return result\n\n    def get_content_disposition(self) -> Any:\n        value = self.get("Content-Disposition")\n        if value is None:\n            return None\n        main, _params = _split_params(str(value))\n        return main.strip().lower()\n\n    def is_attachment(self) -> bool:\n        return self.get_content_disposition() == "attachment"\n\n    # -- generation ------------------------------------------\n    def as_string(self, unixfrom: bool = False,\n                  maxheaderlen: int = 0,\n                  policy: Any = None) -> str:\n        if policy is None:\n            policy = self.policy\n        linesep = policy.linesep\n        out: Any = []\n        if unixfrom and self._unixfrom:\n            out.append(self._unixfrom + linesep)\n        for index in range(len(self._names)):\n            name = self._names[index]\n            value = str(self._values[index])\n            # For multipart, ensure a boundary exists.\n            out.append(policy.fold(name, value))\n        out.append(linesep)\n        if self.is_multipart():\n            boundary = self.get_boundary()\n            if boundary is None:\n                boundary = _make_boundary()\n            if self.preamble:\n                out.append(self.preamble + linesep)\n            for part in self._payload:\n                out.append("--" + boundary + linesep)\n                out.append(part.as_string(policy=policy))\n                if not out[-1].endswith(linesep):\n                    out.append(linesep)\n            out.append("--" + boundary + "--" + linesep)\n            if self.epilogue:\n                out.append(self.epilogue)\n                if not self.epilogue.endswith(linesep):\n                    out.append(linesep)\n        elif isinstance(self._payload, Message):\n            out.append(self._payload.as_string(policy=policy))\n        elif self._payload is not None:\n            payload = self._payload\n            if isinstance(payload, bytes):\n                payload = payload.decode("utf-8",\n                                         "surrogateescape")\n            text = str(payload)\n            if linesep != "\\n":\n                text = text.replace("\\n", linesep)\n            out.append(text)\n        return "".join(out)\n\n    def as_bytes(self, unixfrom: bool = False,\n                 policy: Any = None) -> bytes:\n        if policy is None:\n            policy = self.policy\n        text = self.as_string(unixfrom=unixfrom, policy=policy)\n        encoding = "utf-8" if policy.utf8 else "ascii"\n        return text.encode(encoding, "surrogateescape")\n\n    def __str__(self) -> str:\n        return self.as_string()\n\n    def __bytes__(self) -> bytes:\n        return self.as_bytes()\n\n\nclass MIMEPart(Message):\n    def __init__(self, policy: Any = None):\n        if policy is None:\n            policy = _policy_module.default\n        super().__init__(policy)\n\n    # -- content manager -------------------------------------\n    def get_content(self, *args: Any, **kwargs: Any) -> Any:\n        if self.is_multipart():\n            raise TypeError(\n                "get_content() is not valid on multipart")\n        if isinstance(self._payload, Message):\n            return self._payload\n        raw = self.get_payload(decode=True)\n        if raw is None:\n            raw = b""\n        maintype = self.get_content_maintype()\n        if maintype == "text":\n            charset = self.get_content_charset() or "us-ascii"\n            errors = kwargs.get("errors", "replace")\n            try:\n                return raw.decode(charset, errors)\n            except Exception:\n                return raw.decode("utf-8", "replace")\n        if self.get_content_type() == "message/rfc822":\n            return self._payload\n        return raw\n\n    def set_content(self, content: Any, *args: Any,\n                    **kwargs: Any) -> None:\n        # set_content(str) / set_content(bytes, maintype=,\n        # subtype=, filename=) / set_content(EmailMessage) /\n        # set_content(str, subtype=\'html\')\n        maintype = kwargs.get("maintype")\n        subtype = kwargs.get("subtype")\n        filename = kwargs.get("filename")\n        charset = kwargs.get("charset", "utf-8")\n        disposition = kwargs.get("disposition")\n        cte = kwargs.get("cte")\n        params = kwargs.get("params")\n        headers = kwargs.get("headers")\n        if args:\n            # Positional maintype/subtype (rare).\n            if maintype is None and len(args) > 0:\n                maintype = args[0]\n            if subtype is None and len(args) > 1:\n                subtype = args[1]\n        self.clear_content()\n        if isinstance(content, Message):\n            if maintype is None:\n                maintype = "message"\n                subtype = "rfc822"\n            self["Content-Type"] = maintype + "/" + subtype\n            self._payload = content\n        elif isinstance(content, str):\n            if maintype is None:\n                maintype = "text"\n            if subtype is None:\n                subtype = "plain"\n            self["Content-Type"] = (maintype + "/" + subtype\n                                    + \'; charset="\' + charset\n                                    + \'"\')\n            raw = content.encode(charset)\n            try:\n                content.encode("ascii")\n                encoding = cte or "7bit"\n            except Exception:\n                encoding = cte or "base64"\n            self["Content-Transfer-Encoding"] = encoding\n            if encoding == "base64":\n                self._payload = _b64_encode_lines(raw) + "\\n"\n            elif encoding == "quoted-printable":\n                self._payload = _qp_encode_bytes(raw).decode(\n                    "ascii")\n                if not self._payload.endswith("\\n"):\n                    self._payload += "\\n"\n            else:\n                text = content\n                if not text.endswith("\\n"):\n                    text += "\\n"\n                self._payload = text\n        else:\n            raw = bytes(content)\n            if maintype is None:\n                maintype = "application"\n            if subtype is None:\n                subtype = "octet-stream"\n            self["Content-Type"] = maintype + "/" + subtype\n            encoding = cte or "base64"\n            self["Content-Transfer-Encoding"] = encoding\n            if encoding == "base64":\n                self._payload = _b64_encode_lines(raw) + "\\n"\n            elif encoding == "quoted-printable":\n                self._payload = _qp_encode_bytes(raw).decode(\n                    "ascii") + "\\n"\n            else:\n                self._payload = raw\n        if params:\n            for key in params:\n                self.set_param(key, params[key])\n        if filename is not None or disposition is not None:\n            disp = disposition or "attachment"\n            value = disp\n            if filename is not None:\n                value += \'; filename="\' + filename + \'"\'\n            self["Content-Disposition"] = value\n        if "MIME-Version" not in self:\n            self["MIME-Version"] = "1.0"\n        if headers:\n            for pair in headers:\n                self[pair[0]] = pair[1]\n\n    def add_alternative(self, content: Any, *args: Any,\n                        **kwargs: Any) -> None:\n        part = MIMEPart(self.policy)\n        part.set_content(content, *args, **kwargs)\n        if self.get_content_type() == "multipart/alternative" \\\n                and self.is_multipart():\n            self.attach(part)\n            return\n        # Wrap current content + new part in alternative.\n        old = MIMEPart(self.policy)\n        self._move_content_to(old)\n        self.clear_content()\n        self["MIME-Version"] = "1.0"\n        boundary = _make_boundary()\n        self["Content-Type"] = (\n            \'multipart/alternative; boundary="\' + boundary + \'"\')\n        self._payload = [old, part]\n\n    def add_related(self, content: Any, *args: Any,\n                    **kwargs: Any) -> None:\n        part = MIMEPart(self.policy)\n        part.set_content(content, *args, **kwargs)\n        if self.get_content_type() == "multipart/related" \\\n                and self.is_multipart():\n            self.attach(part)\n            return\n        old = MIMEPart(self.policy)\n        self._move_content_to(old)\n        self.clear_content()\n        self["MIME-Version"] = "1.0"\n        boundary = _make_boundary()\n        self["Content-Type"] = (\n            \'multipart/related; boundary="\' + boundary + \'"\')\n        self._payload = [old, part]\n\n    def add_attachment(self, content: Any, *args: Any,\n                       **kwargs: Any) -> None:\n        if "disposition" not in kwargs:\n            kwargs["disposition"] = "attachment"\n        part = MIMEPart(self.policy)\n        part.set_content(content, *args, **kwargs)\n        if self.get_content_type() == "multipart/mixed" \\\n                and self.is_multipart():\n            self.attach(part)\n            return\n        old = MIMEPart(self.policy)\n        self._move_content_to(old)\n        self.clear_content()\n        self["MIME-Version"] = "1.0"\n        boundary = _make_boundary()\n        self["Content-Type"] = (\n            \'multipart/mixed; boundary="\' + boundary + \'"\')\n        self._payload = [old, part]\n\n    def _move_content_to(self, other: Any) -> None:\n        for index in range(len(self._names)):\n            name = self._names[index]\n            if name.lower() in ("content-type",\n                                "content-transfer-encoding",\n                                "mime-version",\n                                "content-disposition"):\n                other._names.append(name)\n                other._values.append(self._values[index])\n        other._payload = self._payload\n        other.preamble = self.preamble\n        other.epilogue = self.epilogue\n\n    def make_alternative(self) -> None:\n        self._make_multipart("alternative")\n\n    def make_mixed(self) -> None:\n        self._make_multipart("mixed")\n\n    def make_related(self) -> None:\n        self._make_multipart("related")\n\n    def _make_multipart(self, subtype: str) -> None:\n        if self.is_multipart():\n            self.set_type("multipart/" + subtype)\n            if self.get_boundary() is None:\n                self.set_boundary(_make_boundary())\n            return\n        old = MIMEPart(self.policy)\n        self._move_content_to(old)\n        self.clear_content()\n        self["MIME-Version"] = "1.0"\n        self["Content-Type"] = (\n            \'multipart/\' + subtype + \'; boundary="\'\n            + _make_boundary() + \'"\')\n        self._payload = [old] if old._payload is not None else []\n\n    def iter_parts(self) -> Any:\n        if not self.is_multipart():\n            return\n        for part in self._payload:\n            yield part\n\n    def iter_attachments(self) -> Any:\n        if not self.is_multipart():\n            return\n        for part in self._payload:\n            if part.is_attachment():\n                yield part\n            elif part.is_multipart():\n                for sub in part.iter_attachments():\n                    yield sub\n\n    def get_body(self, preferencelist: Any = (\n            "related", "html", "plain")) -> Any:\n        if not self.is_multipart():\n            if self.get_content_maintype() == "text" and \\\n                    not self.is_attachment():\n                return self\n            return None\n        # Prefer the first preference that matches a leaf part,\n        # searching depth-first (multipart/related first part\n        # is the root).\n        candidates: Any = []\n        for part in self.walk():\n            if part is self or part.is_multipart():\n                continue\n            if part.get_content_maintype() != "text":\n                continue\n            if part.is_attachment():\n                continue\n            candidates.append(part)\n        for preference in preferencelist:\n            if preference == "related":\n                continue\n            for part in candidates:\n                if part.get_content_subtype() == preference:\n                    return part\n        if candidates:\n            return candidates[0]\n        return None\n\n    def set_raw(self, name: str, value: str) -> None:\n        # Store without policy parsing (raw header value).\n        if name in self:\n            lower = name.lower()\n            for index in range(len(self._names)):\n                if self._names[index].lower() == lower:\n                    self._values[index] = value\n                    return\n        self._names.append(name)\n        self._values.append(value)\n\n\nclass EmailMessage(MIMEPart):\n    pass\n'
 
 _CONCURRENT = r'''
 # concurrent subset (embedded pyaot shim, standalone only;
@@ -21360,17 +21149,16 @@ class ClientTimeout:
 
 
 def _timeout_value(timeout: Any) -> Any:
+    # aiohttp: total=0/None means no timeout.
     if timeout is None:
         return None
     if isinstance(timeout, ClientTimeout):
-        if timeout.total is not None:
-            return float(timeout.total)
-        if timeout.sock_read is not None:
-            return float(timeout.sock_read)
-        if timeout.connect is not None:
-            return float(timeout.connect)
+        for value in (timeout.total, timeout.sock_read,
+                      timeout.connect):
+            if value:
+                return float(value)
         return None
-    return float(timeout)
+    return float(timeout) if timeout else None
 
 
 class BaseConnector:
@@ -21667,9 +21455,56 @@ class _RequestContextManager:
         return self._factory().__await__()
 
 
+class _TraceSignal:
+    def __init__(self):
+        self._callbacks: list[Any] = []
+
+    def append(self, callback: Any) -> None:
+        self._callbacks.append(callback)
+
+    def __iter__(self) -> Any:
+        return iter(self._callbacks)
+
+    def __len__(self) -> int:
+        return len(self._callbacks)
+
+    def __repr__(self) -> str:
+        return "<Signal " + repr(self._callbacks) + ">"
+
+
+class _TraceParams:
+    def __init__(self, method: Any = None, url: Any = None,
+                 headers: Any = None, response: Any = None,
+                 exception: Any = None):
+        self.method = method
+        self.url = url
+        self.headers = headers
+        self.response = response
+        self.exception = exception
+
+
+class _TraceContext:
+    pass
+
+
 class TraceConfig:
     def __init__(self, *args: Any, **kwargs: Any):
-        pass
+        self.on_request_start = _TraceSignal()
+        self.on_request_end = _TraceSignal()
+        self.on_request_exception = _TraceSignal()
+        self.on_response_chunk_received = _TraceSignal()
+        self.on_request_redirect = _TraceSignal()
+        self.on_connection_create_start = _TraceSignal()
+        self.on_connection_create_end = _TraceSignal()
+        self.on_connection_reuseconn = _TraceSignal()
+        self.on_dns_resolvehost_start = _TraceSignal()
+        self.on_dns_resolvehost_end = _TraceSignal()
+        self.on_dns_cache_hit = _TraceSignal()
+        self.on_dns_cache_miss = _TraceSignal()
+        self.frozen = False
+
+    def freeze(self) -> None:
+        self.frozen = True
 
 
 class ClientSession:
@@ -21696,6 +21531,8 @@ class ClientSession:
         self._raise_for_status = raise_for_status
         self._proxy = proxy
         self._closed = False
+        self._response_class = response_class
+        self._trace_configs = list(trace_configs or [])
 
     @property
     def closed(self) -> bool:
@@ -21784,6 +21621,13 @@ class ClientSession:
                 verify = ssl_param
         allow_redirects = kwargs.get("allow_redirects", True)
         max_redirects = int(kwargs.get("max_redirects", 30))
+        trace_ctxs: list[Any] = []
+        for tc in self._trace_configs:
+            ctx = _TraceContext()
+            trace_ctxs.append((tc, ctx))
+            for cb in tc.on_request_start:
+                await cb(self, ctx, _TraceParams(
+                    method=method, url=full_url, headers=headers))
         try:
             raw = _core.fetch(
                 method, full_url, headers=headers, body=body,
@@ -21815,6 +21659,16 @@ class ClientSession:
                 {str(pair[0]): str(pair[1])
                  for pair in raw.cookies})
         resp = ClientResponse(raw)
+        if self._response_class is not None:
+            try:
+                resp = self._response_class(raw)
+            except Exception:
+                resp = ClientResponse(raw)
+        for tc, ctx in trace_ctxs:
+            for cb in tc.on_request_end:
+                await cb(self, ctx, _TraceParams(
+                    method=method, url=full_url, headers=headers,
+                    response=resp))
         if kwargs.get("raise_for_status",
                       self._raise_for_status):
             resp.raise_for_status()
@@ -23361,9 +23215,15 @@ def parse_params(fn: Any) -> Any:
             else:
                 marker = _source_marker(fields[2], default_src,
                                         REQUIRED)
+            ann_obj = getattr(fn, "__pyaot_marker:__ann__:" + name,
+                              None)
+            if ann_obj is None and target is not fn:
+                ann_obj = getattr(
+                    target, "__pyaot_marker:__ann__:" + name, None)
             params.append({
                 "name": name, "kind": fields[1],
-                "annotation": fields[2], "annotation_obj": None,
+                "annotation": fields[2],
+                "annotation_obj": ann_obj,
                 "has_default": has_default, "default": default,
                 "marker": marker,
             })
@@ -23762,12 +23622,7 @@ async def inject_call(fn: Any, ctx: Any, extra: Any = None) -> Any:
                     value = values[0]
             elif body_methods and data is not None and data.body:
                 body = _body_json(ctx)
-                if isinstance(body, dict) and name in body \
-                        and not _is_model_annotation(annotation):
-                    loc_kind = "body"
-                    found = True
-                    value = body[name]
-                elif (_is_model_annotation(annotation)
+                if (_is_model_annotation(annotation)
                         or base_ann in ("dict", "Dict", "list",
                                         "List")) \
                         and body is not None:
@@ -31304,7 +31159,7 @@ class FieldInfo:
         self.exclude = exclude
         self.repr = repr
         self.extra = kwargs
-        self.annotation = None
+        self.annotation: Any = None
 
     def is_required(self):
         return (self.default is PydanticUndefined and
@@ -34163,6 +34018,9 @@ class _Handle:
     def _run(self) -> None:
         if not self._cancelled:
             self._callback(*self._args)
+
+
+Handle = _Handle
 
 
 class Future:
@@ -54391,6 +54249,5416 @@ def _reconstructor(cls: Any, base: Any, state: Any) -> Any:
     return obj
 '''
 
+_ERRNO = r'''
+# errno subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  Constants are the
+# Linux values (the compiled program's target is POSIX);
+# errorcode maps value -> name, as in CPython.
+
+E2BIG = 7
+EACCES = 13
+EADDRINUSE = 98
+EADDRNOTAVAIL = 99
+EADV = 68
+EAFNOSUPPORT = 97
+EAGAIN = 11
+EALREADY = 114
+EBADE = 52
+EBADF = 9
+EBADFD = 77
+EBADMSG = 74
+EBADR = 53
+EBADRQC = 56
+EBADSLT = 57
+EBFONT = 59
+EBUSY = 16
+ECANCELED = 125
+ECHILD = 10
+ECHRNG = 44
+ECOMM = 70
+ECONNABORTED = 103
+ECONNREFUSED = 111
+ECONNRESET = 104
+EDEADLK = 35
+EDEADLOCK = 35
+EDESTADDRREQ = 89
+EDOM = 33
+EDOTDOT = 73
+EDQUOT = 122
+EEXIST = 17
+EFAULT = 14
+EFBIG = 27
+EHOSTDOWN = 112
+EHOSTUNREACH = 113
+EIDRM = 43
+EILSEQ = 84
+EINPROGRESS = 115
+EINTR = 4
+EINVAL = 22
+EIO = 5
+EISCONN = 106
+EISDIR = 21
+EISNAM = 120
+EKEYEXPIRED = 127
+EKEYREJECTED = 129
+EKEYREVOKED = 128
+EL2HLT = 51
+EL2NSYNC = 45
+EL3HLT = 46
+EL3RST = 47
+ELIBACC = 79
+ELIBBAD = 80
+ELIBEXEC = 83
+ELIBMAX = 82
+ELIBSCN = 81
+ELNRNG = 48
+ELOOP = 40
+EMEDIUMTYPE = 124
+EMFILE = 24
+EMLINK = 31
+EMSGSIZE = 90
+EMULTIHOP = 72
+ENAMETOOLONG = 36
+ENAVAIL = 119
+ENETDOWN = 100
+ENETRESET = 102
+ENETUNREACH = 101
+ENFILE = 23
+ENOANO = 55
+ENOBUFS = 105
+ENOCSI = 50
+ENODATA = 61
+ENODEV = 19
+ENOENT = 2
+ENOEXEC = 8
+ENOKEY = 126
+ENOLCK = 37
+ENOLINK = 67
+ENOMEDIUM = 123
+ENOMEM = 12
+ENOMSG = 42
+ENONET = 64
+ENOPKG = 65
+ENOPROTOOPT = 92
+ENOSPC = 28
+ENOSR = 63
+ENOSTR = 60
+ENOSYS = 38
+ENOTBLK = 15
+ENOTCONN = 107
+ENOTDIR = 20
+ENOTEMPTY = 39
+ENOTNAM = 118
+ENOTRECOVERABLE = 131
+ENOTSOCK = 88
+ENOTSUP = 95
+ENOTTY = 25
+ENOTUNIQ = 76
+ENXIO = 6
+EOPNOTSUPP = 95
+EOVERFLOW = 75
+EOWNERDEAD = 130
+EPERM = 1
+EPFNOSUPPORT = 96
+EPIPE = 32
+EPROTO = 71
+EPROTONOSUPPORT = 93
+EPROTOTYPE = 91
+ERANGE = 34
+EREMCHG = 78
+EREMOTE = 66
+EREMOTEIO = 121
+ERESTART = 85
+ERFKILL = 132
+EROFS = 30
+ESHUTDOWN = 108
+ESOCKTNOSUPPORT = 94
+ESPIPE = 29
+ESRCH = 3
+ESRMNT = 69
+ESTALE = 116
+ESTRPIPE = 86
+ETIME = 62
+ETIMEDOUT = 110
+ETOOMANYREFS = 109
+ETXTBSY = 26
+EUCLEAN = 117
+EUNATCH = 49
+EUSERS = 87
+EWOULDBLOCK = 11
+EXDEV = 18
+EXFULL = 54
+
+errorcode = {
+    1: 'EPERM',
+    2: 'ENOENT',
+    3: 'ESRCH',
+    4: 'EINTR',
+    5: 'EIO',
+    6: 'ENXIO',
+    7: 'E2BIG',
+    8: 'ENOEXEC',
+    9: 'EBADF',
+    10: 'ECHILD',
+    11: 'EAGAIN',
+    12: 'ENOMEM',
+    13: 'EACCES',
+    14: 'EFAULT',
+    15: 'ENOTBLK',
+    16: 'EBUSY',
+    17: 'EEXIST',
+    18: 'EXDEV',
+    19: 'ENODEV',
+    20: 'ENOTDIR',
+    21: 'EISDIR',
+    22: 'EINVAL',
+    23: 'ENFILE',
+    24: 'EMFILE',
+    25: 'ENOTTY',
+    26: 'ETXTBSY',
+    27: 'EFBIG',
+    28: 'ENOSPC',
+    29: 'ESPIPE',
+    30: 'EROFS',
+    31: 'EMLINK',
+    32: 'EPIPE',
+    33: 'EDOM',
+    34: 'ERANGE',
+    35: 'EDEADLOCK',
+    36: 'ENAMETOOLONG',
+    37: 'ENOLCK',
+    38: 'ENOSYS',
+    39: 'ENOTEMPTY',
+    40: 'ELOOP',
+    42: 'ENOMSG',
+    43: 'EIDRM',
+    44: 'ECHRNG',
+    45: 'EL2NSYNC',
+    46: 'EL3HLT',
+    47: 'EL3RST',
+    48: 'ELNRNG',
+    49: 'EUNATCH',
+    50: 'ENOCSI',
+    51: 'EL2HLT',
+    52: 'EBADE',
+    53: 'EBADR',
+    54: 'EXFULL',
+    55: 'ENOANO',
+    56: 'EBADRQC',
+    57: 'EBADSLT',
+    59: 'EBFONT',
+    60: 'ENOSTR',
+    61: 'ENODATA',
+    62: 'ETIME',
+    63: 'ENOSR',
+    64: 'ENONET',
+    65: 'ENOPKG',
+    66: 'EREMOTE',
+    67: 'ENOLINK',
+    68: 'EADV',
+    69: 'ESRMNT',
+    70: 'ECOMM',
+    71: 'EPROTO',
+    72: 'EMULTIHOP',
+    73: 'EDOTDOT',
+    74: 'EBADMSG',
+    75: 'EOVERFLOW',
+    76: 'ENOTUNIQ',
+    77: 'EBADFD',
+    78: 'EREMCHG',
+    79: 'ELIBACC',
+    80: 'ELIBBAD',
+    81: 'ELIBSCN',
+    82: 'ELIBMAX',
+    83: 'ELIBEXEC',
+    84: 'EILSEQ',
+    85: 'ERESTART',
+    86: 'ESTRPIPE',
+    87: 'EUSERS',
+    88: 'ENOTSOCK',
+    89: 'EDESTADDRREQ',
+    90: 'EMSGSIZE',
+    91: 'EPROTOTYPE',
+    92: 'ENOPROTOOPT',
+    93: 'EPROTONOSUPPORT',
+    94: 'ESOCKTNOSUPPORT',
+    95: 'ENOTSUP',
+    96: 'EPFNOSUPPORT',
+    97: 'EAFNOSUPPORT',
+    98: 'EADDRINUSE',
+    99: 'EADDRNOTAVAIL',
+    100: 'ENETDOWN',
+    101: 'ENETUNREACH',
+    102: 'ENETRESET',
+    103: 'ECONNABORTED',
+    104: 'ECONNRESET',
+    105: 'ENOBUFS',
+    106: 'EISCONN',
+    107: 'ENOTCONN',
+    108: 'ESHUTDOWN',
+    109: 'ETOOMANYREFS',
+    110: 'ETIMEDOUT',
+    111: 'ECONNREFUSED',
+    112: 'EHOSTDOWN',
+    113: 'EHOSTUNREACH',
+    114: 'EALREADY',
+    115: 'EINPROGRESS',
+    116: 'ESTALE',
+    117: 'EUCLEAN',
+    118: 'ENOTNAM',
+    119: 'ENAVAIL',
+    120: 'EISNAM',
+    121: 'EREMOTEIO',
+    122: 'EDQUOT',
+    123: 'ENOMEDIUM',
+    124: 'EMEDIUMTYPE',
+    125: 'ECANCELED',
+    126: 'ENOKEY',
+    127: 'EKEYEXPIRED',
+    128: 'EKEYREVOKED',
+    129: 'EKEYREJECTED',
+    130: 'EOWNERDEAD',
+    131: 'ENOTRECOVERABLE',
+    132: 'ERFKILL',
+}
+'''
+
+_GLOB = r'''
+
+# glob subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  glob/iglob/escape
+# with recursive **, root_dir and include_hidden, matching
+# CPython semantics (results unsorted, os.listdir order).
+# Limits: dir_fd raises NotImplementedError; bytes pathnames
+# are decoded as UTF-8 (non-UTF-8 filenames unsupported).
+import os
+import fnmatch
+from typing import Any
+
+__all__ = ["glob", "iglob", "escape"]
+
+
+def escape(pathname: str) -> str:
+    out = ""
+    for ch in pathname:
+        if ch in "*?[":
+            out += "[" + ch + "]"
+        else:
+            out += ch
+    return out
+
+
+def _has_magic(s: str) -> bool:
+    return "*" in s or "?" in s or "[" in s
+
+
+def _join_disp(disp: str, name: str) -> str:
+    if disp == "":
+        return name
+    if disp.endswith("/"):
+        return disp + name
+    return disp + "/" + name
+
+
+def _listdir(fs: str) -> list:
+    try:
+        return os.listdir(fs if fs != "" else ".")
+    except OSError:
+        return []
+
+
+def _is_dir(fs: str) -> bool:
+    return os.path.isdir(fs if fs != "" else ".")
+
+
+def _exists(fs: str) -> bool:
+    return os.path.exists(fs) or os.path.islink(fs)
+
+
+def _all_dirs(disp: str, fs: str, include_hidden: bool) -> list:
+    # (disp, fs) for disp itself and every subdirectory.
+    out = [(disp, fs)]
+    for name in _listdir(fs):
+        if name.startswith(".") and not include_hidden:
+            continue
+        child_fs = _join_disp(fs, name)
+        if _is_dir(child_fs) and not os.path.islink(child_fs):
+            out = out + _all_dirs(_join_disp(disp, name),
+                                  child_fs, include_hidden)
+    return out
+
+
+def _all_entries(disp: str, fs: str,
+                 include_hidden: bool) -> list:
+    out = []
+    for name in _listdir(fs):
+        if name.startswith(".") and not include_hidden:
+            continue
+        child_disp = _join_disp(disp, name)
+        child_fs = _join_disp(fs, name)
+        out.append(child_disp)
+        if _is_dir(child_fs) and not os.path.islink(child_fs):
+            out = out + _all_entries(child_disp, child_fs,
+                                     include_hidden)
+    return out
+
+
+def glob(pathname: Any, root_dir: Any = None,
+         dir_fd: Any = None, recursive: bool = False,
+         include_hidden: bool = False) -> list:
+    if dir_fd is not None:
+        raise NotImplementedError(
+            "pyaot: glob dir_fd is not supported standalone")
+    was_bytes = isinstance(pathname, bytes)
+    if was_bytes:
+        pathname = pathname.decode("utf-8")
+    if root_dir is not None and isinstance(root_dir, bytes):
+        root_dir = root_dir.decode("utf-8")
+    result = _glob_str(pathname, root_dir, recursive,
+                       include_hidden)
+    if was_bytes:
+        return [r.encode("utf-8") for r in result]
+    return result
+
+
+def _glob_str(pathname: str, root_dir: str, recursive: bool,
+              include_hidden: bool) -> list:
+    if pathname == "":
+        return []
+    trailing_slash = pathname.endswith("/") and len(pathname) > 1
+    pat = pathname.rstrip("/") if trailing_slash else pathname
+    if pat == "":
+        pat = "/"
+    root = root_dir if root_dir is not None else ""
+    if not _has_magic(pat):
+        fs = pat if pat.startswith("/") or root == "" \
+            else _join_disp(root, pat)
+        if _exists(fs):
+            if trailing_slash and not _is_dir(fs):
+                return []
+            return [pathname]
+        return []
+    absolute = pat.startswith("/")
+    parts = pat.split("/")
+    # states: list of (display, fs) pairs
+    if absolute:
+        states = [("/", "/")]
+        parts = parts[1:]
+    elif root != "":
+        states = [("", root)]
+    else:
+        states = [("", "")]
+    for idx in range(len(parts)):
+        part = parts[idx]
+        last = idx == len(parts) - 1
+        new_states = []
+        if part == "":
+            continue
+        if part == "**" and recursive:
+            if last:
+                out = []
+                for disp, fs in states:
+                    entries = _all_entries(disp, fs,
+                                           include_hidden)
+                    for e in entries:
+                        if trailing_slash:
+                            efs = e if root == "" or \
+                                e.startswith("/") else \
+                                _join_disp(root, e)
+                            if _is_dir(efs):
+                                out.append(e + "/")
+                        else:
+                            out.append(e)
+                return out
+            for disp, fs in states:
+                dirs = _all_dirs(disp, fs, include_hidden)
+                for d in dirs:
+                    new_states.append(d)
+            states = new_states
+            continue
+        if not _has_magic(part):
+            for disp, fs in states:
+                nd = _join_disp(disp, part)
+                nf = _join_disp(fs, part)
+                if last:
+                    if _exists(nf):
+                        new_states.append((nd, nf))
+                elif _is_dir(nf):
+                    new_states.append((nd, nf))
+            states = new_states
+            continue
+        for disp, fs in states:
+            for name in _listdir(fs):
+                if name.startswith(".") and \
+                        not part.startswith(".") and \
+                        not include_hidden:
+                    continue
+                if not fnmatch.fnmatchcase(name, part):
+                    continue
+                nd = _join_disp(disp, name)
+                nf = _join_disp(fs, name)
+                if last:
+                    new_states.append((nd, nf))
+                elif _is_dir(nf):
+                    new_states.append((nd, nf))
+        states = new_states
+        if not states:
+            break
+    out = []
+    for disp, fs in states:
+        if trailing_slash:
+            if _is_dir(fs):
+                out.append(disp + "/")
+        else:
+            out.append(disp)
+    return out
+
+
+def iglob(pathname: Any, root_dir: Any = None,
+          dir_fd: Any = None, recursive: bool = False,
+          include_hidden: bool = False) -> list:
+    # CPython returns an iterator; a list iterates the same.
+    return glob(pathname, root_dir=root_dir, dir_fd=dir_fd,
+                recursive=recursive,
+                include_hidden=include_hidden)
+'''
+
+_THREAD = r'''
+
+# _thread subset (embedded pyaot shim, standalone only; under
+# --ffi the real _thread module is used).  Real OS threads
+# (pthread) serialised by a GIL, like CPython: threads
+# interleave when one blocks in time.sleep(), a lock acquire,
+# join, or poll; CPU-bound code does not preempt (no switch
+# interval), and blocking socket recv/accept holds the GIL.
+import _pyaot_thread
+from typing import Any
+
+__all__ = ["start_new_thread", "allocate_lock", "get_ident",
+           "get_native_id", "exit", "stack_size",
+           "interrupt_main", "error", "LockType", "TIMEOUT_MAX"]
+
+error = RuntimeError
+TIMEOUT_MAX = 9223372036.0
+
+
+class LockType:
+    def __init__(self):
+        self._id = _pyaot_thread.lock_new()
+
+    def acquire(self, blocking: bool = True,
+                timeout: float = -1) -> bool:
+        if not blocking and timeout != -1:
+            raise ValueError(
+                "can't specify a timeout for a non-blocking "
+                "call")
+        return _pyaot_thread.lock_acquire(
+            self._id, 1 if blocking else 0,
+            float(timeout)) == 1
+
+    def release(self) -> None:
+        _pyaot_thread.lock_release(self._id)
+
+    def locked(self) -> bool:
+        return _pyaot_thread.lock_locked(self._id) == 1
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type: str, exc_val: str,
+                 exc_tb: str) -> bool:
+        self.release()
+        return False
+
+    def __repr__(self) -> str:
+        state = "locked" if self.locked() else "unlocked"
+        return "<unlocked _thread.lock object>" \
+            if state == "unlocked" else \
+            "<locked _thread.lock object>"
+
+
+def allocate_lock() -> LockType:
+    return LockType()
+
+
+def start_new_thread(function, args: Any = (),
+                     kwargs: Any = None) -> int:
+    if kwargs is None:
+        kwargs = {}
+    return _pyaot_thread.start(function, args, kwargs, 0)
+
+
+def get_ident() -> int:
+    return _pyaot_thread.get_ident()
+
+
+def get_native_id() -> int:
+    return _pyaot_thread.get_native_id()
+
+
+def exit() -> None:
+    raise SystemExit()
+
+
+def stack_size(size: int = 0) -> int:
+    return _pyaot_thread.stack_size(size)
+
+
+def interrupt_main() -> None:
+    _pyaot_thread.interrupt_main()
+
+
+def _count() -> int:
+    return _pyaot_thread.count()
+
+
+def _set_sentinel() -> LockType:
+    lock = allocate_lock()
+    lock.acquire()
+    return lock
+'''
+
+_THREADING = r'''
+
+# threading subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).  Real OS
+# threads via _thread (pthread, GIL-serialised like CPython:
+# interleave on sleep/lock/join/poll, no CPU preemption).
+# Lock is the _thread lock; RLock/Event/Semaphore/Condition/
+# Barrier poll with short sleeps (which release the GIL).
+import _thread
+import _pyaot_thread
+import time
+from typing import Any
+
+__all__ = ["Thread", "Timer", "Lock", "RLock", "Event",
+           "Semaphore", "BoundedSemaphore", "Condition",
+           "Barrier", "local", "current_thread", "main_thread",
+           "active_count", "enumerate", "get_ident",
+           "get_native_id", "stack_size", "excepthook",
+           "BrokenBarrierError", "TIMEOUT_MAX"]
+
+TIMEOUT_MAX = 9223372036.0
+
+
+class Lock(_thread.LockType):
+    pass
+
+
+def _poll_until(check, timeout: float) -> bool:
+    waited = 0.0
+    while not check():
+        if timeout >= 0 and waited >= timeout:
+            return False
+        time.sleep(0.001)
+        waited += 0.001
+    return True
+
+
+class RLock:
+    def __init__(self):
+        self._lock = _thread.allocate_lock()
+        self._owner: int = None
+        self._count = 0
+
+    def acquire(self, blocking: bool = True,
+                timeout: float = -1) -> bool:
+        me = _thread.get_ident()
+        if self._owner == me:
+            self._count += 1
+            return True
+        if not self._lock.acquire(blocking, timeout):
+            return False
+        self._owner = me
+        self._count = 1
+        return True
+
+    def release(self) -> None:
+        if self._owner != _thread.get_ident() or \
+                self._count == 0:
+            raise RuntimeError(
+                "cannot release un-acquired lock")
+        self._count -= 1
+        if self._count == 0:
+            self._owner = None
+            self._lock.release()
+
+    def locked(self) -> bool:
+        return self._count > 0
+
+    def _is_owned(self) -> bool:
+        return self._owner == _thread.get_ident()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type: str, exc_val: str,
+                 exc_tb: str) -> bool:
+        self.release()
+        return False
+
+
+class Event:
+    def __init__(self):
+        self._flag = False
+
+    def set(self) -> None:
+        self._flag = True
+
+    def clear(self) -> None:
+        self._flag = False
+
+    def is_set(self) -> bool:
+        return self._flag
+
+    def isSet(self) -> bool:
+        return self._flag
+
+    def wait(self, timeout: float = -1) -> bool:
+        if self._flag:
+            return True
+        return _poll_until(lambda: self._flag, timeout)
+
+
+class Semaphore:
+    def __init__(self, value: int = 1):
+        if value < 0:
+            raise ValueError(
+                "semaphore initial value must be >= 0")
+        self._value = value
+        self._mutex = _thread.allocate_lock()
+
+    def acquire(self, blocking: bool = True,
+                timeout: float = -1) -> bool:
+        if not blocking:
+            timeout = 0
+        waited = 0.0
+        while True:
+            with self._mutex:
+                if self._value > 0:
+                    self._value -= 1
+                    return True
+            if timeout >= 0 and waited >= timeout:
+                return False
+            time.sleep(0.001)
+            waited += 0.001
+
+    def release(self, n: int = 1) -> None:
+        with self._mutex:
+            self._value += n
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type: str, exc_val: str,
+                 exc_tb: str) -> bool:
+        self.release()
+        return False
+
+
+class BoundedSemaphore(Semaphore):
+    def __init__(self, value: int = 1):
+        super().__init__(value)
+        self._initial = value
+
+    def release(self, n: int = 1) -> None:
+        with self._mutex:
+            if self._value + n > self._initial:
+                raise ValueError(
+                    "Semaphore released too many times")
+            self._value += n
+
+
+class Condition:
+    def __init__(self, lock=None):
+        self._lock = lock if lock is not None else RLock()
+        self._waiters = 0
+        self._generation = 0
+
+    def acquire(self, blocking: bool = True,
+                timeout: float = -1) -> bool:
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def _is_owned(self) -> bool:
+        return self._lock._is_owned()
+
+    def wait(self, timeout: float = -1) -> bool:
+        if not self._is_owned():
+            raise RuntimeError(
+                "cannot wait on un-acquired lock")
+        generation = self._generation
+        self._waiters += 1
+        # Release fully (RLock may be held recursively).
+        count = 1
+        if isinstance(self._lock, RLock):
+            count = self._lock._count
+            for _i in range(count):
+                self._lock.release()
+        else:
+            self._lock.release()
+        ok = _poll_until(
+            lambda: self._generation != generation, timeout)
+        self._waiters -= 1
+        for _i in range(count):
+            self._lock.acquire()
+        return ok
+
+    def wait_for(self, predicate, timeout: float = -1) -> bool:
+        waited = 0.0
+        while not predicate():
+            remaining = -1
+            if timeout >= 0:
+                remaining = timeout - waited
+                if remaining <= 0:
+                    return predicate()
+            if not self.wait(remaining):
+                return predicate()
+            waited += 0.001
+        return True
+
+    def notify(self, n: int = 1) -> None:
+        if not self._is_owned():
+            raise RuntimeError(
+                "cannot notify on un-acquired lock")
+        self._generation += 1
+
+    def notify_all(self) -> None:
+        self.notify()
+
+    def notifyAll(self) -> None:
+        self.notify_all()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type: str, exc_val: str,
+                 exc_tb: str) -> bool:
+        self.release()
+        return False
+
+
+class BrokenBarrierError(RuntimeError):
+    pass
+
+
+class Barrier:
+    def __init__(self, parties: int, action=None,
+                 timeout: float = -1):
+        if parties < 1:
+            raise ValueError("parties must be > 0")
+        self.parties = parties
+        self._action = action
+        self._timeout = timeout
+        self._count = 0
+        self._generation = 0
+        self._broken = False
+        self._mutex = _thread.allocate_lock()
+
+    @property
+    def n_waiting(self) -> int:
+        return self._count
+
+    @property
+    def broken(self) -> bool:
+        return self._broken
+
+    def wait(self, timeout: float = -1) -> int:
+        if timeout < 0:
+            timeout = self._timeout
+        with self._mutex:
+            if self._broken:
+                raise BrokenBarrierError()
+            index = self._count
+            self._count += 1
+            generation = self._generation
+            if self._count >= self.parties:
+                if self._action is not None:
+                    self._action()
+                self._count = 0
+                self._generation += 1
+                return index
+        ok = _poll_until(
+            lambda: self._generation != generation or
+            self._broken, timeout)
+        if not ok or self._broken:
+            with self._mutex:
+                self._broken = True
+            raise BrokenBarrierError()
+        return index
+
+    def reset(self) -> None:
+        with self._mutex:
+            self._broken = False
+            self._count = 0
+            self._generation += 1
+
+    def abort(self) -> None:
+        with self._mutex:
+            self._broken = True
+            self._generation += 1
+
+
+_local_registry = {}
+
+
+class local:
+    def __init__(self):
+        _local_registry[id(self)] = {}
+
+    def __getattr__(self, name: str):
+        data = _local_registry[id(self)]
+        ident = _thread.get_ident()
+        if ident not in data or name not in data[ident]:
+            raise AttributeError(name)
+        return data[ident][name]
+
+    def __setattr__(self, name: str, value) -> None:
+        if id(self) not in _local_registry:
+            _local_registry[id(self)] = {}
+        data = _local_registry[id(self)]
+        ident = _thread.get_ident()
+        if ident not in data:
+            data[ident] = {}
+        per = data[ident]
+        per[name] = value
+        data[ident] = per
+        _local_registry[id(self)] = data
+
+    def __delattr__(self, name: str) -> None:
+        data = _local_registry[id(self)]
+        ident = _thread.get_ident()
+        if ident not in data or name not in data[ident]:
+            raise AttributeError(name)
+        per = data[ident]
+        del per[name]
+        data[ident] = per
+        _local_registry[id(self)] = data
+
+_threads = {}
+_counter = [0]
+
+
+class Thread:
+    def __init__(self, group=None, target=None,
+                 name: str = None, args: Any = (),
+                 kwargs: Any = None, daemon: bool = None):
+        if group is not None:
+            raise AssertionError(
+                "group argument must be None for now")
+        _counter[0] += 1
+        self._target = target
+        self._args = args
+        self._kwargs = kwargs if kwargs is not None else {}
+        self.name = name if name is not None else \
+            "Thread-" + str(_counter[0])
+        if daemon is None:
+            current = _threads.get(_thread.get_ident())
+            daemon = current.daemon if current is not None \
+                else False
+        self.daemon = daemon
+        self.ident: int = None
+        self.native_id: int = None
+        self._started = False
+        self._stopped = False
+
+    def _bootstrap(self) -> None:
+        self.native_id = _thread.get_native_id()
+        try:
+            self.run()
+        finally:
+            self._stopped = True
+            if self.ident in _threads:
+                del _threads[self.ident]
+
+    def run(self) -> None:
+        if self._target is not None:
+            _pyaot_thread.call(self._target,
+                               self._args, self._kwargs)
+
+    def start(self) -> None:
+        if self._started:
+            raise RuntimeError(
+                "threads can only be started once")
+        self._started = True
+        self.ident = _pyaot_thread.start(
+            self._bootstrap, (), {},
+            1 if self.daemon else 0)
+        _threads[self.ident] = self
+
+    def join(self, timeout: float = -1) -> None:
+        if not self._started:
+            raise RuntimeError(
+                "cannot join thread before it is started")
+        if self.ident == _thread.get_ident():
+            raise RuntimeError(
+                "cannot join current thread")
+        _pyaot_thread.join(self.ident, float(timeout))
+
+    def is_alive(self) -> bool:
+        if not self._started or self._stopped:
+            return False
+        return _pyaot_thread.is_alive(self.ident) == 1
+
+    def isAlive(self) -> bool:
+        return self.is_alive()
+
+    def setDaemon(self, daemonic: bool) -> None:
+        self.daemon = daemonic
+
+    def isDaemon(self) -> bool:
+        return self.daemon
+
+    def getName(self) -> str:
+        return self.name
+
+    def setName(self, name: str) -> None:
+        self.name = name
+
+    def __repr__(self) -> str:
+        if not self._started:
+            status = "initial"
+        elif self.is_alive():
+            status = "started " + str(self.ident)
+        else:
+            status = "stopped " + str(self.ident)
+        return "<Thread(" + self.name + ", " + status + ")>"
+
+
+class _MainThread(Thread):
+    def __init__(self):
+        super().__init__(name="MainThread", daemon=False)
+        self._started = True
+        self.ident = _thread.get_ident()
+        self.native_id = _thread.get_native_id()
+
+    def __repr__(self) -> str:
+        return "<_MainThread(MainThread, started " + \
+            str(self.ident) + ")>"
+
+
+class Timer(Thread):
+    def __init__(self, interval: float, function=None,
+                 args: Any = (), kwargs: Any = None):
+        super().__init__(name="Timer")
+        self.interval = interval
+        self.function = function
+        self.args = args
+        self.kwargs = kwargs if kwargs is not None else {}
+        self.finished = Event()
+
+    def cancel(self) -> None:
+        self.finished.set()
+
+    def run(self) -> None:
+        if not self.finished.wait(self.interval):
+            if self.function is not None:
+                _pyaot_thread.call(self.function,
+                                   self.args, self.kwargs)
+
+
+_main_thread = _MainThread()
+_threads[_main_thread.ident] = _main_thread
+
+
+def current_thread() -> Thread:
+    thread = _threads.get(_thread.get_ident())
+    if thread is None:
+        thread = Thread(name="Thread-" +
+                        str(_thread.get_ident()))
+        thread._started = True
+        thread.ident = _thread.get_ident()
+        _threads[thread.ident] = thread
+    return thread
+
+
+def main_thread() -> Thread:
+    return _main_thread
+
+
+def active_count() -> int:
+    return _pyaot_thread.count() + 1
+
+
+def enumerate() -> list:
+    out = [_main_thread]
+    for ident in list(_threads.keys()):
+        thread = _threads.get(ident)
+        if thread is not None and thread is not _main_thread \
+                and thread.is_alive():
+            out.append(thread)
+    return out
+
+
+def get_ident() -> int:
+    return _thread.get_ident()
+
+
+def get_native_id() -> int:
+    return _thread.get_native_id()
+
+
+def stack_size(size: int = 0) -> int:
+    return _thread.stack_size(size)
+
+
+def excepthook(args) -> None:
+    raise NotImplementedError(
+        "pyaot: threading.excepthook is not supported")
+'''
+
+_AZURE = r'''
+
+# azure stub (embedded pyaot shim, standalone only; under
+# --ffi the real azure packages are used).  Importing works
+# so optional-dependency code compiles; constructing or
+# calling anything raises NotImplementedError clearly --
+# no Azure behaviour is faked.
+__all__ = []
+
+
+class _AzureStub:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+
+def _stub(name: str):
+    return _AzureStub
+'''
+
+_AZURE_CORE = r'''
+
+# azure stub (embedded pyaot shim, standalone only; under
+# --ffi the real azure packages are used).  Importing works
+# so optional-dependency code compiles; constructing or
+# calling anything raises NotImplementedError clearly --
+# no Azure behaviour is faked.
+__all__ = []
+
+
+class _AzureStub:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+
+def _stub(name: str):
+    return _AzureStub
+
+__version__ = '0.0.0-pyaot-stub'
+'''
+
+_AZURE_CREDENTIALS = r'''
+
+# azure stub (embedded pyaot shim, standalone only; under
+# --ffi the real azure packages are used).  Importing works
+# so optional-dependency code compiles; constructing or
+# calling anything raises NotImplementedError clearly --
+# no Azure behaviour is faked.
+__all__ = []
+
+
+class _AzureStub:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+
+def _stub(name: str):
+    return _AzureStub
+
+AzureKeyCredential = _AzureStub
+
+TokenCredential = _AzureStub
+
+AccessToken = _AzureStub
+
+AzureNamedKeyCredential = _AzureStub
+
+AzureSasCredential = _AzureStub
+'''
+
+_AZURE_EXCEPTIONS = r'''
+
+# azure stub (embedded pyaot shim, standalone only; under
+# --ffi the real azure packages are used).  Importing works
+# so optional-dependency code compiles; constructing or
+# calling anything raises NotImplementedError clearly --
+# no Azure behaviour is faked.
+__all__ = []
+
+
+class _AzureStub:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+
+def _stub(name: str):
+    return _AzureStub
+
+AzureError = _AzureStub
+
+HttpResponseError = _AzureStub
+
+ClientAuthenticationError = _AzureStub
+
+ResourceNotFoundError = _AzureStub
+
+ResourceExistsError = _AzureStub
+
+ResourceModifiedError = _AzureStub
+
+ServiceRequestError = _AzureStub
+
+ServiceResponseError = _AzureStub
+
+DecodeError = _AzureStub
+'''
+
+_AZURE_PIPELINE = r'''
+
+# azure stub (embedded pyaot shim, standalone only; under
+# --ffi the real azure packages are used).  Importing works
+# so optional-dependency code compiles; constructing or
+# calling anything raises NotImplementedError clearly --
+# no Azure behaviour is faked.
+__all__ = []
+
+
+class _AzureStub:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+
+def _stub(name: str):
+    return _AzureStub
+
+Pipeline = _AzureStub
+
+PipelineRequest = _AzureStub
+
+PipelineResponse = _AzureStub
+'''
+
+_AZURE_POLICIES = r'''
+
+# azure stub (embedded pyaot shim, standalone only; under
+# --ffi the real azure packages are used).  Importing works
+# so optional-dependency code compiles; constructing or
+# calling anything raises NotImplementedError clearly --
+# no Azure behaviour is faked.
+__all__ = []
+
+
+class _AzureStub:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+
+def _stub(name: str):
+    return _AzureStub
+
+UserAgentPolicy = _AzureStub
+
+HeadersPolicy = _AzureStub
+
+RetryPolicy = _AzureStub
+
+BearerTokenCredentialPolicy = _AzureStub
+
+AzureKeyCredentialPolicy = _AzureStub
+
+ContentDecodePolicy = _AzureStub
+
+DistributedTracingPolicy = _AzureStub
+
+HttpLoggingPolicy = _AzureStub
+
+NetworkTraceLoggingPolicy = _AzureStub
+
+ProxyPolicy = _AzureStub
+
+RedirectPolicy = _AzureStub
+
+RequestIdPolicy = _AzureStub
+
+CustomHookPolicy = _AzureStub
+
+SansIOHTTPPolicy = _AzureStub
+'''
+
+_AZURE_IDENTITY = r'''
+
+# azure stub (embedded pyaot shim, standalone only; under
+# --ffi the real azure packages are used).  Importing works
+# so optional-dependency code compiles; constructing or
+# calling anything raises NotImplementedError clearly --
+# no Azure behaviour is faked.
+__all__ = []
+
+
+class _AzureStub:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+
+def _stub(name: str):
+    return _AzureStub
+
+DefaultAzureCredential = _AzureStub
+
+ClientSecretCredential = _AzureStub
+
+CertificateCredential = _AzureStub
+
+EnvironmentCredential = _AzureStub
+
+ManagedIdentityCredential = _AzureStub
+
+AzureCliCredential = _AzureStub
+
+ChainedTokenCredential = _AzureStub
+
+InteractiveBrowserCredential = _AzureStub
+
+DeviceCodeCredential = _AzureStub
+
+UsernamePasswordCredential = _AzureStub
+
+SharedTokenCacheCredential = _AzureStub
+
+VisualStudioCodeCredential = _AzureStub
+
+AzurePowerShellCredential = _AzureStub
+
+AzureDeveloperCliCredential = _AzureStub
+
+WorkloadIdentityCredential = _AzureStub
+
+OnBehalfOfCredential = _AzureStub
+
+AuthorizationCodeCredential = _AzureStub
+
+CredentialUnavailableError = _AzureStub
+
+ClientAuthenticationError = _AzureStub
+'''
+
+_AZURE_AI = r'''
+
+# azure stub (embedded pyaot shim, standalone only; under
+# --ffi the real azure packages are used).  Importing works
+# so optional-dependency code compiles; constructing or
+# calling anything raises NotImplementedError clearly --
+# no Azure behaviour is faked.
+__all__ = []
+
+
+class _AzureStub:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+
+def _stub(name: str):
+    return _AzureStub
+'''
+
+_AZURE_DOCINTEL = r'''
+
+# azure stub (embedded pyaot shim, standalone only; under
+# --ffi the real azure packages are used).  Importing works
+# so optional-dependency code compiles; constructing or
+# calling anything raises NotImplementedError clearly --
+# no Azure behaviour is faked.
+__all__ = []
+
+
+class _AzureStub:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+
+def _stub(name: str):
+    return _AzureStub
+
+DocumentIntelligenceClient = _AzureStub
+'''
+
+_AZURE_DOCINTEL_MODELS = r'''
+
+# azure stub (embedded pyaot shim, standalone only; under
+# --ffi the real azure packages are used).  Importing works
+# so optional-dependency code compiles; constructing or
+# calling anything raises NotImplementedError clearly --
+# no Azure behaviour is faked.
+__all__ = []
+
+
+class _AzureStub:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+
+def _stub(name: str):
+    return _AzureStub
+
+AnalyzeResult = _AzureStub
+
+AnalyzeDocumentRequest = _AzureStub
+
+Document = _AzureStub
+
+DocumentPage = _AzureStub
+
+DocumentTable = _AzureStub
+
+DocumentField = _AzureStub
+
+DocumentStyle = _AzureStub
+
+DocumentLanguage = _AzureStub
+
+DocumentKeyValuePair = _AzureStub
+
+DocumentSelectionMark = _AzureStub
+
+DocumentWord = _AzureStub
+
+DocumentLine = _AzureStub
+
+DocumentSpan = _AzureStub
+
+BoundingRegion = _AzureStub
+
+AnalyzeOutputOption = _AzureStub
+'''
+
+_AZURE_CU = r'''
+
+# azure stub (embedded pyaot shim, standalone only; under
+# --ffi the real azure packages are used).  Importing works
+# so optional-dependency code compiles; constructing or
+# calling anything raises NotImplementedError clearly --
+# no Azure behaviour is faked.
+__all__ = []
+
+
+class _AzureStub:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "pyaot: azure is not supported standalone; "
+            "use --ffi with the real azure packages")
+
+
+def _stub(name: str):
+    return _AzureStub
+
+ContentUnderstandingClient = _AzureStub
+
+to_llm_input = _AzureStub
+'''
+
+
+_UNICODEDATA = r'''
+# unicodedata subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).
+#
+# Real Unicode 15.0.0 data (the unidata_version of the
+# CPython that generated the tables): lookup, name, category,
+# bidirectional, combining, east_asian_width, mirrored,
+# decomposition, digit, decimal, numeric, normalize (NFC, NFD,
+# NFKC, NFKD), is_normalized, unidata_version.
+#
+# The tables were generated at pyaot development time by probing
+# CPython's unicodedata for every codepoint (property runs for
+# category/bidirectional/east_asian_width/combining/mirrored,
+# decomposition + composition exclusions, digit/decimal/numeric,
+# explicit character names front-coded in codepoint order;
+# CJK/Khitan/Nushu names and Hangul syllable names are generated
+# algorithmically).  lookup() also accepts the formal name
+# aliases and named sequences (each verified against CPython).
+# Everything is packed as varints, DEFLATE-compressed and
+# base85-encoded in _BLOB below (184317 chars; 448968
+# bytes unpacked) and decoded lazily, section by section, via
+# the native _pyaot_zlib inflate layer on first use.  Blob
+# lines are split so no C trigraph sequence (??!, ??=, ...)
+# appears contiguously in the generated C string literal.
+#
+# Limits: ucd_3_2_0 (the Unicode 3.2 database) and the UCD type
+# are not provided; data is fixed at Unicode 15.0.0
+# regardless of the CPython version used to compile.  pyaot
+# str is byte-oriented UTF-8 (len/index/slicing are byte-based,
+# NUL truncates), so this shim decodes UTF-8 itself: character
+# arguments must hold exactly one codepoint's UTF-8 bytes,
+# normalize() works on the codepoints in the byte string, and
+# U+0000 cannot be represented (lookup("NULL") returns "",
+# name("") raises TypeError).  Tables are kept as sorted lists
+# with binary search (plus first-letter buckets for lookup),
+# not large dicts, whose construction is quadratic standalone.
+from typing import Any
+
+import _pyaot_zlib
+
+__all__ = ["lookup", "name", "category", "bidirectional",
+           "combining", "east_asian_width", "mirrored",
+           "decomposition", "digit", "decimal", "numeric",
+           "normalize", "is_normalized", "unidata_version"]
+
+unidata_version = "15.0.0"
+
+_CATS = ['Cc', 'Cf', 'Cn', 'Co', 'Cs', 'Ll', 'Lm', 'Lo', 'Lt', 'Lu', 'Mc', 'Me', 'Mn', 'Nd', 'Nl', 'No', 'Pc', 'Pd', 'Pe', 'Pf', 'Pi', 'Po', 'Ps', 'Sc', 'Sk', 'Sm', 'So', 'Zl', 'Zp', 'Zs']
+_BIDI = ['', 'AL', 'AN', 'B', 'BN', 'CS', 'EN', 'ES', 'ET', 'FSI', 'L', 'LRE', 'LRI', 'LRO', 'NSM', 'ON', 'PDF', 'PDI', 'R', 'RLE', 'RLI', 'RLO', 'S', 'WS']
+_EAW = ['A', 'F', 'H', 'N', 'Na', 'W']
+_TAGS = ['', '<circle>', '<compat>', '<final>', '<font>', '<fraction>', '<initial>', '<isolated>', '<medial>', '<narrow>', '<noBreak>', '<small>', '<square>', '<sub>', '<super>', '<vertical>', '<wide>']
+# (name prefix, [(first, last), ...]) for names of the form
+# "<prefix>-<hex codepoint>".
+_ALGO = [
+    ('CJK UNIFIED IDEOGRAPH', [(13312, 19903), (19968, 40959), (131072, 173791), (173824, 177977), (177984, 178205), (178208, 183969), (183984, 191456), (196608, 201546), (201552, 205743)]),
+    ('CJK COMPATIBILITY IDEOGRAPH', [(63744, 64109), (64112, 64217), (194560, 195101)]),
+    ('KHITAN SMALL SCRIPT CHARACTER', [(101120, 101589)]),
+    ('NUSHU CHARACTER', [(110960, 111355)]),
+]
+_HANGUL_L = ["G", "GG", "N", "D", "DD", "R", "M", "B", "BB",
+             "S", "SS", "", "J", "JJ", "C", "K", "T", "P", "H"]
+_HANGUL_V = ["A", "AE", "YA", "YAE", "EO", "E", "YEO", "YE",
+             "O", "WA", "WAE", "OE", "YO", "U", "WEO", "WE",
+             "WI", "YU", "EU", "YI", "I"]
+_HANGUL_T = ["", "G", "GG", "GS", "N", "NJ", "NH", "D", "L",
+             "LG", "LM", "LB", "LS", "LT", "LP", "LH", "M", "B",
+             "BS", "S", "SS", "NG", "J", "C", "K", "T", "P", "H"]
+_B85 = ("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "abcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~")
+
+_RAW: Any = None
+_OFFSETS: Any = None
+_PROP_ENDS: Any = None
+_PROP_RUNS: Any = None
+_PROP_TUPLES: Any = None
+_DECOMP_CPS: Any = None
+_DECOMP_TAGS: Any = None
+_DECOMP_PARTS: Any = None
+_COMP: Any = None
+_NUMERIC_TABLES: Any = None
+_NAME_CPS: Any = None
+_NAME_TEXTS: Any = None
+_NAME_BUCKETS: Any = None
+_ALIAS_NAMES: Any = None
+_ALIAS_TEXTS: Any = None
+
+_BLOB = """
+?7atk7iG5pKhMm!CHW=@s2E)Y1T><nkc2Woj3BIHUj<S3?r#l>ihyx76!q@C^e$3FL`3NXlF&kc00IG$K<G#nmEHvuRP6lE=X2(p
+fM)l~-o4)PUtX{CKIb`4FY`?KW`>QAPZ($yrGGb~%HaFHHI~n@EbB_Z0jdb9R`FTZ6%~MxpbBuM1WhF%K8Ogvpdzf;fFPa`$PpDS
+xC+)~fFHrCeh1~D^pN1{3QR&vB7)IkT`ra}KKcNpiw7zMER-VYDkDh+#6}?)g>3N^7;B*v@r8f@fs(JPK+A$p5RS7B8}KOk5xJ8r
+A&JjOrangVxUp=D9dJ;g;A+$mj&r26m^j2BToEx<LK?%eolnSvWHb;1gn?Kf4yXWJ22=zp0hNKvfh&M3t%{Yj+$z=;o^=%vZv_!F
+Hd<!T64YOX7RTIZ;%k9wKy?{qj5!eSVy^*y15^cS0M}WuDD(<jlhl-HM#sGzwE&rVR2~4T09PS4+8di75M{+8Si$qP2L51Gz(|EX
+-!ni*peyhSAaimhCc6?K;hr49USuC5Q|-qZmHcthT4R)Dd|DjS94EJvoLPr6?tDnftQzDql{jl$d={1$jsr9eYtgy}<^KkUgoyzv
+1D64@z!e;93#%MskHI!!;Bp`esED3p)Z&9&88()+w}ebwWc8YO_^z(tN9BI>S#Y(+`t=AgRjU{*KR?#7AHDXY;a(04Iiz2H_Ri1M
+=4XHXvi_o@{d;ML<Y+*7$Xh{yqYJ*PFd9C<fzP&Bo^!Q@@s|$zv6_I8ADuzv0NQ7&z;{Ijv@c}POM_M!^uu7QK!o2Qhrw21kPQ*Y
+5fyE4j2hHoa2T_fHVUv&fFKxcqth5VB)J-~@qj_o;(!X6#;buSzz<ZwvaMirnMI-dSSJ1e*2+!{inHHX@#yiq+A@haz>OT@cC2N?
+@)^Gsu!3@c_^pr?CF2oo$)RgvqGCn+tvIWK6=(eMmr1N&;wxH}tcvlKB~(E|7%w|smXREOLF-B>M~+(SDl6W)+PX$k{Kl#(Ij*&;
+nd;)LVGvhc;;yr6%2?I1YKKHbUvJg+iDlm)N8}Aw4O_(AU}&2g>>Aef@K_P4C9FmL*W`wB(v+X4cB%h{i_+G<Abi8ma@4-C2J@5f
+MWz02DZloM#FW~0sSRz{GBuo1TjR{n@|g?LNBrVTKxvN9x{=-sdBfk7|F}<Dr<PS(>#r*TZ#1;`PI)c7Ax@;8jKtM7LUqhdfjZ`9
+S(`UoH(9^6ZnA$1ZEmt|vFiA5cHpP@>I9JDW~<I+H(!3MRoAI!)wL3R^-Pi@5?#-i?9>b1YSp)Hwd>ipntE0P`&LOKDGk`rG*SuQ
+TG|$rhPJv^9a-m%ty+$2;At!)=ZbdGlgnybZlJcQ<*RX-%s}7<ANzn=zqE1jscsTk2Qo6XV{28bU5!Up>_2AooBC4BZNKJxo4>sh
+|96X9yB5}lKQ*C-m1^B?ToZ3Kla<ljNwJ#SDb^iUbAO7zxsi}TsD+hcwX}X`-D%xrwX*KE?y>H*?lbpW4_FUczqcN;9=2LrZLCLx
+l0$f3(7n2?<2r3k>uA^isA*z7W*)cxVEv2rM>(aXSpU!Zll6r4M=Q<#W3_hHlTq!gr>yqY)1Lns>sgaxn)|f&=20E2$IWw+vz^tk
+T|3FuE|6k9YQ>|iR*HF2(!^^@(=Mu$-OhBj+Qt4+dXr|gv!1Wo&hpAJDK^qKx3rJc5s~`bN83fGOHMcHh3ahsTK1o<c)PLnXBn&J
+=EW=8N{xRGiAe50%X)O<T3hZ_ZSCd~FIIFrpIfD!^^(7x9AA(6T}$e7QWB(pz7${cShP7ZqEf%Kg?+ZQcImC1Ze`R@u!L3@E5XhP
+raKu{SCb+8s<u8oD#4_i)TnMUXLaHvrNp_x1eraND-z^r7LlB;BVjGWNtf6Rh}G3f2)b5=>;#g^MoDf|H_6$|-`#2|v!5WPN}mks
+cl`;@MWvcjVacwYVbUc<I@5QxT`N5xwW9U_N=>)XkJKoyv=D2wE-KAe+D2cx<)uR_#hVa^de}Z`Q?r10{F0{p{$5y?lp*C@*yjLC
+zPQiQ+XR32C@D{JNKb9H%@J+b1C(h~Y>^m@L<Z`Xa0Ys=ZIt=VkhRjy?(WC26YrDqBrZMZ_4P`T3XwiyCS93dh_uOi*?NWTk#bCF
+U&WsqconT<Pg5@}DeB^0{;N;Qv;NiSn6XTg;g8Ia_7b6t7|c;dWc(8nOjlhMR%u_PyrvFfGXmWsBNUPq;ZKN+ctsh7DhWD^Xm3Em
+R#(ZBVRKewPNZ&`b+jcl#=RBoPmo#o3sPClq@+4ly7O-~Rzx?GTB~%NeIivnJ1Uav-(`H$Q4eAzr|a}Es0bA}3DvN`o5rQeFs0f}
+O>=+KsBTeMz|B38TOGO2>Fv>EU=(Z099nYU)7MCA`x#%lLo0(0IUKuMsV2pjAcwzO6Wx)L{7q#5oBC3nrf6`T1cO1tQte`87&$1>
+#HeomRDS|&Sv=_&Sd$RQu%#1WPN7NnXGoi5Xl0pT2{o<F)2}QQ*?#L_>y^{<pZc4lh6~Vm2e8@+o~~X_oE-daBhPLwVyA>sD|feL
+!9~UU-8NFXA1D9YPskX`KwXw#4KVQuIwZDxcY>X24>UnJRx2jp__YR^kXs4nAY)QP^v1YhZ`Hs~LS#lDJ;);=ggogsnxD#@BL%BQ
+*1)TN*WcK>-DxbtF<8bH&g*3Qlcg$IzUeg*<W!R2b6X}vx!0n2IWT0i$k0PfM(Yl2buwA;asW1t>Q<G@Alki2CNMq$i_DT<)`-7S
+w?s6?HL1zofgiwf>}s)zK`G6o2UD<hvuPrMRGjjpMDNsQ-Da9cPBczRT^BQaO9E!thsBZZW2rJGL0R!~e5OV<MYVyHkSq$_v#KU=
+zscaxVc{BC6*sXA!|lM5gTzP)u9I3bAt=q_@!G|9eR3>dhe0R(b!60Q1l&3@adxd>YEULr7RM0dllD0{L1hGn7};N&`!Uv1r!-%N
+@unKL)d|<I>eQ%FtBzsIcy@WsSVN6;?{!lv#TsTz3$ceADP@H5&UpXZuU~#O3H_hwL$DUM1HY`UpxD8S!g@bYCWwu#!IU>fM6U2%
+Uf16!_Z2nlo9)uDeX}EJX}k8#!5Y3=_RX?}OXKCP!;KzbY}pJ(8tV;XjWXtTdz6v;`Nr0p#u{y`w~RH$Txi=8=UidEZLG1zddFDf
+jP<Uu-ZR#CV_j}dFmg2rSXaoU*)`U6))l6)$V4N-N#3>}-B@l%8e0=hRAbrsd{Vn>O*YmPV@);IG~*XXrm^bC=1|?2Y0PvZ$@Q#p
+i$pj-b-Lj?wi{|@%`m2!b!Fvda($9w<bX`EhZs3PZ<8y%+a#<PlZX%%himFuR#mw+h18<v{k4rd-bh>%8L@a1Nm1L=at9^%A6Z6k
+Gv&aqVd4#LNwSS2_gPL2<dpK|zQ}&n)bzjV)U;lW$uZ7A6P05^0}by`Mb$L%j_bSLSJgCeGz%pl5|U~w#~XyNm*TFkC=HB>k7**I
+Y-45`5P_M-WE+nNHxb*C!I@>$%r<tD(nQwvMokn#IM-`g66r%oGO-}m5k<ePu}#zrHL<*+n9yN)D7A^8qMD=+4Ro}XhMBGpHt||n
+DI4XnoKO=cG#I)nuqtGmVEly_3335fH4txR8z){;$=J*>)?5=E-=Zmoxk|j;e8ykZ<c4^^jGHst*zwkEV}Qi?tK8`L%iSAlR<3?u
+uCZRdyyiVso%otEjuooP$XAWx)CQ^sMH?)D>zxZMn-<bl5DAGLjQ2G$^P~qpFBy_MXqsP_QPt|6_Ql7{HZd&T7I8$lims1C!zuw<
+xfnqdU^T5krNsrSir)u>Ssdz-K%gp<h~)rA;X@(Jb`7k`l0FuOrGDG9DqJ+Ef16P?E5B+XXBFhs(!5#nlIcv^m`4Y&vChQe^TZ2<
+$tyHDZ<_Wpkps5Wf2lN0{HQiomI#(l071J64?ADBHmbA|C67q2sce4~@<bBFG^xZzOiyIptHoYPdOvbjffcQb)G4iq!8)*l@ZAtu
+)J=HM`MhCqN`qeUS7WLw#a}LmwiK?D#3_xBH*U3f%Y8cD%9A;}wbrfP<Ftz(X*i{iIpj1^$NoQYA~!Ys@sW^RTnT-y)7W~|G_H+P
+poH+atf5?|$}LA~tXxN4nGoVN_urCgDMrshBHr1E49P{X#N4hSFU?<Ba=ymaO;L@FTr@NNTPEDt;Hkr3Tc@|zaO34@aUYfA-`yrN
+9q-CkAlJ<EjlIC&Kw4<5{>I8Tx{v)e;z<8%2^JY^u`x?fT1d)y-&jkHwai${jVVB^Zy~bV`H{M`URhaf`Wv|%SYgacV>D`!d5j5c
+27PWF3Auj+%qrs)ny6K#T7Od$ovF~@{ALx~<wg~ns;f+}2<65Vn`>4X>@us2_^)3DPmE-qZKfKkcFc9{Dx_YP)Ze7WzcJbLN8`Q<
+^_Lr-2GR}p23}?lmOGj{c4N6w>ShuuyZ@z&E&<mCR^zA?nbw>B?&pwlWiPi&1LZ=)FE<8P-W<A#k8=M?2K&GFII9!<+YeB0GONu6
+<8z5k_IdKR(nOxi`*dzyPdslG*RG>=n>tnvIfU_~s;gXJrC-S#dAXa5$MY<IcY|kQS;jB7zE0zy+@ID<sDQ^M>0+niZn9#EU+$yv
+*i3H7<WBdR1Yf${+@xNK=LooKjCQTm-(dOK-hHL<ZWRq;!>M?>5!Fp@eN%mST2?0{YtqN3G=49cNe|%;9M6=b2&0ccQY**`ma3aZ
+o_E#5&2R#rEGFPF2JQ{vse<P$vgD(2zlhRO*=y-Ul<SupYn8H1u1*bWwQ=gmEl(YDv*SKc<GKWW@THHVEI#-`&nLC*FGuT@a!+1Y
+<a~uS=6t;pbJCV$f34}z-_%}f0ySb>ALgK~wa!GfmFvZDTg&x{h{rXaM72$8ciBr7+~amTYdx<1E5xU^Gj9EMvJ1yob7R_Bf3V{#
+Gzcufc4RHVHX?WNDFNK%E-+@1F&iQ=znCUcm?L|VWZ%f$Ya{Lus1d)YyghLfqc$6Bi!mP<Yo3>5D`Lcu%j|ZR+s{b*@#w=f+l;l{
+SUW)2JB_u=SYmu=tlh@?$e7(G>SNmC{KQy$KuH<Dmx;GA{XS#u2jdUWxrfd@k<tzt>yWVy8*|V^9WmBXbMp~nj+$$a$fEO$c>!$r
+%noLjLXR2Pu65ivCyY66qFnn^Y~WRm8zW00UZj%ua5YYrNo+z5_mu>h&Q#gTQXTi^?s7lWH2I`)UcD^d$d#NNEp9m8mT9}iy}7B?
+yr*%0lVHpGh;yyxSIaGxTP?xq9&#%uSa|Rx@VT`Ud?`M+DjsX4;t8F&Q+)%?jqVM#Zm4lzg08iiwH&u*4M%qGpd5)fq@v|kGfpI+
+KV!Mka)8H)1bEZg+?{XBn!X|-O3JI^`s-NkjUu5sEnI(F!_{{aSD&<1!dGHNwho>$SGF~$P2iNdwr$W2oiew&m6*!s`c9cE+WJq)
+=vj^9C2X}$bsM&oqxO_BZ7T@e-<~p7TbmED@eo+<0n@D%N3z=@zd@xbmfRfTu~t_pI^c#{2jG`%t$)+jK4q%8!M4_Eb4^=)_$4(4
+T8G^F(!@aHD<r=(uaeX(s$$!K>$Hw>rJ)bFceQQcCVpnZZsO-ss5G%=J0~URMs=8CyVstP*}V~6NU<K0GjiLzUAy^j+D4(NLHCMw
+#`^`tY3`ggzCT{!R%{#jDa2`A+r7N4)KFPQC*<lLlbjHXr_3_-m0ykOCK~~s2g*3}S#8G6`bz`0$1bwVj5JQF?1-)y#=VNa2>4w)
+rDg&itI6Kh6%TVA>_!>*P2#!)=91D-)~!-jNH<U?0p&<!I(Hx0WBDTmc3rn}_h`4GES;+o@EDp8)dm@>i<RzA#dBmUJ>`N2rWPNV
+MoDJBdkgk_X@#Wi>SN2y-}qfYbQiW04=N+SDhx7_9{_xKswvJuitYMR1{pV*zuWM44E~PeB>4Eu8*5yy1`?{e=%1gD7ag8&IA-jY
+OkKArMjEI;+muCLnd;!#DYJSH5Hq|7uyRD83*p9<+&cQxk;MDGv0#6ry482D#v|f%eS|I2)xnvhyJT+~NLXmxn<7Ilby=xTy47k`
+tAQT@VmK&x6d&{kq)LLHKRNJcA3X5nISA6lP7O(^Et%!|$S+U)1xqK*%D9@p<CuRn={KOMUC|mV!ATFMT3v%0CsX;`gfP1yXJN_Z
+OAWhsVFjgrY4`&~tpt6}%OU*2AVrkaTS+z~lZwa1SKuKql5qG;`dy{7SzBtb`Fn-YUt(mn;P()m(lLmBFI}|+{JMfPr9;g%oM-bH
+IZmYfSxH)gN8~kR1<0A-jjX}0VVUtZ{1xl+?!kDc*=6xznf)=rg!b<91Ld&vrAE6eO~TsC-6s-^^lw%up~6TbD>or7eR?&w$d|D2
+4tJqX>ck^*y+XL3mfz(AaoJ3y)3+uBQt<nPBljy-(<uJr6X<Tam&-m~DPfkM(|BcfC-o`!Zv6fs4Q`Mj+edo1PO6KG^98(m|5C0~
+%vUDXJ$Gw=6Lhyl^_Lx3u9^?GbRCIy0|1h{6XgUi+qqn%yExUuigg`i8Z7Kx$$d_04$H0|!f;{bG?hxxSZA==UCaHgtcWY+isq%J
+P24YywD|g_#%<EnoHO<iBbPH@8{at-9BhKk4Swx!UbU%{(zvOKzuavWFS}Lz%W}}iP#%d7xmR`XXWaN&@ipRWVdt+{1GfHYgW>Nh
+(0D8v#N#qv1|nTF)8V|~;PIz-9*KBla`+I`_PkpDPvsi9Q@pB{^^LizhTL!aYh0?Wf0|LR(|M<9gLJ29z4V|ARBTiHK;%n}bMbp<
+T>3^ioa8dKat&FSHMU}lvE0j2RLiFB;@p{1r@EY6(p}kqaamNyaJAqUy=68|tSOh_my;B^taPnr8y(pP<kD^!e*}o?cF4~o!zn$@
+Tka|&XB(WNnkTq5J~K5wH~thkO8zYS#S5|uTMrAkjn5jZvn}|8oH*`rZ$>cgtlSm4j$Hm+ji0_nEL;VNjuLSghRBZD&hcy&`zPst
+Dv>yp5%9{2l!vk}Yv*GbKH5pHY4V!w@?ppI@s9gse2g0xZ$vCtA2GSL;-lQ?>gH8DzG|+K^%?Kx8b58hh0MjxXhpH(8@lmL?NxGW
+y-Dsb-OwsIzsj9vtm~g`#u&Fcp1g%{!`l+L0>L_X$l`-_nfHXy#^WvDN^_g{c+84lWboWj!eKl{wBoDGHWd*QkLNXESZ(54&o;NB
+Sbu2|25?--5sh@{UkIwJ^zi@1`@NfgxlMLs#M3ZdHZ$?wAi8Qi{;=ad@!x{#qJV``#KST!u@V<XF;Z5*{Vm2OFk24gSd>N|F~Z2$
+HHfd}Ms?~Na`&v41Hal@lV82R@vk)>8(#7E{H<&RYt8J&{mr{qtu^C({mq`3wX#8!TrW5LYt0@>y?&vy*7WL;fNSHb?w<yme|Jxt
+2CskbxIdhCN+hkP_WgFei8j?kwq1Qdz>YI%ezE!loH&zc;!Ki}P|tv|&61!a=Cpt~>xrb>ey855+mj7dqNpSZ*_Pd`N5BYslD){@
+<N$I|K+@bX4R%YWY{`@@nX)C*w4%Qi{jKP4H2}HpXE_fr_5sE|z}N@WKOo>(b{odFVQd@5wqco%^+aqMW78O$#@ICGO=Frgw(Uu_
+tvyq=XUg_W*`8@S(BFan4)k|m+n#4R>5NThY&v7p)z7wdVQd%1c42H6micl|l<=~SPan2~Y}Su9*({Sbc?U~)lDvcEJW1ZspEh~N
+5ZYu5@~I(cLra$2o@~jI+mkJst3BD0wX`Q&GH-kGPS)}ac_(u{L*B_;&yaU=^qwK_V#;TGq25*;hYn;b*4}|^#S%J@typ6RvQ__p
+ZQHHxmgU#sISJp*vYsRFVd)*GVbt#BD0Cw4rN0w-FI(J6XxsP7jjL^Uk{d=@LrnQRc|TJ=Pu|b;&oliJ|MQaa0k$ule1PpsCm$G0
+doX(S5X*Uye2C?|NIt~UUL+r8>`UasZ2wE-!%X=S`7l$yM7E|UgKSMt24}7f$F2+6hOO#CwqdKfkZlIhCfl%`UC1^Z(=KFN*4~YL
+jC@&buD{3G&R59CIis(TkFzDOV0_F=HDnaVaumh};-qxiUB(73x9t``*fN4GegvN)@5LP6`y6HfxF5m$VLgv|ZN_rb$W~+r@&PiP
+Y(sV-KQip}_o_ZJJvG!*Lqjy=rR<@h9#|)<G{ZqvQ+-s^R28Z7uqYYlJDK|#@*c9IwuqybP9Ard<AkaO4ik*<Q$5Eu)Z%gA6^z0w
+I4sz}XSfO7&vrde7HZ26sVY)+Sk+EdU#n{NItPkuHk>xulAiWtOM2Rqt?21MwxXv4`2aoX<OB4ilMm7JBKZ(KFOqHO=|Z-lrwjS;
+R4!SvHJLFLy}OHp@a&L4P}<3*lct-BZmZ;W9q_MIZBzB7st1@lot&xjGfUND<jZ{me~B~C${FaePw<?`iz443@Ey?8FX$%na&<Xh
+^}}RT?@taQGs)iMV4UU-AXg`mmqfaYjPn1B#l>T=F`JR7c0izKpsr=|{jx1pFAVrB(<Gp0M$69B85$mhGP2oN_9)u+XjNl^+~MC-
+HAS7%Rh5Xk8cBHgO;I&R<MLE3P?fK0t!BvAl!dC6X<VVIHK@oobAxiQE(E3o#k)l#w;+dYir`-!yxKO4U=;u>f|BbkSb0I8Z6*a}
+4o8K!P)CJ$nj0DFDSfy5Nyu;6Z--doTbg82s9zukp?-ntmc39^73qS;<!Sa@&Awf;FVgG_HOWfJaFu0$5#mz&Qq<j+{bq>!+I&&6
+(G1hjY*oWT12n{w>nL^RiIULHD8}tl^`@qruWGca1)A@zP#<kXAMMHj4N<+TYN@6?s)Zd>m7{U%RZY_DD^*QW=gLUjU=2}CQ)jW3
+nWdq%qK3+XJQUq4W-JngKL}H8g<7p@T6h~&iG&`oCG<sDa;#QW97|Oqp}XXWirpHP(Jl~GQ6^l}b{X}|N=qt*WV}R4&AFm#$*_sS
+2&o#a>K#=RR83TsrD~R_PSXC$ODm%rm3LIWOj1@}g3v@!QtvELtu1@*<x4J?iWZ8hDK&^f4XWPJxGYh4Rjv5S?N>TbORr>T$CW7b
+$|VR*6xC36*D5=zG>|Q_%F-%GqN+%o|0?RL?N@b|gCKreysX$FQHYD*9&bafK&V8V|1P1cmtKwRs*0}OarICvlWR(@v7t6zgA<2@
+=-hKn8{1z0o4LQ~Aw#>q>fEX~+ICjeF;xxJgsQhjo59yg%T`>wpjxzLuM;JUdb6tSs&<Qtwe02B<{`=F*Pgl7hWg@KsbFrk9@V6%
+xz&1BlTfaPawQZ(k{;D6NvEr^=y$5IunDTBs>-UyqK8$>tJYaIj_Nb3Z<oF6qZ)%Qx9q+R@)}4*{Z$QAHCWYaqGUA;7j>f?gX&x&
+N+w{bDC{QcTp{Y1Y>>^Q+#(}rF1H6QM7I<f>Im)>xl5##$lW6Mh}<i3pUC}^_yN%qvAsSh@{mYtkv1Z2MbbnzA#yX&tFfS+$WtQi
+MRviv8~6x#MvChwy0gey8#f>#TM_dna*hUG5XlhfA~Ft+(}?dXG6f;o593TOFb^mKii0NBbP#z_q>D&bk-2c@0tG-3P#lblGw+9L
+#+fZB^huFzFg`Pp7CtSq2gW|&5O5SY1{~-439T51^V3NL`!*50hv4Td2{;3s1-<~j1it3@AYE@D3nM=e)*#>=6gn8z5a1P&VK9aR
+BY=g$W^yi`!gDd%oM+c|Wb;Y1$>wutlf`;cJEE!u(>_JEVA`k17EJpT*@EZxr^psLw8;@R_xF*iM%X<yq_=%c(VlEMn>Ly0<8D4(
+)$dsE(|Uu!9rhXWE_$9N?_ztNCGX;<`Yd@D+w-j6kj$h_wqiXU$c@^`)2i+vJF3m{I+FLWmmSG_>FGqyZ>m>;s_tccCr!nEbt3O$
+d7a7o*y7IQeJrChc|SeRllRl}y!u(%^W^<3?fD$Na_Xs9PCYd=KtojPbhy{6TBpOkUe$x-3u?2r7s!Xm7u9CXFOnZ>*LJIVi0ych
+e3)rpA|Gbjmo$e>*KSpNRqa!?zbVxLRjtVkwV5}AY|ZjB$kyy_2H9pZuR+N+oV_k&8^(4ak7_rMsXA_RKu)N7gf~!K$wydISF$a~
+sT<jr`MQy9nX4PwmaXhYwq>qv<fHU-Cm&_X?)uPyo|p9oiZ@xWkdHIhE9B$s;Va~`+GnkiH*qiXnl){yU+nWTe6sI1W41K1*+AOl
+3S9;JRjtswpZ%&<n1LGdQufvm)%X;)X@aU=I%d69_0rYTTU9T6poRu&sJDi^Qu=8r`ZR&9YfrXh>h@$yrfpA_XhV;yD$#}>S5=}7
+J+7)m8+u&TLTzZis#Z+Vfo#S4I*<>L>1s1Jo!qL`eW7ZrR`-Rfty<j|#!J~-LsaXuy7j8YJIp>o)p)0ehI(jdpoRu&sJDi6l$=Q#
+qH05SQJbl|kh8Sd*{Wt~v9ndp(qd;jUdrAY>aC$k8lrlP>0c%vqvvJyGv~|XW6bw*Z``cS369iTk2j!t+{TPORrR>7r-piJXoZGW
+=xxtPRm?X)GYnKUKr;+fH9#{ARF$Xs@-*Kt%`jZmFwHRhHr_Cg(v+h#<y)F$jH<UZ<rq!5KvOQzl;btY1XbfT<pfpZwGk6kjn;gl
+HD9J?n64^QGfY>NsTroL%GZ4Pns2sdn4@a8W|*UDwq}^4YK-O^qxlwUhI~~EHAB9tg<eIfmTA6ans2#gC{VRrGZg4Zyr(JO)0C?<
+$r@FwHRT#jS*R%sHRUEvvRTz8O}SasCT+xKQM`?P18Uc8Jyi8nwL)(|N2+3(d$q8As`hGO`&8}K4Ewxc)qK-6-%-tQOx01%a7@)v
+&2Y>c)*x@!vx8hvv~z-72()JgIZ3o<1v!AU*9F;e+UtXCFzpRN2dlhLS2<NLRlQa9QPo#fKUMuz4Nx^u)gV=aRSi+~nyR6yURO0<
+)dW=&RZUVgS=AI(Q&mk<m8ojFsu`-XRAsBmQ8iQ5ELD3|?Nha1)d5upRUJ}wSk)0#M^znDbzId6RiCOlsp^!f)2ikK`>EnZ#Agww
+wo{ai5NC6KYN75Z{Z#c)#i{8Rq+Q6zH&`qtKj@jl75X@a>I<!5fz~inYgnK)6lo2kw9ElP9{aQhs?F$SsXbKnROKD={Z#eQr#H+s
+3=1Y-%Pt9ehj>3#eN-{sprEwjM=kb8E%rw(wosE7YVx(3d^Q?WpvOdk9utLH`dU>}G}jc(HAQm`MXm|nR;JIf`ijduA#MC#2W5?R
+aDxuY8ZGQA9hCR9lp#SLh_qi<8_{MSo~2jEp>KNKF5%v{8{1U>nM7Y44n~_{x8s3XZXnh+w@4AU2%KAPxg|<c`s6P7_PJ7!12y+{
++qUy=&qEk0?{>d!*Qg=R>U{%Iww;<P*;8u>YNW>5KFu=s_K;LlG0xPL8=ekw)0!;0zDNU+h9ZqbT#=h_SA?6`6p;jx8%3U%8@#$A
+^+Xayl0=e4>WefGX(-Z2#1*+oL<)$N0%E0rSaYKtEBCUoa?=_sH>I(ryNKMp#+qkEI*N1>=`4a;UJ!XnBqMCw554rL?WEoMqyb+t
+K68ikX|}n;ww)($O*dc{8N6YR4fpRP!80OvT_DejOtS^8Jh@k-lkGG2;~{&x<C7b2pZUGWLlJS}?1%4@vRk*58+E(&eUkWbnak-x
+&$vhCw9rV(=4g;O+ly`~@;kBb6D<uhn_>i;fi1uXG2-ta&Hi1pN5xtm6yyRUf$_lb7Ji>;A;wcii|iosT#!E=Hq_q`UE}wOs#jNo
+Num-}NvOVt>g(@}P|2z!u7RlfswC7%lQdE%R6{CT;-syuWMo<ioK~%9J|aF5`w{pafzS7d7xkz_iP(=K>QVS)d~M8<^u(6Iu%#Ea
+-9g}V=s>fp_(bfk@O6dH*VT*aE>R+OcSLoEPZox4WcFoDY|}Z~@6?s<R+OusI~MXzSyW}qenV6>Ir*w{tEw%c>dWb<#X{T?3=ky;
+_h3<1$vHz5&d;Lch|6k`C5?5UvRcSOn%QC|!ca3?NM%bj?@CpLns>FRDwdtXz&;7Y$fa)!*4&i5jXbEXLz?%DhR$l}D-E3!B^Q_9
+YUn$S>(!E>-YpsGr=k9$YRZXELz$|ktI85pPj)XY<p)*6HEu*p)-YE?xvJ)=$`jR8Huxv7vp+H4Hgbd;Il_$`;YN;dBS*NABizUl
+ZsZ8ZU(y>}R-m9BkO(9J$v}Oe0niX=1RzIZT^Z7ZdN+cJWD=Q7)+ZZ~4ar8NEA%DQtE;M>szg;us*+XJSJgmOLsgAbX(@>)#jb~)
+H4#Vxl7ad_1E3+$2yn6a)~id_BNNFaGMTJTHXs|4jY#HAWZr}{_M;v7B>5ECo_v~ohJ2RnKt4xyBs-Cv$>+&*@&)qG<cs7>WCq!V
+>`HbcyOS@IuiPjT*-WIl$Q>drL|TgcPUKFJyF^-v+%0mC$h{)>iQF&pfXIU)zZZE(<YAH4B5gz-5os&(sK{d?kBg*<v=ez!<SCK%
+B2SAvBl4_B2a)GQI*N1>=`8ZRNV>=iB7YWnQRF3&43RD(T}8TybQgJ9<Q0*+6QgaP9>rNLp0%CEjZ<VIQv^;*O3Krg{c)Rxf$>f(
+e-V4+3?4&1KHIj<`W>dVZQfgE%XzoQJF-?yCOMy6M(!f}jsu5~<H<$jvWeg!@&wsy68I*WMeZfPBzsH-$4&viAxBLG-zFE51>{HM
+F|yY*wu)R$9w2w*fbY#@?Q@uNE;xuBMNT8nlAGqU4fx65d`-T-5S&OZBu|l_le-tQcjV{fkK~yp;J4&?@{9KwOAcNNjwCmc`^dB8
+%4OhyRqPSDmYh`r&LjJ;1xJ&U$$WAzd5HXMJ<Hj^StG}92ltcTkhwcpKDm|LO}@Spe1n`vp4bb{ILKC!i^*kVF}aJ}O=ceg`y2rW
+k{=xd50h^l=e&@a<ZN>A32+4Y)u-SO<jj+-i#$c{KFz+6XURopI7er}rQ{c1uy<dwzvS7kIkVre7e9iV$wBAA_sO0;Y^-E*1er^o
+CkOTf5A+6)lV{2A$sv8fvE+N?De?^YHMxEWc!FF$3|vPZAb%VI4ju_^A$z<5E_e$pBDaxWljFvK2j2!iBXh@sS>wPGa_oEHY%-4=
+J^@@ak!4O|8_3P%xf!fC3w$RVoSy^clSj$TGr>>D{p2xn?JV#ld6w)s8_b*o?k4w;Z{~ty$ZRq*58O%aA*aj-XOVNsCFF<Xp?vVm
+C7c~{%KPAAawWN*+)RE${y+|0YV#Nb$CHc65^@Xq+A@v+IewXa(`BZ516dPK*pV%06<IjdRFa#jC&r}7_0D=#8&z#q^?|Bws&=T_
+rE0gTk5%nawNI2>+#J-<VO2*($+gO9QMfUF;%zw3Xy}ZFzSPi{8v0s8Uu)<)4SgpexjHLCVRBO>J|Po~OOrqadqCQtv{<=nN@Jxt
+s%EL0qbgTbo~i|^@>MNX^}ecQstVHBpH&(vQnfmb{n?ntc5O^!BerO0i-xvoXq$$1YG|j1c57&N8v8R<YdEdW&s2S`>WnC#T={AL
+a?@6)CCc)?4r>#bQ4{9{SlO_0fZho90r~>7;hO`@1#*FTKpyZmlJo=m0|S5wz(8OSFc=sDyao&fUI&H&!+{aNK43p^05}L70uBR5
+fTO@M;5cvs_!Kw^oB~b*p8=l(XMnT77r>XmUf>O26i|$QtOnKr8-Ndh9l$Q&9i;mh)*fISg6{(3fr-E*U>YzT$l{m+IlxR{7BCl>
+4=iWpz&bV;C7)rv2<`-SaVp^J3k(2;10#SpfOmljHGOfsNQvWRNSql+dv^{vh;|M+n4EhY+(ml~*^`_;7o0s4luMX2xg_jy9j^>~
+sp_q&ud05k`l}kKYOtyys)nk1UDYsE!&QyAju+rPuG^<ZuZYn*V)Ts|{US#Hh%qo?42~E>BF4~&@p{A<7BPlLj1gtIPQeIDImfOW
+a^0cpvT8~&z~BhP*%*X(jCN|A>VaNZ#+UjH&wp~F>fT=b2`~Jy7nYrqS}sg9ey?h|%%INn{BkOymWwxPxu~I@vB|67OSkll>en(=
+e{)dvgfW``V=sQ*6x9d3c7E@rKRn;_pH$uRUDd^2{;ghnPkQAH_u}Q`Pkk2Jn2j?8=KCceuFi~k{hWykI}f&QiCa9}4<_P%FcJ5I
+iMSt3#Qk6*?gtZbKbVO7!9?5-CgBb;2|1FGBMCW@kRu8Ao3d{i>{bSQl)?67u=g13JqA0D!DeHy*%<6I2K$V`K4Y-Y80<5~#)1>o
+OI2@GeO2{S)nC;>RfAOxQ8iT6>#ByS8m?*tl^;nK)a)Tk$QU11*x>8F(1K1~C%4i#Pz?`M!voduKsDwKdSnrygY=)E{V{Evb`7s-
+4X;QIuTBlGZw;?r46pVLuYrw`#e(t~D+@*b$ug0DvPk5gED@AUzbp^=xAQEx;5djo0%MMiN17RI!)L7h=q|ADZ1`m{$iFd@zysUC
+L2PFZIhZ`Wn59hv7qf)X3+SKETqnVvET@?5*~&EUpmsY6%OeTPBMHkR3CklH%Oe@fBN@vh8OtLX%Oe>JDj7MFks}#7l98i+UEJOC
+PQXr7m82?JRee<rR5eu9NR>+^_xql%=V=xcw(okzgq`*;3hnlfh<R^o+%HeWjqPM$Dv$}x0J4A_U=}b3$OZC%1wcNq7<eC81{46R
+fFfWuPy(z4)&c8*4ZucV3$P8?3G4<w0rmiUfqlS!;2>}qI0_sCjsquvPl1!bY2Y*9bKp#x^!ng9Gi17qgl}Tn=CtqS+JfeZv~6h<
+)I6K^VVaCb*qJENC*Yf$wpP5e;hQW*0gS0>)5SDle`Z>K+AK-A1}QVe$P$qRGbB1+jqlU;!pKUSoOT?kveJ&Ft<;*c(oTwx8M4JZ
+tH#;1PteqvY1s(Rl<JYfmy>qLOYEB|En7}guJ}%(9Z<8SU{n=AU>|#TA`*AntI~-i@~g30yD>{rE|CVJEZ;0q->0od>N#St8@ZC8
+M2+v$K1QlMNj^&}$m6hRKYa_Nk=}4EjtmzJ*1p^;&n`||0JVk%*xCxaBy9r{ZHTmWqg1g96=14L%Rm5L-zG6W)fQ}(Im`F@>umMf
+Wp7Q(h5A6#V2UyFoT_bUlf3EoZx`Q!v}u}mn<U|g?36;5c}u|lFztOrekfD11;$QsuTqaU%^ynAg)nxBu?#hQoHjYq;*TUb47vK{
+6n`uVt#EdG70^JG?-PzHron-ELXDMa8`U@=k<z$NB=Lf@BbsFoGjIU+aE1AyHbvULkITphrNitiTN=(mZ|TyY=WyCYO?8~Jz#@*z
+ph(n-w5_`QPKesBQJ?B!`jlOrtKIX~nr+w3--kV^o~lGuNve`n)mPO(RYO&cRJl~LmwCFLrxQJ$<mqHj*Y|V-PdD^*BTswfC3@v0
+dgUd0<t2LMC9=G*^X!A@;8Q@eHWF@^_M({SvTfQgJc*dj;(V&}Ttk(M?X{Jpv(GLu!&V`bvrhLKd)i!{Zo>A^b!PD{>^^d)dwr>S
+`(2*qq`YQ==Yb_burtsRxTm?`KHyG)^JH2l$=#94e&Kh>^*iQLVqfnJbOi2tMRIf`?<4OdTZ58#Buec}K1FsUpYDuOJ2MH`8F&)t
+hz@tw4nIj{YoMd5&Kv}Z;#g>)qpHrMTD&9;hhjbqt<#abkGzw7G3_Z?OhP6PsKE>`yo6T0#8!cwffq0r&p$#Z*cs>u+{amJi|DqD
+20H^Cf%|Ap55fd}X}5H~MFP$LjJ{%WpOl99?ikeq1L@q6j>xAt3oi?v#hSS5K|zP-F-P|R_o2uPK_`q=Cy8)6rDGa8bw}OpFbW+y
+f$5mM2k(*!USPG(gAXF}gAWN_!Ww(HtDr4%JTj^U2E7@S97udrXeX*lQkAT#zN!YQ8melf%B7M6$<y^bo#^Q#PbYi2zNZ^_x}m2V
+dD<&4(JL>}D=*P2FVQP6(JL>}D=*P2FVQP6(JL>}D=*0_FNx)aooCWIjXNawbtNIey3hysBi{{nFHv`h{7&Teat}Ebe<1vUeIO8L
+rfq<|U^{pMe@MG!yB!^8Uh|J0Yb>++EnE1-dLzV>Ht~!BH-8Mz+;_l3(?C2!ig5E>cyO(1nf_U@SJU&=O7PgHVBhoLvLQ&b=ymYx
+;o$2Nz+PJsJN83x*FNx*BjEc35PN(g_<1f<j)VWpsbHV&%ykgVVae|<0XHpz=foax{a|<wjsVvb!n3nC?DvL&CGW#CdINZzwSRvI
++`v}#dk^-4No>y)aMc>{gKgk2)_de6h$pO)o^AMuJUteiJCpW&@Y}`Ukk66+{26fkci@`-@b{Sto@e{Fj{^71VIP-*d%p&MWG(wy
+Zwbp;!Pz;N1MXz{{R_d79M2DTgRg%A&ia;p`5s)Gjr3dCqrpAdX7+I%`OX*MQnu}Lw(U!%?=c$O$T8IU`jPF-=c+h@_k7HV<zRo#
+-Dk%+ww$T&*xF?r&*{s+*O+VFF7WFTa3Wi{lB?^J*&NkV93QTM8LVs34tVg~*D?c`_eZwpP+xe)7t?0FGr3NVO=Jn|SI^CC=QrT#
+J{$p-xsmJkOOD2hOz<pM@26ZFg=<+0*U}8mT22<%<UDZn```w0EK4Zjv2%_qbN{<MnwD_2@L1@v3VfTZXcFgT&3<s;G0y2(@C%Oo
+Y0mXjmT+nyIB7grEZ52C$t;02zCWEu9FLk6!^_5M4cq@ENBg@XjtNI^Dc91Mhrxp!rEhY|W^mDBt^v;DT+ZXMqii#e-y*hZ-emAA
+uDaD+;cv|b2XlUBvKR9>stcKBUjaP*Sl5RWz*DSi8Q1EVwPh=6!vXe!JI43y_4n-cYuslBaBOFCH4bFozvGd6b|YB8<M$ozR0G-O
+U0ew#KI8a*tLqARPjXev<Xn8s(z3?0CEPcT^Qf7@ksr*_TeX5Kc~jZi?#F&j=PbO=HFHRhyLIdZTb0T6c8IIAAKSD41V{Tva3g1G
+AGwZWwV!1!<MFbHy%@)mH*rkf;tKheyV)eB+_8}R7}wrtj=);B{3!P~{6-{4#8*5jx#pL1XB)$Hvhz)(S<V@m-;YNY`_iAB%9Zm0
+kF4#?+n4k8E=PDCXJIkNXB~IZ^&CU|!XvqucR5FRd6scx#%CK_R`ojApYTYW!L?VyopT9~sZYp5<m+5N+qtfmviA4Sql6Jd@E`kp
+J<67H7IIbmFv0f8kurztgv^}F^~s&~6Yk*)I94;cGLLZWt=Bz)>*pZ3nPWbVXRdzP97A$BccDz~s|Pv1r^q+Bo{w@>4CQfshTO<~
+Y(LlYaE?-6u7PtLx3@pyF2|$(6p#8W?&K4>HimPDT*?txL#`$_k=x0S$=5hOL&@dbt9x>;m!B)!JqB{0FCfowz4hghdy;G8n?7aS
+!QFKj&yR0%277XC<dYxp{4(Hea6Wfk9r*(s)$_B!#XP3I<c@KwZxq&QAI#BI?(lh>@uM8`9-M_jwdpVB_<uX4Z2Y&);3}oPpZt)s
+kjq(E#hrO8xqlvKXFj-vt8N#0jAzUo9=SU?QyVx_11^}ay(`LQZ65c5RXlgRvzn!m+c}$GtSh@h7)x#^zu^wA=Of*DcJr8B`*GPU
+zq_|=uBV;mXmG}79V$BtKIiQB<4(1h9LL@7y-&-Ik=^7MWC_oS%gJ?IGjlGO{qMN9@BX%IB`m#Q_P6jzKh1OcH$%Y!&U?R+WwXDG
+=Z>$*wWG?`gP!Y8jw)LlgGQIFjfLC|&Twsv;coU7&k^5em#r2(qIb_KTRDSgm#v=>^UJO$OE!ftBjmOt;J9vBRz1*_d~(fXEVNDe
+;0Hf|E0-ec&}H@ww*B<eaz+0%{><#@PI9sQG)$q`_IW!)_)<o!ZGRE{RkVRRr0N9Jj}hm|=zwMKikTOKpCn@z;7|JY1DgQ;h2K_S
+H}DbgF>n+(4%~!43XUm=p;`g8<}0Vb(+qDysZa}5ErHssYKy85RBctYP1SZ$`0Y?byHtIsYPYJ7G|4Bb_NsHAh7M@xpoR`>=!mML
+s*b5T9;r58TeeJVSf<%U+0tt1d(eCyHVzOp-@y_DfDjNgKf?DTd_ThXBYZt##U}^=As}eJMY?a1?pvh$7U|BzcOJg;@STV68~DC~
+?;H5Ofp0R(n~d@%qrAx|Zz_CK;hPHIRQUS9*9X2n@b!VOH+;R}>kVIT`1--u559iz^@FcJeEs3;4_|-yUW4y7SVLe9fi)D?P*?+C
+4S@9)thZndhcz75bXe0--gJ~V9llxc&4O<he6!%og)bMrT=;U~n*-k*_~yVj2fjt{ErPWe)?&miM(kqvmczFkRspO6#1<g70KTR0
+Ero9>d`scm0^b%`AHez`_PU_Sft7=FIY^g-*kbsKVHLqDg0&jfYFOtmJ!=tMi(nzFLRf2Ht%0=()+Q9X35C*HgQ*n+?Wy5uGU2Ka
++7`=@D1=sP+-i+0*0^GgE7DMrmr_HkHMB`Xs7n=`YqT&?0aZb>4sBb97Og|u)@j0Qtu9AZVK|Z-sst)ilVoa=%<xQAg{s!5V#*ns
+a)zdyp($r*${Ct+hNjHYlvx^=rEysrm#x{eH7-X}=4fc9hGuG#nd;0{XRbPPwc1>b%Ts5bhURO^`RbgnDd%h40(CCX&_Y%Dnjv39
+i!`)ILj@Wt(0m12SV1IijVktNg(g{{aVs=#g~qMawXjkPTd65mYGEtGt5g-LTBC~jR%wP+nqie@SfwdfY06cavQSeNYRW=QS*R%s
+HD#fuEYg%knzBe!7HP^NO<ANVi#27j#uaN^vBs5XT#1%aqNS8*$`VakqA6#GKZBa1Y7LcBeO-7n^?FZl@bpGcZ}RkJq{kYcqiU|I
+LRCej>)+9Z?8qveqiU|ILRCeo)~I628Jcp2rktTEXK2b9nsSDw%+i!unlejMW@*YSO_`-B3p7-qp%ofhp`n$!FL1scoo`3y+tK-U
+bZQ-)T1ThWk$Ib@ig88SmLhFSQN&rKYK<!9Tcbl)q8UmwLy2Z6(F`S;fio4*Z6cuC1k_Abg{q37GBru2Cdt$!nVKY1lg!X0Gc?Hz
+O)^81%+MrR8p_rr*&52xd^sALsiBz~%GFS=X2{htb2Tncoq6iaQ|ElmFkj>5YutQ|TcFN`8p_v{`5IcJp+y=h&`^P9D9}<0G;W1D
+S7>OZrd+Acm70<>9nhH$=&>BoV>zJ5azG~>isMqKNeVSdp(ZKRBt;rmq;W+WR}_h3_F_#^tj=Oge?Sk^fF7s;Jx~L>3ZNukNT)cY
+QykLS4C!o!bmBrfaUq>JD28%1l&hh68k(me_C2J14{0|;+T4&fH>8aSd5v(Ehq(p7*cdT%6Oaj8qpC!=={2fKbemqIszlERYg92b
+Peb!Gl%t`X$oXfDsuDfNtWi~>=aDt4O7zUJMwM4)wyGReGgTF;nxnPP(d=_H9}m9;dZaDTLo;7P`5IcJp+y?X)lja6=4oi2hH^BN
+qoHgKWou}rhGuFgPeXYcny;bxkutMY<*1ses!-J&t$mJWpQHKaV7biGr8G~M(mY*C^CCxRv4)EE5c5_>wyGReGj)MvtIAPDr<Y-&
+Hey<MErt%Na=^ic0=I)L1ueMPC{$x+#3+nJ>0v|zJ#?}o9?x(bWG;yqxQKFcBPFBhOao($8eaB`jO<8MVZ_6xVpC!o&w$5^nipxa
+XTYOV=*-im1|o)f3L_pS#+J554X?|d;W!H-4ZFxFjbat~k-^N5l$;+)ldpr|IEx~lMUh;KB2fjAN(&;Du80igib$?ik$%A_i5MJS
+?19<pDK)$TS49e36={5_Q5cz&!br)5S~5J@ku-W5aWHV%5u-5dXcR}aII=d1BYiK56j&4))uKo_MUjCjiY$Pl$Y>NrMx!KBPD!Ni
+I3t$mTFovq)~Hb$H8bKVjCi~Pvm>7DNPDs)QMr*^d67|_7cu6SjdOOy@X9HPM3qFMN+MB(5o1MJzr0ahQ8ooRWov_JR;r=nlcVL#
+RL`o&h^;JJ2^WlEPNZMn5tkilhG!H+s>qBqV`bSA^(LkCAj*vlW)ZXB7?h}0Vch#k<JIs@6N4vKm@C7)Fbw*14b6gyEPB!Jn-k8J
+TQXdT`|`uM?qasp;?=8d7LW5lB{ix?3a=hXUcD@FC|iu`z_dsM=7iV9B5-*HbF-;ndOjiO1vD0EB2q&nRpd=LM*~xDuTsHGxm~O`
+fRVtTJV_9_QRG#TzaRxNi~@!M!+}A-U|;|+5Eufy1`GvWf5NF?{vgI5@y5pOKgXX+B}UpEgLcQ5TkIHVa*Q-RMw%QWO^-nnW299v
+(yAC~RgAPM2Ca%gt71$|k?Te3h}<OdTal(Bw~3@kasMK^mPl=p+x<bi`dXX~mg{Li?iFm|dUAtCY+%Gj4Qym!lLj_1uvr7Ve5k%f
+16y!=JOP-92Qm|3O@cLv4`g6XhBXD&6j)PXO~r$oskpnJ3Lmb;fuPBRm5JC)#Ad=b9lq(XX26<(*cphO0bdq;S@31SmjxeoK_CEx
+fS|#l0tA2%5HvU)00AHb1kEh?u$0YgShHc_gbf4@uJ?hU$%U1Ryt&Am3*S8W=D{})zIpKF!IuYL9(;N5&4+J3eDmR(58nd#7QnXv
+z6J0tgl{2y3*lP`Up{>K@a4mo58opA7Qwd&zD4jAz*hiY0el7Ut$=R@d@JBv0pCjaR>HRuzLoIdW(o)ZAs}e5MF0UH1OyH4cYpv8
+0)nO(K3uQ>As}e*d<F>OVUEKmItDup5CB5PyEUJv_h=I}G)Y5~G&Ds+Q#3S9L({_k%j9Ue%v>i@Q>2ziZISCmZV*WjxlyE!$W0<Q
+i~LsP7Li*;>Wb78Nfb#ENfxOu(m<r4NFxzfq_Id7k)|RkBDaa8irg;JOr*KU9U?76T8jKm<W7;hL|Td5Epm^@y(0IC+%NKg$b%xk
+7kNnJVUgA%ZA2asX)E%m$YUapi~K?4Uqt>W^8ZBsB=Uqvnn*j5Cq<qTX)p4$$TK3(igXZpPNbtqCy~w~&x@psydd&tkrzc?63Gzh
+BGOf)n@D$&mqlI?c~#_JMgAi4Zz6rs;C>IADD1mY*a@Ss6GmZAi!$G(3C;i$fJwj<U>YzTH~<_1jsPox?}3THWMC?g3CsYpfE-{J
+FbBv5@_+?EKCl>gA6Nzy0IPr^U^P$ztOeEq>wyixMqmrD4cH0n20j7y0DFObz<%H$a2PlW90QI6CxB0ZlfY@<EHDOmn|a%zAHZB7
+7nld+0rP<cz(OD&SOhEvmH_VqOMzv;a-aZM0jva80fj&jPz<aF)&M2IT3{Wp9@x;%Cj$X%6R;WB0(<~$ZRg0~z}gP%0CobqfDaM7
+8`ej_$G|7R9$+tG_rcl^9BAje%uF=0kR}1yz${=YFa?<2%$5~)w<I2RhhR7`0vHL5zXz?qXJmyqvk9N}+YB7$3ox)g@Y!)@5`FxG
+rztQe1KaVZPdk9&`0C(JSf2pX5ql8Ueqb*!7QSgH;2l^;;Ohfx2ERWDd`jO^d_r;PMx;E&FB+-?3Hs6e8cq8OQRjd^i+l@X0AqiE
+`6JK+Su%mCtdXss26F(vkNBwc>vdQYfQi6cz;b*Gu>e>B3}UhGE)DLjXxU>X_!dp@*_J()Mg_~BLZdgnJ2TNYZK4k!;iU17&$5fB
+`j$?GON<>;eW&q0+;rcf>2QfLd%90O?@#xAj}J3t`DSG?j>ZoG%g&qYn?2Vz^)tL6I5Bu=BEFikGh*zS7(5j*PDhN-BF5(t<IKch
+TPbsrmupePSUkzgz9eFZ=XAs)#&Vxewr20M9Y(*k!OwPx-06KT1YZcbTjU<^OCk82$NeG?n2SFY@~}v2kv1Zah_n^Khdmw>d0Zq-
+q@Bo<7ktm-Y47tS&qluOA<_|FBN6E=@;pBs;*%}dC(FPmTd>dIn<p6}T|~NybQ9?=^0LS)=6^tc?Egc3`A5%<?e)cxJ~&?6ou9PX
+zQp!Q`ls!`(N6pS=VOlk*gxru^B?r#Z_R=I-`sY)oH-ER1HS)3ZT{ze`p^FSvp@gr&;P;x%)zJQ7Wm{0G92G%8&Uenwl{!Lz?;Bm
+;4NSb@HQ|Ocn25<ybHWn`nk6Wz!$(IU@|ZTm<mh-GJ)wpe~jfESaVCi95)Zh1Lgw@fQ3Llun1TTECJpJmIBLyk?+qH04so%z$%~+
+C<2Os)xa8{7h3Qotj)k@z&7A>U^_ox_s<df=Lr3Cg#I}~|IH)x5%6(P_UyW1)DuY*NfJpGsV~w%q@hS75!d_=PdDeXI5QjX^34I}
+0=d9EAP<-iEC3b)i-5(z5@0E?3|I~n04so%z$%~+C<2Os)xcU{J+J{7xE{}&c17Vq8Nxe(V+hUyHb$9Pv@#a0j72MB(aKn~G8V0j
+MJr>`%2>2A7Ojj$D`U~XSTryeZHq;-V$rNvG%FU(ibb<x(X3d!)fkJm#hT%$ayzVTz#cRx3vJoF4o#gCHS!uCens-(XCohe_3@cm
+VYxS24Qnot11tbafR(^1pb#hma)ErH0LTMY0CRwOzziS@m<h}V<^v0XMZhUqu{hj-(`bg*DzS>g4%%X0ax?65T41Ac8}$ZJyuY+$
+8->~zmuFvGlyh+bK&<`On){QXv;Py#{mEF_7$&=%$-{O4ls|*^f5qele&O=@FR8rHXWRIUs9pDFyvGbA0!ctJP#<UjGz1y}?#%()
+Nod9o_cSN(AX|_v$={K8l6R4<$h*mV$a~5A$ot6$$Op;alMj&(ldZ`%<RfHT@=@|J@^SEuCmtU4g!kdmhm5iBXd!6(xE+?;hp^l}
+ge4{{w+~^teF)3#Ls)Jf!gBi%mfMH0+&+Zm_8}~{4`I1|2+Qq5SZ*J}a{CaL+lR1}7?#_Iu-ra`<@O;gw+~^teF)3#Ls)Jf!gBi%
+w(lx^+x_7dz{7l<9O1TiToY&CcZU(Q03NCpwp-l&LfHQ9iM3Bid@etZVe-=A!u(`q*zA}OuA2rHBM#sD37fa^0=_vg(iTpqJ(>RT
+>%a;7LA>V}HtQ#YLzaQBO#)}rKaTzt--7sxq?9uTrF}LBc77)K#wXyYLU3CVh;I&s`L&_2DH)IS_%=_NU+W3;3q4`epDFPr#jyE+
+o#=TM{PqiQ088%iG0WLN51Gq0oMEfxXR+lIZ9k?ndjtLk0hZM3SuzR{--3vhzb|4*t)8{xWW@S-N~y0ztdKFIm*Fcxr>B|sD*wWh
+W&f`o%e>Fm%odUb<iuWhWoYlaru4<X#bhtO<oT_>>N%n8g}{yEyB+X8*N{-@8-iQOgXB5#ok57rN5Ug?yvCQ<*3vzi_GEpLnlDyn
+Pbzx>ZqKA>yd+1vH(#>cgJKrbEF#a4=g3jdmA)Kz;fsp;qFi6TuGnvC+3VG7rk1_N_#t_g{DD0GGiJYm7JtUq(@OZl^&axToA95Y
+{W;l>ub{rmSBw|ZUQHe)C({2FIgBsveLx-{`(%|-U+BvsbIBFtn={K^x*Sb=Gwm<3%U(x4#aI6}%%Y!sjjsd_rahPT95P#9)truA
+oS}V=?8g@d-zF#O%Y$TQ4pJT`Kh5PUetfBL8o866!?aIz#@lSb0KRaz^a8HVMgEn1MRw<cvRA3kl5fpN?0MS#`1<Gvd_i#{?Vjma
+su#Rlx;&p9Bo8iT!F((EFzr+NWdrhiav$H<-cQbY0dr0>lP{gWPaY%pBeM5Ol=3~y*?d_tmz+=P#}GyoW2OE`drncPls);n=tONh
+S^Q@#ibII}a3x;B+fVli@&F>==1Z9C$sOc3WKX`9x#&e4Q!kdjP`h<KiYlhPnlEUsTT%A<rrO_L@Dk@-axyuK{N#d{arNU9!}xON
+Sn^|X4qt2DN^at7@k6$w-uG#LPybQcz4=P$LGtq*NHdWyh8EH@ot&A00jB#$avb07KS%r1jMA5aKP3n4MJWgPg7DXTL3j;cFCEjh
+^o`*GFb{UYL~yehMfTu3r|&RD4!_v2tN%~mOPxS|LViH5<hzq=P~x|ILA)=yWmDO!$tRB@$xzzw(f`I46M5ls1<gqx@U3_<lV84=
+bP}0%(|)Tvs^-hE(>{lLEA0(%pP~8Qj<Ppp7n84jiG+g}f#1^Ju#@kCe*=3N-<V%d9-;qDzF)ia!?Jg&^^MzO<kw_hzWe^}w<uvA
+J+t_}^(iv<mC{#pi^<JDAmKO6bc!$Qe)1zn;yhTy&pqVtEqjS~EcxcEI812%K%OIW_)h&4o(2l}w(o&HI3C{NoBLV)VP_sJd;fP6
+IbaC<J@_v0C^By-JZ}sGzvbJ(gZZ_A?7yIRnhXCDK`~z({^)4gOT>NkBNF7;f5V}{_lf7fh4Plt9x*1W^vfLYaW5Fg_lzgJ2meBH
+)p+pxe@7F0l)ZR-b^_dI$T1VaT=HGMiu~RM)K`@CJ>9{l^|KKiy`K6}1LWGkk22`TQ1mtC1B{)T9aZ|e``bCN3rYPbzzK3zud-L)
+OURAn_j8eQT3#7X@zv;FeK-vZ;3?v3(rd_R^!MO9#9R2Gf$@EL^wT~-_Ta13{gxrk0opzLaTW39>Rx=ozL1<pf95KrEGBo+v#XHP
+$=9%#7Qr6HPicI6zU;;957)pysRZ0hPv%-q6zx5S`64tA__;jzd-vk&(*sy0?YunpXd`mvkt2EVzjLH)@9sms%h&i%Fz;}FHf1n5
+j?Cp1#vHZD_sPTLlI>BYA6ps6m&p&1Ieevj67BbCAL(EAae)u$FQI20`4KsPCrUf<A-HW9m^Fy2nIHZ*OTIaXd5<9WAnoi=V1LY%
+`^Y(aID`9G8a<mX_z=$#@)$Y&HNLV=4&@8*`(G=289tLdLH6S(igpZUEwp>`Qy1URvzPV(^2n#CcLzV@@d=qXg!4;#F|P7vevTxE
+&+s^Wjmw7|f5AKT`ZoPGet#+R8x97)y-+}o<y-dW$XP!kw$Ct3>{@<hXbJh*SZx9~;c;be<!>2`6Z%Q=4So~jb8<Mpsx)&b{9|b^
+<U9L2rtoV*<oEP^GYuS-$*&lVM*6}02F|FF{H9QrwhjKn^sMCj{&RUDGKp{f7fwX%+mpdlZ}9X??&Ws?24%uOcN8~?>CvTM22f5X
+=V!scpI`aNeUm3(e(PfzzY4X2{E^%+n%@YTA6@!Yf#v*C$`ARB9mCTed1Mhi1xWcdJ$+Ze9=Zw~UI;Gc_f@vP&5IY>Kazd<xq;Wo
+H_63hk9E;)Rt4S&8~yheW4Cr{8so_Ee>fQJ_xod`ZDU7OqB*HS!Fb1xF&F%^34EX3j<|+pJ8HBgGw~m<BcUVrKz<W2K@&1jFH1OJ
+rp1&K)!&rkEH2ME&MC*)?SG*!?H8uIvmD=O`xhqM<o}uLbf}zkH<aVcDX)^A<;{sPQ_FJ)%keEJFJaqXx+2OeadgP?{Rc^Q1b^lV
+{{qkBR?N?Qwsp?;bLTJc4E>?J4o&m_!pSK2Sg7&~$8vOe$IR$*=d6EuN9X9sIGil6xzm2$+2hX7hxeB*rj&Ag!_6-}2zJ=N@US{p
+UczU7p>LY=3lp9zZ@|u(UwHJETTTBr|5Jz1mpjWng8#w3f=a)%JLk%C?kI1MnpVLoud2gWl;h0wmv;i17XIg{=T|%R6vzF;&ok5h
+`_3}OBkljS+jswp<&ApapBwT&H{}1+hCI4<InJ-+>N<6AscW2iKq8O?Bm?z<20%lg5#ZiZ_vO-b0c3N0b#F<mZ={&|M$CrwC&pZI
+k^RjjXDPn)EaRL@&eH9YbNB<2qk#;FzwRydL`kq-qlO%sL~nqMub$-V{3|r((sTT5Hck2cNx$ThrPs*fuU8i;AWC$`B^MJ_ZjOtB
+&t7t&9fFc0(#yKq%eqNAYjrsq^<dVcnHc)V^xgczp??07t4sS87RsHMJ_zio<fxAv^^v1Ka@0qT`p8iqIqD;ajL2^#^=tO8(5_AX
+zhf$WiDVL)Ox7nGkPXR3q<g{C2Ql?xoC)~qHDqCpNGbTUOW)9fmz<-@CFjVw^eO0R{*JXFiKqS=Be3AoD{1>{oX;-3C!@I!`ToJB
+7Msel?Ib5Qs^9Peno8pQ$v@o|B_io3|KMxzlYiVefn<QeMy%;)2_<u*i_1%nY>1+;DU0%UNt{@<bAQJXT(2IPSbFSw$Ed&lMZ5HW
+VbP_!e%*_92Zu##&R~7@nGhrE>ONX`hyOp@u6jviGFhKwtv}tDyshs4baf9n{|)U$o#%XiPsU#(%kgNOt_KCs%BwFWdxf8!Aa~m3
+<RAQZw5i%9o_lRyB4;#_Gn&X5P2`Lwaz+z5qlui+M9yfUTUK%s^CmHG67wc8Z<6G#ap{du@FlUjBvzNi>XO{DE+n(MWLB5V>XKPq
+GMk#ryvfX)%)H5Nq~k?4YW_F0W?B&DqyQR_Tbs9MFny7o#YSseqfxgac?hX(H2%gI-Cn#aQ;xQ`Jw+i;ZKQlsx3M>z3llf5P#RE2
+O_Xe-_cjJ&tHaXl(yQLG*$cAkU33I5!sq}R^(K#w5YRIQ?Bk6miio{<3T#-Xf~@O)RNgNNJ)ai`4vRv*qke7wfXh+%)L>*#dR0VT
+Kkyge^NL<uYoq-E&2%&Df5Xu*<JwC;slI>77s_=D>|c0$F!s`~HE#Gd?zXG^3fEbqFa3`G%-c*9;zHq^H%1xNkd*7S4r4|}UvkN(
+oL}!g!k?%rNmcTNR~P;Usv4?lq{_YciX+j}NuEx=_(~+uz|##q-N@7K#aAjOm>4mVB1Uq=h+Me@8$^tT5u;JWaMg&tV6p2c)-Stu
+s(<lCQlwZ-Qm^iRbdgp6l9HG8tp0_Y;f0r(WwZPfTu{SbW6}jv{4+*clyuQ_{tZ=rAM4jGz1arJyBg<)^8c~-COxh!OPW{)=XnYa
+Ih}KP&b@D_SIVxs@4Z`t1VM0;kz^#v2%Z=+4|Ac777Z=5&>s*WXwfZbrJZ&SK@b`c8qjYLv=PuiFSKa=0sV*CXd(N|hZq=S=6QAN
+s?=y885!YjKAD@Do143vkIKdh@o!82=xO&?DY{5{@gry5lpy~s)i>!X%7Xv(x682qwVs1M&Gm$E&MQl)#J?>BDuPtS>`q#riky{y
+EUud=;C}=a{OymYbF!cQfrM81-%&x8nuaxgZ{Gf3-u`Ibell-=W#0bUy#0-N`&<1+v*Ew|oBUL|aEdI2<(ZlHAG7d(ZG^y2f0LV4
+pA`&6b8t~aCl}ZOrT!%8@+Tf&b0m6^p#Sr4E9~amz<>8X@PAz@lsLJ}e*9*k@-P4K%UYv#o+q<B<@^ilJ#tUAK#M0T<<HN^uK)6V
+o%GMFUk;fm(*6fGi2ldloZ`R#_CgxJIPU(RZ?EM4Rr&>1Gyd+|3;CzNK#DZZ|L5}GEBX7o>_7c>>{b6Xga0o=djGfe3#=ji%Wv<T
+f7-yB;~y}SH>;1B;UfT1KmL?jj|9XYeoQS)0^*N<^*3gTQriaff40plLxEhm)C<vUh)++q5(9&&(Z6cEyBpsD^7GNbdEnn?O-SFA
+OEyL0_douXR_6Zj`{Ff#Tp52TP~($FQiH$F)+MP>?r|0y7bgvQL>S=rF3}XNyu3GULTdE9ptPn4@4Z>4S^ctU=fC?$y0%x!EdQG+
+N%KczaLrg>yFaGQsaD>;`Y&qbUvz~eThRaVe^|e0@!emvwEyB47?#c#p{E=Fw(%!zuK0H$#s4<?CC1*r`}QRNrv4AC@&6CCe{Vki
+d95-gto36eO<TWD-oH(T=ayqqvv|`SQ{?{N_vN43m!)sqQ}@SoOLb#RrMSO}^pXEvZH@U8MH(g+lW$J^&l~vu&j9mZ;qjjU@V^}(
+iz9b@lRJLE&ws<qQ8seD$K&t*5~cj}4&MKp@A3RUJ!JAf{i_n&s{iZK{Hhur#L}^@2F};zPV7bG`rdpmf~|Gc`x5(6I-u>v`-KzC
+LwD`b*UI1Rg#PLroM7pAk@{?kJq3iqTUl1~;D=G*A2ujv=R8L9g9r$8<AiQ#T@3?wy~%|&L>M`N8&aXo!!8b0uGOW#-wP^ibEMq7
+hrR2?1l@d$ce{BQ`3LK&9{M|Xh0xZ@UAxiz)d_s7R`xxIp3#eM)hnC8p^wU=9|u;w>^>tVbiY!J^Xzz5t?Hmg1mU@q3Z?FRv?+A<
+u6pn7oG^TdHp0``aK6N1rz<*K2acc?q#?RrVkb;tvx~+M(p<5di^#f~?g-c3d?^lYL_s?zq73H3npg|^E$O$SpF_V#`mO1=p`S~?
+C;Dyax1-;lejfdN`W@)^g?<73Li$DYi|O}FzZd#_rQeZ$ua-4Jw}jM$z?m-svD`XTqkcg62tsGBacbGzRe8AK(hZjJ{&DAgor@)?
+fO>G}zsz@xzs@=k&yI;1%XWr)u}ihmrdHb2N}F0~Q!8z1rA@80sg*Xh(xz70)JmILX;Uk0YNbuBw5gRgwbG_m+SE#$T4_@&ZEB@W
+t+c6?Hnq}5D~D+1G7fgfr1D*AV&pD?ajvZ`$uS32jojVJ`Fz#${D%eg?RKvC=En7qfwP*QGEg(c5UqnBdn-)}lsi%T@~FNWM@Lgh
+YZ3Tc`dWy9Fc&&Y&QCGb$`wu^Ii$Dr4@X&58F~9i)Cq!}`@zcfs6DQ?qIN|-W%OrYyN84CdW8D*eC5ZB9rcK}re~hZ8=kN8Y==G}
+Ofnmj!`cO3I=UUTy;uf5%L0ce-ciAQu&iWG9TLV62g|@cL~}4<S2E#MM=awgp^X+XSl}Cx;_m3{MPp{~u2xjvl}~{6rL%HL{N%C*
+mtWoOMYxQ2XHfAwM%p`ZarYeW)+FN|i4HiJ3YdfX2@BS^vJtySYtW0(79C7|Gc`1kWBE_TEIxm6qs^ST#JaCCMy&f*!c-K<<Y(Qd
+DB!*op!#CrQ>rQCLT@QE(x{nqoVRmM<v8iM-v(cHA`(FzPo|PpoOJv@sX15nKHf#{VTXQ7Nd9vn##9j)RkkQH{>FA5CA@^2RHKa_
+kk}t*L{hjB!C_7UrIYEOTb285I`>=Epxaa_x9R>FL!#yT$IkXoan7k6?QH+N4bS~!XZy#__RqVUbJbnB&u*CX%)CI1XZyv@_RBlk
+m+2Q<^@}}F!3kvTzL<rSII7)d2bXN*U2)n420N>EQ<PN2ohj8{lT_HADOE@2OI@a$nkzLMH!n_^LSpS>QSvmvcg1;-C{+Yn`%sic
+D*jCUmx6IxSbr6lPr15~G8=baoKlfj4&S-Rd|Kxcg*cZf#JNBr*|_hDQ=Y~1Y5bXb7t@$?nZ}$8n9j!KX>9!#jTHdg73Wciwe>};
+t>3^}LHwEeD@j|sE3CYZ&9{E@R_hA@?u+v%rqx_z9&>J5VCOKGjk_;SSxn{bWh!?s^p|^44!W0UG#B|@aoSX0PP1(7N0@5OU8`oB
+r0!ZoG0i~SC#yD8;OVe@hd#a4p#=bWlG<J*sa)*16o^v{?=HyvY}|+9lxGS*i9M6LNDk~S$^jLd(!6tsD*(7J&ZC$Uc9%K9yMQt8
+BF4On81vr1n0EnVnYhXH5IB?#>H3S~TqKr`+9)rKy|q;vWMwdd?u&KXVixu<v#@`Gg|l&=i&N^!kkUMgGRT6Q@}%#a@}ytTwZVn1
+4K8+VaItHHH@Y^s(6zxu#U;E@<M5)&7QQ8a!nfs5c(K*t8?6p6v^pD?FE_eaZuCaE(S>rOi^^VfNo+)y#YTK#0F5sWpz$T{i!XCu
+e1ZG2ar5GosR?6_J_-On7w2(_g9|~<V4!#~&qe0j@$wd(7Xak*IKGv~@$Ko&$%JvzdA-2A*|>aWuWx9huW!zkUN0~~CeE(yeClDE
+3U?Pd^3P?dqBp+3weD+?e}KI(*I5ciN6zvL23r=)-nB`Vx03MuAaQWKxo=I{%T(#L>!P`zipo!z9|LzOy!ndqSiPeKt4s^*4h<$A
+jkGIg7m=*F$xC)=tzOMx(+QWG7hz3mTxSYsKc261ChE3$D#4M{iop6qt)JEApVQ-@Qfqyx;k1*rQ?<9}>yVDJTS_fLtH(pJU#vuy
+98UUDB4%$*21-5QbrxCB=OXom2~FCMch35(LZB2oWv{D9L)mqaULd1}`E1-gwh)rX@!>pPGEq&<-{;5~rsX1X=I|4ZEZk6OC&Uv1
+IsPFpJk^kM5Icc9iissU-;hky55?&Mhx(V7Q5bB}j?=ikE)vBuYMK|~htS13)ujELDt6L7p08gf>b_Wl6%WR_$P+ZbZmjF3LGXzo
+;&qe6&6<+og}b9hY2>_Q?TRO2g}eCCJ)JzJB7UnGQ=8`3J3m4mST@XL->tkHJ<sZPR*naN<<4Dht!{UR1-<0ECw9+{j|ET_&`)|#
+hMd~3GQxiPohtV1aFCaV*~mPr?VhaZxFE}?JO}QcP7{0YO-z92EU1O!o4BY_yBAWr7gPEdQu-HD#urj%<9>HW#nNiUTzD&^4gR)J
+)hY!2v-jkyw2|Muovng=SFWmM@5og_zAIO0;D1l964Gv{0n0f>vUop|FM^)SSF367$hQzQKR*(A<8d~tT<m?Zc2O)?*OzBG>kEXu
+zQ_XG3n{l3XJ!7S*+DMyH<!|8aQdtB*<8du#*R!oPezusa@~2lC_h)P#Uk)EF9HehTwfGUFS2ptyrK9-xPdj1gN|8DRUB1lc~Ws_
+2t1i1riDWxffs|`pCND+eOpN1D)QHt7HZRl{BVBVFb($k924^lRv}_u%)DukAByua%7C_t73FjSbZ(93e4U*4)X8~Iot*d8$$h&{
+?tALwzNb#^`|9MsT_^uNb@Ja+C;xqQ3f`_$@SZva@2OMpzB<Kk*C~Eao#OY@=?u`PGv-5Vznd?do&RFhzAH2$rXfC^F$SK`r3fNF
+wLbdmO=4nBhuxi7$157<vT;8Y+yC>E<m<x4>NwaHOnl>$iEn&5Uwl13AIn62_l7c)w@HaNS4f?UX5D=3@6Pb@JCwAGpl8MlHaBDd
+3&)F7u<y>voHKYjjsM*nIlQB#g`oGvCdy(%b2id$?^2Xzx4q0)l>Tb!<<ci>+*}aSNj4ldmfiYtFdyf(v1lt*cX>%C%|+f6FZRK3
+HJL`H>q(X4skTg1xb_jgh)~V^?cwW5*r~>qn!lfDT$#B0V%w>1Z#9<H)pL?(LV<G$1<vK2CQp~r<|2QUm$MA}C1HKl_$<|)#@`o@
+N5yprF4zBfDQz~=%;SV*SH<qI5s8sjeYVq<YP+UP$hI~iD<am0UNq*mqKu#^d#<hQx!0}J+$gqhKvl@+4BT|N^AVYcvL}XJvdwCz
+jlOn6Z7y9WCMk&%jW~)JW$BO2#C9_f`%qfw45o+~+nZGG<F4anO6$6rx{S-PB%dkR%_|1G0;}z9g$B~dy6xqxi{mmZbEaZ@>#mm?
+^)TMq?R~mtr>5nTJkQkA%Nu2h;joL?w`#M(1peusIN62%-dPi7%ZH7dR6RJY`X@z1{U8@{TaiT8cyz;!#KTOJg@QFPXIewWwT!|P
+<j3tWjj}Rq%=X7ZGUMSvf{n1FKFZjji4b6kPBDpYZDftdh2~;gNwRTGS%2+}_18`W+^zLOzvH<E9`jn_Yhih}6<IN+qiHLx4cSG4
+xO+zuAvk(#heDoxm$ZvHF9=1j&~_(<rdg}oCUiN`azhbItJ_<+JF##RJ8VB&_r=M8r3go|d~IIL!6`i5S(`jtX~RL_hm_ZY9HcZl
+&(g^*Pa0n`DqR7JvUccCh91ts)Mj}Lu^#2eZJ0mImu+IwB-M(-bb>IQU|E!)^9X5`s1>_Z`essi?N;--?kt=Rio*~c-5)B$dMd2;
+eRdk4WMz&Y|E$S8!|1=7?fsSe=tAhFk-xEKY1u!up6C}?(?nK$%*313iWEmri9M#o9)s#3aQBWi=%|^N{#1F%(@29>YTM7CXF5&B
+4tqR(z)1nNw-AJspGiO`L+^u0VYlmaBsl$-jU!gppf6`8sgO>5NPqTL{)?9mC_1Q9l~bUr4|#lM&&3S%S&u>X$i^Uhx@R!Nxu0y(
+u}(V9!j5w}4Whsm-a6(r6+UJ)m@t}7!)Hi=5hTcA_xc38b;3y`NKy=%j1KjloGKf%(kE4_at3_WOy&ev>7D#nHD%tsYD<EXgY1=^
+-c@0cdzVLQu<;2qlJ*827AU6uDnqF}OsyULLi&BRrsqh)cD_b|c-RmU<XRWR|Dc=u?vOf={zMNYpCg$^HgI-yz4^*Hh=9+?a0DM=
+8O{U*Ktar)4w23%Z^xbp4{jicoroedW>Q=-LUB3j9A~L_oTvBk3B6BCD9u*dPKLH-cG@_iLqFyyuF0+D4jgm>;Yzk;3hOVNHQ~UZ
+lF;g4yiUG*5<(-6asWW`Sq(Q1jt8}P=usa%J{D&hW?fB5Oe}D2Yn`oXD_hl80qeHZF^!hyuU3O7G+>@<DLQVY=(yc5`(auwo;=9#
+R+_$Bg@oKvQle#NSX-yLRcVSMhgqg?wU;Er0~!^)Rcy6-Im=UPl$NbJ|90kUoE5P;c$oT<a)EM7m#qv+tx>vZI<U{30^y)T29n$|
+L9*xgsF*5MZi#4(vtmal=qll3N--kHgcw0&3Q5F~4w|Z62kxsQRYn~#&Z=ZOm^)p*w|mC$q9R-A3bxaxwsuX~ds<q^<@;Nu>MR0x
+wKku(rV};o1j|iQ0w_n9FwIl30ptER?aGpc0g@IUT?<L}`ZGCk3N&*)l8~-U$^0RXR6t1m7HLh~1lw}|RW5X*faNLJR3;KSA3Vto
+O1grRRHM@9>*({e5=9+HtZ|-M#n!)SQtO$%P<*eOnQ(ny(t9G6TYX9FsSun^cDB&I-0(p2DbFR@z4Zx`Bp3$$6{%~-$lVI0@hPNx
+JosyeGTt++>3q$0se{jkAPVI{0TXE^z>!mB&6BwfHvZm^HVy_$6*LjMJ&ho9E{`gw!>62IYHZNC+VSB<1gkI`+GiEj**o(mpK2AD
+{xai=kuy1-R>Ad0C)g7=a@S~j&5l*3$MZSM@Y^ZW*z{<pA_o1F()x)xQOUHPJ{zw~(F1In);h25`c;@*MhYa&P17rDs7H=jO$83s
+m@>=@=HZl!FF<JVdF~IELqC^(KK)|)E$O$S--dpB`UUih==V&&uh!L#B+I-B-+}cbYwVX{Css_7IfAGq6#IjFvP_wc?0E5>_wumL
+SA#YJqkkqazj$$=q?_Z;#r8#4>S(#ei&KblEyp~1UTsFO9jQtYpPMEr93J-ze`j@weWK`G<o71+1*lri*}%!BtfL=QYgNhNwG*B{
+U2lLfPjAL#h?emDdF1RISDfO?kp_r#f@wF(WH9Mti)1RKG#UAP`rFF}#;18r25bh()aQ5EB}tQa(lnkrO5kx(^Q=i_0m_<GW$#X^
+a-Zp>?&#fgl~)EROR$IuaZ=&Eo|EcU91i%u6Z;kYFYRM`czAquDHGK=`XmaRlxZSRnpC;d=qnNgS2w%%*t|6<FZoG<l&ds+P3(e}
+S(9l7Nl8S0RVd$!_Nbtz#<`xd^F3wR^WySSC^qI`iBntQ)K)mP4Nh%|Q@bp|Bu;IKQ(NKGRyehRQyVz7fm7Sy)CNv%;MB6)k9^`^
+V%Am|wi&~=!LTwQGKOu&u&pp`7h>2xhhe*bXeqFOXzc=`HC(wBu3_CaFlN3wj1lvBoynPXJ{4t8lv=B-iYELfyY!ZhtF;IX`lH@R
+>d;D8Xq*$GTOXZrM#8Gdt~Sa<jQ^UQwUMgOp0-<Qfto#nZ-P5|Z<5SBYiw768b*ouEQ}1ix?TDQXcYNXmyP3E^<nP#Kf>~2^AUmB
+LtGq`U!&d@<S4`Pkfd3jK+3TE?)x>VOeAdUc5bObhK^6#<PzrUIW(xi{LZJ-Rw3wWB!^^X!h|%4%gl#eH2Bn;W{gRR+AJMUR6;F(
+boj^o$e0HhowU=>AFJb_WVx`QhW(}{3-2T`f~II=+ElMgH~R!G4&c2@19<OU1NhaimdAkRVyDFFW}HUcka~4pUOhSVT;th^w}Egy
+C?PHaSFiNEUK~kR3t(&&-a`t)x-K2@;Pg9wdU#eMqJR3>a+Vpl6W4V)8;S{P^$I9UP!0=vDLr#F5LQ~@!8HKPjRiQ@Bu1HABy)BY
+x2K;+@zj*k0qIC9zp+AkiI6Nt$Rj;yJh?7MAu?TZ^+F1{rFRN%Zb&ngs@rwt=meCg$=+*Z5XvtdW6D-o&0bDdouc+r)PBmfpQ83t
+)PBmfpIPv*;#yNv`zdNaMeS!)`x(`KO0}P&_EXe;2Fo34Kc(7FQTr)sKjqp_x%N}8{WaHqnyUR&)_$6*J-oY2QTrLye%j4azzhX5
+1x%R&rdbM@G6hV}Q@|7yFfDQV9X~+<Q%M0+rhsXd0;Yxnrji1hdEq06(q>lp=)k-tDk7_y<v|X*IXzJWODa}_o3p&KXJStFBe+pS
+^PXcI=2N9(KA$Tq4Kyz<G!2qJhOuzhG9o*!nc(lvm1`hA6c=jZ^Vr;yDwD$|2j$@or*IsUAD$lR!)j)SCmEJ+tNXffqfq4AYJ&fw
+82)r8o3<1-ABr-%0H5E26>qI(b_*6l@>{S1_RFP+GrL}wiTbXH#`Qj=Xy@nq>NNgji&&JeA42lHB-NW{k<QcXMH@eclRdS1Va<#&
+*$f}DaJy$ri0od80#<@#!TjJkF<UbTf<{_52^iP?Z9rPCL)!0#5P{{ETzPhPk3xJ;m;c){gO-w;sa+n;kNGh>50IbW!~0$$6PsD}
+GZ%T{2_?`yu_O}69YD&&eavfJ8zpVy11!^2t*rW$k3O4Tt=OJRucN;|mtL)M@XAs1Q*kC)nEYNt4YhJYVwe>TQ_ZXaqX;73ldq>B
+*`9oTJCCh+BaZ@rU!Tdtm>4wze<;l91nk3^{B-<XVKzE8Kg=vdxY@dZ%MUZ@nE8oIh&S+105CgoxIjQqTAGub(*+%#AKVT_#F8D{
+3PDazeJ!>dh!Ag18cdF-vT-Nv4&Q2b_$CcSZ_!}^K)%<gHw7DL<9x5BV}5luRgQDd<dB6rF>t=c3k3kDGyn^KSU>|hJTD8DZ_0uq
+h~J#c<%GL_Rh-ueoP9D*Y);e-8Fqh``k+kbMuS}BpI=IQ(#k(OpVbL$-<W=P{&E8z|8P#~N;7&+uAIc4kxG&SZwh5nF?Tw<^jMl3
+@iK9DXQWb5nc28=DGSTY#GOdrjo6AX>9L&j&Bx};-Crm-9XD+x9d*$SVDo|-z~*;voLJ0jf~WD569yKTt2ON$`^wP!GZp|<ot(R^
+Y~+bqh_}(^v`H2CeG%+Q-9McsJ%u@|dL%ICRF4GWtm=_~oKZazfb(Jl)8eyYgCj3HS8HB!uGT!~=Ik7eoW_6m#*vGY`Nm27>_kaX
+n{JzDHshWsSvuw<>mLd;c(V=88*O;I|Kdx15MS<t_>Iy}<KN?Br}?&zoeRV7IesXD_;hY+aCQ(cg2=ZC)}~X|%i3d#Kz?(1qLb`y
+&M5=u;qK0;MnwZrHtxfjl*P(?K6ZLC<KDZ3vAiY21kVcLpPW2jCE<lBUeBc9@aw`dIBHr@$m`isc4tc2olW7LN#UJM5uQmAo=p**
+Nx|W_=luFWDCaCR>8NumP@y7|iOXBZcF;Jp)-evs!v&{s!KTp0>73d)ol}d@7m>FJAtVp=;^d)T3h*p;P8{*HbCO#G*5RMe;OoM~
+un^?)88z@yK7}A>CaPzrMu)eh8zv8@bIFtW#hcSj=j80mnW=gTV0_|WfQ{v&+?IU~%uj??tmtMZLNaWArq|9-rt<)$t2+^3JBm1U
+MSoma*X4!dVI9ZaV;u);6wY!(udlpdv$1Zh2um}*THCoUyPj)ZS9b0Tl6`dmyF{`r@+obwtn)<QmGwrf=pQwMK+1cL#qv|x^Iz0z
+&UNY8SBoOo<pba<PYe!+sszF*pPd&hQOWWGS)Pw&9}cM;+?Rk$M}&_AkItst{FvX1o!cqiOz-1wcAfnJ%3!GX(dBP<XsXLdnz^ku
+&7oL8`F7K=v!de-K=!mOpFsJPQ9cFAr;PF`P(B69XN2-8P%amwri}8bMER6aJ_X9BjPfZ^J_X9B66I5g@+qTSuJ<s?<r35sD4)u8
+C`S2IqI?RJPZ{M?M)_2te99=F0_9VQ@~K4mlu<qf%BMiNH5eFM)N(Ut(7{-Vzw9ZuX6g!;W=&o=QNH?KUe)j@mb@WO)2u@ocy4qw
+R|Md0i#LEqCSnzcJqMPqCL4!(>P7EFbs|q}B4PEap|j>yVj>Rg+jb(W*M1dWoJW$!k?^c>buCs{%dJH&VGK#Q$Las82uNo4Y6lU@
+ypB%fKGXk*00N3wLxI{@<NACbe_4sWHLOuD9I5Af?Jt4|<A|$pC}l5lb}mKD*AA71tPbLp*t^#es3=kHW4zr^@IIzbt6vuzaS#;J
+uQ~xuWKhJ`A-p2#N(5{C{~}iVblzVaY7YWP#}nAI>&=h;-nV*Xf9F`eio1)C^l#;CTr|%0{J^S@K-5Ipp&tnL!$_d@Hs7d$eG|{Z
+>b5t8sK>cPq)j!CsET&&3s@*bzJdG2>Q<wWutEPNTvx$$HC(s4p_cEhQIA?1V(G~b=Fj385b+`gM1LjLIJiU+dy-|ybWeT1wi<)j
+TSl?w!Y|^{YBafufp~PX(bQSa7pu`#Ex_3apZdI}UK-;RZ0J7%KK^3WdyI$paFBkgtxi*JB*c4tc1R`iVo&v#uo^=yMmA9rRI}br
+M(0OD{sJUdC2`>Fxbv6<OT_uTGMW!EJGvfyZ4gn8_<8hKR<9|yKWzoF;U_jvIZ4dkAxbOrQ-x6FD1@K2kYGVn6`6lSLL8`ItZnzy
+=Bg+ZE6{`bU;g4#ITfbsUIq9=oy2ps-l00F<2#^{J7d{6(!lSAW}bvbUDxS3M<cFVDi|O2Q5unod!~wKI$&(EaF_G+)l~HsZ$=IU
+_@dr_^!>>5Bf0;X7|29Ff^#eTXF=UHR2guWDqjGD2fjCEzKj>nJfK{Nu5oD;jzZ$ARv}tCTD6IS107&NOx=Ss97e=WddW<!khLF4
+Bzvy@l9iVuNxiq?eIPho!*|uxhX<c`K&xArQf=G2A<2l&eMrL!{-_Y59dX3uN`xG`w>o_ll!T0k%Zct{BvA>hUVr7zO(xzZCPI!#
+kWf$@5?9D`b$sxJ@HzS}F;5Y(Dy>H-Gux5G{;2XQhy=RTM-dT*yF|ZeUbngxsC1)YuF*1N&!c30fCDtdUXk-PQbBh_JO}Ane16C<
+G-7i@Z{0Sg(QvaT5yRE#RX1W!18HxP)ORmdD}8X}y3O(Gt2cfT%1dn~IF(q2%iYhtF%?k&UNMYJ6=+8eiVR3%32S&|^~)GvdzB}L
+d2u7~vE_ed;&u8UywN`%XnPWy#8(cD-u=pk|CMN12k?qH4GCZQ$)HstG5o)w@mSXmP811=p{n3*pYJT<5Y>{KM-haKvYbztXX`^R
+m;7TYxeTe-BN4qgB(Lf%voj7g`jSYZGDwgZj+<Tad|yg1KoQb0umQ(=u?=GkfMxVvy}?w3QMcY;LXxjcOZ=+HtggtcuE?wo5kb9d
+H7fCzWLv$%oxaia&GdS=Dv?m{h4Dfi_vaq0C;Q-4_5+p>sQi4ri9H%T>y6hJ;@B;Tg8KC{jR0~Bxte7>t0G3ptx&m$)M=f1a(q-3
+XLIYaeMpsf5zogAA=ZXU2&Hblv-#FLn{T}v%L}(`dF$PnZ@shm*1NI1_0Cqe-r4fjyIOaixzVpaTscd3kF}dbKG~`L04b>jkDGH=
+2hi9^KxN2X=dfU{l4)a*zQ9YeO-nMH2yvCd7)?*LS7PmZ)nmODOD4(U*HxLpjijehT)>&V1YU}V3RR4RR*Byi4*qo`%>+C%nB7J>
+a_6&)d=`Sp^uR(Ua+s2-TKs=Z?0j1KY-SkAtc7Wb;mO*p_}`65o-Z0ju{v+d8m}NR`oucv3a3bF-eVJ+I;=`UVo-)~=@Yx~|58kk
+&pP>qhR*sRolH$C0VGtvud$^F+nQBQsxj+os#o7L6UX&Sjw#Oa!lqY#LQAg$UCc>6K0!7n-gk;}y&gn)iTB%y+_0WUaDOURIiV>N
+T%Sn2-c5AApKeG9pNng2MqnX%{ivIU3hxO*p9s3sWKJ_Mkc9y}X$?&eB;}2WtMYD*W`hDU+DiDQ^s>Vey1UhBQyr+_aoCoI6b*1%
+f%2NN7`9UBdsT1kqm0?wB+H_-UyeaR*9Ez%Vh2XIFx1t&*s#wUWi|`xELG4PL`iL$vdIysmw?G5<OR6uV;o)if+oqNSvXJ=m<jWE
+?u|?!#!)5UD{G%PZ8|KFMuU`UFlVq{*C-$ohpnv}tT*l}oTBtfcvvyL9OG0JK4vCeo`0~jm6Uxwyi*ZokmqI5SzV*HH!_)|8fAf)
+k7p@wRO1C8;<17j)>AY4deeA~wCcYP6TQ-Cl%eK4)9D$N;O?WL?P7q@5XuFqE^Y*`6Et0<$zubsJT8o+$~9^wZJ;n#tm<v0e2OC`
+4Py*j5x#?X0TUWwd0{oCNu7CfAX}bkq#a$y2YJ>naF&sFRv@Fsn$`KBALYoJ-e@Fi8v5`ny^>Y!@)=gHPgjm>tg~2M9?!b05Oo_I
+Ar)<=;ClbC6H5nKhvI34>Q9{gAv(^bmjpfr%N;Ooa$4CLKj;>iFzs%GW-u$278;Q>T~QvaxYf09kCh%XQi@{F4hq!At2rt34wofo
+Yp1HpJ*z7Btg3vFs>;1oRX(t)a?h&D2dS#uD^=xQUC{ek%>k368z-XyQT9sHRw{7JnsPq4K9Twx)pA2KBXg6nJ%E9bey*HzfNXBf
+p~QlA&%z_keV21ZTF{WBgA^)(2u9#oEN&M~Y+u90X;?pjl+&hWcaiz74{&1S)tBzdWzdlS&%>?rf=$ZKV`Po1@&sx9L%Q%&xaRGm
+C{87AFR2`L9V(IDhP2_GBfPm!xTERfpt*M<{oYbXRhMyCsu$Qr>m6hE09Ja#tSZQ1I6wxyYAuKkExS2ilN=)v?pnRt3VT{<_!ub;
+liyTR7$T&(gcU(Oh1zgdl?eYv>6|LZctt_wInq?NTyPEc-W4V%dl=`WfutTf`z^}sb=5gD{cRZ=iBaM4RV9(enSPP2k#$RqBviXD
++6>d=g6lV>5sKS7t*<t+f%VRTCIK5WYUmNJCQp!1{426QAKwlZB0QPw%+vvtSG07V(2zB*D-niiQbEd2_rVDfZ1R_%x%{iai@?mR
+W3DD<%UJVE9ByF0!PF^;w_Dg6s5Th3j8>c)ziw21jT7~2q)Qt4M6zFEC+&D*Y^t%3Lw89tR34_bn{r*BXbb)I3W$H@`SP?%^*F$S
+{YXOPk6EFzC>Z_{jNz(isn&kXDxfE-#OzZl$Xr6KPpZpI{>GMRv%~oHT}E}vYt5(AOI4#}aGxcUid@$7H|x~<OC#@3rZBqoxrxTv
+D)stilu-8n-c6#xpJ?~9M32r@`*T6H&4fh*T^CeW=lpnL9#NY9I}kEXSyz&NxH;7xf0&-j!e$*Hm&3j0-s?m$%~!9PVELm(J=-zr
+5Zw3lJ_jf5I%)hYYxep+>45WTdcQUlBrA~Rkw|E-AAiwF6R_3$CrR$-5@r)T1kUDL;NPy8YQbM5cDzeU338Sxerj=ls^ovn8Oh$4
+$A6g4<8NC`;i{AWiBY)Um(?FL)%gh(k=pmSWbz+nGWiRGyGyClmHx}5JKs#AxUiMh5@*|!>7eqiHKcJ)cp}-VBQQbTh-ddGFi=;)
+6ERGqh$$~PewT{h3h_wsRZ?&G|FaO!_zzCQ|3?{LqoGyoVrgm>yhtKAe$DayhL>cC#!^&cWr7;7$!la@%SYtYI3#gT=C!#@>R5>)
+09H0!G7P_1FpN}%%CG#%N-R~RDoB6e3ab~a0{2R<K5Wb`>Q!SMHs-}W+4dK1bG<GWf|PmJYBcCgzSisR!j*4L$5}Xz3XK=B3ibVk
+@2gM(P#GK-&QS$Yyvfy9xmH7IW7Vc#Pl*0i&)fQG9lymoev5Vdw$$-kQpazzj^AP(zb$qAmeTQCQpc|}%xTSbi4wLgmwxykQ-JSV
+ohz%|T8TAjD=wz@ZOfyG1;7t@M0h;WgBQBnSY&TwfxCl8yA&d3&ESuCZ1LF9qe;a0LTYeGbuR4z<&oafu@KK0z2HGX?G{BC(E5{4
+38}mRmp4Eum7B!Zmpt#3coQ2pjN`Czn{-6&TaAVpb~2<kZ<t`anWVLow01V_&?Bu(ANi6hcW<E9){+6IGEN-ErM5s+Y~vFy9XgOF
+l;=M6t>byrRqYlbZW{+NJ}PQkL}lRQcT7}TJMkn4OFQ9}E7Vz}Iq`>8ZTW$}S1VkVRz%74HS?2@J_48K)X4@Wn3>88H?oF2EAZ$)
+YyQ@-<Q@@495gJyQf(-JLdy|9k1;(f5D=7LM=XIr==MX_?T2+>PRMMK^wFiTC?vk)T))JWPU`PN(%(^RB|>JcIxh(zP4$6m*KhjE
+CCz{^Me5h&3bob#klTOa9B7IyT^ylm?GbXx1-6E%1qG%A$C_BUOOBmBAwa-IiFqsG(Mlq%Nlm{H&9+XxW-=jC%qYEbp#oLfn9{~n
+m3&&apn5LB;^*TIJ{Ah_(}fii=Sxg7tlY9Q3*$1BCOzVjF#W}vRlGILD5lhjF+!ugz)OoJOh=NhB&Mm*)0t%JCbK$7!xV<0FMRZL
+T77lDpp2^ers*I~WLKgX2d(Rrp2i${>tJnvFT%|usDKJ5K_cSP)tG2(B@%UlW@TRl*5DS_z*^I9ML+Dopm~i0;X_fc^dPG1mqiqj
+5ZH#i@;9({^xM<VqhAOZUd%g?ga}_L=nMS<d~E22k~dZ+&+=BRkRPRJ48)`IoU0Mgpq^Ofc)ihIW8#&BlpF07no3u9%06LMVRy`s
+`#JG}+O);u?z&7v7T&2Iw<Qm+3*M~7o3h|B?iRxGx*Ue0cJ=G5@|7rDgbKlaeC3MWr#@^>(rhL}u5J0Hwgsxm!S#rDYUKiZCO5g>
+_i41C$*8|q8LGg(Jj0s^yU)@es|mI~Nk5aRfK(c-Zl~4}er?Ll)jq%A@Ts6Jd6+*lnVnWX2m9$mQF+Su8O+va%S*w$SzZGBsjc1E
+VP)-8OYN4!NBx6Z>s1#u!Q2rA@p7x;zhkS*xR;x?)b(kp2s><ead$++wZn7v1poDc^2C`6`lR&=Gb74REv?>nMvXl;?HrlKn$)_~
+>AFzwhoW`!{AAavcN2en!rhhXg9BGMwS%NFbOpRur^4#>Y0B{Z;s@}Q|L_#QTHOK0TMnTyhQ!|9npO7@c_gDE0flg<SFz`$;yt+w
+tA3kbJe}`-9AXJYNEMVr{YqJp>(ZO9%mAIH!$0J0961X@cBXj!WG1cog@##l#=y|~O=gAbf_)^ne5EJKW`3(3*<qS{n@pci^ZCuO
+cy2Eb9HbibyYwPg*UUTl4$z*RSr5Sr>~@{Nr~m7tT0v(0ORikstO{0A^#%*Gx^WtJZ5GH9;#H=RjyX!ow#?gCV-88CR2P>VHT7=`
+5c|U^wi!WQw)<{!q``>SafkD9*HJbuGK*rpo7@baSzE>Z2bcQp6uhnP6@E0k3Z`m%$>5M*o0dy%nV^0_&@frvOBTmca=`@NrIrv*
+sqmAo+L!YyoVQQs$=Gaj_;qd>^sIrSvJR;Ib#*`>S@i45jSoq{=wse^kdxP=1`DGQt5v+cs6N?=V4afH+LWX%t!>u$w0s;%Xt_aD
+1$I9qiCr&rSGo9lH(74tHLpQRP6iJ_yr8-eAJG$v(1<&G)KA6*Iqr9P?s5`3O=T8s9wKR87jR4Tz)NS=b<KP5-0+dw6pAe=J+tx`
+7hf;p3r!41Cz}aJ>CJ@o@yZPkF<3IQny8%`^PV2v(l%V`ALqrJ<hseWr*5+CshisNG~$_=@1<vQo&45`P77j8e{?mpvf}3lXa%i%
+g8f#TYIKrnbW+vmrAIS?K|Zx%i4}=aO1{>|Qq{;WxaIw)D(EwwS?k5_R_kZnt=8|2gVdtjzHgf9SoM#EFe!kZ?87ABhR1eL@{2fz
+nT=srKdhW*;fXa(VC59aNbIx|>_NsQ_Mky?k?<K?zz6kbH{^}m?OtxWHloR#ZQ;L5|6TeY)Bl)|EvEs?d0^erWMkBjdDFCUq}(>q
+8%-cbCE+HqzKNwbn!8af<pnE<4J*f}wAOEBObtdjY@lMEl9(f&m??~90F(>$3UrKMgi)zh=FNk5Mj3rDfeZ7t#{(H-u3_Ub!c@b?
+V~oeB^o#;<lEH=<hq1z@nQm%s>XVeh-ifwkS1$%{6RMxFAe#rqT#;}(gUc@qUbo<mE5Yk`e4m8D>(t;?`spIPP7}ON4PK>(Fv4rQ
+&80lMfq+5jHdXQg=7k8$f04|)L@d=V`FpE9f+86zKg%>{2A*f275UoEx>;{$-N(1n`w~^%lr>>mih&z?w42GHvr%OWw+o}nn*ZS-
+%BZ?pt++D-4uUu=AJH`}gPQ;o!JX9}r;5{&J3<^qk)Wf=wAE=VGnD*lCT7ARn+b<(CLBpK;ZT|hM{Fh>vYBus&4fc`CLBsLVLNLY
+U=vbXuI9^K4hMNm1f1K}(-DOaw23Ih#$yD$kAM^#k5QYL`~_SLlBU5B2xyRecs|aV=+|J1@)PmGD0`d7sIrnt7DUolorOc}vvWz0
+d2(qMpXv_D{N054yPEk+jl}jjAmZ*5Sq|veC$b#Sub(2#nYAnTi3<Bfh4kX%g&@Gl1Moy2j4a=nk^5j|74wwD9PtEI4P^kDpkAeU
+BQmL0=FJnOK3G_NF3j5=4`fN)OCUQ@=`*_yz^>dPf-5)DoY_q{vytOWNV_phy_o)!)Jrx0-U`aLg-)a9+thp;&2MD*tuaWvN)YLh
+>eOuXL`<5Lx8|MU!M57acI+UKttj=G()(#jpMlaF#gu+e{m^KoY~MX5>K+qyUlMgs5_O-6y2nJ_mqguDMBS4_-T0_$BQmEZ^}Tx5
+tf$VM=zvBmplP9U_};598#Jb*Zv>9FJSs=mksm;Pu<p20_p(xVvQl>+pepd53X(=R#Nfc%>$5e<53He``l7~vjj(5_QFBA;*nrAk
+Gj637YGN*wflba3c%y(<sjCEUx?yY8)%7|K_VIS3Mo+O4+c_8ot1{}p;gV*;B|}RvhYXohV)`Ff2Us;2fG!4DE*O9?2H*>(>jC&e
+zA;}6z!xg!DTz7a3BDM~0A_6!=K(e{saEEV_+kLQP@fC)hP#8n7g!u1kR2j+czZ^Mgvb&%1kBM)F-NJH<A|{(jjrH^2{m<$rjF6n
+F`7C?Q=4fXsPw8Zx<-v=+wcNvB!&F|!hTQ=xKfXz(M;2EpXs>IBr}jC)0ZSOU^?zI9S<ZO_Z1!YB^@`bk$X6}^dDx2t<@~M0ezLR
+aj)5MwnU9vA|6%MBYeJW^2aF=)h^ARu-Dw3pUBT%B0t|t8P*^rK(1+oYW5_0^#Grwmjsjt@DqUlpU@S3hYA;Y;sOS><b8wAtZ@o)
+aOXcZI#FqCNeWEDd<rX~#d4Fhn?ZA^Wke!huOVNX#q#w7$=9EcE(-)vQ%O*K5C<49HG~y4;p4T9epQ|^>DA=n600}iDf|QGHjGeX
+)>6~lOyHEN`*0djx|;fddlaYi-A?GcZRop}(07mev`byoqhA->gz48!b<>3K)}_AbLOOJ*L%QgYF6gxf;^~53<r~v$7xb!Po|2d&
+o}kyh3;+t$E9kWgdR3`b=8fpJ3wl+b3-g9)FX*)kdhLQ<d!W}Y=(WrA+5^3E+d!|iG`+SHdadQ?b;$D~mzf;%qhV%l6qJXAh#?R$
+Bt#5>h+3L58|~yerCLw8X$^s9$61Y`mev^1u2PpZhHhG8n1G^d#S~4GHELLjqB~5{9j556r09;M=q^)qhbg)%DY~O5x}y&7=z+MV
+Rr(h=SASI7HrZ-`J7*}yvMaC(Tm7E2J*nW(>a(>#4eb#Q?{X0vSj!mFM1}1uI}&?WWBywyv;vCkDXJ`iDtl?ltR$pZ0u`201XxK3
+t^x|fHckFM;5$uN)G1J^HFa6gL#=ZpR(*q%Dj=PaBA*h-XH-Z+<r)dMdM&43_J6*9ZmCnN5q6BX(P7F{t2J!svsqTHu@dSWe66+j
+J=hTWqj|(8Ulp-(7Opz$RckLP3-i?#`Y@0JO++JsrVifLtY163cpWRbmH47fB$(bJ+DZwvP9oGg#^TYrPSWdWZT?B9sc#9Uq&`zr
+%yXh%ip{6it^~^J^X^>gD^M2ZMLqOY4|0#?R<E?yZ%k}G$UPPFl*AnIjP&HE$8t}-@{y8KWKyln8_B&M<evImm^U262YE7O_9cyK
+${a{SeMZ(H&!R%rT1dcpS^{<w30TjO?Ir8bofVWo!nQI7l|aI_w*AyIk`U)~Q?f573`=I)4_4O+D>!Uh2}lx_dtHyzICR~?-|gaZ
+FD(wI5Qp_*ad=1Ku%2d<F0)CO*`z1gq$}B^$86GNHt9(==_)qqGMhB&9krhy_KUq$|D6$pNdfFyz+bJXqBNBXVY}trr?=p$vyrf%
+o{5~@v6wuU^iJoC8lT4MjEiDt_a^6}Xhj`S9PeZ6YQDubhLut#v;ibzbZEb2f}l5zyl*o`l)!icWsoR=@dp10jS_Numf<@}@r+#m
+!E6*I@Z4D0DN5kEaiOiE(a7*!Bgc33#@KAPOEDQ$^^w}}|Ancdq)b{*?&ewS<DHAaw;dnEYO@y}e|<bB)}?j6d-a=S7fNmz$qfU8
+^cd1lsJ3sYwspqxFtnrr{gQ%sL&ST2lplh4d4@JDt@Rrd?-0bRVxE$iBc74Ae-D{>)hmd1Sc*)lm3i~D<$MSdR)GuihTDZf!b52l
+59B;AWgj1cj)zRgBhWFonbTGx)TMPTX+dveSdccLtYrN@-#5BTg(T$O%8~no4dpIR3Slsxr11EW$bDi-+xP@{#MUsF!Y9CED`T2#
+^^;TL^T0W5tX5N+#i`e-CU&`TiOlDFnynvs`_T@U;$>7UtM#jlvP-`Qr5QaC)jU9Vb#d5c)*vY=Uu~t=GC?CGv~1RaqZiV08RWVm
+Rbd5bA_%g{;@o|t=+-cICz4AfmS)Eruw$#39X}E~w$ki4V0IiZI}Rl~4kSAcnH>krjzh_g1I3O5sUNn|`r$C6A5IeeuvI)Un8}HO
+ou3%kxrxC{PYmpni2-gR6_LJpa**vm&$Di>u!l^VU5Mf6|F(2RMCoB+_H_0Otx>WtBuP`T`B9V_UE{w@u)(BeUL5%{)Gz&-tD{^U
+66+B4(r>tddL5a_`Ys>T*Lj*!`gLJ4^>v(Y;$*tYV7NPoL%{pox2mFjdrzEo5;_tI=(-TpgpRh@Px~aW_d0a9N8qU653%2Nn+8ke
+xGc<ZSp@o22x>w{5jL-93!jZqxbLqybbDH-B+pbqQKUo1>5`J*G%!igB486d7{qZvY719PK@N2BN#b-vqr!$pMWCxfP!rl;nGWHQ
+QquCmk`IO19g08~g`hfgSXHqdv0tQs>qqkzm@4T??qo=rMo-fK-Kn7t8SV`}!;@y3kou+oerIAI<y)oEljFzkVJEh+C#sD}dRTFG
+;^Dxz5!-_;akooBD-+bm-Ef(Zo&<739nfWv<hw5c4nid<**%6x1$5SeU`&?vE$JRHjiGjjA<but-{va^cUTRd1<t9YYy6$AUJ}w~
+4ve=hD*@@RdZWLSzIA^N$1UZ?eF}?QjZC9%n@Keq)AXik>I3)^ApzFCnnW~kk)ReB7}z;0t|%lSxbd-WhHEJ)6+K_@Uc!AcL{nH%
+TT>5vYk%&op_DBNeu=H}lQOn~Ov(&U4gGoOn`qwwZTj;gK>CdpC&B!=5&3g?gxku3u@XhN_b3mxVi2C{hfPeulvmB8G9BJ-kAn$Y
+dZE-2MGYF9Hb(gsAuHo^HIM{TmW5AD;_j&_{n~+w#5@3r4xFf8eWa-vs&n8lfkHTlUfKx5?Sfp1>fWD2RjQ#i0(GE?We^KFHLCA?
+oKIb=FPh-J2-LU^bYPq3s1n4Xi_Hu%GNGI|?t#kP0VD9^*RT3>#$c1;Jb$~1sf^}94mv)nAF_T-tWT{Ws`MU6+(amX!=b9}6FWYZ
+wplN`V%4or*mMc6akXaar9ySsV<CvZYJEcwoE@9^9iF?4TLNo#?mi}@+*PPCRGBvMHIu{<xM}QB&Aq>+0W=aW)g9-psiTO@H&_`6
+Xud=gf!z!*)Pgp;n|_o7_Q88D+$La0eS>nLjDh|7BX#7S50Ip|r_J2cX71@o?rBTz=`i=SnR_~td)kV7+EQbxjuWD%nxp!tX}`AJ
+`1?5e^;LH#{KRFk)d69KL?$Jgn~Hs@jT;8s`Fg`Ah1NJUw4{d&<&#IX5M*f}pCshb0KK&s)Gn=%Ym_S6;<9xHD?XOw0ce58Ar09E
+<uY&`lq=sJb)?K-!5Qq47S+;ZOD**MsMIdu_*RF8vTz%~Mu?kpF}vv0bT&z8GDFCnHc?5tri!dIoZZenz>j#PlNS2ar664HT%2UV
+S&78NaHRi7V```j)ZBndP!ots`Vb3eM3Sj8#N|+#b1K+zbo9%avK>_jn<r3`TdGt^?$NkVX{+ngUC?Wn>6Pu*wWVNUtqe&`T~eFU
+r=6OfyIzB2Dc;a*snYs+PQ;ZfRh9u(9X(a)nT6baJYV~~sOW#XvLhF_$>RD<svO@HzqcA6c+1*a`e9wq_av^PfJOp#L_$Nv;33}6
+1CM6li>1KsaqDAuE$w?7XN~XfOuJao8SGcFCu5d7pO2vFm~br?i0R#kz==#S30G`qllgZirXpN~32%jqAl~t})$K0AZEWgn^#)t<
+fE{tBEURn7=~y6Ji_6cD8|A)ocJAIyny_H6WZjC)x9J_-P?gb2DqwZ{9FYzg2QFVi0!tcExJuRQVlVibJ<BrKhb6c5Vf7lX=0PL~
+aPP<+S4-^UY$fQl8rM62?MKIhqh>s4JEyUxt=&ef)kotuI7{FYu)IQt&3RPje2x9Z50G05^0xV~-5jap19fI6T%lMhD@G<Zrwa%n
+^VOD8te5VZ=Cx=j&hNzVm*Y{H96pobqb`GTB8szqww*1#2A@dy)4kN;_Gqd@LptSKgsV7IIOvYNwFu{nSL!8_sV<yc!1{F3FN;@f
+H*r<ROj4=BwXZSSt>Z!lrm!Y1A$&M&0-BHZ*0JiH`T9tr=B6YFwnqa8?=D)WLY20A6tde1thqPujizy2`5u#K=})(YTIa2yWmxZZ
+Zm;?k=Ue-{;Z0gWAJTSHHklR}N_nNCU)hFOwCFy%U!Bzh930I9KF5Yt7wj*oexuzKs{*iBTE>2=OsATvpB!Sy7^m0fpv;CAVOC~p
+Vf?eW)(0v~B~~<ox#}D)ml`3Cq0{8XYRChOut|8Z`_^d4fhSMZrMso8sibv8r>l?lZi(Bsge0uSo>Vyb+Fu9!HV@WNc|&X1-s8BF
+`sxnNE@6|Vc@r<5d>4DjRhdcFvn1<TLDEr*wr<fkH=r%~#<X<<+EOt@TQ^KwH%wc15(>1XUO`(ope>bPW!^aAU_KY-ZO^%dNp7$D
+6|{B3v~_FY^8pVO4%)f_ZQaN#enDFj1j+CsY3n9UTa?)kNc{u05j2|Hm^5#&p*8GgnY?jN&&buIwcH)bdpQ>l>6*8#9q$2`AI&AY
+G;$tdiU=3+f+g(^oiA16Rp63-4DC6fnFo=e)o&f(WqZB`@$`o(82u~92v)RXTpGsHmH??IojH#+5Zt(^s=X#roP2Tp<yWaWH4+?x
++K6&^dx!jP+$&*dM#r_wLn|sk<Tu?@2k&{v%to}5(a!3AuLt-=up(~qj_D!Y4EEpa!M+Ge5Byix89(mfGmT@)0rJ%>?Yun`^Z8sN
+v-du<u0EYfo`#ug9f;Aga|EBF-(y;;S#^vPR=ZsAudjxC!V9GIH%aI8g4N(3LQv<#FH2}%9+tU6+h+L-2e_<L=hx`49!FDE=)7i+
+a3ifcM|{Evs|ZCxSuI>yb`5#BE?+@y*R?;9MmM_+q?_^rnye`HE3C11D<UK|Yg{jVFZ5|@A1USCS+RCWswZ0d5smza_BHe>z&arQ
+q>1Ryr;VtAKwan@I?}~ix31rsJ<0Jq9|y0osjRv5_Xnzvv$Fa<K~l)sV?}_fKmm=l0~P{CTITeI8YugjJ%_wh%0}?QHM;EB*U+jy
+kPqs!%a}vjyu%zTEhOG@xbzJ^iLO3_hCYLG%*I?|)E6S|09q|joN;2D#5qJIw`wMYBQHq|P0=?rnAWxqsr57*-<x}B;Qx*0XfM8k
+<a6KU1NCO(yHqKsfK=G8V4rAwI0Jx+Jp5?=VEvwcf1uwV>GxAowj=T>z;2()M=JYMWsMu}8naXt*3LpGKo}xmg5TiS$PJPF4R+Kv
+k~28OR$I(^amfN?!59KyjD53XX83W5Pri8gJ}}TD9t(U&8+9nA@gdhwoUiIA)Gq6hL9m8|i|lV|`uKQV`k*`NqXZ1ai1|H{)F0^g
+6aD_m8ugYw&F^TSQjy<L<gL8o1fC|?TS#N3x3I;S>Ega<Xu(wT#*NgQGU1%lPs9``^Jj88-5jDE8ngE#$5jX4P*pRi5N?E{pQI3w
+?$%eMFt=QKPf7V5v94~{jvuUxZo0wUF$;dK`AM@RTyKNdXBW>`e#arV>k<cS8Ez*qQQGsnC$LQw3Cjn(R$j5`?z$WZT#FM5nE_y8
+zL<t%;qWJrx8WfE3xBXbKwORE@_YdiPc-shm#Nc83zFG>MR?^&rrQY6CjCk-6;^t2I1G!6zEip`9lhFhSvX#~*-TnI;1&<K#RG2f
+04*MHiwE4|0k?Qi;(#r~p~VAk@qk-AK#K?5;(=`OfLlD^77w_^1GIP`TRf009>^9CxWxn6;(=`Ou*4B)@qk-AEX!=s;(=`OfLkp0
+Y`WNq{o-&~K;J&TA6;yF<~7iri;tE%btzkm<DyO5xZq4VEWf(XJ2o*ygXUh@=F_;Zr3{-?w7S$`(1x`^&B?8+>4v>0!m=GYn0s&C
+qvLN0jC59St-q?C>i|i$$lW?|q@(p$HK1t1M|DsC_w@fj{}0qEhLRt{vg_0Ip@EPPuY)S`T+{z0y(~4f`k+ZHUN-c$#oHEd5#A!a
+9q@Lbw<=!fe}`-Mpero%Qnglbs<u;IyRHl{Y1-V12bD<Xpc<y4R9W4vI8c(<)3My_2c4~sRmkXYxGrU?P&w78oK_ecw{;D1r(^C^
+MP~`lW=(oNNEA&K-ext0sj0!wG{KLljm+yh-6hnE$WE0zQ8k<B@+YcWC#qW~sy<0oC(Y1QZKAq!qN+93)tZ<NoR|tuOa&*V1F6HK
+n9AYYZjv?+dmv0E2N`#tqM`ahc=D~o#Tzsm^s371URUUzCJ7}*6fL%8F7Lr?<LHDs6~jNsuVF_uL}qfGChK88X^RZG%S88Nfe#vE
+*9tp!N9L&NGaRO}(R|WXHPdw1H$AUwEQ?b3Zc|*~dWNJKZ<<F2Ey*$xSGq?{S1HC(<X>Yi%z;%OJi*M!VnhYW-Aj(#`(yKq<6EOE
+c(|e$n_hUE(u<Du8P?}*PQ&txgyDTpa3W5r@i@vuF~hQW@LAO#R*rZbbIOY2;~g^q2Cp7DV8U?z17$hBqDjF~nq)Y6_2@qwh1&Py
+NIT7#ONbwYwBA%H6Ut4c<03f@;FBxT7to&Rl`I!YD^C2Nt57+*4``43fO!g|LY8bJ+OCptcd!;N|4+-P<cv@AVmA)=ngXea2S>Fx
+wnnHFHdR&lA1l;-Uw47xgkeUK58JAvC2JXBq$yr?@ldnRP|1L);rW?jsF{{dlA&gXMP`OYOl~U4Q1f6_6)%&HQoOE&$WW2oNOR!O
+2$7*FXlM!=>Vi6|b+Xde8TmHM4iPimMAHB*5t611b3??n!p3kY$AdI3X9|}l-w!o4UJTPi$#5i-${|DL`$1KqC5H<B_@LS}%SrHA
+O6I2Ptno9;F!r#MDQKn|kn6nbMq!p(w3vR(4Q<1=tgp)RwBK`8A7=U^C88CLsY(q^6^2=%KFgAFT5u1$3Q|)^BAss(wcRG!=0xT2
+L{tvj+ybQwBv{Lm{xFAXMGi92wF0^}XuPiH#riO<rd*93qC5XUa~!h*hRHIUF<fQe;Ny~4%9yP8Po9IYAy-Fb9F){zX$%-XbP1uw
+r`%qY>w>qk318pNCU`R&>Gt3f2yZogtDrA$AO<;=@)?vbW?e$oCH4r&jtLPny(&uw4{tQ;`E8KsZII>LAYcEac1zC{Z(#lSCf1wU
+T>vJuF;8l50eK6^yDJLt>7DDj{S*7=>z~j+FK;nP2UEMFw|2Pd9|#s}DIWm)0k9vhD8MhV=ZK$yHji&I?dt7vR&ST{^ftMy|HN)s
+Un;%)BG`G#+o)iFvTwm0-T{LpnaePC>5_PwSjr2?TL?S6Ee8YkqOs@a<585Gze~3Lr+iq#{g<=^rT2Q<!-BB9>r1QIQFdJQ*@PP?
+9EZu>KC7?wZHDHWLWIeCHx7aGh^togckb%nLi0kiDXn9Fj|0k?ZQNDtIzO_07SR7e6+77JyW&3bC$?W7vElid;RbShHeQe!Ug~-i
+IL$gzH&j-dQ!_}0&O$^BhpN5j4%)xCrt?SLBzD2Ei!-s09Q$}C_8>_$726y{KHpIa`|{C!b#Q6P$_enl7Pwpbv&J3iP)C1OSMH+#
++}82%zecJ7Cm{T+@W0I&JgBeAHV&ft72LbQy`D2q9cPkTfChX@2}>o<^8Eflo>W>pa)xB7nG{E3dC@A0*qw{mpGM#;KWth2#GR#u
+Da&7CIq@6uu@#?>tc*BM>0GwByp{4FKyR>;MR=@WDvR(~C7^tGWKfQF#ib1836i4XU(U7lcoqrI<=hqaGzFYlaw$p9(w?m;z^rTG
+3BII5Z|Vu>@_uN!5LFh!O)XKWqg2h~!xBdke0py!MG(NahXIv=gqG7pbgeLwpf8RTb8W|jfG}NpbW%aC6ptw=2urxxNI{|4wkJYT
+fnE6p9HkQpB~Md{AQ_WHa`g=>5vnOKmYsDiWUI?~+0hee<m~^+x)~_XuF1vbH(hv+O?~&ZXIC9^hr8WwI?7F&%y2%Hd}dAuNq>}~
+b<@)RXZ*;znJG`^$pu8pZ{<zpfIEP0nz)c-9*N}^f}eT~re&MA48!Vc<IbEh_hRB-!e<B4c1tz=!1&bNxWU~}JeC}!Q|mE0((b+(
+R37lnf+ZVD-<1Qp(C%e|U555^&^|+>=nOOhcmXR5Ef^ZTmVxF@J*K}b^jr#rh}E==+7!KsjVObSmBB`I1{=|fT#j*bp}<Cz$A%2x
+Q7Q}VGjt9cGJv2(4q7mD4jVF{qe)zTS|pRvXyY}UIdl6a7Pib)+cRz6a+|lgHuHC7n{TrWAZR}a?K5<)%`$+XMGjgpbgs?YY@6k$
+MZ=aw{5%N#INCgfJ7V19eCuqiPbC)*9}irZURu71h$SOpc?J<nM#M6Q2>z}t^N5fE1nuXbeTL2<LIx1D$UzH+&LLu%MTGpcmPGxb
+IJzN`1Dd;kv$=b2?*2@3_uSlluDSeO+2@-p0|?sBLHi7yYpx6^?{m%NZ-UM>cb{#p{IvEN*59KcutURP=0Swm5=LPSg%Cu0Z{ova
+e0XQ@;W0kET%Gy5;^ph?W$VnJP}9u-N`nLyg?`$-S+5<}Yj>tzJFeF**H8Ri+2#951`xELgZ3FZ*H1ElphXT^Fm$fXG5}i&QyoKJ
+4YdxxgHy>j8yj+C!!wNyxv^ocvHV>L^Np1O1nuXbeTL38Rt6BX$UzH+&NVj7cCh@k!Yl=bXbB0Y_F_k4Hr(AJs7rhoIx3rON>K^7
+FV=nOfgU_4-t%B^&*Jf3%7${daZ*Qw)#+agO9QYt06FP8ZV*tRe{MdU0;>2&|NGepSElguDSVj%ILfB*eVIb!QwW&?h{>j4eJtF_
+#foBb7&j&K(U*pRLSi^FF&uNmz~7Z)o)}~RLHjvqpP_TaAOm=VOBPx%bdDH~Sz?f%){%l1E@^=ZD8m=WL|PxAaRj)xMn=)A-AQo}
+`Y<TunKYCyJ-YIkpAJWbgM5W$fE8q_6eO%lueiAHOyB7KDCe_%l-WM=IV1<?%apdVVYO-Frh`~#+MrX~NtmmSFlFevoTs5k(GZPu
+V=igREa5Xa7P&xJ87+ur{kVl{i%Th?;=#anPmv$!cW=SyMm%<9U033WRmTnSW#!Ao)?cCiyIkRE)Kfoxq^OS+^$}53+=%0zXJ6DC
+!$M2ZMX2g}uj)vc_Wf0upma`=bBdf(<opVPdUG~wyG`1WN%?{6<#O{sG8zQe@dE)ih5PL82vv)W;F5_xDBus^#dPaFV0_I6Y;*0`
+^uCdE$2$tYL%7ku*PB=sfRwsG>~IcZg$0KrB~}peawej@c{!68(Mxg6eJMIu{GqrMBAC0<`dkgRXUo|ZM|?nb-no|U&qW;1MLfj`
+&hc(^kEbkj0_3KFP}8S#7}=d`^=fwx@4Iuo3oeQknK;&WmL?l*3NI@E^?Z*s^=|7|ROj_v4&j*`N}Kb&Q;x!Oty`XN9TF9_Zd_N+
+Sg8jRqp4l~0#ikWgoTSOkZbKc+h>Cg*m(x78DxaP3r$@=5!h$?eIl^W^!r3$pTXD-Y23i9AjQxx*44nr^|<WFNI90Mb<F)GF2Q#z
+yVwn_ZuQX-frmq0xZ@nIps<^_5(|b|2{#~^$o1e>s<QNVJ9v+B19*+v$1XtEKECQ$<X8#HqQ*CIJW@=+B~&QmJ$t4i=n_1()d_Ng
+OM|<0*Vk{3Sje}MPausL+c*T0RNP0D({{vuBfRAXb?8<P+=^O<s!w7sP;H!;Q!DB4%GF&Ed&xZzkIp8hhrgl6oGNNPTis?H#IN%>
+n8TgkF|c}96#jxu@0&PqL-C5k(E%L&`aoA1j!wFD;f0h68?^m!4$pLA3GaPnCtO<HAx^SAECN*e!4DZ=z=oiQ=*3;@Aok=3*M5{O
+F7?4d2%K$mTzc?T2Qi%Wm6veYRm0bOOR3hV1Pv<P_S#wa^Y!sDp0DAtjnZ^pV(-bHzZ^Y}h@soqi1m(Iuz|^Zy`%r#ak_34&9@U+
+T{~61By{MBc;&v%z2j<**Ev;Wn1a+{4SCV=1HE<`Wo}4+^t0HTX8p;b^5#!e@wF4=@FV!X`))s#ErKXh_l0tz&Z5YJ6GS*&?hwpo
+exSCC-P%R$Zu1p~k^C2T=aVMho4RYPb)*UivH#WT^^^Q%NSCJ9UF(%{kGQ1B4d&62e%a1aLDtIZUN4+rD?D69O%++r7f-kwjlKx2
+sT8STjTowN4fjRhrR8k6VH+BMyPZ9pJ-p8MJh|<T(iPu}Re-=W#&y_eC*m!o+lh5dtz8E+6*HxQ7hP{nrC0-^=FW;b^mV=x&U%hh
+n?7Ic;mwJX303eN=LmME2>z=tUl_?m%VM_#&*L9S3BF*Xm#!Z%OShY<8@@a4(xJRp?vg*PFZBCr)kZi4vvcMthYD70ypMO0d&mb5
+mjM_g6V??0HF&Mg+gr7M^z0HUa70#zES%jMJZeI;CpO|4%uKqlLU#v`RQGK-Uy@$$L~}o+VZ+74+0a8QX;wxo+_)M<U;=+VPx(@m
+M@0J4E8;pi-4dz8DapB%zI0>w=4q5h`h>MSLX!2y-fbMjK3*OCRjZMAn?!kD4M;G?p6~zi)$FR%<+66x)rZ4|G|a=nW#>mHo!uTO
+>v<}$b=6zM8+VmdzN@^Rvd3L^wyT|+M#@<(dog7{x$Gi0=ft!ty_UY<5lUaBG*V<LKeXcR)iA<MsNRc6FK<bg*LpQ8aY-Esy-dWu
+rVq-Sv~eUYeMs{%50;ur&1`{V6xiQx_D=es6#Mq=v8T<A&#m-R-h|T;M_;v^v<~Sq*q84d>-i~n!b!3chXX;p)}4yj<H32tYh-DM
+$FrY!dG(E#SB=dtgu{vJt#I|`%JCw##Qa5kk%tbkC4+u9ygg&f+cfTIV7)E{NBTIzQMG>gg8lfU1KqTVWcf%pR((IQJ^hB=!>YAv
+*P|gEWl<qek2>{JSF=a@e>BeNr1Li4(LUc?y%}COYBQ&=UC>H*m!7+2hZ*g9;E2sW-dgSMF(#o(+6Pf_go{Y_aU2p@<df`c*Q3Ct
+!R=tRYeYMdzqH!bz{fSI?KU7*V!LtiRo{v&U!U5picN@{bi1M0AN}n-Bw>%caBIZgE__Q=mp+E_c55N{S`!@hYU4bB$6<kc^nIKf
+X!n<5@5Rgc!FA``INreTgtO(v4yulGJdy&|ZXY(Dpip)*Le=nnYCuGScA4{6LbHJ#3uWN+S#069j-4+NqCsU#;r(phmg}{#Disxm
+`x3$fNrV}xk^a$|l@B-~S0?4ux-Q2Yalk3iyXpf2+%v#E1AG8L{i?sGQOMt6)pOypC&R>HMoVo_Xr=V;mfD~|VYqUe&poyVk-vhU
+9bDTe7ff3pLU-XLJK+|%ic17XeU}w(YW4WsFqbe)mr(QEAf|a^>+TWS`!jW&IzH>{oTa`?;xi-gd*#ZaujGW;3embhmzYugbNRii
+x6&T}bL-ENg<{?|?MNq!Lv~9vlrHqyqy87=*ikuI+$op&%JE{P+%yh(FV0YU^4E?SdE@mE`(jc~BGuV?oT@Kx<n6=&rTHblZ(Poc
+o@4Gbb`+5aS$VOLvDn1c6pi4Ed!}6VDXKn2)u*WX6jh(1>QmHpin>m@u2a-?%C(uI##2;wih54VYg~K8wVRfoTs%E~vM+!dQ;wtV
+MLMcmgRV^ZTT|*r*MtRbssdaz@RBV`*5wtifiU&tQ{lsgqDSH!lpyb$MHbgGez?>(jp>`r8p8?u-;tN>D1V_Kq}#SSc`CnZD_kp0
+0=*tD1m3ONfjK*Gf=CYTVjOYrNY94)(-LZ<9?sPBD0<6>==q%QJy3AV=X`I~jk$bYo{!2O)Y<o2T$M{tGy?{uTP*htCCi!yM7T<o
+8)_>=n5Z?MqeRJ{Q1T}}1Nw=}|5V{?nm(b_Pi21P!akLkM?8@srr5*2$&Ggc#MXCA#3yCJAJA}MKA~*y)<u9s&9$q^@^r%nNjV!%
+b;fwu<rjV)d=)S*zW|^daqw1#@cW*ho^Mj__!%ZCH}pEe>qKR8On?KK8m9HO|Ku(x&pCfpJhrQMQh_c*`WZ-{Az@QbLGsE$0MkX0
+P1J5`$OCn2M87Tlmh>ZePt)K#E41#d4Z-Q-sW0@d54U1TSeiZL))={4qouCH#dZt36=-94Zb6Oe^^rH%RbW_QonowBp%_egw@GDZ
+0_?W2*iz6vf^G?$>8%Cp7gBT@q!BsuHTKRh+urlWz?L!5#i;~Oyz;Pc#4~S9zzsrtS(-gab}Ps&BJHc&oeLLwEaV<^w3OP(tp(q9
+Ed@I<ICJ%c_4d^hY32I#N&uLHxPWpLh*B-<wQ8uG2&*AQq_r_Q0QpwU4vh~Fz2`|-GZZ|dGOP7odOOsXZ^gq_)5Ni{E$`36wqto!
+-d^2^$Lp;1E}!*|w+9kcP`R30obQ$Il~6pm)pnW4q*5ECPRJ_jQf?#T&vroprkU_rotYSXHD2~v_)9cPNBD{Ve0G0-$ok5E)GqO5
+*capg2Oqsk6e?Hy++Xm`)k9bGiPdl|Ko7mqzoP%KylH~w{xPE6a<8V2MBCOM==VqZ{Y1aN>RjD=&dZ#uADjB~C34s&U&H;Pc&T#`
+4^ChCiuARP-J)Z^;s#OKj|_+gUzhlSEzNZRB5YRT$I;{%DQ_p&+~1rbu3$&djDsZD!GP^G*ujA94H$+@VD6gFHZa&DAfEBq88FTW
+x1jR=d<Nr;R(LE-Beuw?{PkHk0N*qDEdk)aP)5;PwR4+sYQV2Bs*r$yYjT0i*^5MMUGvsI+(#%JHXUEXbS!Tu6qsPqgFf-_^=CPD
+@a-P0jy|C;h3GT9(yXo9E1J6P>9?idihc{L(>87l9)2WQ`TKe&P4Oe9_>tTNB`JO+Dc)v^A2G$-lHx~-;zyF=J3Y*E=4Q)prPGjJ
+CD>EqvvoC-Gi5bpI3&}eZWGgi`PO$Lm_;xTlCLx|kgvT)3_qP5+Qb|}z7JauNy<@@a+IXBQz;uOageWrbi!ehaF`?<B?*VABD>8f
+j+~>ccY`wtXujC3BM<q8Eb!K=BL@y^a0YlCHXlr)kx4W%iR>g%9o5C#AeCll(hN<Skx4U53c4CC;x+Y4=wzI@80*JKT0=56kD>g`
+m_>&2nt-LcxJ&wV8Od*T)t05qB+n^lSiC{_)Lz2JAJu(WPPth>kmQFS!Ddfg8?0T9T+JYWn4;1WXloShukbLfq|F3hlhkEnlBt&p
+Si-TR3hex6JzL#9R>5VyL=Fre@P)*(=}jb20R-fkOruPukuFzSkQN5)pui@O-2*M2q&o~Y+(;u6M;uKmjZmJZsSC{b?S&n)vV`H*
+hk6qUHwBJw80lJYo!s;$?*PR0e`WCFpkbWIG|xDop;~;03S75$@B&TKGPpKv4igWPCM=(W6hi2TYa^G(35Mr1>owwfuVn5u+t>7!
+(p%E_npsU_%>FUKc5?r4UAyYZICY)yLwa@PJpgrm>-2=?Zt8M2$I{mWy2uAK#uv8v`htaKH`7W>4V6FA@c4VH*V%4j?S|zKBvt=N
+zn_TP1NMfzr#D$sdh0Xj1IE!UDKcKUd6&8zC^#M>AAYg+?vj<<CRQ>;+Na2v1@f2$@<a;cu@uM?7RX~3$P+1$$4VfNr7fV@PYL9|
+e{L=1UJ3}YD=$K9tzI=G=JiMo**dtYohK!|+RER;rEo7<xeNS=U2HNV^_sws^oUC-1zfe2x1>+^>eRjbJ(1rPcB|a0E-7qXzWP4F
+oisVG_zLxS|G0C$nhSrsu5bb;bi)UpMYI~O_lQO2qt)tTNA`;dR-wG-+G@3;fR`zN{Z{kq!&gNut>KHiUhj_Z|Eh0jZ}s_JaOq=A
+hD?>|`y}F%^rVIw1vEi?RYo7)Ag*CP;}djn321nLW1eV3a$H|+-n!NX_tU5hxXfZ&=gZtkVQAgL@tZf#96xwbU>|zQX^0MJ-{Puq
+lb@@v!h+*5tMx(dq(6-gq^s7uT|PDEdOo#`R;ec;E?pob1Y)^$qNI7LJGXS$t+8I{UHrjvqa*v+ik|`3U6zlyt167!iX<}ENVo0_
+Q0ICf-xIR7enoS=Us=)buVxFelY_3jt$G(zla|ij8r9@|4xnad=@8}D!Z?uRy>LUZA$g}wcMugMx#rX+>C(hK35oL|kUoJ!B6XI8
+HFkoJhLLnlC3QIIpeAIlgQ}m;i>-I9IXvti<j}`gy;SFGKgitYNkKcIH3Ry<Vz3@r8xdUJM=nmJ?c;#&#5MVi@X3M7w?BL+Hd6pi
+kD3D~{*ly2D0B8V%!4z1V1+QXY%{8nd?j5%4#A_woMwOv!EM<WC@RQ^WDUvaHO5e6aHTaC<tQ_7-~y;QO#6nD=oy!(SFKqUuE1&3
+sNg<K>$*C3cQFY|(+_tBpW~z-?vub;B-kbTZB@b7RLor)-v+LFa1Nw*-k6llrdT=aIUZKiT<I)Gbt0v7OA6)&8&~;#(28E&Kz}rx
+NArp+?c{6o6=n(f-Vx!Eh*Ia&R?Cr3)S;E1@iN>4oKVu#d=Fpu&FTwZankHB37=bDcl6d<Vu*evbhj>iMhf%?^#+zqY3>9h*!wt?
+hjWxON;tN^;oTEAWj?6S_E|!>VzV3e!+%o|3{sJY`746Epw5RaSB`bvPllMtSvwo+a}`Tt2kUbUMum81{kpVst<Uu*XYIqi(q~(S
+OJl4K{dIrmW<x%cc%h7}&y_W5dTmQ5kGP3jjvlLcZT(qEtgY``a4kvVEQ+_*pO>g3u5EVqn7|&;px<&cKerY1VJ84iX+Ae45SrHP
+GP39Fz!mn84v?-tOINcH3n7WXBIqNFr%`Q<iz{g2NBt9um6cgp&_*BOsO1GmULz&1|21m}$-Pi&so>RI36(4*lsvQe@ThNYk_!_1
+?CQeKEHUts!dK-@vXxgqiAY>f(2jTtw~kQa4`r8_v}LEb893a4ldmgB=HNOmtpIUcSFxnDhJyxXy;;L^;vExAtD{R0f{3GE)Au*s
+p45Tetgx@p&!}{(m0Z4#o2ib%`uQ$9N?lN8ZexXGm-3FEY{pg|^S0K^+FMt>1#Xu}EzeWKXlSE0#!$AU-LIPp<L^C|LZ!P<ZBFdg
+Y4pG?5^Cu_o#vn|km-b;wlt<8@!dR#E&cI3?+-`=td+r2?Gy-d(SbH;rUPL)YvG&`EX>$t(Dwdc_TK%gahzEcwRt2VZy<y~2n6~y
+(=*KX4c#-{d)>RwSx#bzn<UQI2{irx{~@;?k}Sz`LhrTDIroRN7QwbuDwSTPl2ocf^%wa?n{V|DJhcc-<qoNi^CjDeomo*c<scY4
+JiH>MyYo?|`ykx+uHyMJGL;uXT)A`c<?$Sju@cp-IKtx(KFd2gA|HsUL4E1a>V#-N%b)tC3ikCFCS(7gjK`}0aZoyu4lc+!DNMKX
+aD_f8s=zmbWCSyP3S<A<da}k#Aqs;BGtLqZpR!E_p;wYQ6P*<}6BT|$O<$qBcgY)`8J>HIhxJ%yVkcDK#(hKSi1df<OH}NhPF0#G
+vCAsZKJzwd*|{T4hiooKqRKz0bS4VyuH3dN`w<r8b9B23KRmZw!VlfBu0Q}s>%g~@*zfMqa<a@DV=yiG^?h=wxK}>X9n!3V+a!i+
+KLTdF8m^`<aXeRnrE!?t(s{!woyPIwP<)?x{(qO>(7nvBsp<07JC4!1A56=`|1N1jo_LU81|96s#{+3RmG)<}TY(ZKE;f(+Z}0<2
++J8nl4)1VBDL_pT9JNKz_TmhsLbQG6PcV2v$|P;PwbkB%SsZ2@2=~$MVnX1=cvqO~h_8YJx`XO`4Fz9Afl<PG2!bh4AwmL{J#O=%
+`$>qzf{-!|P)iVA(do{_KQP*MzJ}H8#6M|>b%^-(hU1qcnxWNOV~vrZrUG<RsKzd<=*_~12VCqxKxIM8SYQg>@^dr^hauXcqm7YO
+=$|&pA-jObfCedlD(j8?-503vZhgG~LMWH@W5s);j6Tj+!BetE_boXKqSs_k^P22wUXwk|YrNuoP4+ae$)4sl+0(q<p@2t%LwlOn
+WKZ*&>}g)(W$0_Nr+LlxG_T2?<~7;Vye4~^*Jw}kn(b*`vpvmgwx@Yb_B5~Ap5`^%)4bWC2(+hpP4+Zzb{Q?&)4XPTn%87c^9Ba-
+4eAnI<K>8J0=q%&f@`#=d5!iouZ2C$Yu%paHQLkMy`j=-mN2hPOPJT0T%|WYGh2{If!$mXQzc1bP+FtY5eVBKle}_KgP9vQy8>D@
+R38KFW1@eI)W?B$%-%j}haV;jv<w^gwSDx5jy}nkAVZ_{QECb;scAZW0yza%`Y*w^b;7CV(S-Iq@Z=3WxRm}Nd>TaXfEVs*KS$Rc
+lL@-V&d~lN?)^bQT(Pw}ua4!`!@srcHl!P-<7pCu;GX!krWj8OWmBx<RX|%}3Kr`LYAg9Q%|JK63rz|UP;ZgugBDVI2SU3fDxJ=w
+ByyK#h#4hM0mHgLN*$pK%9<H6__!n~J5_sU5=O?fWk6Ppvm9_1*E7=#r4hUsaC{`8w7}X)=4=+$2+2b{Ut_1~)JMTI%06pP&|l@(
+RaM7OT15%^0IPMU;rEC<6p&hvI?k;%tnW^;BBvo%@TnqYJwnfVt9Z!y)obWmPa0H*<YId<(1S~d)Nw_};!U1X-b-)I@X}kW;Fbl+
+^raT1Psjl;rLG-{KBk40uG!t3*m`o+UC9%hN79Nm@ps8n1G>~w>Ka^M@Ec%LrGYcm2pB&AjD(KG1b8{#Ubyi5(zy#0tq4QX-6?gQ
+7{9T~MnkM*g)IwG->9nYwV-=o7yF1U_DiQmRw>Lt&%p~`fEWmfLEXT1d?3kzf}J|ah}Sk+Wx@lmg6bwd;-aD~b&?amUlF+`bmPch
+7ZSeqFB%iEef$HbLtxS(?Yt<nC&2g&KfJ#b{+RlW-cuZnQLt22!qO$I5*Hv`ktt>m4fuzT?%wbap#EWhe-_Ni^$08!`n$<AhX2bn
+(xn7v@^I#RXSPk}tf!&X>>fxuXJy%adeC*yvU)G8Fa&``FbG0D=q){vx_ZztdSs^`Jr6H*VEBLzaYhH&OET!+1Btgs-_N+oM&tqe
+m-Ps*`@swkz`6%nFYf|TT_A<j{q}*YqjFwJblPsi?8IFlPvJvNBq4g!<`3Px61}fm)%s4?>N_l<uUM<Fs&#>G*5qBZ#Y2tO-9t|r
+=$(Yxj+?2wKM7|TdcdJeywFM7jNYZ#E?$q)F-$`%Yvb4-Kuz&|xhD`7IC%juWjxsDEC<vX2D_NmfU`Pr>`bp=tR0Vd><ODSt7taC
+(1|nj-WfV~hAy0;OJ``}2t7Z$kJ2eEU2sRsN|8G8tel}gT%of09(=E#8wzstfb`~V-qJrl0nCzlMUTK;K@@+O`t=J-8jcJWSC?!p
+isig2nO|dRLfVMdX7srXhJg<gqlrs4F8U-u6j+;C<65Ej&d>*E=%X`q<_w)XLl@4_r86{fhNiC2lQ5k+p`V<g-<_d9oR~#BB_UKU
+9VJqDr-y9H8Fkzd6|Fik3sfhe8~mI(mpk%}Vy2s*&WI_x<4&SY*~ae3Q&pcibnBuNKinz28+)Abn3DXR**yp<r$SB~uag<_Yczr0
+vWgFY_kQ;T#O_&`ro(SWzwcHAhty^Oz|k<r;3+KWkt@sb75P`D9MU}&Xz4y$IJu?f>z>S<#T(R({*vKE|5Wp=Blz8}oH;m<#93H=
+``xw}6m%%cNSjtJ8CsZaDnh=4X^L2Vx0dSp>_Xc?Ay$sw+}&TJaOj_wm~CiyVQQ;A>1bpP!XyXc%W215`aRiNAl!8KS5ushyn%ic
+k2e#CWQ0u~mmb#5)6-hI2-KN&t+`I2sZ*tNiMKDHB^I}Af2~?4T(=yU#j=^VDx+4hhYZYt0_0Hpl1N==--$eBuaB@7=5nM^zj`X9
+dtKRp50mTh1FR7q)#s1s;YaWwu~y`<HoUGAxrivM)9hazB;7+8>IaJ9AQvtJJZj-<=}-RPU_1l~le}6F4&;<I0f7KV)Bwbzwp&((
+h^CPnG%xP5xuIwNI}od^6pJG01s#I7yH*9m(hPS(AfMD9lxRf23v{=E5CaDw`d#j_jKhN802sjFd?r1a@h+J@#Sd--Purkm0a%t;
+Auvz|H|y7cKl_8WV6bux0F<`le9+nssy5b3GV~`~_UJKqdU*^Cm59?l)_rK=o`bGRaZX!zN{eBXM3V=l|It)C6bxOfhfud_=+w@+
+ezerkWo6=%U^b7_)iC^LjTQxB8Qvj2M0<zRFqlZHe_^c*EqsAW70(MTh%tEYx$D{+gMx#QUpxXVT^jwt0dQsE7%2~Sa)muG#o=81
+1`HyPLJT5)=*FPw{#fO30DQ1;jKvJY<CLnBIZ^4IfvOnJF4tsB%}ln|%w$W=Ot#j{WLwQR00wRxl7p4{E(9v}eL?Ds7mIA(I??37
+Y<xoAVvbMM&y$FSuMliIKGB@p@CmR2eA~)f2zKqpN1RlRK^H0m;zI#dTCe5F((2vCaCYCk-_pDD@%H-ZL9bGKAIyrhbDwU>eY$mQ
+O}C7#e0&iGHLVn2(Bj<~3PzS4d+koG&mdOMa6w$Vm%|(SmkZ)oHx^Y^eS~~)VRJ(EEv#a3D`L+~QOJn9a;Ge8-N&t*^Kl#JbO6{?
+%(hUGkN>y@1Mk3yLGjB*WCrNajkmaT4uJP=9NRcuA(-9T^9`*%-`LvoE!<$fl^e{rwA6enH&|?;VX>8l#TFVCTl?%{TdOX%x9Z|`
+ty&27&cYY#+(R4dZwz!rP`_@&rg7H~n=xvT@7-9p$rSNxWs3N9GDRVnJu;RXM#ggE$XIUamCLQYGTDM5`56q(ew}RPg30T-VDd9u
+FxfU<lI=V`-BLg4*7`}e)K5PCS2qT+heL}%mD>jwE+=FG)^Q+v=QgZP$lEQYwc&r;SauuQuFKVy)>v(Ajn$UcSZ(FPt8Kk%wVeyE
+UdM%3ujRt_7Kns1xo{EGwHw<8nb8ID-i>8j8P`8q#w{~V5!6RFHjO!J6UZ+vlx|R)mp^Iw+q~S2yK<*2?3wv^JMU+P5VO{qb+1T|
+D@f^_fu1+cK+juNN%{C93`Jx5dFz;d-cobVTcx}2TWI*cm4@$I>f!s=dU)AFLq6W-Oh4?QWOF75z?B<EVO{>%${&Ah<BxfO<HKn_
+ti7_U?D+6m+py$HI6i#IhjrD)rs-bh_=I=7?V21mqu_xYK8fw;s~TVK<*!oLp5&%MvK*#p*vr`DBK3n@l?Gd?G}v0DfquNnZSUO3
+)d4=bap;F88F&1}h0P86I=q6<yaulT{nxAT>Lt8=1@fP-5y72bL%9I`<5hUI=KcK@xHa&1Zv4FMQ#cV8L2bn*+G7hg0rhbkHoXCU
+*^E*L-AbjX`z=%os9(2X(`x&}W{evqk#Ng654Vo<aN9U{0Q5I(DBDxH8TWDP)^;I>2!Dn{gs<li;m>f0@FzJ$_|qIBd_9K<e}+SZ
+KgS`qf)Cx>wZ;9&0dQ5Y<y+L7qpd<!yahwNbv(q|$`Nm$_u|+0>iB1Rb^Q8X9sf+Pj(@UO$3NYx<Jb4<_-A@`{Byl}EBM=@-jEo(
+X*cd3VFGQ#B^qNhE&=rG7F>GWf7pmnhulV?sPxSg%0}FRORMDf8}V%z-Rmu*d%bmZueXhE2f*7R9Gm*Y`gMI`{hB_peqEnfzq(JX
+f1*#UU(+Ynuj>=**Y=4GfPME8*0}*;#%);qI(yU0*5358tv9`Fmz`cV$WCV5rG3Ce3Q@Pu;Vgw!?94A+nCDA&^k7r^C;O<_jy-qN
+J&WU|U+THYrYP@?&}=s(+)S+&RTLxta(@z}QQ%*;=$n0AqoHI7p%^`+nZd;0DIf#kfRhYj875J>jOXD3ayiKW_3-@a*`{wO=o{wf
+8|LU6+Vl-=`i2Gc4GZZrMKfI+{C@#`yLp9?e2zCF$D3S^H@O^d>>O`$IhuVhTp6{0A@aJ&<#mzE>%z|K!mj;`g4(|*s(pLhSk(O=
+?z`ro&#oLWaRWizAV=IFN8G?BZeSBPC?IZ7M4ZjCZ1S!Ic~?2|u5#pE+2mc><XshzclEk)70)BuZU5glt{gf3H;*gp2<3k<=lEI9
+wv#^w(kY}gJ0GeU2|K^<VLm&**US-WwPX13|L55yN8kV9*=0~PH;WpfD)*0%j9EZX!*QL)%1Ck{lC-k%E?A7jW%PUl*YVN1FrVYL
+R(CpeyT>>7oK59?S;h|`nOCG1I?Zapin+FG-U(y1g$rhAwvH3TY%dqc2WJa9A)RgNfGpi@k#QJD5~o_CVNXMEMcue+EC=MOG8^dH
+QD-?AN2S>?zZBP64z#%1EKqwtZ?&b5T@?1Qi&ylqi&ylqi|u{vVtXIEcy%AUczqxH_eM#{RlS$RJ?!!|J?!!|J?!!oJ?!!oJ?!%J
+J?!!)df2}<&R+kQk8S2-&ieYld@R??E(>S*Bp6R${L7M1X}dfv>=g~`yX$WFol8SJ`}N4xj>F>lNKiDC6b<(cDF8$ut8C@R7~oLB
+!Hz2Lk%U#Q>H^OhTDN{#MUM_)sDRxUGGnVsE{dw;!l;rD&MMis>=q(FS3%bjxP**$nX8$cMA>G@_9g*ZliIi?2C^jv$7a<r&fi!D
+8yGkTn`-&0a9t>JyplOyiMGFD!M~Ifh}{Jm7O#79y~|mqKZL~DOs27GFXFgoE~a!rdsE48HZ6DrX*ZIzn|-6zPcmYdh?0}^4nvnX
+@ow?_^1o%AZ(Q>l#XD_UvVGxrmj&bnqE`+V!++Mn#P>^c@lsx}lVo@k?vj1)i2PXH0?D_b3Oqz3byiqAjlNq!_50{yorEftZqZAG
+Raes}`<Mo3bywg+6M0au30^;^pjveiFK)^FVB*(G;>9~6Bd@FYmX(O;dZ%~9W?~_fu55B(NqDvMju(7MId~+KoFcR)$b|};`cyyk
+hV{ci&1sxOKjMWjB;<P?amyC(kdjedREzS<6}ojw-fYe(d*S`_pEcTBQg=|jK2uy2E5ZTU?SI&@<xA9ix|KEn@&F=dL1017MX@6M
+zm~JVA3UH>W53Q=Cj9A@M(Y`LXXpp31dZX-<!c$%M3Yf?XfO){G)v}5t70nPSgU;H+R$%P+i~to=n#mC&9EsKg5EK{!8lk>_0UtZ
++l2E`IGLdCnRjaT9WCa3883&EC}Ce4KnNP?3RWwM?3xJCczhB~pbvCSd|AYaFhjVAxiiYH-(1pB!feLIh5fz575Yt>#_JS$1%>&0
+Ni@eXCe5;oPhq@Gd^VMl2o5+f!4E9({c(_BYy2v^9+rrzm2~!8-L(9MOSc&c3AsmG)Y1dHCv5}dJWF{sKm;`ulO1xeLPq#$ELG5=
+BMdZnZH&=2-<VXd;oI*Z-Drdc<Fl?%A(v@UI)@ZI%Cio4kLigM&1i66@<=u8=QCgZ2mP=6-jx`w#Sk4eo^;n(-kJK&7xqjKveLCz
+5ejJN7msY+0@aykh-EYzW8Y!3iCuDdPwmBS8bmQmheWgy=G94mpKFF#rNo(rFwKx#P_IJPv0<Y1J@S+&!Bh0z_dv!k1kanj09ok%
+Gfc*4$8jDlgo6NJ=;`wsEnQFrA7<VXRXd*E11)&{MK|<Gg+EzID}sj8WUqx&RkGGPZAW@AH30qN=*f}%Sh5u(w4qRN=5=A4gUp;j
+WxyyA^>U<GedagSJ44qm>p3J|O+#!;vail#x%M0<lcAieI`^0@mNHl_X8<P(1yvKJ(TFTH%)`{L9%wF5_t53Sj(1}6mncQM!pKET
+_M*Z&_fe9rhQe8f3O==Yn2I@%7Sm`Ht<W_5Jj5~&)8}AG_RzgPjutdt>5i32f#wm!knzHF8gT4|O6!b1Vg3!Iux(t7fI9GxLF&nc
+f}F7i_9)ERu)DdA%OKV6t6k3350p;}h@$@M*K1_^L58+%uN;2;Fz1THO~}IEsgHDWt7P@JN>+bs!tX7US|d`cL~4ymtqM}B!eY5b
+YE_V0HAt=INv-Bd-PvMj4ULJQZI2j!-!%gxXeEVhpA7st{1$931Z|Y~t3B^1Tqp5u=31GV01X{6Yt@tWj}X|Jh&#MT$mtMW(2qsf
+!7M^o3jB_<pv1EXvIvl&Q(R|?C}0Som@K`@v&_wFp+mlO8vY~Q;(7-Y(kth8q*f++jFuAhYW;u?75J+@!R5tV=5z?6%p5rKGF&WV
+0S|x{iKqUsMt?<-{0!D98cmU()8yp|IJ!)TSIWiv@hp0RX=MfdU=c@>fi_aW4Rs*VS3wYXkOc*XN?ud-!XK{I$zz1N3t3&Y7r=th
+LM{5)5qO{s!78i0krXwc_F)wv$%PR;jw4x{l{B8yYumfX%owq0rXX3yvGNsjEcN+~&~tWDtjo$n<zlB#4*rT_&(IkIOiAO%=O_)?
+tcpZ?QV`zGjI}5?IGUjr5mv7PO)8&mhKsH#WFCM_0?f$vDzkVi{pYCZL6HL;9p+SWU==0fS?G64EKB&EGPL77UQGN>o8w@4F@9vh
+q)Kw-Fi*LTF-4cI3&8jozQEGa@4!MEC;g!k%UI@~p;aa^-w%QBM-$*CsvMX0az?mRQUJ|hu~<hd=`<aRDdb0*(a9IoAsOWnws-`g
+r<q(L>~0H$wewi{q{@@?UXxv9S7IgaAQ=snODezmF2lbGu2~n^OBYdkol3JoQqW=A+g>#okK^?M#P)mNKb=gHFeM)&G05W~vd?cY
+kt%Wa7HVt_f|y*skA1%pqAt&H9L~}RxV3jgc9cTy;G!P=5{i_N!%k@uKxGCXpQ7uGWQfM{S7-y(D?=Nj*aKsH!YJ<p^wl~IBNS&1
+F8<(`mG!czln!q#v!>HRsv)MeoB>CE%<^y5sbNSMTt+wzbB39%xPojPurt3b44lqzxi%bOOUb$@A__V4Vm%KP%RWod#QP8g8Dwub
+tm5Shn~d^XW`@f`tZ2*hpFD+0QE8GwObKpqK<^+#?2O<M7cCI9gi6G<8LUp8BDDf)uEJTkoZ`Zl=f-9ND_xySS8$w0$SR65{Q=w?
+YGEu<l&AA-auCvXtis$y0vwmp^k-h{3^y5}<{!h^lbQ$`z)6rbNW6CKjf%1w11v6a=45qRHn`b$L#^+k!`*va2r+pw_&%TITy?1!
+s10W5vPqz?j>47ts6T*wJ<C2P0Gh=fMGIch)4C8iIBi==E7>xye{l5}jME4vW;tzk&GunZV4QS>{n=*2v{c+h3&qXW;x<Tto37_`
+u@dNuqQXKyy@mb~-D^hZ&Oz?-2HA2g4>Q|{0aj|4CY=}zl7R%6_$Q(kCw|{YE7lSGzCnvGlNhA#)r;8Hk}VR<Q5Fwi=JF~_;a?7=
+o<~^SrNHqXgAsOgK@nlT$DJ*9p+c@$VDXD4+_U=bKdomEzz@^{okj>s!>cLOCkP$%T+#Q*-ZV-k=&<V<IdX)2zI}ix?xTB%=LmXF
+{lgl~)8eaLqd8iB9q>T>j)`jbxOk)wh^b->iQy2{;JKbZA+k=O>a#(Fs&B8WN<q8}7j#%2>QyL5a_Ef0nzSTn@sgm)OM(_H37WJd
+Xz`MuDV79HUJ^hm3@iaNq1e*u8OADv?_<ec{ALZwp8~5)!U@cQL~r(qk#c7V*o<%^pQG)+<ogm+kyIjR>qy!<g0_x9TgRlWW6^e*
+qbl1H8$*X}HYmAD(5&mbW`47i8BEnO^#(5cmJ)J|Tct*}P*`-&7t$KmZ?>r*!!Sr@FC5gVXjy7GX(h?^aN6n?y;qGbUiM~QX!gC9
+B}c)yWHC>Dw>6PT1m%2pdTm>vBs`kILS8bU8E0VDBB)di1N8yy7yUyGwV+Z}1NQp1#HU-4^)75G&FD^+_?c{@GR_k%l^%Ycf#X<5
+Ym4O4fFgUcg7Q&)4PQR?Jgc^R<e9U0WDM6kcNdN$dv?NmoJHv@p=&gy7IBtCn8o$1#?_)ujV6@>G0Gus>e(W30rec|PRJVT1qnIw
+MC)-{)71_gt>4XxB&@=UN*|gPB$WJ@*`}v|TFr>?y&Jo394XF>6z|<-0Qqu(m&VmX!h7dLE#NZj-i^6xM63F=$I5FwQLf8v02lUP
+#MK9_rKzDm*{y>1N`bqOxSlH!NBZ8CNg5f=HM8w+jD53d%_UmOzc|n;?X7ITJiOKj=LcH-z1_G1l(`J_T;69*voW6wJ)d{EYNE=^
+vD=Sk7tG@0`(cjFzH_a5a}DBG8_OU{ByRy?PGlxlcuz}eMV)4uTQR@po5?0agafRjwyk<lus2zl@*Zpt<-Mz+am?r#>~FLzi=n#i
+%wVRFRb>XB7GO1)i<Ly<P`Nyqk6H<|L21O44rx}jptbqZg3e>m%PV~<=L=@WXcJ5N&l+8Dt0;Z`u;W}jRc^<K%6GF-3rKIFAf0A2
+W!6GQu+c(BjNU?KgqzKoxXhRnO^}#ID^==aNt6-V)#VF4;v^%<2)}Tk$tGZwZHLQn0?ixD{Hu<-oTqCLysN9dHvDYXjgD|$AL=-~
+p_@X^^EtpH$aB|R!4nfi+ESYyc`W<6QO1G3N5+Gat(Wr_ruWhA9R^Rdq|;MgJK61pjNU0(So@GJK3xEp+cI^+?R_Zf*Ex*8yK^oC
+cN0(mzIQ5W45ryzQ_|E$WmmM8k0ZK_D{Sf))p0xrb}>h<0$yhs00DHec2B4B_<_0uQ}`H$-=lPeT7i=|Ooxkj#UXfJGGF4}FP<SE
+M2m4E(CsgR(JX*GLe2m;GQC4g2<s+2tSxqUw4kFg4u)s}wVDp+sA`dr>@9K@v3jJqHR(!M4^cz(9<?|TcY}9V;A^rTul&-%IL_X+
+J(sF>WWC?Gjg#B#kj<;mVKIFBej~y|+Dv2M0BVAdyP>#h-x&8vSi_{jrv&P|#Ru?ONKGgc0KHhJ<Ml|s)7}IcMxw74ZokBdI3-=h
+KvuN4j}{TEp}m^uX0*HS?Tcq~4#Rv+q5uc9(j_!6bvqGKo<M;nc+%RG_01u8ycWP>cNTJHEsQckYP0x3pqluV9V|<o)HYH+Rt7rO
+3wl;C_#wgm)tX3~`zl0CVp#}!hs856JqU_%AB>H3Pw@=a<66j3CakK!ssq`jDfZ?84rma-xWNh<h2vn2OQ!t<`wDcGtRd(uQMG?5
+{5}p*SD^C{#^QKfhpkTId5k_lqA_lWk<q)XA7pAed~2B$0(kd!7W{xAhn)@23vlrS;Lk}Ip#G%j&E5evkVsnN-YmXOgY*SPZ7ftZ
+lt%*)?`eP*#dd=wVE;}#wR%MJY_wicR|!yk!c6qrB8;&5hGyagGNC+l%W|?nYI%Uy4(%BsfGdlV>Pw=qb>c26wgIovQ!qnbLnT&C
+BPr2ik0di3qhYhvGoGh;9V$sMp2GOR^PX8W$J3T>4wK08y}R0wYD^B{4|LAs-N;vrDyVC(&L`)5ypQaS&-sNaN}JeAw8#?dSF*HC
+nAiE}0cFJ)xwqJOM@|Msml}99oI$=wR6b2IkEVBq%n!!Pa1s*Zp<Z26OlAa(=veA6p)<U!5Hy2ipAq`=B;J9aZHzU8y687-yvn!G
+2|6~qMUR(eFX%nsa0nAe)Tx#PS29`5xtYj{%#z9Oo<$Cfl==APd_6{wMFNArU)K{5R}sDIP$bj}xp$By+%psU12MWX;ud;gD`y5_
+Mx0(E4%aJo;HW@7{>`E&XAP=y>B?S5b7s(BR?3-8LRJmljXQe-LFGJ`yN02%Ou{jW(Wu0*9*@HiSN$CsYWA6qgfN58ENG)-RuVm~
+t%MnYz&|JpaOCRi5lRtw^m~9uDg4eeZZOPZD|+mS3O7jHIZ-es=|jbrGmK{csCToZX2<DgDM*Ah`ua{kOO}uID)aSh6`{OXX$|Q;
+(|J3P0zym3K#Dh(Yp_OoAk8oQ>gb$O;Vz$QKxWJ?DnL|rP<64+%ajQVa2262RoQ1HyGnCnN^}RcSd-2wmi$(6$as~KV49UZR&uO!
+X^L`0#X@b~=iNv0fP|ViD9ej?T8Z&{S@=kT&>$5Gt{`yCV_?(Ji}zN^8s@$dh%965;BUm7s4pzV3IPumfI*9Oo4FK0DCMQs1m3Bu
+4vgv?UWKF$$~9XfQ1-rew+J8Tu=FSJd#7q>ksiqq9l~=dPu0M(V~!ShP&>m8{gA{^ML00}`l`SJ0NF2}#2hCdHY7J8jV=l@uA0}m
+%g+Pc5r+{6(gJE|0p4$GtQS-fO``8o$$1>G=H>2p><xPhl%{=>raPKYFU<NTW4}~UYCJG`(CS7P#G9D3WD4RXInLTb$0+N5zR}&i
+1_=S0P^v};cV4eFil0eqmzUR~f<QFKLrvVaX06gpEam<5R{-+vn=7U#l&<qpe#elRmGsg^w|iN=KuMarbn4cSdsf8I{DTtnF28J6
+SXoxs!7^Hnr_ira8=0G)E+*;gprdR`l4g$p*qDm4@MEC&WoStURZBX!$uR2DqXlH-pu=gC-ibTBZf01|=Ek}<H=fzEmg@ihL0f=j
+LEaTYT8!KnF||T|?Oi$28S_ZFZ>2S7nJcHTrcc2)MG~71bg7t75rE=F1pr+PbFrm2uKkQ0d%AHaH!JJ+SD@0`<xufob!Eou!%!mS
+GuMS0?;O&LZE$I7Ig7lYX{j*!eYUfsIr7x95&K>3UyNxXfSTlun>?uZKkPjtYb$Rnf-^g5W=*<XM!BE1iU;m&RD92lq4@}-+Fd#y
+wll^}O*Nfts*L7ORL1{n?S1`ZRh*a!RpI(Bv?})O2lhACi5dkDVz(`wMoZ+WFsXzqrTNo@Y8un#huDGKN2Lc`nnSlz&Jam%(7hw_
+#tLduqDF~d1@uet;T=2&Pg3ouPV>Y#jAnFkppgj2l;XQe(f6~M_SQI3d>slW<|0KBFa0tLT=ecW@#s~H+|wfuGq>%rRGMxIt~HB)
+ph`B(;W$Bi<urVtUD2JrG0mb!nU)`GD$<q3Wt`FydWb6AW3fH>6ot=|0F~NVE!gWWXSnYLjY%^U?&%A?cA+AYk+c6Cz+?rr1@)ag
+fHa#TRLp1Ha*uznE=nl2{EtMX=rCmq=1{qU&-TbVx<~jdc>f-n6KO$>bs+y2z0KvG%Fr4u(8W?zVq~4k$M6Nn0tti;!)eciH9Eb{
+ciid-uo71+6^-KWsJ9=!jN%}f2%QuA9-6qOB{$LwqYsTd$z!NjAB78OT-Nr+#l#DAvk7!=+IBs{ArmC1gL(^{_nwMe5tn0LaBnIm
+wb1n<Uav^}nhW2(Je%Pqws^t29>Ef;dOw|k^aVYa6pmr^;U*;B#a}$)9hxPGP~!GbAT=0=(d{S<=IG}b=Av}U7kRr?e26)qUlN<T
+gMHR9@9%yCX{28gM>t)vNE)&*KA_m{0j-GWP^#Nd%IN&f*m=p+KgcxI``X?`-;^@C&Fp~ZDS)BeZD|J^9MU1Q_L+M>uhP`bE6I0{
+)PgDF%%@e_$KrBz>EallaPck2i#_rJ&~0Q%spxfiYQ<z7Q9AP^tJ{)(YbBTL9!yZJl(TAxBqF2!F2q3-$uyKpGdnobi*IWY^y={{
+%!<?%dvjSCTSBVOK<a>B`)rBI%0iHkbQ*_DNENSYhN9!tRA0y%nztLfhm!ov%>z_jIMctIw1m(BzR{tA`j#!H1(ALl(<57oR|9$o
+i}+fqt|8KC5eIk`F&JiT!h6Hr{U7|S5lRtydMIx^>QzjoRx+mFugHB(pg-$B5^+<uvkcfHmFezoGL0cyvK#<VY^fv5r7i7LWI+uw
+=%5k8RtK^G;rZEXlKeLfp)pvM{6lWFSfoUC4Ar^@G85@2o49Cg6wWfG=z)0&hkfd>A8A_0w6lA*G6^lbqs1B~d!|>v-QZnLqI4rb
+E1W~Y(9x07#K!YVIZ4XE_k1)hW?tcxlP*)37x3{QkYo~(t{cqY6K@$lg*e5ih}txq&DGbn+$}PvC$+N$^J}Fc7vNOGAheHAv{K4Z
+0yJ4ob#2HRlsHz|9Kv{wVW7}jREAAo(v|S_q{yKIU9!3zt!`lwS;Deodb@gAs&t*k%=q@MmN4@}DQ}nS+3XfclnDhyqrF~QLD)RB
+vgUhxGMq1IqWY=VOJicn;jOy9D$}03rzPShuv`eo5v@$*Wmcp18?fSfim*p41C*c+7UB1mct2jkq`MOLnpBEosAIe-VutqZ8;`(x
+Q5l_-77q^qDNnrqVU=$ivo_;J?pCCp?np~_WTYFqE{bzXAvATgw4FMqmGacJ^A@?0{6tHBVkIB2tVUZLW?~}lxGo0jGJ?gde{2wb
+Y9`Av@h*kTSA@1>qU{)HkE8^sV?5Kw5Dj%L?q7_VjUgmM#^s_w?P2{YG#n(bqY~7?b3>i%qdKKuEwQkQk~nHt8uboKA|c9J;U_(D
++sTzA2_~$)!F^rg=X-kDYApUPxDhKTxnjEdB5e#483y0}>7V$Y;P(Z7|KWSLbUFrWI5~0v%D_jq!{zeDe_Pj=I{vVxjQ7J#dV0kR
+uZ6+n42S_r?Hl5|Dqq&8l^c?$*M+Dvn5zQh8N{JcEIRK#9TZ~b_<jLajy-myhJ12q{L_<MmC{1sZB1JzWl9_Oq?*xynI9Ho*^QzQ
+m$BJpHghi3MnO{^APdLd2QAtlpl(NZVIhR?#Ig=1MEVDv3<lRx6rVzH_Mt&{*hJ0*#y}FK;XL%K705H7*MkF?T~_=KL<b3(e8<&{
+@9o{wnw{2<`bBcJU^D`0g=h@MY=vkApCc$t1FIO7FVZPW9V&7l(iFwFc=m?^EW;ns8b(}CU!WPi)T`sQYa9Rz(#ojZ&jRsU4aRb&
+gXWR@6?jq6&|f)~b65C%35)kd)}(LQ)`qp76r0PcBbNr|ax@nYopw`dn!AhR|Ghc;{LYYH`qxH+Tq*2KOjySW4_&<rKx`ll8$8~G
+1{XUMH9SQ~WK3V}Q!p~L140*>X{-JXSFtdwVbZPYpmAD2p5N%`b(;lu%}UMAQjVQvIbkZ)aEEb;GfL@D2zwa9dpgkHmNYSmK2mDL
+Ab8!YJBXFCim9iwFkEI5O+3O|p{RZEqRGSB1-S)Ca(=CiD=XT4#LX1kkLc{JfSdTWn%M87uj5)0EYf+D5|3%@|Fe#g7l46sEaGR7
+Z9%rG?V+^q*DJVsX2V)18s`MTbS)0qY6rx$?(wL)cC0GLfFLQ6AzH8uf+~H$oi5~w5SvaToaEOl|8OUQfHv)K0oKQ12ov5i^y`Nq
+-HFBZK@#(2vvay^*5}J+=fXBdhfWqzf;S4&PG1(|X#yfO$dM7qD1Pls)`(UY!x8nnS_x*^F|5XG4FSY`%&%4PSZEck(BVj}B#5gu
+@9B!Cvc*zs@eaEd(&jFp2Q}9VG+2@a?2CFX!Gbiz1HU?SEvN(8-j!@AcBD6b_)Ky_t;Ojwk-T=Ck*h+_0nb=SWqbQ$G^Xb7?a=|&
+UPCFA@i(scR>RSH{0KF+UqV&j2wu+64hL@Y0CB99b1x6<_gcYRT!iPfC*Y<t?>&$!VPN3kmUrbBYf{MEYm0HEHfp-wp<HC~^|t@|
+y~j$Ga~a|l!<M{a*pgQa+vRBl<;9>1=~Ciry9C{l!peBLlY%OAvy=fT1AfIk_!TiOaL4a7oA!Pf1^BOBj%?}$IFSW7kp<|g0-R(8
+=*j||r~-7e0-R(8ILQidq6%=VNQNaFF8GO^HRy({`Yt#5l57Uh<a@FiL<2{mjsY)4>KNz_tOn2uc`shWxrhuZyiQgbI;u8TixI>X
+qy<$DMOEowN3zm%z&2N(4tFRjQU^PdRcauVm1_jbYPKna3fGHwWA+`#ozuX-_DAp=!*2q=5PtXYdw|~*ei8h>!S4}%Gx*Knw}4*^
+za{+sfnNf@6n-oCt>O0szi0S;hu;hQ@T$KYe@udHPu3p*5d$D%07S42pnLc|2-`mq{JuGC0L8)%&_D1?q&*<`t>O0szh|~11Vjvg
+h-T9&c^@+EL#BOS-aEgC-vj)n>JEAzGVMdAeaN&Anf4*mK4jX5O#6^&A2RJjrhUk?51IBM(>`R{hfMpBX{E}&pKLIBmufbV^&$G7
+7=}GL4A0as>}A97Ob)}I8ir@tFzjW+u$K+Po*ITd!4>nI@Prsiml??kGm<Vbk`rPiU1lUFf{~msBWdZ3#Ovourk8twi_b|Cps<yS
+g`~CwYP3PTczQ8{n&xs70vIL>xL^pOc!ZOJf#8DSi=xl-sWa5)`LtQ&6{pNB!sT#Zaq<li11F9wkAV|I7T=kPJ7Z#v$*b-LT^|<p
+tAdAw%Rf3{oLTsc6LmP;#&v9ELCes_nUw?EVd4xrSq2m=@E=?F8PO5r5bI%)XAeHz)VGVMKjLr`&!K^wGdwkLYjn2@=sq+sGm@TT
+6GY^BsjazPC1~Ilhh2!QHX)uqYzRrUo<TuX44kbmb7cbT*ep*doH@eu!ks$G%{4M`6kDs@#)VO8VI4Lr^o3Pu0?5idaFkhZqYGDe
+%u0NbZ*#rCr;Y-PZf<pcZR|ELRp|;E@=9xVcd4%|vbBYf7)$3_YGY4R&tOBzuChuhXzVj<RO;O6)EGW`*)LpW*P6>&axLCyk6fwS
+8%sTKmRjrH&N655r^a}8aATt%=%v1KmD=q0e&da^>^UgMaLLs}<Hi^?+-$k}xUq%~rpW=laSR{_Dx)e3y7i4&q3)i2V|7JmH@UI9
+qpPpnSYyO2o>oyAh+R<v=#8`Em=yz1&hBGF4IC`PkUD1iW$q%Oq$v74pE@U$xFZimu!gNuQPHh)JnUxc%6j8s68}gVMb2Uv)NdVg
+R;FaoIx~@J7Qg+Yu7*o9LhiSYOjOKfQSGmYtac$;4Y_e<PWopiGM%h;5m}8R6BU!CU6m~$u3JppnZ2v0k$B}otP|QTB(&#3OXRk$
+%=XX*fNYfu4Xb|mBig2Cwv8dmnw6Tz-QJ8_(d}Tn?_9N!&!M{|hf7z@==lhtEl9?8S03(B4W8EY=D*zM$m1KOY|2N6;s!yi9S8b1
+$9#Vx)(;f@i+#4?e9ZWd@mk2SM7u|4_>C$L=VAcC4A`D17Kz{mj5<hCv$$dqDgmdr5@dpn@3qBYD=O6SPNmo7Vq~_*L_`&}ixONn
+^LOdkut+9Ds~WD-k#3|+26i}|z@~za4GU(HnkwyOh>xC7*U!W4yOHj@2-w$2+;^5@{}79BmiM4;REIEmWmH{_t2UhmbSqRGBZ$xH
+gbXb5N0;k8SINQ{gd^gZR)WD|rT4v-=r9M>>}cCRzT#%iPOP&}2ABQ2cdmD9Gm-y?0FrrhS~kR+b`CRbFsri*_|!FL{Q3zWy3lbS
+S~(--f)wUdp#qGjBLV?!)JQaaUG+v|0QYGAzTU`eqto{}>cPZ3ZfO)w@gzt@UTR7J=9p!Gqn=}si?lt(4s5jEk&EmjQF<e=C64i=
+KB+oj)Ixd;qspa6F|aG@m{ZA%A~CvPfly9hg`P94^SsJC=OpgPVLl}nPy@-Qw?PKZ!%Qt+)JakN8)teump4u<Hq?a^7rmhB%Y_q3
+7R{-Pj`&3CqUak}YMa0t7mk8b6dYPgI*OuiT&WA_*bLNnVN$i#ccD<R4N)7yDz(=T1sC6qt6>47P$|myQ92D@(1?Q4kQYoy9?>_X
+lLhg8rt8p|ti-FJ>5LTd`8CQ;ChF^ngeh{G2=KyW-JBaZNT@F9LB`~ZK}X{Ho#OQZ@*2yCw|_L|Wx)tFpbVKJ_0%Rt#Wd+~E)AuJ
+j*3-NR~ms5)Pm4T<%V#QOv;651b{9V_N_u2vEH@Lq6;vbZ$R%IYNe1=9cpyTFu@Y_>{PF=H+aHOdJxC@G@_uIRx;W3qz4pZ9(zr%
+(Pt|)`RD*wI=L<g@7KKYYNl=wk=_Yf)5i_{(!j;?wVQ;$7RTGAInS5It3#VSWL@K3o-#*g@sEzRiCBg9nr4rHv7-w!D!6o|kJSHu
+{GPKXlyW^m&qNF5Dv*+*5D|_IH53_oX2Kdm#hIDHi0e3ew9F)3i>snZ@RFh@rdhm3tIF&7C<$k1Ua6ce;^#Tu?A#xt^%1me%}G&N
+->ZsNq>lrVfERpkWi=&@>vV<YX}w*@30O{$j>83+O<%-hab^-)AvL<Syb$_O)p#lOv6bwkt~O=LSy@PR1ci@Rq}5QZ3GFP>8)*CA
+u{6PK6=A*fWD#Zgqs4HN#7nezGDQS<`HGZ+4@D6{sEmXvs&^>rKo6^cNH|YOTz{*sZb>WN_p><RU8H2C7{XaLS!OO1BB-_Ruuc+s
+!e+4S2F@h7#Csi@5^E>g$UEsHuD8gvF^ae&s8Xztaj<6fYqq<Nny4{3*O7L}o1-Y620zgCgRoyU4kqhyh&GD$g2f|xu_Lj35`UNO
+jmqO`G{oBqej5W&!2{|D+X2-CzlF&f+A4&ub4b@am?-KkxX`!{k~GSUtq17QWQqpBQL7z&4|0k$B2^Qwz6|kBo6>xFf!2N@PhUqc
+CQv9Q)fZeqqo<y|8Cub=@7-fpsh34phJfb?1(7|x1LD^!q?rN)qiY{jWuy)nhIC<gG7XY>;O`t_bI}zwtZ1|-h1ytix;x09+3G<L
+6uiM2phxUoNv=)jWEJyp7UaUp=oo8_H^OT7Aut5lQj*XEEv)=)y^Kf#E2ROcP<f>_us3YI@*-TW);O~Em$NnA1>O&mi0<XDf^|Yh
+s2;*O$Yk(BT26pwcNQYxQ<Oa5a~6$~0LKTc_?GC6!mkDo(F$6XTvMRkee`sN`Bnlf1_hUvQA(yI+Crq5hR{pUbs|*vKkJa%DM78H
+dI@H-X}pA&$AxgQv<zs2Lr6S7pR`m>m*^KEU8ChCK?09n3M$p5VFQK`ylFgJkIXa%8V1^gMwB%}Q$uEy;=P0i9E!4)7cnYy)x<6V
+e;wncJhXz81*U$vC3FQ;h}W90Q*?(llfHOL^#!)ObQlC>M~kb{r32k5Nnc><7|XHC#zxJs^YtP^rpK$&mofEarM+qg(Qv~{B)5MK
+m)L)!aq6E}@AQvP`p0Me<1hW=Z~fy-_HlCf5H8U69Gbs?C)sI`>(>pmo^TLaQwf&ZeV!{}zi{?)>xS@;$x9Pz?TT<wfyfia>}6Ck
+tVtBoK)?OdKk)D1_X&QV;rAE({#Gj`U3$SA<h;*vR1yB<pg`BUP%jkF#d=YJlUGX>nu^Onit7<0Y@(*5cRI<Kp}6bD(X}exvcxX{
+JKm+Bnu5TjLK1*p^`K+~{%C0oc^TpSSVDb2vi3op2fZ|)!#cE%1kC>a9vNr=ydK1OW*GY*uVU9N<CHK$Yj!2};Ro}}Lx{3ROC>}D
+C<t2%=!%8ZkiVaW>*RJ4-p){c{5W2(Q0kowbphsrw*xT(4W8kW<^j6~*W>A)xS{(TB*e`{`=V#k;Zr<Y1<Fa5IH7=fUt_)%o$0dT
+H}39bP*_14NJj<gSoYhRm0}J$?5UJCw3lfOP+%^tr|+m0fE)|S(pcM->&9}je8h660pmBNZm#mWGKrqhW{(QESTE)XM1v_=E%=VV
+iY|@g`}>I8<iae3EQ;r+MYyIJYk!RQ*KoFg%mWlRKzO9d2d&p)`YF1zR1zD`j?lid2q(dE8h&S6LkIInzI&B_*3n|TUVO*v_95PI
+W^sRoHUi@D825w&-W~|jkY8)k025y&7h^36*3fU#A&SqfJ(_>yWbcgY2w9t&AjZ3L@a_98kO4;FG(ri8<?}rhlhlTZlF++CP+>4W
+=RiRJlrQe*1=+GokUcf_UGM_DTuktAr4?hqqTwV;1M28wS^&h$X|x_sN$%sJUK``pxmhHf+~U<o>AzHT6`nr2Qg6)4!rz~wbqKQm
+G{kF{FKFOi+^h_7tNivk5QiT4vPysrAcMFRtA*#d2tX_z3IR?u@f?YP1y+I!f)h;!*TY+rghb+*a*%q%Co-Ei0T20J8G1gQ$P%_>
+e^Tp}f8Rq#qZ<@*nIA2T!G_=F_Ipj#0Q%g)ji8WC9ERd#k+OpMrwj9scNvh!PW1Sl-7&*iKnjAtaZ&VnM(_x_wIt>vVdBK&Yd*Z$
+%y$oOrvdHyGuwli51p+m7~T@x2y&!!$+bYyL}Ok-;DzoeoZ;3Xyew9DJ1L<nZ@>oD$#{xhqSF;^15P7cnW8(<2xX@>&LV2uP1hs;
+pfW^yXxcfO2TQ$DXr0S8M*Ol|1b9bkNePt5TTQ6G$?>>{NR~6FF|x+JFu|6tq(L+r#lgz=kK~n)b)pVOd|(a8=MM0;Li$K{yV__%
+D)TUa{AX{)CYHYiOB^*J>(Z<1vUqy~iVIy8s_iL!p@o`=Jh)%Oie<T;FY%@;+VQdb(I45&o;!mPH#FszKoX%T33-JjxDU~C^EgV=
+80~F{JrsyVkyr&c1$YL>dlor3!M|icNvMtLchXNY!zVDe2HCRJKLC+zNFx-N8Bv0+=I}LyZY3;W0JFp~c#n3c%X?G06jXnT(4@-C
+P<%co5shE|JkobppkI#B-AYNm9O-*TGVp*)v4}?S&LyY!s$L97$=aqV!{K+l$VpK7h>F++!6}SkvVe|~eAw@r6zLhx3}X)*eA!)u
+2`wr|Oik!^i{${GbwcIHS;vUXXfT2sb7btP!YFLR!D2diiqL5i4UH9yRNSe#O_wnWPs*qC{wb9*UgTmVBc}9)KxaJiVC|KUI~4*g
+LhymbM97R{wsgc)VC|PYA_MWyR_MWT=oC7S<jkiBcJ&I@H{1jvB1TV=iL^Sr(DQS~HI~tWH!K7OtIar6^q{ORIy!Ax@CjeHu&b_g
+Bx^;>x@l+K#mgKHK<{msZD57ucX5T=B*?9Gu#ZgS>wwS1T@F`%J$W%hMrH-<74|&utzIR?V3$I#yb$0WRYSPK!&*rf-AEQ3I8N~L
+f?}CkfDQ3pRE5N4bpQ=ec0aucW<7Gvd~g%58Zs-z0ZOFzw1?)MujJ12eLRcElXn(*s@U99f{Z$gDT}d#Gd01e@8UuJ3sapV5S<9l
+(5-0(`iI_KUX!58B8Ko1Z;camET}F)NbyZi_1-wFq5Q1jCg$7s`n0hL&^R0`g3*x`z=*?RX>f*}fr0=Mu%`uacw7)&It#y#XMr$&
+U?uGvN4jjbUStkakx-`0rB~)yEWKR1A1fE5X6TWnmq|B?e-nCT(vc_G=t09nE?Q9yWmA0VH+gsYzXjVbyh<SYHiK5*%9}eI!Mr!)
+b@D``HKe=pC?YSXB>iYmR|R#RQFg`qlN%sv+CC=whY@ESLekLoIORb{T|fRH=Y|_jMf3~UhMg2eK>0jxL?w%SgBzP556g9q6Y6jy
+inkk#x@lnVHd%Mm>io}4G0z4r>>s~7aTkKWj^fg5DgLPG9=a_f<dANK^KSHpHSMTmb$a14$)e%FeS}f48W!9)!$ZI;y3aP``)pTy
+pKVC@*{<k5+mP?GU5Wc_SA3uCOux@oxsYfzhqhS`*ObEz=WxwA+)xhJl*0|@a4mAU<{bJ)4)1a$aAx(9vigm)`p8-RMp=ENtbXIH
+K8mb9a#nAR%XxAeBASHKRZq^mUFjfmKU30u)07&Sy>j|?c;U=j%PR?Ap1S+at4R{vXDUB=8oW0`$Cb<*!kT93qSRA+CxwOa-m43I
+TL3=@cVF8fZ-uJuYvH?^UYQZ`3vDvrlBt(l8fT95WS_M1hK-YKhLWl)?#MrNt}JE<&D`I@LHe<BG3Jc+E>La|nn#Z4--S>YFUA4d
+1T%zeN1HQCBGp(anB<}8Udc9~-|)si^qUz8t){Hwpz|JN&ef~IB@@p?uG?*CO228s*H&on6Ipu;CqI=3NT$N_I9~WxD1IvAx5@;a
+wq5BMcNB4Zk6wVtl%E5H9k6F0IbPAu^NO~ESG?D{?Iv_xm!Zx)x=hALkDP8!U@vc`!Q#;gIe11RAh+mS*BLLk*cPZuGPI|bWqAO3
+rAKdH;mb~0b<Nyr{UPlX3AHRuRZ>5g$+n#v&_R}{dPB-`=v)BTf5J?CS(>RAX6{m~4&=sYig^-}Ln2at73+$E=%YBv&MqUM7&UyP
+pKEB$Su{aAd}IQhDCOL}^K>m-d}whD4b^Lyp0+n6mAB_P_8F94Nl!XT^}TZ_J(;wUGaIz20dDWL<JO2+(dnKK+T=9h(mXEF3`9;?
+Z>}E5VER1QjCy08V@A@cEL68{myTWgYDqP1vs@$_FpcqCY=|bf)FlNys6{s_^pFOt<w<uRCCv$le<|+|7%oaP9~!Mag4@shPx#GP
+o|iI?eci#xnY8ArS<RA11~)=uS9pU%=T3UNCTm(@iv_osTT%j)>c9O?ri>`OmEsZ9wQls6LQ3bhCZ-m7lmqwP8=Zp>ige{gX)LTE
+78UNuBXJu;w*cKZ)@`V&&@=5$m>qX+x{Ea<uQlQdESkyNmz#mkg;8_4lG1IjHTu%Xxhoc3fOF+#)(fOh*i7)q#a){&@*V;b{!H)B
+gKhCS*O!JT9*^zV*|whd^Ha!v-dX*@k;8%Sexc9b{X*Bi2OX#9^!*JE*Y~dq{2pfz!y=c)3Z&h%-SD13YezG*uZiuL(6P_r(QlXV
+B#-Pt-uWjxf8McS$elm&-yQth{S*KDpD_&o-F>DoeEmeP^#2b3@BK*+|1X5ae|LWoEWUoCSNea4{}C3$KT|mUzx&ML^zn&5_;E*%
+{XhBX|Bd+Z-`(GYA74MwEB(L2|A-&MKT|mUzx&ML^zn&5_;E)M!jEbGqBQjX?k`S5AD{SxA9wV?G!*xl<M?s+S;X<@C-Etscl<2<
+DPGVB=gyz_@9qng2VXzYEB(L2|5zRj|4iZZ|L!w~)5j<N;Kv<3s63eFFG@rI@BZR6^zn&5_;E)MD$f@x&lfJw7cS2iQJybco-d+2
+UqpGn$ns!*e^Y++|L$+jk3K%}2S4uUf%#F~XO82?-DeTUpP$61c;4}o@}snWaaw-d{Uy@!=O^(go_G8#{V87dK8twqy!$NUMZhN+
+AYbmpOZiXv=6}WZ!+&>Qsr~Tv6TQ;^JN%FBhvA<ooc`Z^=5YG>#2@^)qX)GgrumD~(Eq!?I1PP#;tzh@(SzFWE4ANOZojYGeqTlV
+edYH1D%$U>Xuq$r{V>13DL?vu_c!N9AD{SxA9wVi_M`kbjvsfQMI3*A5})FE$4_p*uhf2Dx&6L!`+XJd_m$i4t7yNkqW!+g_WR21
+_f@ptSJ8f7W&3><?e|r--&fgwUsd~IdB0G3>HpmqE-!t2;tzh@(F4m%ai2MkA9tTc9DjZipW=DPPbx2^{fpD`<L)n!mOnp<Pw~9t
+CzbaLm-mY(?-x<tFS5K}M0vl+@_v!!{i4cC`Tx!N^W*Mskw1Ta5})FE$IsHA;$`o%h!@Yh&oW*Fe3Ak3<xaem|CDcge+eAodH0vZ
+Ap$<h0Qqt!Udn&UxBbr&M!wvARxmQ?lL}IAck-?Br+oGPt&4!qvEkp^?bQ3aTjZ4cw}QFb?L++cqItXkyg<q*0DrrwTuM^#wu&3x
+c5%adZ~JI3TB*G?yj&E4RixKlxxJR5HzWEv;>lEo!?U>~T1%`O|8gYGN7wsVjpk!(UBe^$Y9&r;NGnD!Kl;0+6LGu#WW>MRPT_H*
+!QJe`qP|%>cXw_?<-a>|WBaYJr*|yLn)W_WpW32Vg!kROOvGLk^e_=^OYu}Y=JnC*Ts`Gseznoa{_BAKSSX-7fUkHDiv2Mx92-}q
+GyYI<n(KyAC;O1&Ax7H?S$ZwlJGYS=X`HCMcRGC(iIn6v&PrDrR%bc9ce&i%Wx8_ar8}(n)!L=WR6+CmF~8>2Ar)|LujgZqLIs=O
+Dg0;$Wx)Bee=MdVkGZ&b4#dS&<m#>TR;$?!`QM;ndI6T%<0dB@Gig`E`@@RYIo=fYL)OWYzG3y@K(Q&mr5!97z-o~B@2eR?=>URu
+amYGLw!D{{0=(-l<IODs$+FS9dtvOQFz;Rna3hmjG137IIno_Ck}?2qEc{|9VxV^)c?a3fuk=ni9nJ13yXdm^Lxg&8;eLoS{`VZm
+qP;e@*`M17VPT>O+Hrp3ju5GG*oW?Ei%uO!;fxLlZ31!-=Xst!P2%;#6xB)I*_$>hQg|8^YC0d~gzFZ8Okg@#M<zcSDj${f#m2^h
+WQq6fs^^-IN(n3@QNrOs&F&d}i)+&iR=LP*r)kg%%S{m_dRFg>va*o9&yd-a8wK;;NQ4$~2I*Y&T&W^VY9}*&Qg(T-wclny*+zLN
+Wub)tf5~{xHqZ~7h~!;wiF6~G2I#wDLZy`%&U_P{Cghg7%tY*8w$-Kvx~)Dl(2v_|Gz0#1Yn^I{x7TV0{9#MIY9wr}*$g(^Qnxnm
+a+3*owoo?;Y0}zK>Av@{tp%B&trh2c(bifJG;M8N-<!OumbQ@YU;NJ2)?QnJ$?NK3Gj0ChH!aug4f)6GIs_dSqT7Ls4zoa<j<jH7
+QT8fCg91bkuj^T_XvK%u_K2;$^li}wgEZyEswOw=44pL&bImT73+z-;I(#pLd+QcP%+!FcK>V=aPFulj9;XEkyxkJZ&egqB($Jip
+zcKtl78PZ{$J&MQm$|j96kEh`_@z1yFOaR8!c18z*6v<Q+B8!k=n7f;WLL;qz(8zS7>DcHQGQGF$DA(Xm0zop4?y<QDU9=p(^=E~
+(wTnVXvKB4Wac5Fp2&z9XoOH|_TVm2*2Iab724qrAF-(s6?`J(9xI#|9=5wY(*w76<MgR#0sU5p2#=QWHW>M_5`OmnRg6-COBYun
+#UESoTM2&Oo`p_PKYwVgsT^E5POo)!1x^f$t8A>PD!xpVRZe3RDFCVVtdKat%KZ$FBNuK+aS^h>#g}Nv%|LarXLlbi@Q!RpjT7PN
+lwIrf=dj{lqvi+KiPZ1li{n>%bv*^BiX*B^YT^%6dWUaSG&iILq*9~Cua40nk2Lj`E~jB4bX0OQ^w83%R~I_$B1u!3tC7}$v~04z
+d|`sw(Y<&yi~d=MR<@8|mo1ulBdd1U<2$Myq4zFf1}IwCdlZJ5-~Z%G_<uJoQ?CD0gx3?zVzmEvO_{*NuV!M{iuV6*sA#6}NEI=h
+FY)doF)8(K`lxRm=}SeS$I?2~7oZ}nE&6a4<elp`X-(I!eyKSzZ!%OW(tx91X<6!1e#O${D*ev_6`GMSqoaJQYhXrp<zwz(IO{~{
+5Eo#+`=xgibF1Q3s_~l&!l(dZO=NO0-7&AaNyBp``J%b<u9&X8OIM=P>osopYOlYse7y6vbZU8YA4o+mdpC|<dRMx+Ej<xYQI~-#
+bz_U*U|$;iL;~3Pp%~Dq?{{rGYN7))E7{0tq{McWYTl)3T#Z!1VXj{(r=K^bIWJ8t(6C$^-%{8!ug%;T)4c$(ZH4tm@$)Krz1=!t
+ERj>u4X}Bbx>MI2cH)E$9ObG{8Q0N5_|E(@s<XUEmV6{c1|zViYf_m}XNFX3#vMlsbOlZB&!WYBw207!&LP$UdAiKPZsaT9NC+nm
+mxkU6XL1{ow5*inWM>q*O3-a%;*LTo6!<id0iz&=>O<QWt#rD+zek0gB%Z9tcvr>{xpCip7Lc~J;uph1Ik}@iESS$Vds!p5da*m5
+SBJKb##6fd2d&aT4cvJ=d07N=G>-6_+nj;BnJ*m8JTR|@DgWVeqcpSNdEv5!qX6aYwW8>=5S|I@{U-Lsw}xr2xM3R{wG5IrOaqw>
+(*TNBM-|0e5SfFQaN_%?mX>R_X6eWvV>a>L+j_A@2d1@Al&Qn+<>mvgCb~55P1l5A&tEs@Jt1)+z|<m?D*0QW_8<-hz}}o5=Zo7Q
+dC6|$0HaeSZZ>ESH~VffOHcu&)Aa)9549>(63_V_(OtR_BSm+Ynx$_v&GdLz_c_*eb+f2?4e)D?!E{>$c}?i*>sieHZqe)OY3AUW
+h?DN8fjwrrjLIjqhM%|ttzlMrA_b~@H5Dy<a1^ldLBaoN0^-S2xWH7-&!K;t2L%Ez$K8=9O)W?)+u3R~9X>3B6&_LJLLMY8G`Bx6
+4kvQ)husA!bB||hlGku<r3f!8zJL$JMW3uTF7W0^m{4OmD(iz;E6(EpI=^gIxxq-_Xx0rUy3Kv+41TjLhn7Cq?y=VM1#3N<Q)EVn
+zQ|0+sQZhzFO@0EqtY^3qCuPEgCzbYo%dd=8&nQiMM#3DRIzhl;@{D4C8~jon3~R^TL%-eL5YVRGDdtga93aqV|qnCIa^I><wZ@`
++2t)cvEaQ?M%>mAx9dvQL91ZxniPr1M%W-LO|;NBy5xR`8cSEkhMz(-mVqwQ`R22lsBSDH6&ZDzNOYz((>v^hd^jnQh<z!soTc+F
+->=V6#X@EC!Ih1R{8JbCcanP*5}Rv1Sf&<aX}H@15g@y#Xb8(EMm1-x*wtE5kMJ+u*<~r)G#Vmk163`2Y=$OFhWW^At*<8`^A|jw
+*7`dz8R*Lo@;Wd!Z>-Xv7(6*!tDZ1V&dyP}#5FZ6y|a8u8Fy6EFIpJ5WCYF|M=bf8PPBUlT83bj;N37D4x{yuBmIpdeFke{5+XC!
+tdRW0s+fTOZD1;ZwTKrdxmtl){`bqhe07N^?_5qG`B_r&L+@h|YL)=ak#w$4p4LFE9P0OagiI+t>FDj&q6;z?IEiK?;Z}qOb4D=j
+bQUk!>KF256cTo+<!`d)rp_@7mP;E&rK5-x_J~Ncs&XvJG(vj{SobwUYrNAqDT>jmfr=?R>S4yT4qMXKjbdY`JO@05x!saWtz0g=
+ry4WVN9ZJ;qp4z?^rb;Ba*2JC1bBJI4)@OW6@qFrah%@E)&X{N{wc&pYyZIMgI$O%{jR--EF%01bI;$(t7A?)CuuZ~Q1p;YgT8QN
+#EXYy9WGWmVmqRc6rLIFcyDd`7x8faatZzZdxUmEVGYROKxcMX(9a)jWY?v=e#XN&PJ_1BXwFlNBW2-X22D)xV%R{LVbHAUp16i5
+_5A_e1T2jA?s5%p8fi1_wsD8py@;NInW|y3X{4KVyU2D}^&4FBX5W>uL+gULu@IOxMMN&|@@SlJgA7@ms1<D1Xy%5o6XbRyiu~Qh
+e{VyXPxAXKvk-;)*Xwf-DeitI1Gx?M`6sgxJJ>xVuOJ&XFbHgnM(lg-w2ka?)8%<up5SsKYmr~gBejjN0~0Am8kr7rxN;z$?NdOp
+Q$x9NP8@FRMq1UkIi+@9IJ9$<tWGi;_mN^A>SGZi7qK5Vpv;k&tB}`})LkK4tClnkta2FLu#f@+4A5)?DWJ$gGsq1BwDqX!rekhN
+cg`$krj7c}MV^Q0OyN4;S?t_;W^VN@#0^bwucLLE460^ARj%FjqR(H=OGo7z6P)ygxBwnaMt5XxO*6OVsa0XxS*poAbU9C9YqW&`
+t@T!|350Mvdg1LVn5+z(x#-)%r0&k~?@j33N%))qt*{WWHIi-RS5J>LrHxY!(2TjrP3oideEA}$g7<t~K1|gp&se9?Wbe~8h(6(D
+E8vF>7)@sUVFOAN^4!8{WO#0&F(Ug`N)vD2N@~VlT4{3%A(vM29Keku_dJk;h#ZhyC`g2UxgwL{E<dY_sFn0iOK5*&A!ivxCVR3B
+x6{|5bFpu-l&*~n0rgJDu>tOeu%RJ?q)<TFc`J}@0Xvhp@(r)b<c_^CQ(DsX&ZV8$1{j#>?dICKvJvDU&P@zP&)d1MlN-_g1+UrJ
+dIKJYkK*qcab=+ilaKKlf(Z#Vp#y2N<DkvdXpH0FNYbEllM_QRNh%rnJI98$kwCw5ILe2eSdfx}hG5kKu6?O(dW_hJlGuO{Doz&;
+qZrxE0<XJ_R^#b?oCwnqs}N6rm$=Ul>)urOaxiyN$_P$Y$E%BYp*~uf_IuvqMX4<9V0azlR9#SOTOSb%UU6co>|%H~_7WL^IZF-5
+)V0#IT{NIyU6=}BZ<QV)tGrVDJS0P4Xhqk=gsLJ`6{`5=7F_AXu-2g_>*k4mFCeQsuPrassi3l|&T>mw3&+0C%=}8}S{SDv8pQ9D
+7?>@7v!;SPy%5RRfEscnJ|MZ$e5)@)hmDc*eX;M+w~8#F<TV6&2wHRkhv!%30{)Fldu|jh@MuZysrsF60lspR7yj9xZ*P;OWWV6~
+RmvU4>P(IEPS0MNX_KBHT%I}FG{cIWHsoC8%Ze{0!2DU~k>#+IHHG-h%@O6FWY?BBTAGuiJ5G9#*VV2~ZH3jYhUgJ{hkU*yEbTJz
+u~djPLQgVvS|hxx-L%pp1Q{l*M)FozjbxiVaSuZeeN%8NG+JtW^t`ML4c#~o*G%xU4BW7oqZEjQ3do^2lrdZr8b)kg&I>O!pLkB+
+g%^fyfUQ%|$m<j|nigdZ2W5U;T)vfBJHpEYb#u#iuNio%{PMn7PWDb!SGHrs=^VQ(!0{vuHLHM9c^ZD_sD?D1D!zOA-m4j95G{_F
+N=;#3Q(Z#s7(N5DV8dOYQnN6jRq(OP(`r4_&N$ZH9IMctRM}A_2xqfsnPxtWT~S@j^Klko@d_1jp=s9T4qeG33OV#K`+Dj~XIKjI
+FHA#0mgOA(kL;HCtE>YQ-oWlx)ZLVm!~CW3YSE?fle6OM-d9DLRX1Jtep_(e`(q)tR_+4c^~M{fyn}e1-wn@SM3gEm&btCR@LTs)
+0f{8H`g&J*iO`s0&nilu_0F;^a+a&~JBfCr|NEwr<gNnvx9-~vg++P$x*B@tt|1#;x9hHWsN!TZVK)4G!#aauDOKo8OYJO{BBcPs
+bE%jVPtlyGjNzG6nnpC8p^|y}w&8=FgA5Ps6y)|ip0Q`Q=kY9F*cmq&?@9b5PtfR1?DCZi-_qtuNZs@62bz1Iw~iXf^j*{yn_mj5
+!~o?B9lvbAs5mc!{=NmP2@ZXFvC55d^X7LZ6ZzgJZsO6;rMfaKaTq;FUaL{pc-`?s(^`iM<f^!vN+g;TR!oOj@)V%ZZtS~3O6MdI
+7NysO#-j8akn>evcOiu_V|nGOs6tJ!4;$*$gxtUdOu*kV{WTkqy;2z0+W%#0yuBjD`z@VG-MxLgu}@`JbhmY_>>l%$9wq>Hy${=Z
+i9}htF762#f!q2_hHZO}-hXbZK3yxop|JY@Y_8QUssG2;%HD$DKex5Pmh?vk2OP1FzqXQxR8Y9Bnn-ngJ6HO)xw^7kXisMg0}Hp-
+9#OTG+kV?ti3V9)So4SC?3O{4NWfIPUcUwImkq_VKtB|h#DaX2k*TYCPt3iAYjeB638Nd{+5q;(-eYh=-EHQ7JXx)!NoG!Tc_LQA
+cK9((aCYbsE~KqMua<<k*~o%?d0%J})ED71Z9-9SMF#(>xv>)!%B5kq6Iuaam6od=O0eS%EN8*P09Jmmnn>aWdieD|xlHM2jRt~k
+G(&-&RFaid{oh!+lkl?n3ZQ>4Fw<WIP73xCK5I`mxc4seF}Vq@G}ugKX**@5tF6R*c@?9iO=jFE%FO!wVVL##>lN(Yf#i1+$*blZ
+g+^^u{r$SxBA@Wf&t<3`PJI2zEVZN`H~3|+S8@Hko#IAc_tan~ICCY?fEHQb7qPn0HAnQoOl%pb^Bb2|avJ~#`e+o(3!Wr26W2Hr
+T%&>K1r*X&A<Unaexo878@wJUV>EuFnpwK>y?;xJHHMj)X>;AR+!<sefbO2k+Yxvk5Pydis;-ToUmr^SqeCpEeupUa>kac;_$yn{
+*&X)-qW3#Gz8Bp6J6?f|XA^SIs3(_p<o!}h?uE(_??l|;wKo{^yN2<2Wo$6Y@6sEwfL<>h7rA6cjmv_YUKxOSrzj6_Wi6+35MFx`
+E?4UXx=~E#bgu!*XYA#wExlfDOIJk=xM~eojB<dbOWgPo7go2xxm-GO%$3AY2yrG_PU_AN(X_yrcSYLk#TcZ<0N`K55my!c#4d%0
+xaM-U2ANycL7lz+)Y$7!oxJ{dRXXt`NcdPLaT+GjHv@Ez4iak+qSx!`%R@vj%V|vazDkQQP4Pu;ouHwQ6ed$l*fp=>#hIVZRk996
+ZBdFKVW-;bWi&xA+vtx4eLepODU(NZAxv)Cm+=hkLinZ0JX~Q=<!L<|vn$~W-YACj3t=)+Z%W>!IkC6)rQ=3&2<kizs5-6~ewuCB
+r_C<VN)`a*{aI)ptT@f*tp;PA$v$Zl?(0)EP`#OZ33`aCl7}d7KMg0?nD3HxnntLph3gloWiAA%r|1F4APkm^(jtDM7xH(`VU<y&
+LQ~06E)H;vhGRNnzRD>esr#?u^t7?Y`)-+k;dUD0d8!`N<h527&{zg(s(p9V8Lwsrf&3WHX6YCPMTAG%%V3>mj^qaqGaz>cgKj(=
+2g_(ht{Tv={V@2k_Rsf5>&F*(z(gDR=VbxypYKoNQ4+)R1s1{pSN<`Dakj$K;>iyvl7C+M5zc4d0!SPEn1+781_g|8n~%Oc0GNCW
+lPAEn_ZU1vg7WO!dJ=uZZ00ZNEFxr!Ae{opZoGg@O3U~${)V|H(JIAfI*Xq$uhmn6L+gBZ{RnXT_YjZ7Ps3!5iSc7+3HbKXDGbH)
+T}oYoI*E{gU69xz?ggO-e&qLegB1i<Qy8xyIWdOhFM#8KH$`7yJie)F#{duunIA@i&1F#MWxRDtZ!H<CLiX+>B&G~C0>!~Mq;46F
+{qs65qSq_vjL{Gx+T`#T-GHi^X^w;S1Vcn2YHe|rlr>(D8?VQW*Hewx6OGpsjn`9+*AtD`la1Ho#yc|_@5}=L(Re*>yq;>jo@%_F
+XuKXZUQae&Pc&XnG+s|OUXL2DCmOHEjn|{b>tW;dxbb?_cs<#8J!-rjH(nna?~EF+r#D^?8?UD|-nHI%J#4(5qw#vG@p`$&>v7}t
+RO9tj<MqtO>*X7-XE&brUU+miN1%Dll{TI(jaGI5+_-UwyF7H_;GZ;>x-WYFq?Ty)Q93t!k^y?$l?rvr&;v)5uB?oOsuIj}W4yo*
+qzw$b`FI<{;}#5$TQU6Df*~K@v6<j(2_5L9HrKAvo>ZhE7=N%w@m8}u36&e3TFIdBxrNuTHrz8(>ruxwfeS4_`K1%Pj&a(a`lVyD
+W;yh@z9L5@c%c-A;c;CYsgScX|M*B0LT~!xZY)<_&p<xemEl8~fxs;eiUk=0MTkXE_iGJWzJd5Lk0;T6MB8N)CR0BZ^?Pw8DSZy4
+p{<j{AGt8^d>k)b^VaM>@XLp0C#JAt3-T$N<RCfB?gkIRd=9}!2B-+MVJE?Cl7p3j7Hk-We%a*Q6lBAt@!E!?AiG3Af>o|W9Cn=R
+I>3l5NDi|**=icXA7C(GWvE^H2sxWwdJ$;T@E9y})N+`Obr!5=Ijkb^(1M*us5hqrVu%g3$U$L<UGI-D)mZh;K^9!>mzxGuoX>HY
+%W>(T3+81D3PbFgOQU(N<~YnQ!79l09161YT?cl)Ye(JQ=gM&Js<mmp)}{`)WxjSP$cBsay`O>x_Q(SfB^<+&8OD2f@0a`L5VT_L
+)VP%(I0~#a?bLRx&2`4f%W@SzB)}5@ga)xWDL4R%>E}^UM8AkFOpQJHtROAMU2UWtAqE>rr}*N!qn0VGJBqbOcN)xbD43&L1om^Z
+#=Pj6hPhIjahJt3GQdR<ksQ6DjA1(6P)3TquxF*m={&;fdnDwRjAcd^_Y2&mD()8?yP@0+P*`pey&-*IQ*KAvd|MudV5BML7*QMQ
+nrfu5uD7)mOlg}^W9+av^#d%Sqre`?4uB05OuhvhD4^J@O+A&k`k=V0QoIYpVm-nQjY14od@%+nqN@aY?55N&8&kh*PW>FLH>Aec
+$^mcEJO+{9+@D7{UpDub{4A$1*#TGZn<aRmpb|_)^irjgi)r(EBTHn4aJ7LcGQ^vWSY&6p-hfBK9F61oh#k=`BB6+X*n~ALE{@Tz
+*%DSO=lip85v6{mZ)Q7+rvU)Ed5sZSDtEN%Brm5a-VizJ2rDwi6>|Tmi~F*!hz4u4@r{E71c&=15ay;9A+1RKN=2bBpUmR~H(A9#
+n@r~Q9>O?zpl)gK$A#bB9nt>>`j6Y7-JK9$pCbJKgWgvdxkCYu1UCy(_&=xj1uT!dJD6~HiLZM<ruf)Rf)M_v0V6<|HN5UEDR%FX
+9}iQC|A#)H;~>NsAE!GM@eLLv-Q6+#Kiy@t-!Xje8>gE>9;ZJ1c3|G`?mUMSmcVx$?sRuv7NzcP5H5DTqZKTb76BPdrlP+D{*gcO
+kNqh;AN=E;>C|r@jlu-?@`7<N3Fj{W^v!SY;{PLmLa@j1?7;JICwzf_!9B!0`t9lpx7i;c0etMk|0$w%Vw~#G@UaK~5g6#%d4%s;
+hH6Tg|Dz{>j~y7=hr7WKh^+_H;Nc;_()=)z{@|oDz&nTELXUe`_-8wd2Lf37hyEJNkwD23py0tkgI@>13su(xqf7xX71g%l=gt`a
+tyU271ixqay}<8>-)^pg=WvF1sa8l7752vu$P)&gA6E`;>?Q0hfB`d$egxSNIB1G3+c=?s)<GN1OvDQ`S4)?;aEl%mO;Nl=hVe23
+BxLyoYIJu_{}cM3!vEvlDZP*A|BC*P>HmUaU+}&9FpF0>?kVC2{hv_ugx<g5|GgDqg5FAxB|eUK=>6g0Iq*;X$UoT$p+|aE$U6<7
+->l&m`JJ5rJ}~OUgMfGkNEmO7{_$f|^xk-kdnpjlc|yF%7y>Z)KQ9}xKW>ixzB&3~Q?z%H@!RoB63u4OSTW4dKi|Q7P`eLPe8r9M
+UE0L<@$(Tkhr=0s&EdE3&;3|zHt#@-_n{M>@8E{*&XhNvG4&V`(Z=P)?wIzTc`JB7Om7j^N1PFDrsFoNe_o%*3!EdC)8YCNlD>f8
+(ucyFSECp?25m;2S7*^`1zpP8d2TBh8D!d2#;uzbOe?A{1Kss=sW|V5WW{bXN*Op5o|fH_(jQ75b!K~7o=g|R_~$`{az5Q$T*k9N
+C$8KVNu9BtjOFt{dE6*t&xL6_Jx)>9mkO<}SijCR$tx^;RU+ZQcpjyxflD}DE{s16ClPRxh)jy1;ttxRMD{|R0FMTb@NTBCJ*oox
+>IldcTc5rxfsq9;2a_**Q57+sL8bmqGt;AhJOkfrW_l7FAS=&0ndXD0ontn|B<xv3Uegc{E29M}{mBMNVwlGts4%lRmUjVM**jrq
+wY3~3Y_|S{RpiBXDrUu3_SwKX?owg_m(wIjH5;44z<N=1M?;$3q;AP;j@)v_ojqYq2iSsYxx#olf!EGiMXq~C`bn!KMIOuN;mb~V
+_K%HQvd_UwI$Ud*#ISQjo$A(n4X*$_!<erTb*+pXk)|U`aadPNw4k{bw;Zo!D1oR12F!)D94*ZvnbD2==!tRgVSZP2U{k>KnwjP(
+ond%Y>JQWhfgwG|35>mL0_NimvZyD`wv$0eOvhsm<I4LYuq|N7h$s7I=uSXn3H5XH2PnwIuh+QJ_{(dElnm|r9jSjIEzXg~f?s`(
+Z^Jp8Mf2;Ve<we^Zn_EucZXRg6T-d2?DkOfUD)~R2$RdktzFcL!6m?YhDKK#QYlxAz|2s+D6R4l5I^6_xZD4L8kgqMsLK70x^FJD
+iLj`6*_3asu3-(bNV66?Rs$Ue-ed6e0#oDh5o6#_Iee=cMD;+ke%Mi$nz8Rnf_LgX7f4gR4Rz;>>fEC%eBl$DU!>+#Y!B8-qA=9!
+Qq+We3RW`MJ3(Db^ygu&U;Ilp#2KtsFZy8)?J$wmI<|qYzP;WmLN*-;OAm4(NY|hgdExi*Oqzpap|N3g^Q%J76jHBxSnP^Ig1j$8
+Vp_}<8u_n*JX3l_gj;772f`?*!9Ff@eWP5Gx+_W3oH^cjN8@jgFhfqLn<wEi1fi$CKb}SR_kO(!<BQd9LXdY+m!rdaKXo$b03*1*
+i<)Tl{S}JYe*NHa5#5Ibe?;*0Dz^558Bu*N4PhD5sL--g1FArSajHWKIO1Fmg?7<?x(FUIQ`D&qfIA$di+H`#F&s=ov|^lvG{{C{
+9TuL;9VpKfE4aR!u8|7V7XqvkDC-ok&SNwn4pfYR)LDcUjSilJ6*FX+0SJ#Ean#Gp;F*Hk9DJTe^W}^MKWc^*Ug}&W>%}8vH%8yP
+uugb@^xp!!Th$oFGqNNxhE)Y*z8k)TSkJWQpw)A|Gz#XU7&A_z8D3-_-)dQLSa}hyG-3|9*4m=h_U5=p3Y9kv!zI<k9P@j|dWdIO
+i=$)>gHkW#9GkzfA1Am*uOGnZh5?!Z9E;Z9Uq#3h>SZbgsuou0u13~^^|nbbrfTVR1snmD$mnrw!Y;!Q#1&L5fvFxUJ_e>`m46J4
+Z6bUQutqBQ(8<^vqbdAGTTlEzrLU0Es|IT3fU*AB9@@=^ikOqpXuYNqJfNuWjb>|z?;A;1!D2zm-U0QivpsmbhsSe-Hbr;uXD?85
+5Sec}tJY{N?vVm?{m6)cdV@6%WREE7`wt*_=IRJNC_%2H2xic;J-p5b`1Kl_BL36T3sf`qQ!90Xz4q{%LC+J+bQT<k9T{+|nEJL!
+vIsmjASVgwaalb;hL&J1Tp?RA6RFT~KD6N-J%Z@_JyJXkYpAtH6L@PE=fBoI8|7&46LW(|(gJ8vL$r2b`h)+tn+2)DhZNvLl&N7{
+k=k#o!WIsI?X^I%fhi5ZqcO_1%miB%X%Gj3h#$gpi3SA#<1_Fhq=0-=wwk5^9lzC{Mr64>T%ZA+b%Hd5+~T)%Hriq~+7ev4RbD31
+6ZX^Ae(-?Zvb8_QJ63+{Aj8w%gCPS!<rH`!8ZB+@JV3uI4^wD-=#i~5wj`RNY3;%a7H~YrR0+U4K^BBelQ@RV_99$MKnakCV-*4C
+_FE;G;qlUYtCTJi$QvpFhs=tp0rI%;uv~(SphePf2Dq?&al;YXB>@WRd>d0R`IdBRBuZJM@rveSCuoG6JgNYT$M%7A*sd@YJ>%Dc
+2q=$|D8+sP)wK$-(rJqD+ofPO3KJ~RB#x1+DcJ)qiDgo2mzt==iWcxPiO^gGga_ZLfV}o>?Jg)!oKf040g%trN^1{i0IHbrBjp`q
+-aOZ|O3z`iM5xjv9uk5w8nb4E_iLmEgcqzcpc(izv;s~<5KPk##X=cN_sm+bFOmcSU8iMFKiJQyU+&!p)T}rgwP-eKRiKsbk*7f{
+O-#^b!Wol~%9N1yIRvo^2M+e%-8DAuJ`6PM3f3gns-)5Q5w&=smE_7Fjn@M8sL_kH@Q58@Z-OkTMROjGfe^dlJ}cm3iHRTX(^QC~
+DWMwNe;`&1MGt5J2~sOJ7tfE-FS(F3CAN0IA<o@JNaLJlzE=5OaN-utdo7X-T6;^fS-;Cf&{T+Rh&-`fjzC=HdKWzvh(s0V76=P8
+H$vZq?zqN~c!^5G06K~T?D*K?WPu;q!wh@aKFy<8B$_r`r3fwKB88(_90M&)nzpn-uO?O)G%&GZKch}X^Cb>4nj%}JCo~3xeQy-f
+I9lS!g{qlQKKtY-4107qflj){TBO+&X`Q@KohI1DN70H(Tb`q!j->C=eA?pa^Z#S-&9)oYk+nfl^I*-hr&JDmSDmWub8P3hFDZ!<
+X-TBa!A|*Y{?)7Bq~D>h`^`GO060^&Gjmt{wR-i1AP@*l0U!{8A)<|?3w8jg|F9R~aW__oS=y>=REt+s8Y>njT?<;Y6XOfi7TWzg
+Vsfj-miNeb0?MA{MU)1MEz+-4bZEt2KijRuf(p8<@%WY_nAg{~SYO+`zM@;vOkO+N)fEdWJR-%)*%m7&jdnrBa9YFTn<;$9QEBq8
+jD^8(=K)w<sNQyIV}{7p7E_XkjBE=pur$Oq#=KZuQGp$ZiCkl8_!w+X3O&!GyRPl#w#Anyks}se8d^koEGAGkiJBlt$jTI>j2B!Q
+O1zvB9T96~+g~fG5nIpI&T{`lnFjJMF5iKiK?YjrDvphO{Wh*874N=lNfmUKyf6K3;sZ!YKQw9fZW_Qw;$*U>kgh$OO>HRe`o32@
+cM;<0wcH817RJ%8>q04yu#_fW*j(2`Jv_?0s(9^UEK9`G?lDGA<j%rLEh5j;O6j6nEa|<!Q}-&C8@zS!uz2ugN~)}Chj+S9qo{&S
+$%ycHa)L>THCcQ%Ople8J!!V3<a%ivge0S9m>%@EbA3al@wn5t71Km^LI@Vm6~p~CDJv&}r%_{<iMZ34waY~0MZ_B6mNl=lZn>mQ
+#Nz-BqJj{{1>$RK%~hrUOb(-L>xJjOCG70zi%5f>sn>CUw~-89FthkPP!zRsVLpM{WMqwX&xmcP4@u2(#JiE`o7fe?9`G}<Z?^nI
+?HPzpq%&qrPjdrebJkC~<;`dW^YhAM@^+73^K=W2@ttCr-gHYE&&Y1k6viZ@GiFO5P|{**a*lMQ()>tJe~E2FHxb%n&N?2LJJZ<!
+kkr!3+m>N$We{lciv}}}4-&`IVB3yF0ab2l2)LopbN65o&%pXbh$xAOHls=qAwEeTzRd=W!H86XN^wZ8A82cePKWC#zFcjqiDM>y
+oV?Ps=&ow;&?MDg5CnRqN5a{G{&mBKk+)Fk<1<7oSKFzM=kLa`y(e0&G~0}gs%Qpm0yObR>_o7bD+9C^1UR1?Q!Pm5AS}nOE~`pM
+p<hLO8T4fYUmksV!51+GiWYoX^hG}$_jU4XI2!{#I2#W>I2#Q<I2!=3;Wz+(g5v=A362BcCpZp(pWrwEeuCoycnQY^@RFRWsD+Cp
+>@3-bbW1oc(k<bbs?w!4@p-v8zotMPna$zs;poVA4rdQXM_zL{dpJ5WoWt3}(UHL%&K}M#BY#=D1M-IBe<L?I{x{OIV;|4t5t%&t
+@iGoK1M&}HPSguyMJwd4!eiTw>Z+JjS3$q0r_%Wd8~j)4h}`?vB<~$f9uBs|@U9IdbTa&8X^4q-z@@v~n{@f{UHoeM{~yQyUmeE?
+iv!l`krS-yWjHAIc${di<HL`}#t#p>jpbV9Tz78mtsTkR!DR=k<DPyy`mN|k!kOZVdMjJ{t?9R+pH9C!`rXs-JNlafaKDDSA5k{_
+p6IurpCd*pHy^D7kc#fo;Hbc@1xE#LXry-vD&P9i$nA1Yh8WLz0|Wa3V`Gg$33!8Y>!h?|6NH%;%aj*hK{pN>jNmmKhr)v|;kj}Q
++!8FAhDNezzkIbI&q5i{TBdnAt`8a;&2#<K{ufCDnzvQ@l`EOwptPfq9sTd=f3FORobjOIA|n!u29-U0dp*osCTYnetvVOsfAGJo
+p2&>kc#4-5Mt#@xFX}7P%8$wdB~Y)lDjWDV@c9*K1r=%e6`^iwQx~;(?6XI+ly**O6{u}Whdk7YEevWAYcVVZQSY=0j{>Gm-POWu
+q112=^hrULG8SjP8tBt8)KuWRb;AEw60HH!NI(+J>@uFOqJ1^+yJQeW(XcF&3>pMV{F`iAgK>P7=#(J;=0@EUyl2X;I1yR;of;I?
+0JtAK4T2^1!(I+E6eW&geHzQ9AB;JfTVIZYzTc-|HAOD6%c}>?5#CWrG=3aHwuAEhP8Ml>bVQNUE?QUA<9(i;28rq375clM<Ih$}
+<>&DfozK0GGGeM3*w-R%aT5rl;}c)Oq4=x@yzsb+y;1f~YOG^a1lRa-fDdBHm;K|0B!cow9w~~i`pU2!*N>8ifijAE!S+8I$QlnI
+#TOJ2YNii}T~|M<x>J32vzMZZp1<JT8U7Lpp@hf`sF&sY44bJJXqdsSCxVHZ7R>b;JKYHHa(EX+HgD~a7*P~sDzz4_e}>Otlo65N
+5s};x(al=Te|ZKPx`p#}NG4fFz#g%H!?8dURT4l>aHc9%hPz55|F|aSJ2{0p+`RKhUj6AwX%eYFQE)i-1el`3e-z~^&HNL>_Y`oF
+e|p6ClhU9iqCs_R5WR0uI?9S1T0a_j{fTno%*m5~#Fr~W_Dk|m;=D_#3(gY*pg8?IaxXqTJuw(L%6&68@wucpFGPIH2u#UXfd?u%
+^Co;cR#y?smv0rs>=0w8V{&KVY4j5xneyTxXX#MR(xE>~hm!OUCG{T4SvwT8Whe>rP)_1eS(4&mK#GR}wHOAZcqmEnuqw(WHg8zr
+lHse0vN@1TXCIf(KCS_LWz>O#xEAc=dXR5a6*WO%P1c3|vNr6O_2GnEqevD+)JGf3*3{^Jopq;KrZOwcbT8j(22_Ft`3Vd1Qz6Jt
+gdjg<L4Lx5{8R|?6Di0~gdjiR)1`?xx|oPVhKW3Lm=>@%Jt^%pl4FsO50EB&;xR3{)?$PA<JjAsR2++{?cy1{iSr-|*lXB5B?^Rj
+V+wzZ&E%=Bv=mHvZi$t!35aBLTZ38$%3*;m*-6Q9z2yOhSNC`WPn_?h&btMBn?I@qPi<Vl3sbSG$=($%dOV=8B5V!fJv%n=CnZ89
+?!cY;;(3TY|8j`ZJ0bGA)a*4i6ry$+M`a|6_ln@-l<KM6`lCoFB8eI3?hIKj&j@EZJr&*_uB@!^&cIk@f>R%6fsfFuSqVnm&*=!h
+w&R+#a_GihYI>RaNbwu!w*@!oF|5X7SdGN68uPFk@vs_;VKtJ&Y9xkLNA6Axi!WqSZN@1;TT+0wPXXGJ0<<LsXiEyvmRy>o0BuPD
+Iz9zx2Na+kP=Izo0osxRv_lHe4k$o7qyX)J0<;4P&<-d-+ou5SfC97w3eX8DKs!PK+7SxSj!=MhKmn@b)VwF(jzq+1>CV$UL#ehT
+(nP7AlJiMLYG-?x9`32z96iw?eeRGR_iA7CYESlRPxNY!iA7Hki=H4BJxMJ3Oe}hmSo9>Z=rOVA3u4g|#G)4vi=H4By?|KsBE+JX
+Bo;kMENEJ43tL02XkDV@<&`EpRmU^L5qz(veP7_Mfe8g(L^1GRQ(c@&a$ZFPs>*wUM)ZmcYkwdH)5fD4)RS6G`3e<K)CinY^b1jK
+V7)4?n=KeCM2WV>T2xUGt$s+fdQqa)3yD@QBw9Th^T@N>^{1a88ONtryTrtUSZwaiA@}A;^yX0X=7@W9$h|odnG9tnLpeu_pfpPE
+@7Y_E5%q?5s!62dpu8pOI=6+lL`)n_v$rLcnzmKm7IrFy7VkXD`F(y%{<7+=J;LtWnxpMqw)CRBtyl}!VqeuH8BzpRm)b&jb2Yhl
+uCJ9!fhe(3B~dgt+8R4UD92Lg#?}Z_RQ3Gf9k49vt%5FgVR{tUqre^o_BhbV3Uspq&8$E@D{z+;$Zv~0`C(^4Jo<qmAUBjq&}?;v
+88WjqgJ3FUb+4*eh)TAndqgRU=ALARYC*L<isc<TPpM%as8aA~JXWfj<83@|Nok7OMx{K8mg#tu#3Bx@Qrh5=no=v#G^2d$MG{vi
+ZHX2@N?j|MJLGPxRrnE8-W)szsjLm#TXKdQ!?u)0dF|OM<=Lq0G|jcBLJd#`%C+K0H4854RNHvA_oN{e6^QXmb<<F(5+yTH76}Ga
+grgb&Rcd9Lv<78REgLpBkrGf4ajOJYqFQi^h@(WifC^C%Q5O>px40H1U4_P*N|kU3MuSSn-dLqFR|(fhRofes6W6^~<dW+s0Oz|%
+M;N!&C84rbGz{ceoqLYM8gVFdYNDxBs~S|&aCa2<G}Q^#H1H_D3_Uw2u7vBnR6s#{0;cDLEc7hjum-M(!a;jlrJ$n;r9BB;TzSjl
+`cPP9$9O^gQPYA>L$Ox0q1LBXGMxjZBSZm$x-d`O+bGSsN`xZn$p#~*RuY|5DIHXGDf6lpJQW4lI6y_-7_QZ#w>L0GytyYb*@-T(
+)*5OkIyv``7paI2>61@Qe=nfde`l)oH$k<27gXzSOtpSzs`WQPwSJdW>vuu5e&;pl_cCr6vxj(<Ev5Ne1w>OrP?d#Ic>h)=631Z`
+uumLRWrj%ra?Zkw%!RisxF6+@;uWfS#nt?8QOzq+&0O6lQ&16r&DRRH*eV5FQm*8!2Xgic#O#z>RdQZSrCwTibNa7fkFC-Urnj!q
+;y@yAnL5wIzE8zf4fu(V+Gz#`N(1++EV0Q*J+vo6x7$0ElZh#~^T0PKsKy4KIeB()*5njmPm880|K;~9BwC3?D;iNCv1=rRLqcSw
+uwi${?wVZ}E)r}B7`ZIrY~ZYR$Zsd2cNC591)L2z_1!LLeWkvLeAJ>5o5)9%l1MaF7lF4D25v&{PP~c0W?h&8Hm#`<?C#iIvrCg#
+saO0I-B=37q$3*PP$TfYM=zQWBJhD1B5KqF>hdt#VJZ>KBVZl{%p<|zd-DjGM+sBf%q*QyQQC?Byb5Q24>T<(#geFosMH2sVFA0`
+bqDkZdUKBfV<O{?QYE~}TkjO(Qs5RyrzxMeko-HaG8Ym%g&A-x?suL0rkdXa9;4K;Wt$$Uxaxzb1J$jn`rcQt21`|l3BU0y`CZJC
+-^48WohS2eJehwNlleC}nST?L`8S@-zxk8-H-9q!9!%!n!pZ!*Kbe0ECiCy%Wd1Fj%)f<``8R(u|5HrnKe(D#qMCn*YF=?Q|KMs~
+iE92KtNDkdIZ~RDnFO<ct#1FHk2zuah*mhE3R>4@3z%xbiyN^IrgYn|rMVY|(3vl8o-K{l3O5yql~G+zHP_aL$(OI1tpl!at~}s)
+OT1LG@<@vpM^%X{UTqCxQ=3(!QtchCH|y4RDUQ+C8sCv>p2#yGbtlrfxKznrT7qyPpjl^W0rvT}^s(X_N)QSuJ2p0h6KqH0Cv#MT
+owX!hnaTn~t9uTul{=+bLj|oz&bN>2osc(CFJkG`0~D-Q*`_sQ?`D(gPK@AQGW5;X+z=N6gozuf8KDt1Ydd>9vgD^|kXDsuS?Kqs
+0trVJG3EdhX6J$?Hu=)4yx8JUePk<a4XdbTGqc_7GS=n?pl2pzmu{0)f1@~-X;8>&>xn|DOHY#BW`!zY^9A{ak04y?ZQ?Q|1vpgZ
+Xo)wDd{k<!7!g~cE4U8-ifW4Ptn-yYe%h$C>T}1nJz*HK*;tY+@gVEkE@LD)sDxqq-jg|bHUY{=O4^BzpMmjGn!Pn&l8X<9*51Q&
+`nA-WENWo;eaiz0PqU%1SbMOxo~X<T4`%<~Tem}8p(pNj=xlLO>5ev<#>$6z6wQJwzi7vUwzc-Kn@K%^j7VUx4`Tb8$O^hrol`cV
+SGcH06}ckc2JsdyTc<IX^mS*^gm7kCJOXLfmj?7Qh^p6FGLZe#ps@k*$%e4sl$x{>-QQ7HEKyrD3^kFgJJ)FDYLT%2^?xb3*1-s$
+j~mnoqOHvw{n7l$6QW!6-NIqbUOCCDvG@~Wz9W%VJTkAb|0MtD;q{CW%c_N}+w|SW84rq5WARPSI*7F5k;ppmdx?x~PS?yIGQ&>_
+`&3PSwiZ8Fa&ZnML>k=&68OY3#|Nb?6d#Fiaq&T<6_1S6yM?O6GPXHg3ss4PpA^k>6^<95D)Dut_~9o-efI;UJ>S@)MW>4`?0&3=
+69X}Oti86kPYNp|kwK!wy!FFF=%n!QgVQIo6+bmymOn9FerCd+6x@G7w>?{8ak>1<#^=kEktW}f;$EJ3ugP6Ef0DX{#buRsQZS$G
+m%ol=Qxmp7-ygq37(?2z{qc3`mj~kU$+!ONYxAl#?4+>y%T~!(mRMY`Bc1<3$0r7MYP!5?@i-~%*2a+;`0JBh|Ni6C@ug;k3wg=(
+tNvnM&*oFm(a$pEmj?Gq;qm!laU|8#UpLTxVWKVmQ`pnu)6)-*o8zSK2RJqJ=_e?!C^}N^50zPP{sVfx$+h@thWI!kIF9Nk{l{p{
+FY@3E{nyFo4-{wHsu&7s?&7a%k!e3W1AZ}g=ik~r{N(N5L*njUAaO4f`yVaw{@-0<@$T*g;`x(8W>SiNZ7~@|yn1Xj3x~h3F(-xZ
+FZad~;q6%e9{#=kTP!quT?h9Tt{ZL*rNNA9qi7zCJ$)<=a2<yth@Z507YerrcLv`A1ZZJ<u<2ty_wcc^5Ph)7yGH;4dH8Tu6u`%b
+PoBsbvCE}r<8~ulDgdBVH0R-Z<iJORkh6Y59SeJ;E9g69df@UOI15KVz|XaNqGIxQoR=u<?hcV_WPl;9;c6vC<9S1a2oz_q<>1AE
+cj3@bAb_gRRbV29s@wcwaSL=xP$Kq1V}#8){YI<jT3f^Mg3GBYWwlqS4|MpJaNOW?4QCU4-oaV;pM~WUT-YyZiFiC&#mU`CehbGz
+G%bHhQ-ROq+!*jXzIFDl;5_2n;qL>yYj_nT)aYNMe~<nR`dRezIJ~Lo*n}j2hIlV`P-m{8bW3>X01XfbSR9}xa&D1B^%@rLG*2mY
+BTB@i(x-0prEU8`jqH))eY#@O=+?>CEIdLJ4S(<PU7RDhm1qBM&VL(@A!$Q=ioe2&-3NAEq!Aewm-uVT+_&u7>@GRl<Uf8UFH;nr
+BK`%tcLJ3E3I}#KTnBT#<}cyy*flvhL*a%t+Jd(*+{pZ+@7Ws!I@iVhdrCToyFqA?8io&c^D8(Ha9mv7*AcTscI?HRZQ`)Li3dDX
+HeB4c6_B_VEqx0(cMJm;H~*V>T|~_yNs;{Q?BJM&co~3U#nmSe)fA&rw!-&dWK%0tex86<sN4!wbRk-za!W9#S8yKSxN=0JB`R8i
+z%3jb&Qj%;!0V6wCMLD?@dUYJ7`PbGO-!P;tm+!y?Cju}s(3Te#8q%P(k$qCdbBKmq~V)JnuP}x>}M4b7-{&!NaIiOS6H$8z^;ol
+B10N!C_(1FW!GkR$<ZeN6`U{y(X`ONVE0ad@?YV=?uP3??cy)t?$|XsIYZ%*hZt#|-$%Y@?{Ob_{1OCx<Z&N)qJKQ@9}oQl=K+q3
+ry;t>{o|p35V(b7!&!RVKkzy}B;J`x-vZ7Z!@$LBlO|rTao@nt4lefKA~?TBY2xXM>^_TIVfn4_J$s8=VevB;w1QEyw?r!#GjrLW
+`IUv1z;V%|I`;vxWN&^8$A+_HEW*XZI01>*aniSdbH^}nv92}o=8jteKRY`(rX^n6fO7gR(YPg=-xA-m*SIBsW1=x<a<bRLIl~lX
+uKBIe&>A={D51`@3)!+azlDR-N4(KPYv6T!NWA)!J{)7^?-&Md{s3pAiPqrG8wy+dwcH`r<Tpg9=^AHdnz?p$4Z4zxQiDP<Lf4B4
+b$P{ZK;sF;TO4C5eN5Co&w+AX+y>C_l&n$Oi2ouVS2y_D7;zOUf2>r#e+0L<M9>K?fB|~riA3USX<cE}zr$CtzBJZ`D{c<e3!zoP
+hB(Eqi&OjtpW@f~6u%)(@$2#wzb;PkQ_a|+8B1%Jy9|^OCk_2*yDd?iTHGj)ADS{r#8%yE36n%3Flk^T)B-^LT8kUlh{q+3(!fTV
+Qi~g<5n-wNuvX(_eMDfgJ~7S5iTcFjlEx?IwxvS1E-t&&;>IUpQOR_s=DB#(exOm9NEeGr+6=&jJMj{6j$7>v6So<V1#y<fqR<)!
+9nXpO#^X+p^&FAAM7?8C(_<wPF2>pAQB2C<&DL`G-fN(8x|T3_lLkoj&=zLbmLf9IL(!=JI#%P1GX9p`f(*!{aifE&)Z)gC5OQ>W
+K$Z8g`N46clo2mzS)qtQ!jP8?&V<*tneYhChTmnw@6y=E>=7DCtR(hhQK?=tj;4!6CFh5H&>qV>K0mS`27Z;iEfIb{SQ)4FwLd)V
+NKoo`@dyUWjA)q<CRdgI5Z6MWg*XvDa&^mdpdct7k?TS=lx5<TBeZQ9&PK`oeq2Yqw}HMWXn%#)c4D_r!QGxhLwil<R}aWlnixH;
+ahHgok|09;vac|=vWFo9YojPFzYrN!3!-XC3t3BA`fG6uSsc_)Ed&VdCf0#0$R|AwDZ-MF3y7%+ND-DU{VAh#ge9$3x?0R^C2K*f
+#chIQf~2gUrSalswZV1LtrcNuNGAi*$%4$liwH~BQcu@16VpycpNOz=_Ee+kGt8P`n72plYEjfE)2NoE<WgoZf@u(r@o8jmKW9}z
+TSbi*XiBa%S9jhnu=pYbE(jfhv(HDwYFE{mpC>kxWk|!9?O0aCD}XkGmq->Da=iFw{ti+S{k4jBDiOt|vV*|n`SJp6y9j}~Rn#@_
+I|)B<NlrV6O#&AgcvJ!Gm>2KhgA{d-Tv(ntc=tk7Et=R4p_C$nz4&7Zzs1`JBo%tRAHnWE++q+i5KBY8wA?J(T${Wqb_Q_g&s=XF
+RcKs;DB5P}*nv<{+;goUZME>en1yMUQl&7@8v|R^S%?}WADE0>lXn<QQGe_P2>BiIN2@Rg@~Gmjl)syNMV4CR0(&J#WzoD$ob(RG
+mp0Y|MYM}+o$62?g+qZA6K$+}6IOhNHP_qVCamEo<%)?;p*of$On<o~G_qF<5C_V&P)B<?E)LXkzoiDKZm^0q-d;Kw=8Ux;URG78
+ju&17Ca}QqU)B&R{Ur*%_ms;r!r(!G?FW#jbE<tOR`3cBvV3C|TnaAQcLv$PeIiyFp+aX?B6KS9&x#veMze?RuPa)lc9Fy{0$fCD
+k{KT<H!J>qs&*MrqcK+_EB*195o(qhfx@yP&cnK7MR%YVBx<ff8Avs|gBC2_Jz1tJBRUhIFDs_NPFT0-w58nuysu=npyN7g+m#=k
+ly3L&G*F12iWB&KCVt?!xCG0(3mH|cf%L43WbDoTEz@+awuUt^->w!Lx-7?etSpEZaxu)Lh2so>lz~|Y+vS9TSrL|8D4&#aobN_R
+a!CU|XaymuKE9-d;i)CfQ(ap`C6=@>;{CBS((E#CL6qNSCy&95GA$&p*aA?h$wW#MO-4ux%1S|58Bksd%FBRyNI_A^Zz(9>_;hSu
+l;0;(W<#aQJfzAzq%D+()+s_m5an66Tona5&o&qC+ao{CvK8(}{&vLFc+#l(`%Hu5NvP}RYQj@EmE^yV*DgE3IK8<+T)=FboDO05
++iXklOico#?OEpJV-QKvJ1`I~G+v{=Lis86Y+Uqy4)XL^u2}CU+1Vhfo3ad?9AOCg@1&jK7<%Ocg{al{KjJosUjo0(&VRMFJR6F4
+%ja47h0*Vi)bHLiY#aJ2VctAJbh2TRExrG-mc9u7TXz00%#&kKNdgVq)-E1eBnfmRBDKjyGC~lU*yM^vC2Rihs+u2zN{+jS6lFum
+S<1dVi9wc&Cu+2yO%rzJqj9s8&2{2E;w0-bVSYUYaQjjoSsi@+e6CqZk_-I<g(nw!8J1)#+$7czl7xaF5QjoYQf6L&|BuVe2+H-6
+A^;2qjRdb07lpl@(l2b;-LY%33%%CmN#<hCQHk9Iq{(xVWHU^M_o|l3!5xV>mS%M<&FXlXwKDXrScO65i$rac@hL7#K%|zHF#K5g
+_OUwK$J02+(m2P{xX04CN?QH{y9`AP-fp$kzR%PJ6lW+MDN%O1!mNXK@2OjV=kFquuZ9ZsEbcQ5KY~dj_y5dVWbt6n;!0uX%GXiu
+M)*j>4DI8B-$~kd_O0cGGc(@V>G<Tv|H40upt$(Pe<bGgWUmrRC>3w9_50E$SS&QPB+j2-64TL%^sDEXxkO~LSr67$-Ft*nE!nJS
+%&}C~(Nxwmsl2195c46CYAqVz8@%!x@-CLa5ugv*%;xiXZC;m``I@}U*X3ouCNKMSc{#7i>j+SifzW-~1zO$Ofn>pkZZu_B71jtq
+P8)Kn^1K|j<7<I&OyavgN(wg0xk4HB@1)!)Hde2glN%Nmx}gk<b12<NET$qXd4?*^4a)H|R2i6@P2O{}DG`~ZyS|O#6q6Q-IF`mZ
+mc}@q#yghAOEXxoUB0)ru-|7T8LW6*aui@whe)fb&K{F&WGw1kHpz?;zhT3Pj;a1r7R=dFqM28mq&)QZIBW78=s&XO#%uC@2DF@7
+UgUx4QC=b$pYNZ@(*@=t^QXnfgGoHvMe@{9oYy!Dm<pwJ{w#j*n21e|5?Z5oma$B84nf2;H%;vV%RCm!L|M`AUdesPT;&65z}n<f
+t5!N%+Z&;&0a*`efYr!gNBrXS*p%z|)7@CBL@G2aG`aVpf|(>n(vw|g1wsqJ%3EcxOzOcd<4&2DSsYiDNew!(R7$mjQl|q=F=J+`
+YugA9U|=Y_*<@>$OOjR|RNS1a`b2}GHJHwZItPI0s-v2?cIqo1-QdQiZYcv?VPc=mOf@~3SuJ4Peb77KS8!R4CwrmUNO*DCN<uCJ
+p9yCle9i;k4vr0Hi)?K6I&e^#lLzZj+X`!)gb-@%MDggSDHFb+*W6pgq8)fY_UcBND!26eNWV`?b0ktpI|Z8G_+oBmTF@xVh6!dX
+=*YvCF1DhfmxEPT7KM3+mdpBYWw4_Rn}Cw)LtLG@imwRi;OZGNh;o#Z6Pe66YO&v{3k`}kf}pzX?S1vSCrtu3UFasmcO}=`>+0IM
++6QV>H>%JZCN#qHHQx>{LCU~84rHz9ZV<?N-A$>Ay&KWYz5_I_6!$og?-;Wt^bX%7?nczs`+C-KDYJtkybfO>W)M!yio>P)Z|F&9
+CGhu%{SIe^6l<=nhVxR#o8MW6Fv!FWdxRl%+=#0COR*c)Yst+*6HdaeM0J|1JbjD(cT{Is#Eb_NY+<UHN-H(1G-^eox7X~I@jVt;
+>jm@QT-xd!27hqiE3AmX5R}x;-tl$*he0(yEu(5Il~%(y%1U3g+{95mTXl5TR%h{v)v3^YRc+jbuLje(uLxakeW~QF4@Gaa2aDtj
+8mq8WPrSYYJN8@F_Xc&)Jt%62;<rBidQc?Q<J)ztV-90Q_;|qdFkocNT^Iu$a|K|1AOe7O=>_V07*R6SGVpQ4KKPsmKB%!{wRNnn
+4kM<A`@TIMHhtXX<z|Zfw-ntNEG*NpOd9_)NvEK2tkI0lepMN<GGK%LJ)uQ7f|xgim`g&+8~Tk{S+GXrNCmJZbqW(=8V%0tfd&XB
+KqJ!CwMJ<P<(JAyLmG$?U$yY|V7Kto7H=xKH{sFhQhOlAWvvn&kK9c><J`|U_j8f^naKT|b3fzU&qeNMGWRoaH*pw_pmRdZIr{$`
+9dwQkI!8a8<MQ}W688rv93u4R-bd=fQLxLxHvuA(pwo+d1<0Gqah?^|js~JZ7otJu)u8B36*^`12Gz7tU#t6>)I8rPEmUadY}7Ho
+<l@^9%NH%%OI_V5jmn)$%dSPfT6ks=A1((a*WaiI6-IKRXl^r_g|W_#s8w5_xx;8~GnzZTnKXgswm@^BvpbU%J3-)6j1+eYx|>0U
+cL9B#2gLQ@Q&>TXUEL?Km_JPHnb@+Xa8O*Vfwih=Hca3t_<7=DMH?0>#FLHv*4pFVH=!0cPx}==q*fJnupe=g!qE?~%57_RI6V(r
++Cn2++{l)=vcH7G_v!a==5Tg!7I5wu`T#Fq+qdCt<?VYmOu!fTTl`9(B`)f>k!QPbxDzi3D$#X6qVCeCbdt(x9#fJ^H$gtkwKC4p
+%(qz~d!;Of<w@nlH}@_y$e&9!xC@<_WE_A9y}egLQ}9@73LXnh!DC-T@JZClfij92su=ldhet6B6eFp8cvQ+TG%!k9ArR$_e4XTh
+BI3@8FprQbOC;#@LJJF5zRKb-^+>8L?zA1>FoiU<&}pz9;47ghIe_bgMk=nPzVkp6a;GUZ56hTNo&SY_1DP^nyr7sH-_gY9OCH=o
+dzHoqcRY<rZJ}=HpX3|WR$7%u0-#75n*mMhlnok)G)TL`+5vMKRpN{mnyqb=PL0MU4OkdPoK|TqcOF%kv0<AnFk<4{(&?3F4l#i+
+=dknarJTPMD!)RWDhy-3szx>P15WN>mrhsrwrU3RoEOi2Jr;pQG#*qngIriuY*+|6y%=afEh0ek*w-$~mr=O7_SoV|Kt8IDU)rD=
+WZcUMic)KfnGfVcH6PJ}Ze-56wEnVUd^TjG42q8)flR1$ZEI{`n*;hnCl&f867RzJh6){M%Ame9h^Ilp8tkiRd+L;0a(&-uAn}vR
+UZbhQ%HgRRwzxb=Ay6>dVrzLe0b-os(yzGh5ecd9)uoC}S#=NlEb0>UrL^_%kgrvG<h83Ma>Q%kGAc+Esa^6g{)zOcOKq+6N;Cc^
+NW-Bqq!ZI9WjD@WhURMx<YXf^ZBK>&HET+#*5guK!**31RA{c|D6JY5YF@!na^oFM2clTvWkS`Q;pN_-uweI&T`+0`euGsNt31Ow
+>Z4LkT?ynUTU&a2Y@)Clv#NiE*HuZpRKWvaWKY4qPccnSF>I!o4#LOd`%HLIc6AV@jNoQc_<8FB8Fd1?IK_04)tL)lKG%ej^H44p
+uNXak)p!CTz)u<@Z!FiougGS2Tl{nq_-qAlF#UL4#<#@7OgH+9Q$Eo&aXXN+ST2K?p5b%Pc>uTz0Oxc6873yMe9HO24>TS5loLrx
+2`0G1>ZyIpOl)z9xPfj?kh(4hP#LA<ns@+5Z^PNbc~tAAmcLWamPt0WvaZ3_ua(j`kyt<=rX5SO&?%8iKa+lY`W@&;>@cL0yyGaP
+QD#Ovl40~hDLRE3JWLuqOisiwX^3HR!o#G&!{kH^lZG574IU<iQZM?@l*PX-@!x`h@5R{p?g?z;2A{b}Vs33{5V^*T2FD1?z!*I+
+LbnSa6Z;Vp`-uoZce7W5ns6Ld+BFejG=r)il2cHYl$eB_c<gs1e^P}llv>YPTdXKl##+SWPV)CADzH<k6RB5KHHhhp-d0nFg;33V
+)$c(81`W-9xh7k*$P#fCSJ#@IaMB^*>Xt-{&q{S1xzfzLr!XOad2`O<U2cSA4~FJOPxoM-uEIA~*vCPz^i~yN>=l9V)?_IBWdyH-
+<ZC~<xek)Em*Exx+`@-jgvBg^{G0&J3GzFH`5k<?WdOJIgWMp<^^>|`5pGa~8Niu-&^!p5`$794Xz%B?4|CfGxvc`Yl^?VVf_8q;
+AqWauU<X0AAG8gEwtmn<5cJ>&=|K>DB?MV)9b=81`dW3Tf+Zu0;ENxs%0|W7AU<qhOiCaE66%nANCTX{rwLi6T~LvL2!}9VxASEd
+BqQFgS0d6%#q<imZLdhgWIe6b<xmHw(2)?Gf<vMqRnej<!_4BwqJqhn8$z?GW>A&~Z4+E-;C)el3B|k~@Vw@UJK%XOy<%bIJtoZT
+W|SZs22DPXIH7_{)OSkMcM8#@SzYLwLDLjkP*sQ-gaU6#^=pY|*OTBaA*{=~Mktju2alG$Ob7QOrTQC3tr811joe5h&fMA?i|{$U
+>ymsoq#haORn#1oQ*snw6?(<x@>pCS?{~4MJV49<F~b}%RqvG+3uqF+<_k7rMgSNAfJH4U-{Tc+pk$}d=iX#o@0hDL-utNAJ$8mV
+YOpVU<t%jKVf#(CJrj0WMI_Laep^eNPWLNY%`}|ZO6i~a$AcMXc>R$)FbsCwx9Zbj<|wCq|6!9j-EfWVQd3TS^JdV9tMvQ3tStLx
+R_KsMWmb5sO_nk{iJdd_dwj@g#RD5bZE3OZ4<&zUX)&mG-N;=}8Fp6TL(?lud6y`s<`B<mdwX2{_$~V;jl2ZGeD_vM9WIG@%X49d
+i*Tg$s}hAa;l$2r`>79*73rVq+R9noFB(WcnXANt!_={ceja(z6SA;&!wC(i>?n-LeobP{BY#Kc!9s?(GQnrNqk(^s@lht{D$ME(
+=xDY<!)y3G6X?9b+a@bf<lp*yT_geX_qwQ`$Y^xPu5RQF&m1!%F<?22<h59*@vZIAvB7<D5*yW{bo+DX8S|55WnJZWto`USpngS+
+Q4P1MET!KHiW4(AH(L_}x5+*i6Q|#~o2=VjPcz^0X~y*%rGM!<&jJjlqKEC+qchRu++|7#l16Sh$s@5H!puC)O{G(pM&;?Flp7N<
+$DGmPwN-henQ0;Rmzgd;5J_a_aRX<qNdtD4G-CJQ+q=t(*dB}6r6UBRS<u-vRXsap;oeilVHqEsS@Q7gL9nPqx3kORrH_|F3>9b_
+7(uJZ2ycx>IMee%$EY*0!`tjq#waDb_{U>y#TMi^YrWo}e|d=?6o@M&7wU)y5V8h9#-K>^cZ)?FZjpFOT8N-V0)H-l6&{hUh@B_;
+&^^j9@0nt`D(<ndJSfqiWL98};)-`1Sg?@}LLAB3T*i{iSc@{2;&0Bdb*d+hZylJIt#83X`yW)_;G>3PJ>PGJ{yNn@_-LT^!B;iN
+s@ab40wi4RNnSR@pUQuwgU0`5m>=eF@mB#?A_7cLSOZ`-g(S&lb?fbB1|b}Z)k&UWf1w$b(fTY#^jVA;2pO#}WV8XxXnmH^20}*b
+OBt=tGTQ(Bm>bF6);sLJ@OG;uESMIoD-v9b2kVM>5u8`Upl#Q;Z(1-ATRM1Gs$ki=MUDIdO7Ip+w`^P;R9fSL<P;(D?L!&IfKSpW
+n+jV=z2d=Fstzo_Cc?0-*Z>^|26?-&P2BUc+%F{=QtT6p&xzQ6JrAr4Pvp++)VC!!3HD99(nM}_&v<+y4d#li)NYR><tDS-y!F$G
+4PXH{mga9|^)3SAbmP$G?6e*1!TQ+;yUn7tU1@Vyn9Up4Bldo~;zMj*cRLZ=yjQUu@ou~#<EE%<P#wAX-HmQ~ce~NeYMD^xH}UaC
+DG)99&J)|@y>_sTEfIO<Z;1CAytyr{?D`w&V?Wzb&>j9>ceg2lWtUD9Wp!IVMrCDA{e%s%KQ2!SVl9jsc_tLe{c^6-)UUz+xyp@W
+>!5$RWVMnD%NF|wAd*`g^6@K;nF~S0ZRXyn_D<vX?1|JAN@C|DiR2o!_q<@3M1Ly}+9QWfDv1BC>E+zHt`Rfw7-&+kmj2@s+qhRM
+r)*Y=X6#b4t{lP<?rA-!HV*A7mqBp{T4xc1<oNAXmsX_eNG_A|)E?GL)PrFvt=glp)WoB<erc&<+rAIgH2uOxMbK8=X-neQ<Ytk!
+BO+om>sN5q2c<QPX1U*b@=|cC2OAYWM@2qd$eos@XVPD)Ys!SVvLO0{AKhxBKK`9B)PGXG$Nq@}3#P=n+!M%LbLDki&Pr)@*TzoU
+Cc?Ny@vx@uzk`=KJ@~J)f>ckyO*AauYP-pN+CdNbAw#)&r>+u^sgN$CHBkZ~HxWV$Lp)uN)?96)$H4}o*u55qZN&rft*+~+OCwRW
+dn-}34th5c6!vA1&P^h%^$<RC+d{Z*20dh}D~%0&ucF^4e*O5f+Ve*+_q`Z)x!+YBTn9I`#IR7EtvWLtDupkWSoTht)&&muqt%;h
+nx25@M<MzrGz(oL_-w!cWRSeOPo?ffQ}^Pjd-2r$xu&Pm52EP@@$`du`T?~xoxw1g!7!e|FqT2P_e<rsyY4UH?%|hkxBoTV^_GWU
+seI4;rR06+s`&ZZ_dBV?qiEt$Jn<+oY?ez^$35ZW!=~NKfQZ$v-SM{1^<EqF^f?5zx_8g_f2(KP&*Qk&-~8Gj=&p&*{Ok~HcfDU4
+0wg8;%H*3^7LF4=(@avh(>RW76OccRqZu&F#1|u8om;ec$1{5yLs@Tar8<5bg&4<+8^?<4O_wklraC$alZjj|qq$thbGeLHdV;$0
+E~WMy`JY~jRY=`EshLgtM-;l!k=xhMdBD(0uQb<SCAifh;R@l7j2O#^cAM{)Mq;KiW;$UmjgMWeM-%qBe2_o<T-%V+qKPMdjDL$O
+s(NAO#|3rqW48yH{+*w`$lF@2wr?#?PZrP+YbS?xEB@&bRW^>GZWKY?c%O9RebV+4X*;oT+Of3f@@{nw-m~%kQ;XxB+3GwzU&Lf%
+*lXQ*npw||no+tcai*fJJ=fAs97~-zmj1^h@!P`%t|yhaH@`;A&g|5U<JmObqv>yA>8qat?%toaQG{>+=M}Hu|3oYJ&s6=dqS628
+KB|uifd7sGq<Z>~SaiCl<N2r28;?&_FP8lu3G^;}gi1`lfR_Nru@Y9%5?1jNsu%KTU9}x!mSzhk(X^9z+Q|=h-knCQe}YJLbv0S&
+KYF_iz|&`%_>XS7>YcN>Uy+P*ry1o=dz-AljLJ-(tIRaBGVXs)Wx8kjGnF~bD&zFIGEOra%vsBEpueV!&KUrY;wUr8`R2Jar`^{U
+eeP(Q`GfgvUYU7!sxFTqBD+;*OFzY5K3F=ZuB!iFZJzuTnX#&2{$QtFto7#-on_Zz^&d2wPw#yh|6fNif^CG1C2!jMB_v>5=3i86
+<out~OXs_Q1pVcc`o{_4Ig2v?DYbca3HYl9!{I+@%KqKOrhwR}^<axvocm`?uFl_VzuqrFUdL+jswD65Mr*11n~J-g>Z(Zz_k6Tb
+9Xl(czf!3ksZh=*70Q_;LoZ*d;NOq)Z@^28nSBBskA-kw#X@-4M?=Ojq(x&|hj;;<alpbQik_y5o~DYPriz{(Eqa<R+Wp^Eba$*D
+Df%>3^l7T-(^S!?M~gm9wR#q;vaiR~>^`<qy(-NlzPiO=v4lL2-5==2Nw6UON-ooIB}vvd-2<ITNa_FW9eDK$iWD2>hyPu}eERN)
+d>EB6|Iy(EAr{o#WQ6Uql4=RC&S^p<j7Cn=MNKn`nr0L=%__?McNNt=4d_K0zH^$8!=jO=-K+!&iRz^q5vTf0ip(O;lG0WzMJJ=4
+n^)DnJBdkJKZD=SX+rk;i~6lIjmur}G7}P3JTf6Gy;#zDO1z3jpJg_B^)DH$ooQT7dKvk_vhefu=&*3}a#0CM<zGk&&XRJ-Uo_l1
+XGxLbFUt5di=OG)50QoGMVir!XL$H`5y;b7a-rd5(cQ~`w2>+r(wWX<R5cnm&46})0J=NXk3yfO^F9s9<txCk92^BdOXnW4Vwe%J
+ig!}!JJUEn6|ZMF9ADF{>ETBZd=ZtKgcKBwKko_|C>|yxpjbZd13LVp66E`Us{Uxo-y#(GnY3qFX+MOW|AR7q_k;eLq?x6@*MAmE
+AMWC;@(=7ueAv9E)Xb#s9e>sS;a*+-Y)TrD&uto?Wo&SqWo>X|?suMb)At9ur$Kock-;vrov~lJd?s?1JtLl%`Lf6JvuWNPn*|Y|
+vs9|LN5=niQc(A;{$iqZNi+S&@$mM@Xn$5ld%JnDqzuVCdxSsVOUoZmbDA90F`S{|(SY_Q6|zeuvXlE8v0)sI8AXR_OiW!Ki#bot
+!Wg%kW+cus7>O*VxH}E<%@nzgMn;ZUviQz~?2}j|)%db^+Sw$7qGjJ@tnUf%vvdv-StMhDe>xs_5#Cqj6&M?ok-m7}j8m4}*b=I<
+_>s#V?|fZda|}nRbj4ejXc(>*i%XFHL9(st#!l5e8ogUp)s<drX-GeXnYuE=gTEP+EWd;At<c$Z<^aYA+o}iMm_4djs=76xVnl|h
+&K1F_D&H`Re2q_3H5xezK3orXGX027>)yi^WT@D(siw5b`{hQ9<x({b72s$}*yYGrDV>3<&Q)svMg^pcWO#Sq@lmkzanSh?-&Z&?
+%%+pLOdjc_zr|1S-(~U85s^MC_BnaxeR{^d&zNzYcZuo;Qevd4e@|S8cpI-(aIq^o29It)MLDVGHY}doF!^wNCvNiER($BD3;mFy
+n*Wu!j`SwFvyoNG@9_lF$d+X?@9sN2jfod3a5lL+hVrvWQOV`tAMsp%OP>!Uy7<4AsfHe1yQZ6?wNH&4H$8F^RZYx`_ZjozeVV6<
+@3drZG(Xc7iF!UadL!J^@%(;E*6_FEIlc=veSQFs!G_LJJibqFh`$Yl#-jzjOIG~d@tx$z)spm7`g{H7hRAgC+L6)u5QjWQ2wyXR
+o~JfhTQkq@wq~R#oJP=<L5DxYw<3O^F`W;gy#LH{aePdlPLEHT1o?R#;Y}d-!!u+5kZ$#hV}G8WFDceOV|9M@3N@V^&G@-QKeHBQ
+uD;2!`7#MUeY<;6{^|TPTz6j<d@>fgXN0?>{V-d;lud*v9qp=TaNCJqbJUNd{;7=L?OyJhOgfx`$(Wu=nD<BMd3@x*KSI9~^CM$@
+N{hZP*ZV_aSNlk%-X*w>?7T8MIiu?DGOCqY#oisuD+Y9|@<(<Jjt|c`nSW`h90z*4(q3YkJG1#qgSqqJ7>W{W!ZC&@0T%3LJeOPd
+Z3g8?At4LnaiD6aD+Dc1ie{#&zU}{GtIj;=Lsy;I#<Eq|bcS6~sbwd=N%qIR`Xk_dmIISpbiEB;IwU|xJ4?sb^)i(Q>YTa<Ij~j7
+N<Cld3|Od4-Q6FN#L8l4R_3Yag~JhQZAtMJLaQ&cw(sB}N8MT;bPwceHo8ez#<@yL?sLO|*=)Sbu&+pl-KnPZQ4cAdq2tX-05%~h
+KdQ4p+&xjBo*)3vP@0k(;MuQKu%>Obg=^VYH%ec*rQb*TeWKrI`hB6_SNeUU-=9i9e{-!2lpFfp((fbvKGE+p{k|x<4|`j4G}9H?
+qSbK1rzpZ^<D0Ir)GS|rz6kqg#PaMLX(#AS#OCaqw4u*8aWk~an+x6vdDIQw6fvntHjyy5)x}10l{c4STO<o$vj9LpqHRapZjHTT
+IF+b1<)90MmKA7}?@PrZ{81nIwiuwHBmy;#L3MWO!nVvvd^Z*kO@B~vF0A$fRH;wWWy@DR{Z5!x2Gxg&3drzI2IweR85z;dfE}kQ
+CSw|7-_EpaxLYgIvT3wsxvLijh<u+!=~b9cdQ%~ivxLpqS=khxH>_3;x`Su{JgN_eS@_*aZH2wb*a~~oW3Yv1Zx7+%=u6|X@z67&
+LB_IO%Ydp|orXmidoFd#9Eld=k#$2oHy)1zOgRHNq}U#A7<VcXXGe+_CIV#(lc53`!sc!eI*6I#O;kuspk&->bao{ob9G0<qjP?k
+pX&&iXwdBo<3cEFg82n4Rmntfu8na5U0N`)f^m`S!~B>n6i$VqV)TUH1BuIcu+kE_1*0sMTNs)ci@Ao>ktD3tW>CC{t?hiwx^^kk
+%C=HYQ@~1D&W>_=<d-u>emQI8morCx`Pq?QetzVa8>Y9L3+ph{kea%~T?N%#DwT@kYPR7}b84ZUhw_Pj*z1~kwKGhQs@Z}Kh%1-1
+-Ew?)ZELiU+R?B^#C%-7>|2zY(UNN{kx64|ZP})sD1mB#ev_X~^Z|unl~vtR?n17y!Nz-h>8_m7$b8g%#Sj6Mco|t49l2>-X+jMe
+43eyOFo0J%a`QM}$-H^oj6DIXWZpwg!ere_PQVQ0S%2aQWc<BZ&)azB^ZA_mmc97?M<TcP;bF#(OUrt8`62fHZF>BDW(=_P4zCPf
+c+vSjmLgIck%U*R=L^ZasQpYK?-QGi39SGbm%$T{-siuf^nh>35K)+W?z4}+d(EGJ)UN-MT7-;4{2x&Xkv`e~0qkU54ET}4(+Ud`
+`UqV8C6xyDODYZcLhy50^mwP|XB*M(>FMM@pj4of5}|$o|J~&;rFMU%@4HXGlserjKcb3694q|17K+uc(1h;&FX*snbvM71IxQ9d
+$b8-X60zuI=(YGETJuX-PrreW&-CXWSDnR)#^Dz#5<VFZcGh0ACdc0Uzkg;;jsgBxKWjyefm}9^>+C4xrqD-7bz8d7uYENqes9C3
+i?n?16pXTnO0mH8*1c!B(SR85S&wmn^*9$;k1(c<+TMa5U1CE?K2LGe^$c#hUR8Z&wjN<->m|Y8*W*lWJ+i@3ulQVQJ*thd!`c`-
+tc|fNv@v#sHpVV%W9+at#;(xD*pb>8JHoI+T}lo0h$K-@^3nAu&rEGfbJg{P&{2;w%1V8dX~0oc-Y9eWE$FwTAIaj%ihgVQk;twX
+^t+?qhOK$MQFin*>1WYzPrrM%_Vq>~;anlXPVwmXK)*-&eW%}neosoHmmvk#Q=EUJpCuO7yJ>^e^>8ntenQe2^x4UnL54D0Rk@&6
+UQjD9sFfGg$_r}c1-0^mT6saOyr5QIP%AH}l^4{?3u@&Bweo^mc|onbpjKW`D=(;(7u3oNYUKsB@`74<L9M(%E4yhKt=<eJVXkea
+%vLW6#kkZ-p_m>UvE!(W9={%h{TVUGqM~YK%w}#B)U!7V>KXEGon#YN-N3-BRO1WDzwaC1qA`COm?xYOE@y<F8R2+F_?tnC>{|+W
+%O9?%^e(S-gXAh?x3}4*4G|V-N0k=*dbP0IPAR)nN_|S%ol*{`Q099^foBwWMuBG>=wt=DS%GF&pq>@D%L+WGG5{ZT76c3^(%9*D
+*(74DVf_(i_*FWh-jw=SrQNk|(^s@BwV1{XTTL2LNh#~EoRoxy(2Mew&~JGu^<hqY6`Yfp>eNX|C>y;9bfjKNrJ$G6BG#o)qIwyq
+=DZBlnFe{wBomor64kajsYeu(N{y`3s;?oG(g=O1zG~J<R5|A)Q206ttYw8NTPHz9CZZz6iJ~e~wm^DNd5}z?adw(3ObXCgdzurv
+jzzDqp;E0dff`y?e_VJJFjMG6&L2FA(meQ}BH1YB`r+~wS$pbx?m6*MH7!59>~Hwi=g?4XvN8C2^`Q9_y837dZ$5V!PFk#@4)&*M
+GWxWFXd~vV)E{Nr*uiaj``EYG<c$TjBTA=4$cfmZ6cm*{<sKi=)2-IXT^Ob-Hp^64aW?(sSTz^AWh-M^k%-i&F8p<Zr1g+La_83k
+PFuhL6dO{-776T*z<etW-`p@WypWs7qUND#g!%RLH<->Xe*6ZT0>#^JGiZSRax;To<C|;P%`IKu%wRdI^y%|#2}@SjUuR2#D&2g7
+F_1y&GsSz#u=sU$$6#M(cUpc>`bhtX{_=Tthitxng$X^1|1{emn=kZ@Y`$K@6w09V?Pj(?HrF&Ok^9Hl4q#vDpG*4;^B#lJEq!yX
+zRaNOx^(+#W&-Zx^~?m^=Udnr85Td!Oa}WngI?^?*W1~i!Ty}>IlCJe8X@rO*&c8=UuO3V_ic6$xZ9iAJ>Wjx&h9O0&6jH!h@tSW
+GdAb-`Qyw+{PivDiBR~LnT>ot-pm}pUH>_A0QZT$xx8CgSfO;^W)52U=geiWPcxUR^>yZQcAsHQg^HtiWcT?KY{F8tKF=OGyKCb0
+DETeXeX7;X*Vz+Ce<DtZzHhH*PonYaEucTn)Q><deN%4buhdh>ru^qMd8nN7r*AV81(a_IFCL{Se<4JnO69NABIHv3NKHjH<uBi;
+t+&ds^o1&qm~T{Tk>3qYAPS8dD|4G)--tu6UjFu$oR6Q#`Seu=ef~nu7jaV7%YQ}CH~;JmXJ&uCulcLsZZ^NU#&|H5VFgWQUzx_8
+Mgx6V`8*@O%vdU;GUNj4mr;F3t1hjDZ0o1|Wi`{NexuTkS^!m@Usu?1y;@tul8tJ+neQK#zflZL*-@Fww1{#H%YUwD0hS>|h?GH<
+u=}WM0I%MFylk}t*NgZk;xdPokFdD3AYbkCY;hnCnV70tZ)cf)TW&E0VEVcG4JKn$8uzib(ipakEtP#ky$m}=%B@oCM>3$Upk~s5
+9+qi35D%@?29fkMI*9n0Pa0>jwzf;o0>F=!MHv%<2l>y}91W}IBAQS?q|S(y^!W?y0Z?z(nvnuNe<jFo)YLy=Po36;LH-Nnrrc1Q
+Z)a=P!VL7FnmaJy$akoG=8}hsOijaJkpC*vp#p?CDjLS40bZt}!NbSlzeV6>g+<1Q{PUXoMAx=Es8DX+Qdg}k%OwsB&8GgCtFG>P
+bLvGxva{FF#g!XLsQpSfFgPQ#CQS7{affSL;uk<i4dT0owVTl2zV-dstKNw*z$t=8N0EB_36vAFD~i<HPks|WN1BI0uG(%U@_LO2
+l25cPI^?r*TDZNwR?Z1G=L#%SeWc$fwor9W>CP$LIi)+NbZ0n&ejVVg50s3c!E;*pc>TGYJ5{x{M)D6E=?Ru9!Do*O;882}g|5;1
+2QI5rsZ041vRaE}wYHGeT0&N9v#i!)S*<N(wU(6CT0&N%RBScykp|g;{)v&L|5l0CaC{ey6@S9=IDM9p1p<U+a(IvnJPnvt(us|*
+HJGW!;i>=CK4I;WLF5VRiwt5LP_!MUq@p4zQD7L^)WrF1kP}Lee4-Ap#=v59>jaeuKHE*MMHt=WYJ~A8s7E9<DiTS}H3_3zqAHQ>
+xGvGsqwwt(V>lYXsE+2yIFA+y<VOLx7a{;{(H#+xw&<5=i0Ggoq*&=ZimJoz&CD|m7pO37hqyj(F1}liwy?kv`T<R1SnbGn3%FyA
+6C$88UD^kto~pz8<zu;3&bJ1Zlw;8&KRi)rJ5gxvov`}?o^-EUxRs;2#9U(Z&%h3XQ#&j2;r>}=Ni3QU+a|>o=D@Uofjq58hT3^G
+z|!<2hG_<)C6AEnDB}iqr2j>zVp#vX9~t*y=wKBY)RExm01bnOtLV@R!p|$T?oy-tIs{*`4#9V<4nb(V4q<St4q<R~xQ4-_RcsK3
+5mmtNOx01k16{LK5}szl8nou>5E{BCkmvU>Ai##rTRPZn%M1gwy|GlO<0*i*nZgA8Ib0lU%~WxZ12-{5e>!+n7E2e2X}h+iJqe=)
+-0SB|-QKhVGXa{spB1ePK)THx$ba}9sS6uK7j&`LjuwCs^){V%Cz7`S>b8R1M8Ii`TAtECj}pjO3!|M#F^LuiF}*=pLNvi>q1p$>
+O-J-i^?N#W811ugLYy{ZBUI^jm)cfr${<_}gTCX^auqaEgqEA!Qrz2Nk+Gk`SGg_7v;iTHVJbaFhn&*>xqR)Q1t;hYF-83IbU6Zi
+Kno1B@Uy~WeEV4oMaPklvd~@}g=wKpQ4ks&#67v1|J~gji1o1?K|)1XeQQwj{rZtSy)lBX@0t@PZcwY#xlC5ASzee5%uCRWo@*cG
+V7jBF)Oc%J_&X80=U3Fh{;p*#{pK6y(hx?;#r?e#)7lx1EF+)m*<k;P@P2ny)30FNGZ#VKn~t`Nd{^t=U2p404wlBwSRzh~2Ghz3
+iXUXLq*-hm!3B#JEe5fGwgddwZUkiM?P)0p11f3|g?$SzawYLZb+~%0^tzZEh($u`z;;z{X6x2<?qaX22C=R%@#QR}op5bQ1yfcg
+j464rUqPbCl6YMra>V5Z-<5^BhdB_~B{E0==$C}p)GzzoadoYFrpvZQN;CyXtnHTsAKWj@;g%iU(2%sa*b>X!uTpw-vDF+B{iv)3
+OvJ&Oa=)-OV4Y-cStN_VmQ=q@Q+SVSJ_jPMDr_W`mn0r}FkFJ`fK-&j*0KBLg+<MvdR1UAf{i8>soXvNv1BqR5Q~h=N%nHs7F@ru
+fcdooM7e%RQ`fMwS6t#I2{pts%>x<$Q%rR(TSyW8;sbccer2!j50J?E729&K!ADVBV|#!Nx9>D=(X7&H>mi~{qZ=!9zY01*>1`4m
+#2)K+REqB`%|TuIlkk?KHOElWq+P-PL&>$bhXrU%u%X&gU_W`Tv=yEH*YqQ<M=|L4NWUkgm3I+wN52jI?&-Is-;RF74d-{{$(!U;
+Jo@eFV*@aoeh&SJ4WVBvuL2hAGnewcm_x6`>yh8z%EBrCg6DZ6n>_V8rN5PB&t=&b1uk#7gjU|sl@5sp?HsY?iz|}!xi+F&-$g|W
+u6rvh=s2>0;PX9E(1z-HizFzFL)J3HaXIf6OfR?chQURA{1bR_MS4Wqs40ylfObfX>5v%HDr`~1yml+#K6aE-YY&c#B$GwR`#REy
+Xic0S{j?b`rRmEvSaXL`CK<}LcOYewp^!-iQYIPtGReS~Nd~@5GKj6RgP2S*jLRg0xJ)vP$s~iAOfrniB!h%ZGKk3}rCi_IE@wEO
+iWq%Sdil9V&IS(6$escZ6!qty;OH7#q(y`QFeD)Pw@(A7kDYjommZCvUVaZqN9W8uK+*i7aodAgy&jFBUP0T?XJOA-ZWs`Tk@7Y|
+7yNCY43A-HWHoSRNt9<R`cZJtedeQRDg*WPhJQ|SpyafokRU({`pk9k=~!O)nd_}BSC6z@cW9zi=Bi<DFr$iVV@?6ZrMjjuT~-bK
+fv8EVdQSkv6Cuj*?(nA*X(9;94BO_df@Tn0Y2(paM*mxNjdUd<s-_B|R3#`1DBKZ3XzbdY>psXekXlPbiI&L0Q9XkSD7l*Ph@2h`
+6XljxR3{InaMx=N*B>bp`nPb)CLw^9a|3kt9_(M(WRnm(r{Ui#tX0A^N%4m0@Zu9J3HM4%@n3vWU6nr#{G;cK8`x6q6}B4ScA9Cy
+mV+t&iw_nj+iQp|*z7v!%z}%8(EBCWmL#^d<mdn%&^IS49BdGF&GvX4^?5AOxai^Fs8@6y1H<7#L#+?k7KDY<JgpQoS}<e|uy}`2
+X{bu>GD5Ahnt#qsJ{Rpfm(@Q<RS99<n#iadHHfrVl}>T45p1WlR(D(ar-6$v;yDqTht23bk(W;KiNR=b!yk=NB6Wp>wL}VaMG-Lb
+1pCtJZV3Pw`|1>z=($e8^e74ji96K!yA9%1K<D=!QmRXwc;8#74vi8RXzrA8IBjypbO8%9-GrMCA-hv>94}ux;k}!s@nGQ6c&;Z=
+;u!K+n`VC(#sVotmuEJ6*1qREMZ-3H7iQrx2)cRKk6X%Nfe#`N0NTTu!&$*Geb8M56bDJ&{DYsJ?Za#l?7(><hfPrT#J8@Nx^<F2
+)SddYR8{3He|1X^N<8^aa4OheShDQama2YGRgVbLDS*1gxr(-wJ#PoI$tQ7ioJ2RQ<Qjohbs%Ydzapp7KXVtvn`y*!Cy)2pN*xU+
+nnCA^%BS7ue5!3J<BBkKYsm9(Rk`G|aEtyaHm@GYA!clxfAo|w4Q!YQ)ycPqkJ+3t4I;QpxJ8;h__$+tgXA=akqJ$eF-;Eyle9~a
+E<@&tof{XPM7V?SCmC)l6XFUcM8GFRz^Al0Q%wxSJSx?G>||dyP@E6rJXYs(Vw}Yeg9eJzS(;81ix{9_hz1VPz#$qq<OU82V8{&|
+as!9lz#%tqC>l8A1`fG_LvG*@4IFX<hupxSXy6bH9C8DP+`yq|;1CUDYl76k5jAj34IH9@Lo_hgr!n&oVV0;md!=1)E#j_<8-uvS
+c40;Nv`a2bz$@*%gBvI$04weCLig+ig;8@<Y;WSEwOyDS#PJoEV9(oBX9PXKkPRw&ppPfZQrZ={vqTx+dCN8Z7alEq>FSk^%(m8c
+OMg3KN1=IRMF83wdEp{^2gYdIdCMdS-s*1`Xl<hqm1<M8aiY;?Dnf~fG*Tii0jCx1yoUx_>IN5SXie|r4Ww5e;YEe=7E)s^q142D
+wIMF32hNN4ZB>(-4D4AnKFos}wHZel(5!ERHnc%0+8`Wlrjx)5F$-->^fu-*(MQ8TZcC0`s0aE0#c6|Rw2SvD(MswE@wZh`GNA-X
+il)cydnC!EjrrdOF=;FKQ6q?+v}xeAiJY{dmZc4g?9?=?P>tRtY88HZf4Y(%5LVMyd`4{A*Q9?8?>RMfNZbs$B~8cwD5s3_)Pf-@
+&31o<L3$#%!=k3+udqQVsNfLfatPu%gsEkbZZ9D52PCp(<stBmQ2Z5KN0i6^v}OW;aXch^3~@j|<PM=Z#c7{JE~RoSagzrof`<xB
+1;Yp>8q?>-^kriPIiivV_&$7~F@0W-sTF<Em_9eAkH+-Tm_8bVRb8gr3rPH-F#}}OM`QY;F@0`KUpA&M8q?>-^kLl=jp=h^`rMd4
+8iQO)xsJA-t4>r9YJ<6L=NB02I($n^3zOX?2N0{$$zk~6V-2`F_;fj>#McJS7Li-{c!uIinxaa0j65*F?fg9)JD6HdP_pa$c!WM6
+=sUh>p5>qXIBJnb3m3LtcnWE?+{Hrm7AmjVDmBlH3VK^tIVDmGcWvy*UDD(~&1-Yzlvo^lOCcJ~F#3SS=u=|G9CFc*r^SQyxTKFK
+d=w0ulJK&7S|Hh)q74&wK8oK(`sD$EB%s^$ai?3~>0`qm+k-(x7KzfK7WYIpP7A7q7~<~^v>4C=Q8;k$PQ7OkM4Hy)LOCS{lcR_^
+BJxBzgC3lM%$*ipk!YpvQ2rBxQO!}xp62E$@jcoB&9M<ybhHC<c+d_{NNhaXoUMgCj7Ma+I1uGHD{v7-%A8tX+%sHZV?3Vpn+qd)
+VKO&;FkF4(-5cpCKPk*<T#2hOG`6Pby9vgY^wFT2=IDQgkF}bgV31GYz(DvELuMiznlKYgl_{JFM%Dx)OMvj@nmvN<5ov3bkrNc+
+`aWE?!GN03fXYv3Kuu^s<!i~QJ>p8k82Jd59wRLqK9@eK^cbXSrLk%EyfEO-L<<xSH5v(rO}@j3J6lCZrAMf=0AaGVN6<YYsnR1<
+S{CB^J~r+CfFP>$h$=mzN-uML|Gtc5Q0LdzH^d{}((fbvKGE+p{l3ueEB(IF?@!_qZ?4I6BY{L@H-9Sv`^t*N)gC|L_5B~^|EE}P
+?c(+AH>~FK>s#de(a-l&qQFnlh^!iYj@IZH&=(&l8i|On*O8RTRNwqmx3QG%%FXrl)y?%Ss(*9yO<<s1yt%#R7Tw$mEOrYYZ$L{C
+c=PdQ!Es+cq0}2ccO?GvhDgvyLVuSE>LMZ4rb`8OslYBUEWp6S&*`@y8b<xlRb-0%$1o-{DK(~pDh4TzmBD}?Ukmu@wSb>r3;5-=
+fL{e*yYh*8;sFN{r5pKwEB`;r|4;J&v;6-e|G&!rZ}R_7{_m7;{+bNih0jNO)NjR2vbh2v(pRtUr&smS=O67C?vrD+|N7d_`u1AD
+KeJjxw4(6kIxCB3QTapDAcfjbL4ZWzbKUs)=Z1E@UHW=`gROzW?Q9NeF<X-RX-14m;qz=o?w6TP?$_BJx!-0Ra{rudm0s!UcD5xN
+Tl_fN5_v6tnr%PP-<R2z1`lo<J`&{3>^tXtP`Z_mGi#?2^G}19C_R-`{5<2oue0S+=~QmN%(TPdpmcCe?@nv93*WAvMd&m)+gVFv
+Wk7Zn>z;gWELU(647z6#4dHy^vgX(2;%&hBkk1EG;oXWj9-sxQ=4UonMvb{|mD}3nNA=~?jARX5?^b35UvsEyTYR}5Fv{;m+)Y=;
+4edz}V8?X<i&wGAMUesD)@I`Toq|Snd6$1loiG|LwidiWm__^$B2HEsOry$7M>SjBIpP{vSm!m>c^%eS8TEshXlT<nMZ`xPk@S>r
+OGhyg;LD}u;zh;mE}Dp|F97OWCv0o&Db?<|MvQD&lWjEga+`%m&YS_p1;V6qnvLyI)%9$XP;^i(V`Vk1c>C&p*(8#W8v?&#Y>t$B
+Lb=SwmMY7!ErKJfKl)seWT_21+Mm^x;pieFK%=dU2JXT~gn$+UqvpIcglOzIk+E~6<y~nnUTT@(@fj3PQ);r_S}y#oO(u$r&f8#Q
+9fxVnjjcMz$>(B=O_R>aQe*uf^0SE-O?LR*QnwG9#q&u7ybmkPA(^e{bj9>_LJX~Py~SbAck+U3&e+D(<W{C7w=?h5LQk>sa$i#(
+Utn+9-)~F@?y>^StiXL%pq&-yWCglefse7kJa4~JKoMJ_Xo`}%Fz_skUmRgOG`dl(;nqHOs&RRrL_uw<Ov+1j%K<DT@V?2UL~;~K
+;S-YA5L0x;-@#hqZ-W6fDR0%ChHu`Zp76HPqzs)DcrH*B8L(JVa#RS>6KqW*%Emt2MC^1=NZ5SLcTXHGa^~NS?zv8Q6J{zlVW!x6
+oyx7(N$jvJayM!czsQyw?bYoLH*>T&D!Kv{U5SdWkBTl((PdP0B`UfC6<vXfu0TasprY%eqRXi0*2K#^Af(G^>H28t3bb^Amaarg
+SD>XU(9#uX=>jdvNq^;D1;(stynFn#VZ@U)BO;2nE~Bj{(AE`uS3Tal>hj50Pa-jQZmM(DRkd)xKvZ9%s3ia8b3=i!V|c3yAhha5
+6v_-GBE_E!6IhkVJrQ9(iUV9rEHlRc0=&zj1@<GIP<s)p_2I(y76xlwk)R^ne@eMZW4#+4x;MGLuDW(~!v-jC2`slHmRk*h<twgl
+3;1m@ep|&SY*w@cdRqd$ErHRNKw`_sT8lB&V(heh?6i2ZqXp!&Byw7eoP0|lq6I{h<5zdZDQo;LZu~}VZn)Pi%`{?nAGRx;Eov^|
+5GQ5yha)oo0QphHA>I=oI_d!81F{|;koEY0tXIUz7=54}J#I&@=xDnQec*gcoG**BuwLQbLJHf$;j?H8P8vO>5p7COo)n8V^kQx3
+aew!@zl)7l{E{=@>{uplcFZF;I&jP5L0)_~$jcm&iyXL6!PhMuacx7~=UB;G7mmE{5Z>d+Zx8+ri$%H8jxe9tiBfZyJI%KEWKt*2
+)>>~5`{+ToJYq7$lS=H#USKu3z_$DwoP=Fq!Mecuc7gSb!!Gd{RYckW7%htzytR5!(BWeF3ZO5rlwM$0=K?EOJeNx@dP)3JLtb}!
+FqU`9Tg25mv~WAP#Sm_wVe1U<!g!18po&Li6V!Nu%1%((2`Vc#*=)H@HsRV$xONlNZc<n6g^sn*;gDcYjd#pkk$%dhEY(tXvchXA
+tVh~bT%vx|wkw>^pH}_Lfkc_M)>_=&w|CfYG<MG|T@yhqrc8q;e10$$=LZvcelQVNN+vuW{Y7pn?~+X9U6QG|OEQsnNv85HNg=)%
+PGUDlrtzC2llaY%Y3%06BzALT8oxO*N!%Qn#BZ}t;<wo+@!Rav#BKIT;x_v<ew%#~zs){P+-9F7Z?jJlx7ia+z%+TAeVV+@K1tqY
+pC)dzPm;IUr>WcQlhkeYN%A(kG8x3~Ux&ewE{l{gjP_jwd>HM-2>c*+jXTUe(yh_lqx~BJAH_O4T5Pn(BiCyO!Ia@KAm)p5Du#eR
+d(Pw#2xgNU0zteO0ztGG0%7XJT=a)Pn4K5`VR|<TpX(D<z+&L)Mo42CCl3}uNKKhy$GP@kE%^GAogXQ@SzYcnwj|H8?gx9LG)4?A
+Ri4@4!la78s%m=91FlncDi4OE+9VtXw~uh{#rIWkmI+_Jhno{J?2bMQI8UKf$CXE3y~1)CcyW=V$7f(7!7}i1#6I|(2R;ZZAe=px
+J6NFMdlh_$!zXLvR?L$sZ_*Stkc3LE>+-Q6LLPLr&}eakp(0dh?dp^ks)s8oH7Fe9#+Mr92LmDpH8{Lim&GzQqPOO<SKd*`&NsTT
+u?6B=ZM65Exo|yk5`$+(;}f}u!|!U9aanpM4Pu!1<uINCk8z824c(>6xI|*B=g|L>N>L$BaBqq)ilwpSRC8yz4#QW(W~}8bT<(cw
+nfi>?RB&HY=1Zo6wVX10HWiG=RPdQo!PHHezn>Ny)ukZj(WcDIOiLS)kz~Zqip-)-aojR3@;Ulxp18GXd8sqNRI-Otp9!DhrVk(l
+BRCb@;k1G~L?VDWLyFe<pbKHW=&CgpcjlB~i=@cKjPGMJyHlL-#kn*ZP<dc<TF_PG4D~bgaZmi3j|0u26@FT<8FtRD3l|YL^a0*(
+T7=>m;DfUv<SYfiN4$k$Xo&#ev#{jowJ3`kFIvt~t|}VNc;{<x)51X$jpnkS)MTT1(LEJI@ojFrg9=?eDisN)yeImvFS@%Yk>969
+8vi}N69RtrQE60o=6E!YPh?g?9->72-z(k4zh&N{|9YakdSa0Dir@K<MhXA>!>@<#l|I+^MR{bO*Y62Qs4xBmw~VpXljE%?hAx%E
+f2Dg}eDdIxJaj)~rJ=f1ozHFU!3fVpC55;sNvaTIwuRjA9M9e8M5ngnV%AoC8FxICG#69{yFG@O{nL}!=V=bleS|htyhUPdlR~jW
+J=akmG{=py?R-M7;EtY(+i|!iM_hM@cZ)Q>IMPwX@qLFcj~IM~4oCDIKBnKuWBN}10OujNB(M(7_4$g;UF?J(hpO^CANSDZ%>ce(
+Fb`tPHH7H{oCi@2S%~RhF(~Nl9uBgWqIg^0Mc}&ye08ABw{F{oC%Dvw2Udxri)#$UYB$x7O73^pFb}>~S%<ZHG6@FqBb}t={w8Se
+YamHpS!=I=EWh<b86-#$gL#i&EWeSAcr}hg1;Ig9B2BDj?+sII_tTfUg?<+rPRaRyDdzvBocNdigug^@UGjv#l=~f*Vjf?Ld3-76
+@uir@m;S`P<VkwTll0P`q?clLUSdF8%87X?Cg!D>iI-vuUSbLs#?c9O$;<5<vD{vY<@Qp%DU-A9GB(@Zh3jmmr*G8<Bi`T((clZ&
+;0wRO7ijQBlNx-5%8Ffy3)%Dw(ew+^^b67S3(@oozv&lMYWfwo>Vn&U;kW++4ZrXkUO-DPcne|_ZRrKK^is6+LbUXPTY4#5dJ${s
++pwj%^S#4wx~P{k+B_C*9?Le5{WkNJgmI$HW7+1hX!BS!b}Sk@_8U768$0I4j{U}t(b%!SN6L*Iqp{Uauqn!uvD25Q3-QnabI?39
+#O60KxQ_A$FRz=OD7wasu8Ba`SfFdn=$c4$jiczg&z*wtp)xn&9)e|Wbf_j#dbNXQ8jfbnRKD2RtI8-N5+!bg22qyytozZp5nl6i
+oJS(~!;jGDqY=d5D@e1BrddbRtYc}`ku=L_nq@T25}V6Uk!XAb=?>9!hiJM(tgKknCKj~`qpVmIe+4CNqa|&l*@26}X4$Di91j+#
+Q)~-Gi!eiQXkZAV_$!QB#G)3_s6#A@uW6a<C;)w&L`sYxSKCvyEI7sj$XrB`xrj9JKH9|lFv5sN7?B7o8ev5uh&PC2Wk<1P6P_HP
+2o9K+5Ks6D8WfA-uOM?bnz<Xz+>N2#jnowU{G3YoRy@VMU-9B9bu;V|_rP%h@1mgY=I}0v+?#L~4#h4JVM;A&6+X$GVQUREU0Km@
+&1&5)rQ)<p?CRyUJMwJEqmonbOn9}e1f)fVb;ccn+vOJ|EpM!?GxzK@Cga74?JW(c?oj!&U};?Bo+`B?2g=u~;x;!S_X3E8TDeQb
+Mb+V8amg=q*3EVa{cO<^ym$#7=lwu%PprA_vSqqgB$Vzo`4aRZ?>Vhj@^%_7(4PTuXN<TrAnqK9I|t&<32|qPIKFKjAnpu^J14}Q
+v$nZ|yo7Fudxt>WIU(*0h&yA%odIzIa7RCr{r;`>vjpPK;)pwA#GL_g=Rn*!A?_?h+!+uDO?BslxN{)x9Edvy;-JOs9Gc7$h&ziT
+?hJ@Kr!1fh?>vdPGeTUo6(#*c!E_G`;*pvZ?_!JNG_p8ObP|46#>}>8F<M7%ano8ghqH&{%AM0OE_08ujlq`y$Gr7A#y#yZHYl*6
+N<QA1wc&e$!@IByw}G>kmjuVyuNY%D<NsyvO_m!;nsqTI=6MDPkRX{Pi&cGjSm&>~yG<sOC4eN5#E>XtCRyPAN)MqI&_ZTf>j~~c
+E3IU9-$9R{htNt}`R5*y0|>I%efs?Ow`0E<6U>asBRt$aJSO);Ec6~0=FVybryKOWjlS_pim@eY!iQMUXyj!TM@}K~B91KF7>yFo
+Njz(gL()ac4o1b5m?}@qX4Yn8&2WVvN7F`Yp(~K~Jg3-*9}4gBq3|A$qlYq%_VhRk{PuWJ_fQsfduma)$BVlEC3R5S1WU(^)<w!(
+PDRQoOF0!Tr_AM4q@1!Ur!0%Z+4#yyRSn!#wMJY~Ys6JqBd(}5;;O!HSkd<lEBZEBB|!w0#Hw*MxoTWVt{PVptHzbYs&O^BYFyb_
+HLfIAjk8aecW4%?tz)#Ze9zvfm7+WMse{(mesm_G+Ga1DTcd_qQ%xpOyg7#Jh&4=qYU#1F#6*dH8~j`2t$`Xg&uhGPP)k4JS8gD1
+)FXayp^kcE#hGyjfpmr%uRPR1`!&p~YJ7OQmi;l~|DgODljIY-0X1F{sqtb570B;X{>AD^ExmNYy*c=eRoi>G9#g}m6sk0lX)V2V
+u`Oi#seC88$0n9$Sto3k#6GP!IcSI-)o5Cm&JXmx9c|ebvn-jk*9KcPu{PrdKM}V$I96u<l}vUYl+_<=PPpi0zFXb~R<;0~q=>AW
+O(#$0Q0;Pjhq<j*RN@=VZN097j%-J}%5BC-TWQ>C5vDB~cUv^>w$`}YJhN&uI@__W;bB{v7dcJA@td|*$JNS6ry6#hzye*hm6om>
+pe88$3v6I^AoBz@eNgKrZC*FgRl@uJD($;@w)b|jAG?m$QKF!oWb8dGR_TN;ablG$9(4BhSzUUmt~y3;KFB2-)f;u`jk@$kU3#Og
+d!x?1p)Mb3T-OEHvhbmBTQ7!q<5ddgJs_!`xs~!4P|^wwXEm|c_G-dLHIS^(j<_LQlQvqlaOFS+6eDVnMXG@EIM~3BEr0d1DoaTY
+lX2jo4y^O}E{@U3P<8!LQRmy_vk>phI(Jz^Td+!WRpBJQ`i1I+R57wPo^e$QS=KW;by?&NgN#lWStQhpr|j^7#hv7b2Z!L&U^|@!
+o4pI2trB<mds&j?4sWRr*S550dzLA~b;-SJki6;`E;z=Q7G+JbC4F4p=}^J{K;gf;+jplbBDpmni~dN;=sV8HieNFEHorSKgrQB#
+TRtKBmhwWA#E4>neQUj~63(8HB9_2Y=8t12zC61JLA&P{!ZQk3UzL+S&#td_4?6Z@`}ADcE{E&py~OJNU&8USvQ?LMCV0Ns(jtlh
+zXzbw!QlvA+Z@@k8<Wb4QE4>^j7qfmRtY!XD&;$8c5f|%1+M>A%E6kTVtJpw@`dOMm|^irjXIy!2zYU~7VQHXhlbo2J>(M{P%JD*
+*~GA5_+lO^4paTcDryayv5L8iVzw6B$Kbo+tb<I#SGETr*CaXDBz)tDb@(|7-(XPysxa#>HE7bTfz)`Hk8f0R^Q8O*qHDakV=WyT
+#}|BJVgnUDvjX&dHMS*cStKS$GuSPIrRabIaG6hC*2ZnSRt!<c24>z1`oB<CA}n=&5r`^eWrr}YHr)z|O}G4$UA=BWulBQ@7L0_I
+aePCsExUOCxP}E=(ab6zpG{PGHc{o8)}*FYscDUCTIHJ7q^4C>)2h@o-{r1}`cUn==KFe~E{sw0PM-1Shp~Qrn&bjWI!{U<@+jr2
+3cGM$2O|N8a|^pIujIj>@!7u<Kk;o)6|ng`@YWN)*=3U_?2s>WTGf4(>?(jNolow?h>5R;EmlrqK?z?C`Q&nOzO6RO5}}36KCbJ;
+svR<NIp2&GFJo-_;Lvkn{L5XgZ9d#CmnW<lDWg9Bj`(-XzZ3qQ^6wJAnU#Dj_;<y>_x!u&-!1=c_;<#?bN;=P%p9HK5ZlJ9gP#CD
+E`DqQWEZM&Mr)`4w0WOAbOURyjE}v7&h<eL%TmYw6me5KES~aNJmm}Dfe-|ZW6^i<=q>*v!Uj1@*kls>AcAJfkL91l-X(S&3mL`U
+mt4el%lF_pWW&D;{(azIkAIOqA3rGb8scujoI*b5DuT>gf%dzn#Z{ha0Pv~5PBQLr!Tw=p$4y7RtS7|W&Rs6XmDhYpCAqh(;z5(B
+*}5YgBEE&JY^v~PF}9NDVwVKFz~S3Ce7n<cEV~*kyIK+e*`;22oeJ_w<(h<V9I*~RN8#HNKRA8_QPtpu2sWu81!9yhmbhsmYl?eh
+O)-hYVl|v8db5pFI_P^aCqLQ471f9<sv%bt3W<&OC)?*S<)LqESi^$p5w_O=f|6_V7H_nxhOjXRdE-%`4$P{UyC?>h9~iSu37Aa6
+S74TnQK(##@QowZ;pZrPTWVtxvP!g2IIaW7bsi1`(}o&53Oj@ZZs{=B1oWS{Cf0CXB&J3W4H(U`VY<j+a|mtLni9hVA^F~#l9Z&^
+gmPO=D7S@_yCi)}NWPe0fWn?mFT@-T6ibwhMtAA{Vni*4wlpccJ}09}&;G%dBw3MADLA6!1&EN3qZm5Y8wcm`;EagkZKE)d^LH!E
+c425cMpS>5Weyts?72lasW2?hnc&b26%Uh%>c&z5&Vzkt6~r-9i?hRfHqV_h`pycg#il-39IfpBsTE?Q5ntKWTe5wngdQp-v@c5N
+p;AKoS_wVWO6Z|hLKB<0#&M{GRu1a(nR_>ni7u^@)n2EH{X`$Tvr>P2e#7xEXktHC$G~~93C>HZ*d8@ZwgRFNJ-4HgRdV9>^SJ?K
+_h!JWl(D^Pp2%ho{zD^m;yX;xX+ui;)wTcOpg~f=PmD=*C1pjD#${&;Z>c9zlltyisrjcwXX;teDN>WwXDM~FQTYl9+~p5i^I0&l
+9;`{MWi3N&lC_jwGQJy!<67uezTJmzm0Nvm1dPp<$qzo6blGZ|ioTNrxM4Ibg)t7=5-{Pjw!i^bw3&hIK*E)!Zt6)nlkjb&jGd{^
+kvf;FK9`oZa)#2xu-ScR)67t~F741|X@{!2yw~Nh`5x?fbq!dyvK+Pw)CCGk@v*+H$U65|`Ay3oT+ukRg6~~X1;X_@U1hzkQ2L3I
+kop5k0x1Y-Ww*(4(lFli_f-#4KUWV@p?Z*dPCZB+bR%>zV$@RcK`Vh%>AKjM{|D8IbQ`FGK0$BpK7}F;O(9>Xk$xUK<DM%B>8uw4
+2L7(rf9(mZ*y|4L)<YNS`q+C>L*HOicVQIv$t%`$(g(u`1-j8O%Iv3Kaf>F?iYR9Q3K;NxpwvAq=&Y^()i|iG?1$JUc9lAyLinoE
+Qz3j+>8ZqU)+JS}W59REg5qtX0*0y(Lsfve3P4oR;}sB@ys43p1IJ<XT@=05(M)dY738K~L2eb0o60%~-&Wz<I(!?2Z_DrvYnzZI
+>T?mkJ)nG0Ulr8HjYmXwhl(03No5WLiQ0%^WMGIfzyUpS0@ZT#dD+0oCX~}sIj*{uB33Vj^MR5YR7(*}muhNDP^Zp9dClfnM{|s<
+8g+AtQ8%kxMP^G=Ypvb3W%mrK*|@kXr~mx!yN0jeHrT<|%w0^BCY;LFoRx?Dnh<o^i>cDtXSgWaU=+r6`BGe$KRc-S&SnPZ)Yj_G
+`42p!`uCYk<@FM0G_6uWS{^oDH<hhtWCoUfDwVU-dz_TpJGCNWF8)=snEzrNG}P3^{3jLsZ0vhFmHv}Goe!sr`)AbE$oCO8D_Uu6
+P86COdu{tpeDc^gKGE};Dq^oDrh7~Cy&t}sA%BQ#zREbr#^Eh)7!V2cIWKp!vX<;{<!ytY@q}4zig?D+U}J4P&hRAex}k>aco2bD
+CxW`=*u^%(R6EWn)#!HB-tkT;M^8&RYJU%`$tKtdZ4sjU-N1(4v1U6d0Q8o(ckLC9@CB66cq?8nVj+byMgQ!J<h|P4j?UZ=J9Ho1
+ec@MNlX4V7WYLQgRxIMw2rdt*Snv4v*C3u(9{!Zx@T|%ZX$!0<RKRWfbc6~|rT;=rVRt$cZPI3x@?dR<$%Hwd8};`M@I^Vw7u;Kw
+ziP10r;b-scY#9zBZulJOrSZBreYg->Ll*sSfg~Lcw%qjBgGy2BV(bekSOvv0cI!bN&QLsTDXKJ_3C$@DY)!CIGcq^)vfK6eEhWJ
+cl!Q8ly7g*or9Wh%{NZmDuTtlQe&P8c%i9E)KLX>REavOppGi|g6X=N(&}`T`JxKGP%(E=3|2guFX|Eyt|3*KFRCd&%ryz$IAR@s
+j>0!qrBS44(X2q<qb%?Rw?K-<^gp*l$mNibb34rP^F@kWLVYf)@g~>O*i*}kI8~c_O8WU+oZKr+?iD8Ys*rm{$i2$sUSV>t3b|Jl
+xmTFne?6#KGdENz<_W<h5&`RAl}I-FPb7>IE_cW_mf6lMDQLV<pm8Q6DYK?Y0Qh9vy_NKcfA40=1S2b*?T_7+=dLW}TFG3JX3gee
+jAQl<UFN+DOfVr)l3Q3!V~;cwsr8_x7Gjrrjx*;uM)oh8PwYL-n{CMwpqR80g}^B1)JrM52^LhVTtVB<AnB(%ZTypg0^<C?8V9ur
+tXBMoVozTE-R04raAIuOI-+4~4`)8h<<(4*S)cOde?B;Su;2{I9Fz99djW)ZeUJGn!viiLYy-a7z?Tc)+~gR}O|(1nW4?iN45S~Y
+=J>|Foa6L1xI@A*2dr@IV1nBZxJr7QSp}SDf;^Vb*BFjdBPtZWB91dNXX_fnw7Y;gmJR93DGQDWJ&)iHxdxegB&jqL_b<5K1GxJ}
+y$7f_4F1E|{{XoLsJAwyGT?d-Q11ciJ>Yr|xZVTQd%*P`aJ>gy?}5~NfO-#5Z@KD3^&X(!1F82B*ZUatK0>_*Qtu<KfvR_$LtE+R
+j>)ytav2#M+7=FNDGqH3hgRYo`s9$U+Lh_Zu1s6)%5?OuOk3~DwAHRmwSr}hgU*D&lCC=sHbLB``kwiWVbdJOO|#{6WdnVx-<bK@
+U_KRdXQkTAcWv+;y@TbtD(y<yPgiLt;TuP+!_QIp##Y(4+I~CuPMK@JM}Zz&cK1}h1;}Ed46RponD3B{_`m>uz=o&~4LfxRW;>+D
+Rd)ESnOH(<=CRGT^5eTQ?e)gKb$*aCva&qwR;^N0vLC}s$ypKK!Gxj}Mc_TY9$u+T;+kb8zK&FRGCeE(RYWyC=+JmIaaI<thy8>A
+embFjEop=?nm#mT{53@Kdir4L{8IvnwcDh2!ydUN7`)IlYL{w4>D(6S+>91yn&Ird65s5tys#rZJQzG$Fpc*J7mm1%60=LyOxlbY
+rf{3>Ks>ypTzN-jaS?79S!H!#i6CZ0rWvyfBWB-4ShDRZx!*JnW9~Q*Hn6z!jwBU2Prah^#Fmw0n1pXDWiCs7j>5Mkm*z#KJ%+C^
+_zy|nPrbLa?XA$f7J9hPJv=}UOFCrB%ssf{>Bwqsq?$={6Pj)>!R6<>6OiF<KrdRQ>4jb09E=wMJTbo4{H`!csRngrIZ%22vW&NA
+!CSQ8EpN6pbtce+s$&z&3w)s_3X>aTzBjX{Mh{L1CRBU9qsw0<z6&5Jny0#0N%9`YRwwcDPBo0@5){2)BquG42My2Nx}@qw)K^GS
+UmMidIgpi3IMC1{Vpo1(Nwk(Az(R}w|J$zrF%|049xXOgq1XN1zkYqNE(BP3x}LssHs%GoIRk_<F5IMY3%y-p=CW~*6c=n)c)>+o
++z}nov!rK3&jNPwX2$6O{eRC3gb8sKJ04Y^+Dj*PK?_H5bpIQLIPq15_^Juwt7g>}-AzbA!a7SAca_;awft9$5Vts?Z~T&#|Ca|;
+10NpH*qo*;Qud5bwS!Y)P>Zhui3we2?9q7Z`_96dn=^ImSYIYK<Wlo6gCk;uILA1nV3VFRLl8+r!rB(6HrSn}kb~~p3P?f5CCpF}
+Vk=hjq-&UoQY+NZvYP4<h3#mGmlw8WC6=$o$x#erS9(1Q$Ee%TTMZAmw)m!Dr*eTBtsMHvOTVv4yv^zH=^<s5ePLmN>j4{$q^lZR
+(iLdz06+UUa|2NT7a5hd+WLu`M>Z<G-LztF6$bwJe`T;In@ZCzCLkP^_ZCoFI+ORXTex5#Mx~P|>YneU)4YF>OcyWfSeMmZxDW4d
+X$p{R-jJGCNw({FZ%S3(i7v18v{ePthwXbyX+x0|>@<}1@Myp;i}p5xDJ!E}idh$L)JRRkZLo=oJx#<OKCr)D@f}U_7Wc9^nV9E`
+hcx=(c>N?QyToAi{}~4@3UKCLF#p+^l$}W?kxuFr=Tx3QqVm$|ls|DG<rQa9#5Q$!Amt|qP-5*p6)~9Fb13EM9!xzN-RsflE{a?|
+woj~<gv*H~;nME$t5PM><mJ3x`L8<i@_H-FD551rG*uBzDI#eLxTR*3O*NZr$!xNzW|J*Fn{4XYWK*B<E49@5KF<tj7-P1{;BfM0
+Jj4C#kd+EWxdV^kV*i-Gceqz0eR4G4H;_LwhU4tPPX=-s!^7d*u+oLL9{eV;#mFOZjRf_WYdSzpRp1>5Zt?1efs^nc$T|#T#dnF+
+s407g9B@qssOdnQTp3nskmABN%HPsJJYE?}ZHBhHZy&NP^K~9co{aW!W%n-C@nD+WoWfyv+(X>n6J06IJSk?LuJ~1A|7=tJ#yIH$
+Co1MHirKQ~H(%Lj=(4a-uMigOAx`C*gl`<N4nIfX8~dGOH*}lO7u`L|^4M*ir<x(<W4_lFm8_e&Q#HZ4%^ma&4A=^C=sy;e0%H(~
+k<5TFFaQPygn<E{NZmnhJDT~a1-W)kZ6US8#e<q&Jg8+iHk5&S&U!zm?8RDKGIUrnbeOHX!qy#O>n^i(huOL-Y~4|8-BE|(dedNa
+hcm%H?^x<fTf`#0xk@f7#NO}0_&n~<PrWS?B(U3gAuYuFo;xH)9C2EhCcAtV_ObWV4x@fy<NVZ`0b28uZi@OM<t__<75@LP6hz<L
+A{a5jk&tfdguIe7$dO1J?})wU&Z~m|v({=le>xS5i-6MF@;qlb;!`0twVI^X^9u*vx%IH;`ds|Llp@q<mo!`WH*Z0w{sDKNpE;pc
+5s9(8{oE`^mKk2$jLt+G&?!4eZs8c&BF*R26ziFN=A(oe%GkjS%F^sdyHLAPxm(hN@lx^D)>xaJgqDU&tkHeeW=YM*_(PkkZB{w`
+MBA}#=DamA%fe{Z^s0dh_^WoI9uDdY#|!6Q+nLok_*c35nY8K5r!17l@t$z>-iHF?uxX1vrAWj<d6B3h1C#d(>oo6CF?<%F@kmV7
+XD#SGVUvWXQExCfGtBE5-D*6uXVk08(zLDvY|!{Nea=YdJAoU&tdB3f4nGS^4Kq=xr7#y2S#;S>C`?zkLlZRZ9Be13qdWDQ6rmz1
+Pk-V*tUM4MraOc%mjsXFJkE?<K^B|sg;CCp?R&=$jB?SkNYAk5b9&DQ^vZALWf0tlUpedytQ@0USX;gdD=ve%4$jUkYfNF;HBFnA
+#4gw&EI?{la8h5+tt}`RNJwQ;h73*e93$6xfOqO(;XC)S(-XPQWV789TwL(t0l!yaFOlZvI_{8$@rk2MWsa%S9a$GKT8T@kxym@$
+Y;3h?LZ2wno#;|a-a3ja`L3_m@^dX`Wv*S%vq^-86>7m4thhYcxJz|mqRP9z0j&IDWv5)aCmhfl;i8s1jPr18LEkuNjDwXePCL|Y
+aHC-Q&Jz1F@T^Um@?mjmtv+GrC(yR7h~bRG(gIUelLmVV&n)3d{4niVQxZa-=oyiS(j|GbPe#8u309vac|ScR&OOTOVrA8|K*dV@
+AiacBoGc)WVB~+szH;gTj$xCQul~V%29m?SS*xOejY#vDlIj#ydQe*0k^>F}uy*trCXlW97pmrjo;e9AmD}DpE2?YVn>oHEnWk`u
+-k<@bS=8-W82!w|SyI9b$LdvIYx0?Of<7CR?Wcj0CQKAI)37bkNH1|!zod#m8d%wF7Q`T{1+r0`i3CRLj4Oa80n=TtMeJECGYmC`
+d0CU6@H7=Owl%!lr->>fICGxR%?Xo@4AC!q!NH=5`RGh6!BD$MvHJa5D&x&eKbU?}wqo(N^SQRx#;~9h8*k3U=qA^ZGKZyvDcA*P
+8a>L|N0V?*6aCMadRiOQYGJgBl6(Y{k16WMCJo^9@<~Rxh%`Y#n>fkv$X8am0~pUdO2L*$Ijq!(5~LTw)aZoC@Wl`y(fC@6F*RBP
+l3S#)eAU1N-%B*%oO{sB3Xz>tolK|?7o~U_3cW~CgU(aIgyOM)nsPSAML`lR0>h-<m{TZ?`{z{ei*l6xlW}1zDT;<MvqC7A7~tAW
+c?3@A)~p1dG<7m05E|uE=z_b}FG?vGaYQRlbS?G=NXTiEYUs^L+60V5bK)?;GQ9^OT~0zqYvq{}ohg^w()?|s+EOT?53L4;F$8#y
+%_^o>|KX;!3H-1@X<aY0u-RsKHVjk=Xjn~wIBE8ioiS7YCm|)ImdtjrajxC`HqsMj20{_@FY}tNGsJ^2%xd|wwBw}0_C!OD!&k^>
+#9LU&NJC7(ZZv)$abrHB&Eul#XsXN`-9CIA8*mE^nR*lxhL;L2JUbuikBG95a?(kLSuk}ij#I&B%0TopEH4re9JZcFwEu}-CZhK@
+RiP{=cQ82#F{((Fh5J!sB*If7eXtWM57HQxH0iNHc{Jy^xRIa@78yv~3=82muR&mvbX;D>XpoYPU>%j}tog!X7{`rR4=Dj26Xs%9
+1+Dx-(ob>{%1awnDUXtOG<hsk{h2`dD0~c7(NXWz+;lMdWDH_BZ<F8>yr?3;*#l<V;|%x4QOcPZ!&p}zm4eSI?Mkhf#0MUpC$br!
+VKE|ZUY8j#-Ezx7ySh+6fSF8!as)GYYQ&PM<|M=#F=tzZ@YMPw>zVCZB#BAdillAzOqFV4V%Sz68xgxl9KJsR$&;lLE-P^ht+=LB
+RB4D6I@K7+)h8uYKeG=p*pSar7m&(g^x}h3LZ%DP#+Y#Gu)|V4But$zZ1g6K{eroKvlLm<4uuN|oMw{5nV@4NbR;BR*3`jYY(#+j
+p+&MQfkFtyPEl(YaD>i1(M{WW+^NJ;D>e(;Nfa}ztB;t1!<`RxQup-~zF-xbQg`jNVa~U`@Y}8lI)Vw2H&_rI_(a4D{(pruhSffA
+CM%0g)peobw2)3HMVcDX;U~Ckr-nkwfp$X@b^>Qo?5L0(9EyIUZdee}QQbr32r>@7CPKM&lv$vdBOVx1i%)VzBgOYMMl7Y5KsYzc
+p${6EH^ylsagC{LC}e1S8e#X!G1?cBn(#@(ks?-p3ltd>EQL;1-JS}SCTpq7Xhh&njnN;~DmDn<D^j-LdV?J#5Skl;UD&yZ#(;qV
+A+P)HGcTTMv>v6QJjgzX1GiVKbE*`O*RUHEDaS~7+*HzybXP6&c<~9ee^l1O$|H6?sU|6x1x9M~D**?gWB0Dla!eMlCOFF=D_A@V
+9z}A6R2%3wIFN><N=c#q4<2!v0xMksJGXRjC?XISW8AD1FBID%BY7n=MLNSE6U?Y*;p=k4#515S0HOw!Wv~qO034=(O8w{vCsiZn
+nnT1vqe)GYKJH1^<z6QZ9PW+hM(YX7v79TJ5gW&Z38=K0T7DAUMC5z-+~nzp$`J^FM3B+DQBYZl`f2h;h6kbq$1$HVE+(Q8LrDqc
+P%BM(sL`#c*0EYDJold@Xy(M`SVU=iLPOWjgh{pODRx-Jw>4Z*YYeSKZd9Y$2G1QxhLbwc$UX$0KmI1`fKArpI}yPT8&C9!3)ajo
+(ij|vd=HJrz6#N5H1RlQhG6s4>50Wwp;vOo6Q>7;kQk?mi%8(fUIoq+49mKO5J$(+z>O20Cxx&Im#GB~d(Is`nJ|RbgzTqvmBI-X
+2sPInrol5XK8<w8;0RqD)ojQ!x?|A(F*U^2DhI*rC+3SP2Q&7+WVop(P|40pnvdyYh++MhxM2!!fuzp#Re_c+SI_jsB6g_lTol3?
+aHxz~Ty4T7n5P>`sx}rt;{$_6Co0_)0XgVI#47W78A38Ms%DaJ7S_&KGmk5Kftqqqn#^(;e2Psa;^fX;9h*yw4ml9!ILSWM`39Ac
+pgCpAS+ct*5&}b_?UQ1J0@kw13o8maW=c)20iXj}ER{Vcma;Tg$izw83=hd29^_-9VnNMnS3>^a&k)<4TsS@Y%q+49Cz~=>_o`7w
+e0O6Ls#!FW7j+(@k7`mI<2C!8F)LaHky18-_%@Gl&;>lzF{{M9ZW+jgO|ySy<puC3znSW;i%n{dSot`@@e`%@@rut$BdMnlt;SSA
+PSPe^#07;OU~s;heiRY%<^wl@53>|Q8#qR%rl~hjdS^96KQDrS#+yZWo%Njs@q6ol)l_bJY{dY=B$~kP=$?W+Lj6-k;kdEU^PNz4
+$gCzb6m?@d51(>6i&5e*4T&{uYPySZ4?%t>7(0ioM`@veTg}E>l=DlxoN^FjaR$>=%WP1+K7JIvyrI}v*M4K1Wq3K_j0cm8K{)3~
+Bt+a9OSQI$DK(j3bI}pi<MXVkaz?@e>gA)+X_^+Mi+aQXzn!H<4&1K<Q~CuW&LSCoCJSY9zzn!J%X-ejLI@FFx1Lyip<>>o%s_Un
+!U57)CkE5F-ZjF}PNmQ&zo{Ik^o^K;M|w*$y&+oYM9Mm3J`XgHxD6K4+1f!m-UfsIp{<<pMp&~rO^{x!GN}nBtRuBy&RQ2wj|XY6
+_5f=ZY9_#)M0&HscK{%;fQutz#ApAHcxuQDDVi>Ie>+m)Tg`-`A%i|_>d8Ee4=C`&D9+9@lbMQU4tXe}{81XyP6)^2aJ*?5-(a-`
+KfF$dW8E|{)>=3Q!sn-t!vQr%EgRCy&eU@HJCzO-znEhgpV%lOrgVgdcx@r^TZD+67Eo_xcoFZ2mwJv^;gIRwNj6+P2~@)t0Z_c;
+<g8$&SJbI3V-wA2d(lLKCLwy6a3k&}`7~2Y%~SOCLJX0zusPB*+EAUEvOd|atLcd|{UQT@Gd2H&wMZiQxIFgM)DNO44NaK^Qrhxn
+YC8A3Y}Pi5)Wtq27v3CZRT&>MN0z|Cv0!AhE+ee39L4?)ukopMJ@kDvcyWD;5!(%zZwD-*pns?laUjz;8h4nsAY`+83DyZGm@<@Y
+qBTMusTBG84rzKXEjfs2n|@+dK3v!A=*4Ha4wQEsufZ%d!|Gu(9gw7Gp2`G}rV^5f{wGTBS3KRf9_AxQff=54Q(5(QxR-&Af@a=S
+wA6~N2FS|eldXw&dO>1$<#doxg;K#(W}%f(!{RNEP+h?ar)*h3f;H14cHmCZqg@S!mRgU(StJO@usb%1l?jk>Ox^etjdk%Qz?Dot
+mBf-IDy${OMx=AdS4=46nBQk%j2LHTWegbb<^KT<0xLPQgcZ2sd~zi((4cq~2C@#KU;vd}NlD%d((7bcIi#dtaL5TeJ3%x#z+Cny
+vk4~3Cv2#51TsZW2<ExKSBq*b<A-A6VEKcn$q(jOp?Lg^xljVjO_utPv6Ymj;-C0t3sx*rC@E!!Bb3mqqh@39?PW%rE|TN%liI-l
+8n0}VB@4KqUY=WP(<TY&z)@l)l=$eTW-%OsjYf4Dj_`A$u=>fwnkIKOv{JE@of(oum2lnynbxQTqu8{eUb7$JL|C*7U|W194r!1H
+l_0g;Va@fxaikW=?N9WJC4hQn23@0Gn_FQnl!KoAtasB`!t|@jNo=2qLEN2Vq*~yT2X+zz>?G9U;~x=HqeJaev>u=Gx1$Y<XyF#X
+saG>gY%(^gRKd?G51+taSzl236${{2brLoh<IfOlB#oos<4059P*;wwC-!t>+aA?z&EP_j-AH50rrx4Ke0Pnap7tGzDu=5fOB~%W
+ga4`2VXMb*I)YtV*n~j8^$WaPh}Xjc+lAoJJbcn{U>^QxBqjTz;XpZwpmMPf8h$Ow)+3J!+A#nx{}oW21Q$@Agci9#2`)*ADk~Q$
+?>R08dp{^65Q~lY=F^-A$V=8hnQX)hpFWtfc6V4rQ{}y1;`*tG5|^xEiYQ&@00f<bp{R(mK+^dcn$Dvk1~G_19AXfM7{nmz93Jms
+svPohv9sQyN>C}e1bLS_>k_!mDniv+eMy~l9#_4`YY@b15WG}_AXWn^VZfz^vxkMAqfsZ`umC<R03J!AK>LvhxD1BI@8`R~goY#?
+(~#uu3!TN&f+0VCGv22@eKZaaIa?xn;Vfyg`mZ$P{417?|3>2TunU|eQV|vZZuAcse~Ac(8t^%m^-!>yNE3J-Abh6!F_x1BNCo~z
+(SM^#{0$`?RumViEySv3MRii5s`*jHR}@pK=!)V@^(olJ&WZNYfnx{?yBw^riFb1c(+a!$qQH$)XJRecc_=&TWWu30`?De(^<I<H
+P0nVbn71Ceno=Q+TP7Ljhd<Ln{U}$mGl-^Q`FG<Om>frvwU@FwNhH#$yO_|6w`I41Oz41V{1P5U>ep7`;Ukira4pB4UGRF?R70d0
+){W-aQDtbpDM!prWk$9wQfddOEf!fj=xnk4+DX|KVYZXBqa@o-a9hM&A~aRHPMosSjtN2(@WK9xbMH*xI<FS`!Wp{@cSQjc$C}C+
+Bo25}@M)}&*CNah@q4AzQ#R})wLuZ5TH&os;ye2FHjSAofM*S&s?=hVg692L&cNMI8Y>&^AUuGfAkY-FUY%I+NkFqajqd?goMki&
+8iOpU@Hp91(jZ6|Xw-sfLS2x3=z?ka=EA=9p<`nDmtxQHYCA<XQXEn^skS`29*br<lknJX?;zZ%!sPr|ka1Sg>I_E>@(XMJ{==sa
+q&F^&VSN4bs1nR#M}-Em?jkNX0SNdRV3$PcuQ@&1SL{!*V)|*EfoSAVeUo&@CbWj=NCIn8-A5i9;(85WU8HFKcM&z{0!u4zNZY=^
+0`?ojqZbly9W_~`*Lq_b(_?r<85FShCX?o7@I*Jc)JPg+?2WB8dcE;K!I>9q2^IC;J89W1nJy*q$P@e|{@}Y{AScLpX;$xT+c?<*
+qJT3TEcre<q#`#5q%}XIY&B}K&m3v~Lnd6M7kaauZQVvQ`1E9>s5gl%<i`lNUYUuyuI5)KF$MMMz6)#X8pGHeo0I0Ms2ld7>b<zm
+`lvYPk>F>E&OUrLIv5SRG#BWkK7XK}uOH~^BfWh4WOO>e{;t>IC^da>l{%^4C{gWWEb2Gp`2Ca7PJiT5zToxKN0jwDKzv{jUE?=^
+!Ou5*eWOI5zkH^*Usc?1`1pddK2Y43FCV#pUNM{!(D1_RF43W-Mex~poBTW}X>#DJ^W3Cg>E+iC0)mV0(oC#teCCR^(_g;=;I|K`
+#K&Kw0|dMp%Bxr>weT>Fpy4EqE!Pt;!3l3Ro*K67zrdyJsmu|nx!-_~-=ZQX0esM6^NE{cs)_Uo82F?cKa3S?QI*+I(K!6i1|f)c
+`qxiD*_Ypi(71+C?c1eDwh~{=m^=7XU26{@HC3&bmuk!6(fZYB^a4$LV4qNbGv4rGW4%lK5lvV^{vOIii|UFQ49SjRcFqE3C{m74
+J`^c7OrAmGjj_C5<2aFK)|;5h#2SY?rApL5P?WJi7>a6j@REk>Z)!j(*?RxpHrhpX>Slz)l`9KpEYsN5Zgw=~OhVZNxmvcP`6mXG
+1jAPGPj8J+jYcb+SjA6=#^ycs3QZ@Ytq0u-tSwb_>n7F)2S^!H-@g3@@%0(^yU-o2kd31a`R1XXb4P#}^#9#4dfWBJeNW1ntBw?#
+<K>4BeDRo`FZ6t+=Nmml`NW4k;<;{$xVL9WqC?VWd&Db}@K=@K(?=EfTnV2){3O8_4dP2I5)oe`*iTE)xxej8v<u?b{Uu3@;-&re
+63BRozsD2qPt-|&{P0|HPf#qybkd(csH@<8d%9iwP{?MEy>X|D?V8kAbl4&H1!>Wg;gCw}8!+bajsN#C=b+LLsq{k#O_Y9UBr{2d
+ubc^q<y&X?^fW^}ag^|Llu$}|DKT}jBuZwG|H*bFGk$$-b-ukeAqIfV=p{_X(|0msom3;ZZ;XEe;$yP4FDKrE@J?p3uYU2oQvNeN
+{AxhYlY#1834ES*5<UD}>5^%;-d{f?FxtoYAl^m0rDsadOxdS-N@LI0;@i*L_!7WQ#(pj0@&85S>sCKuuh)=9gr?8WF>sW)letB$
+cl+vD+KiVM=fG!4=5-~1{&`}Ji>P_ekWE~uJw@Wz2vWq5Qa~p&eXa-NWr?8N!O82I`I8=u6Z^A0_%e-rdA^HYEhIac+0XDGq~p9+
+5{3k?TfYxooy`1a4AjXi;u7`c+ATF<ONYINW<Ne1YF=Xb*Hhi653d$RPuMq(tEf4z94(_hUHuHXuO1SjO1v;M?5DQR`^i(|A)e`3
+y6y@QXw%$%&i_^HT5$&;FKYR_aVS0dG_g)7nRH@IGc&=y!uJ*|nLn!k&u5T$1whvZft`%|obcV%%yvm|FWp80?dLr$EcuK;+Seb+
+jGv!o+-0rZs=s>7e<GkFg8N7~TkqoRr#vnBzQ4o(oy=xevizLaKK@a0{z?V8lkr|F=3dm)rS^Y9Ti-t)`20sW{e}MRWc+wn?CZYW
+!9JleJvY|=X?*XUknC2gBa-3u==!tD^-JU&GT$GXKIz1r%zb=Jd|7pVzU&v3ptw>MC47Za^s^fEjXQegY_a||=t`2#=l#0JOSG35
+Pdk~1pV92I%Fb&h(9x*>>G@fAC-Y;M1b5kdcfQogY+s|_cQTLrrm7;glcMmYvEf;we;vtv`}rg*YgsRi&us3P^S@F7NDTh3OZYiT
+*va01`1o;RbZdI6OIfMtG-vL{d30BPEUYc=hOo#8dun_?-Z-s{T;In9dHKvE%3e*3(~^q7M~AOdEv&7%bS9I9ZFH(5d+NZ{#gq+h
+cFMRgAAU6=P%6V|8iwCab5f|$sZ0LQLkE?J5@O#yN%3H@g^O532MM1Bx0lXl<8I8T<%_M+DcuH(g*jSSt2uq}?x*@FQbuJ?pi|?B
+c!1BAtYZNW&cu!foP=&oC)U!MQe6^w{UwRlU$W|dh~IxXFn;OB(}>kY75hsy5oY`n?~PyjAskK+kJ1SKrLh}t{F3GrWn{J(*Ys6W
+nRURMga6~~U|_8*U))*jF5&$l&Gg?y^-{<)l>btx$apA%bH8$|RrQEl<50f7mJz?bTz8Z_U^x=c^y_O&|LwI2e}CN+L(c+wytcbL
+caZ;*J6ZX!F*GHGoW$>RyCi(=^yr!H-=FyNA4&Y>wdngRy8FLz7wd$*^rsKW8J_gU%kxfQmya(a_bD@e`Xe*j&#!Ii-@V(C_57>5
+PH?-Y`vmO%488Q{4}YZizgoqRQgxT5KE=8HwPNnC?nkN9x7Q&uTJZSw!>d+E5`7vbE`2sPmPs1L#!-PU4Nmb+&VQCuTQ6|xmsfW2
+VejJyQ#7H4JB2TnrI_g)v@JGLlnnj%(>4D(zWteYkYve!T(R3re|@b&^p|(be;ps3jVxRU*OstnmS?}W%++)r*yi%qT^ZftbmZ8!
+$?u&ttj^J^xpvl;z2qq44J=`F3oFY~SxVk4uvhr;DZh{Fx)M=XJ?hu0H^X@e+!%p>(QXe#%SWQ{w_JE>NdY4Xp%Md=zbPWOnp&%A
+Kt&_u-VS~khuM`EShmqC(x+upf+a40+QDkeZ!6#ZzP3@#xgF4-58HcG(46Yyz^rIM#g!NZt4AAmce4v?ZGAU-Iomhq0op_pgEch-
+_K5QYm`Yhw5o^nvS*YN22FM${=hxO!LMuyZ;c7ZX6qoTBz<Csx7ns}NySd_Il39K=DEfgxQ_q22(;T73g4xqDwdu}Xt|oSX+PUs>
+O)uTd+`6S?<uyDmp%xGHRROZ2&-5B~V5H3%8JU$c=Ww(n>l1AJU&#NQ=dSL6yrNI_wSx!b$Wi9i78skOEC8^g=4IxA`yJS!T5%h3
+)Q?KYE#S$P8kV_rHpskjaXWgxM(VVO-{KPIV5qBoK%O~_#|-d5b5w8U5~8RqpHN0Q>r@4rAG*|Efc%}i!4lN3=K3vI%~$RNRXU3r
+;y=~F!;M&JR}MxqxBR_jus)Lx*9di|B9V&VG6iOUH@0-k&9{K`mB&U+@7c)eB0ww^&`WV7760967e=P$ii)CPMbgx>^skpC0`p<h
+nvg_&&cs)uyhyr0y6l|Np(a~9kd{%bw2`WTh_#Iqi^N}B>o$mWcx^$_UGOG+P=P%{97?y*QN8>mAl?I&l|gz!erV&`0ijTJSDtVm
+<?xa8yV1`9<EU_%g@P|V&?}G7B~-Dw5c<~9jmd#iK%)f(gixHPuq_yuXoDySZON{!4PTnS=Uf%)Trj7(yr)_0VV-D=iYKty2O+k+
+XU&COGCucIW(k&nbeN)b$2oIhZKgIl`qtT6OlkptjtG$sHQ!})pgM#ednv3N!2Q$`&9i|wA{{2}Tdr-Es=!2h3$*0s3Ss3Xgcy?#
+Zsi2u*$OTb6%~NudT9@U*vxKv?lAF8T^ME=Yso9pt;bhm(@f`u2iSjQfQp8Dg$YX;5Kd;wM3|e-gcu6cE|N-snk8WYGHp^fY)s;I
+O7R_Xhf2tU3P<SRED!<di0ikEhumu7GLoC<NpozCM%L7R?*kr-PLD}sja%h2uqH6TwJ2_>)WBsNW|asf4hWbfJ;hiVft%S%M@hB7
+E-dE+!PMmt&3Wom5uw@DT>us@@R+hiiCIrbpn|TZk`;AlcqqW2wDO3izVi@bavyCRktT%SEXV^~zCZ&AX{zzP97|Y00^zQvBd!L^
+z8}&7XjJ-^YXJG{izVvA^o;p^1gB!%0uMlI5tbtv4`96o?GWZ#@Q6gM5loh7<Z?l1L=C;{oo(B;7Oxq=4CPiYI}&OWNyCGZh_YT9
+nY-x+$niWffeMJ^P$XM{?^cM6Xh_k*5w-}Z$>|B|QULV|qo=pr7bMm(5<qT!X9>l_cbafTUy4q%N_v8oJ<S~aKQrg<FEb6ToiVp1
+yA2+MknbeXlBHi-IGDuOcP<Lo=O2tg{?_uHX}~p|3XOp47D&Z57<(y})IJs6&P^a0Tp$3|PP1;25tW0$iLhPpKZfqJdmTW}Gjl?3
+NHYboY>^RT9;~=tl8abvEgV3E$9zOmhljYFrv`0w#ahc4>AyUriVS>&e)N#XcwOFdRwkk!tW7{>6K>P0NHwaZw<4VGw3s3IE~IQA
+Lmh@cP&RJrF-MAWG~cq!CLp(ZU?xaBa7;(;t&GT;kBQ@%Gu;*Xb~=)_tpl!z8mfA!TVQt)$aqLWYZ>1xj7|><#J)jP_qrm9%!b>M
+^@Yj{u>pK}D`=GReaW)s-d=+Q17DEL0w5_{fl%&Ukp6>6nyug)hidslnhIXY$f%TIeGzQ5l9E`B%*=&a{D4&e>1j$MgFWZ-ISd*g
+^@}fpfuSs9wBzAt$t1><CekaXbvs;*?dCT&-#`HcgZffDrif;-aU3XNf}!k^|Mw2Gj+$Bq!Y&TU9mQ?j-KkZ;=J5j-bj-_Z33oUH
+Ll9MwM^wTgf(od~G8oT5MIt0w6=vS`*p4%(mWMoeAjsLK2#1XCGJmNtM5Jl@o)x<VM-lSbVn27phKDNXA_Tj~ca}kA+yy=hZ?<$!
+<h15ikt_qrd5TOz4O5h|v=3wUU@B=yOizO>T!-3Pjwy^f78vF(0f}v#B}?~E7Oh#qqIOzJeu|J(snB&lB5I|+%|Vne&|6FCdKcu9
+XJvuwFoB>d`8+lWy-`zq?g4tQLTxrZ_tsz8o@exGJd9zu(<9kdq!l2us9{89w~B<;F01P@*eWH6$HbLpKnU7<C6^wgjSI#c99*)(
+1aS+A!G%!MNRqJd$%{Ng0n~hqi|G-w1Wn@zh3Pr>FvXxXK6AvJwOf*)go-j0zwyGh?rj*;--@1b%L6{fcEHU-&;QPR$*i%^YNrgX
+(~%x<=PUqNl%|(j<WZH`s?7|+@Up}-yX0OBly<RHoxxMW64i*R`@n;I`jJ^+?TXYBZoicVtfbRL3~7F)NRvDI-VuuZuBx^S$6#uX
+A5K<sTScm@Fi=2|retf|UBj19o(daViv>8IY5orI4R)UZZe)*D4s+9Ym2(lm3OkqtyO!TI@hrFI%%yQR96K{xjWtCpOb)#=&78ak
+XSsCXMJhYSZX7`;Bpezm5wgMn_*X)GOndD@91yA6%!jsCcVqLM6!*afxoBu+u|4Hx9~$DN!!`P-Z1EPx9+viG8+!Y2wCI7iR>CW4
+X{ff*c+Rdz7~!rA@GBNQ-?_`7FlTPzZ~+c3M3%CLi!^JfEKHRgWxo|HOb=5rNh*lsvA}|GX2LU;O1$>c5Ug;Z(TfXLQZ~4Qf!V_Y
+mgx*=EA!Wx_Nk%fg9@8k3=0ND7()>hiM$apH<uB9I_Gig5VvCleW7%`1*O1yK^KMuWvF1((E!ZI+31NykI09(m8GuF6ipg7B!k7v
+CYgI;x57bnxe2}e`Ib>mucnSsPHkb`f9Wjgl@ga>;h}6Gdd-&I=QE4`k*14e6Mi4hU>kmJTU5<*%3V+@7P?d-DQIPw5-7t>N9BP2
+v-1Fti}GhSV)*9)P>_9&_=UAHss{`PRoVcGZ_iVixDSF7`yeQ>4}!AzASj6sf-?IcD6tQMviKk<DIWwS_Cb)%X2j`2!Ue-Y!>4JM
+7rLr;AC0;(rsq37Ka5(++6}nh4X}3uoZWz6Cm?M-JQ@uOX;4UmLjq?fq#&;0h;eHL_Hq{36iRb(cjMFhqtT&KIH!$Vk73Sw+97yN
+DyvB$O|HOlw?=d24XMU{w%Ip_IJgEW*U&RHc9G4#Icn_Lt|p$c*`>-#`RAyC(Q4@#yYAp0_S~`IoQPMhv*Em(9U|4(*?KKAV{aeq
+yS<kBfuCD^PdLw*Lm#bFKHl|J?)oZseNDQ)DqUaWuCH>}*QD#Ks_U!DZBCbFcht%E)=YP_y&_IzuV~Gb2XAS&um(b0MZYuvvxT{t
+(acOB6q*@gCRp#jV`p9u{QiKfk1kTe{CR2uS8HSB3?A_9yJ9l9nYxEnv#rh6WngJ5`(Uv<OZMjG8Z9_!W2-#y@OuE$FX>WyOp|eE
+#co2WDdJ|YL!|JaUzg5Ay;k5CFZ!$^!}~C0smO;J;0>>Qa7gX29%kkY3uvaeJ(=4!t_9s2os=^ofp`zv3UpAQf>L%E=cu@}>*_b_
+LB9o-&gtq5P8ekA!XCoHR9v+hdB423V9jDh1VjHxFa$i!h9`uTd~D=n&i}r16loy%m`Q>qe~f2Rko?cgR{XhMs9+!e`|u;g-hL0$
+KlpbHPxKY`W;VwCX<#DdLAuUuk85%dZ8G4w_l&iD-y)5mD$a=RU0g<UVIF{pe`Jn<-BuArjb~6bTSZC2SjpUSQ27T9HCO@s;oKYj
+^aevHX$AD2xdpmg1>_-x_@1)UV0LGEz_SFeHi2cda?Z$v{@BV;Gd!bJ;mUjNy}5Cx<!YRj+RRFAW~Gj>Qd?N5!>rV1R_X{VwG}J1
+nUzx2a^$VtBP!JH;fU;f7_ot3LXy>E0$nT|7pWR5l^F$9kb0y)X)2;#Q`Jg{#s#6CnzMD`3wuTbV5`nn2HtzVHMLC+DLg*h5mf6A
+F7j5KVf7uR$1*>F;1=}5JJ{L2hXaToGvIE_cq}m<eUJNxG=qSC7cOBgy#)Sxz#ol8s0QKKcc=UVr^3|r@RsVjcj)^c5BJ7VmO7XI
+_X_J^L_-U>p|INEUZU&es*UkN-$8_zRr`*pkve<|>UKQpYK!W4m_<wJKdIR+$klqdW9J_hQ5_AO6ou=WBl;kDjDK_fmxj~n!}Ps{
+thfBT#c#&<9uPf$;OK|D|1*0qByG$likfU3IE7j}e&m;SX&f6KJ@@oH7{?jQcVNir5jI}e^n%ByXG+hlvW7pW2ezl~=&{)x-!Y9d
+uxNIi+6H2jiUytI)NBpYu3P&0!M5{{;lmm>`(Y{Sm;~T4yeJ*R(`n6H@+m4^s{z$&K(%6js8Xu|)oOrR4UDz&n+i9nw`@#Ve5qoK
+`Hmht+-e@MJ*;h@oU49^xq>w=#c%2BhZsvnt;GK-3`nz=F-QEb{zZ=2si25|Fr!`wljUfNvVilkJbV<{?DT-W5aG3xb8aOpuRIA6
+cd^SxNyq@?mGA81wbGXg!%RoyNQ%v5v|4OkB^lUmi;b0JXoV&XOE}bu#t@@Y_O{EByD%;1o?>eD52Eg+Sl4i8|D#cLEH~z9mtAvJ
+vNR9FM|!<bKDxwPR|$?JEoW@9*REUq+#~K*x&2~~UzHr?hQ<Idj^ZgyoP@C#FewO0*jZRu;!67u6IWtTRjN>Ls-n5TLs-UNuotii
+|I5-BLbDV359NS8m~rj-<2$lXwL3E@xEunUYPVugX)2=Xh?_AV{s{@r<D+(X7Dh+~;1{xzM>9S4F)abrjg4-A0W?k*xiG7+C&_AB
+f_)Bwn@K?xJ~<Wk6U5~i-dM$p>dTeMJU+6D=WVs0v=nJKmGq1Y9+4VOP-#wuI^rKpmRF%MRnkP9+3d00td88U>+_AUPnT^gI#^kr
+wQwGpNQ`V<Or@}sF%Bs;!iL_v&KT3xb}1I0jr+h;ic@N)-JrnApUaw5BL#1(2g)+9ic7opR@vya*dS(`jo!O#Y_q96={DhLSq#L*
+6R}d}=-93Jfy11)1^+5(d$Tbb<&7J#S7821(G<H;ih@G-aGVk5^4vg733A;67r)y8u`cY?agO^3G3nO8M5&Q+;19Wx3Y<c=#BPr_
+GOsD(Os0CzS|b+|pzO#d&CkeI^(+rw(;_?Nuz%MyzA5|UzZsQ!L}Ez!(Ks?-8}$o4U+MWq&u`X27qg_mHytW6=0*IVvw{_pC&679
+*cs1A7I`+iN0#tPZ8zc39KN7vXk?M^jW^EPSKjO@2XF2j+h18r6cWj$jcrZX{xK_PmT{4xna1{i`*6@vbtH+krlzd?_c(b9L(Q;~
+45vM97`=e~4QhOw8sCP|IUKZT8?Q<D>9q+zzc%5Q*Czb>+JxU;oAB4yCj9NS34ecG!X}?2eO;0N?3%xG*L?bC*ZiY)&F6o1%|B|_
+eEDbB{G)cw*MD}+KWf)}`)Akuqjt@&|LmIm3IAW`;AC$3aDg0d87-X^&3yGl3r=%}@SkXWO${m25SL6FYW^F|vfdJmx0LiPC4Eat
+-%`@I#&4-cQP0k8njPUN>@)^S$8BxH=+F$uauTsrF8g_aRT#{KTWKdA1UFUbU?-#lgXn40JRZ`4SBkV7OWVrKQGR4U@QX5T_$@SK
+*o_-d>!#*dNOpdbr_B|5E=4<SKNH*L%7ro5HEv}*>!;A1XUhwIns;AacIvT{ua)t4tMoET_EZD=NYCRTj{6ttf-SjLW@Wvqlo$I9
+>p#g_zEC;r?C!5sD>M5;<n%|-_A<6!?lAyvWtP^91^lrdj8zBgp3lQ?Wwv|aVtamHvCo&Y`8QKt$QJe=0Q+F=<q&6Y=<5q+PAab6
+FN60>SFKPPgJ(qJLx5GK9T6SMO^0^``l*MYanRqDuCfR<cTan%2VCs8>2cEs{oT@Zx_UevQR(V`?;bQK!Fu6tX*^JgXS^xjfKw&I
+r{|V^qKnJqk@As#&we=B-(`Aj!maYe^yv4N-{<BMo{<rf@~OCjw}3^<3B9KHXHMniCGZXoiKyt*0uh@T`#%w9niK_JW$7gsy5d6b
+_}4?W($aiz{Fym%sg|Wx{NpbAIBI#Ov+{7M9aq0)&9PDPVkvT_tUv;i$B;aR<S``r%~B2cKh=T%->Lsp5B#stZ&V(y#imqlAFuG%
+vzC`e+BdOb$H*}r#6_D#c;<?|8a1+WlcTd!`A;!(mD{jFY@)&`*W$(FwB-iM4HaBOI5yDB=Pn#xg~hV09p<!WyxzOCR=D`?MB$Vq
+$0s+CVQcg1GUde251=PNM@WhwUIY>Zv#?9yYuk0P*8RW>(hWX%z{}T;UY$nm^Q>dQaV8U^!w0Jx#kIXzIV%`&?E@RSa(qz*KQ2|G
+c<+u$JsF$JTybdK-a0?no@~q}g6Y{~YvmjDE{+-O2|wgz=zTG597G6>s)wN{=SgUXk2*XFu3Nrujc4!(B_aI|>i6Dv-wRkBoW~L{
+Oi3K2oCO?V@ZvMQIO?UM67XlHUSfFGIG{nTQ})GmhkRwH8w>k!CGH^gkp@L}a${#RhBb@K0y}ygl6#0O=z16GMYLH8YA1?qt76;n
+V%uD7TNm4wV%t(|J1mwmTbqshkS;dGh`lfg8{IaFU4Q0`=b?zQ7xvh9H%75Mk>gIh-d;S3o5IHeJ=W%<t-XUYrt=wi8@mE*SXj<Q
+u_2GO(QJ)zab^`@2|f%gPTU9LY2T*ze6Z%X|L4uYua8*0U#+%gbeM&g?WgX>dYriC%6Xi-#O?FV_Hkw}O?M@RjQfYr##DWe#Buc9
+O_mj<+xf0}8+)>{qks-cao1eC_gk1y4uk7YLTdEw#)~>j<fJ;z-1!U_xWW`iFGUVidHdpC!i;S6^!v|8)k55;fZh}2=#;ww^$0yG
+q`QkB72bFnRF5#ELd+LXq>>!J7<;rANgAHCGeiM3bQhkE=y?9dTCLnfg^YglY0~qYq@)%`u)|`K<?EC+jbF)O^fQk%_K|);QnjBY
+=0>8t@62b`)}ptOyLsfdTreR%pqJv>oq)mFfIYPm|MT-;y+X1<mZToXJlgjVUs-SNj*x<&dNyLJTt!Vl>2}{|R}~wGIpMYCh6<s2
+yvcd@wokQtQ}j2sdT-Y_&7(E3H;)XeJF%Cx=if8i#=;A(Pg0g&OH^mlr*P!nxaf)$ie$FGacSn)&vOb&epVp7Ex0{Y$Y_Bkxga=q
+<Bn%r%UrnvA?LfQ{K>s*<Acg?AByaU=m=rBOWgcv$PQqzxrc8#1og9w4WoTb@>ljgLtNlG;n-r4*k98iwX){XUNsJ3ENBXBlID3-
+n>ZU1o{*5Y3ukQ{sZx*98+TeNmREMLv_TrdoW=qZy}LE)1>9$wFB}@KDwBK5yvJ#;1w2vY=8G-vSkw!T7TRjh=@sJE!9M+Ak?0H!
+cb7&Tqc!#P1X!q>D|_uyI#MPXd-W5YNl?Cvz<LP~w}A&@s%O{M0{@GT)_P0af&%JOcM*&TnR64AxFrIU+7I$VCG;j#LN6heP~)2S
+)V7&Ju+}u%aAEzTWRZU5g#238+4!p?ZMW~Oc-}X$yl<ksZxVUy4K;Gb8qf}X3C5dRAR-+xGV6Kbw53CYT@UH69w*m&+ndvnv;`8Q
+It-#Z3=(xX$|=^Zx8iJ}JM=UvEZ)vAyII@mLbJjNv_KeiLFr5<3H-c`>hpHDh_~e!DAMN^)cKB2P3xCUPvOd??jvF&67_MOsTc{e
+x}xPeXxXS|ZXMqOg}S5d0_b~`=1>sT#K*DrM5!d2v_x#_K+}oDWJ`}pPL!utl$xNrXNl5!c@Jk3iSYZ4$$hXS6iD0_ULSig08tMv
+xjz^4VBtJ2i88xV&s|<=RyXz{hS6S4i9wC}UP-FTSnO4)$bh7~I}v)$>$l!6`g;w9{wVdylQeY&#asuzgjC`kO=xgq(9L30)>$3d
+;yrxUbHnIFMDKJ;Qw9zeaX=z6!7WE-Eax*xG7R;o6s0uY^z`Iwhx?A>D7z||QI>jcX+x?Q-GU0;0>P@X)YB(<9eh%WAxrv?d&=Kz
+Ezg}UERRbZ#&9w$avFh@b!ni5o9u|ox(Sx;wplW}Nlxsw_wncXZqL=5sya~_h8b_^`OlDk^>d_O3DU3PNdMb&NPing`iDeS@{F@N
+OTFOM@s{Wa46ro3)-x0K9+F+zP$}w}wH3_&`-9Wbmc}3-PO_GPC*!r8<y(8s!XfEDu{_&>7+k}l;+lq4I09+9KPc3+=eO>Pgw34P
+o3rf1StCp9-rDR&nmV#Dw`gAC`3|Je7842w&PU67u;j1ec1`@?c#daW<jgSV#$H;SvuUku&rJXr)a@TTAvvGsJg9ncP7^$bK+${2
+LjP{uTh}u#!?N?<c4gl$p<wwqe?-N(3uj6LzAO|m08;IeAvxd(FNLuTGH{4>PwgXVTXnod+J>q_6l9kD*cXjB)(=%jXb#SJ#@R?(
+-IL5RsoE3!hr=}k>YaGmg7A1ylhbeF@P^bh8%-qj!}7ST8)<WW?I0kQoix;yHAP$nCj3wvCMQw`Y<@YaZ#hAf=e$A+mt{(Q1EK<V
+OL~@*ELT?{yReroTy#ygE}YbC91N|t=h++XFB}OITvSz8Q|GR1N?X76X+jz=v*;`x38ZFI&o0sX@qWW<-8}?~L;=6V(Zu8{<EY?~
+zQ?abUo?*ugft2HjGH)0Hr85j&|zA&7Iva-r*)y;cosq%j;2uySA<3iSQCo4jH(7^S_@K62GywI{9VC}VmbvtV4*@nX64WHXMu@}
+@ljHAijSiLGbM)$D4+SpRl<NengiWfh@d(aQqjnfa+)FU;M*j9)i4X;>mavPa-tUT6=%GtJ0wX~6GD;-8RUtpHyd=jhAIJ!Dgt`D
+;WyzW$OJ+N1(|3pHB?CzX|<wQZgoZXp~U4}OwEu3f{m*0qFMRHcB+vOi5kvvT2g(<*;}@6Z`cq~*vXW8zFnx?y3jDB5_X+b&7Nb(
+STjwPJ;f%7I!<pmeMnrKzF@EIsm(DZVJ-=;{BTeW&8rOsWgQW0UB8D-tEogfz$_<P(bgFfp*oYQYOLHaq{gC;K8bx9bk$0JcNEfg
+f~%1X5awm}_Z_AQVr%1V>IdOJPttAS1|*`Y@LcCW*ilLkl7M-a>sho{6C$q_^ZfSKCftxRXq={*5c5h<5*7tzLZ3Aj@Ci9AvLy<-
+NQ2|f(}ML-ZgP*|j^#iPT{#j{csa`3#GEp2%xTI+4J6#sP_taZlo~Z{Jflz&f@YcIoBASwPfRYWZ1R0xCxK^eVj*UoWSM8jN>Hd@
+Ma<Wu&ZBvU0}Hu~aR;uBE#qIaYJ4b69LZyx56%6F1#`bM=050rG`-Uq2U$!0m#97yM}6eOx4JcTr%=KfwNr<t^oW7WW#hu2Pg4I_
+rk|%g`pTkM$GFT&in9`Dl)yokChb1_ZbCOFnlmx-(YW6vLFnv+)h09<u{Tjbn-lGZ5=S~wuB#k$0*i+Gstr@NVZ^^w7sPq7;-7r4
+7uM7XzXykoXU!dWB_wL)PzXlE9EZ}+*%RBnwN|K~<547$j;>E>Nqww8sN2-*pcA5mWZpKcPJ@vV54!BC3i`>G4cb#I+A67}x$A8n
+gp9XA&t6%ZAC7RF8d2{-ZUqdcOp7Nu1f#c4cZOVz?|`8Zl~;%`h~FVk*OqZDgPmDgSz(3ZNhXeA(xiLA;!T42C6Q=u8`ro>d7WQ5
+LapzaTFpZe?$%uK4DnltwZFx&d2}@MQDqHAB_>Hiyn1vj?b(Thw7aER<W__n$c{21Xa>3^nMNdyAp>e|&Rau;H3laNFOEslNOdmt
+0*z}M*6%t%GAyY;eWOu>>qY~NPEACr(+*k_=SkpsC0Sk*GRK5OnUIWvWHihn8V$3JOQr%=pkmQok_9T#{t*lBgV$ArJNIKH4*IHk
+e-~iYsjX-NFbVepoCugm0VA6u^?)Ye7{6rgsYPP<LP_L{JVpr{1mEz8*;b4}74)A9@cl=~3yf<x=#|%hDS`pz{UT>=IO#7@(*G1C
+y^bXvlvUd-b2_DY@2&4nr)Un`*|L1)sl{fFsRx+gJPmd_$IYPg6w&rM4!@j(qR-huZ7Zo(Eio9H#n^jU#W3xw7=Ax0$?(P>;iN=I
+mk&;M=5cDaIkGmqiBzwt8D$tym3!skcULW`nLFV%nh9dZEy^fcpy79ew+Kn~u`OlXyxx@ExOiBjBp(yk_l$aR!n=A?;<siN_YY~N
+nw9T*X6&-ROUX@;Z=Gqd!6|_=;}bofX`XwFv6?8Ur#G4F<<W*x&t!Y6o*!Gb7i=)`9c`>Jw$@-kqz;eR?-%Ug-M4OUDZqbl;{lC2
+Zoegx)N%bTk*4O{@08*>KjHyxn!jzZQhmFz{gG>JCWK!u=4p6t3QH-sMz><RKF?UJ1-0xX%Qw|2ek}3z-0jN=%acv8<RtH5h4xdr
+-dzR@pIC+_`L+cs_a?LgtV;_mz#aV>SC1E#52VsRGg!k1A1o%;Ns{}pJA$x76;|Lp2<fVjmUa-%7m}pNp(?VBOM|XB3N{+~z?Zjr
+Io^PtZb0*Uz>D*?$BG)_hB~gqO;PnPJ<QyNZcLGF@2iICy2xi)`97Dgnz}L>2DEU8*x$bQ?6JF=sK6#tZQt{iOP%l(Ez>ub{Rb*y
+`#w>0>4&)@C1++^)S*>&N*aAPWjoi5r|EjAsU3!x4>QNNNoB&e2+{8m)F@`)Fh#IdiQcG0=Ot!534E&q%ffmR`Yue$`?5PpYk|5n
+rXsF2^!Cz)Y)RJbM8{s}y1nPiZBe=yj2oR8lV+ft$Cen5?p<dR`>utBNWMk|ThUQ`Z%jDl`-90!nHmnUIf<{3G>}Y_hP;QQA)lHw
+<SRxR60k!W5||_n344JwRMF9nH#J~s9FaO_k7rZcvvd&euq@pLjx?Q<h&zXfYmpeH`5{UTBTYkgrs_vgp;o{?Gh`zl#|H*E;=L)Q
+J~iNq`7=FV==n;x5j)T$+gcJM!}znj79|{e2lYIH`Awzv7QsfPme-1euV*w!A{k=zM<Z6R@fhbX1_hFc<1r6fIr!tnOI3wA9)?+L
+I+2bk1K#^6d0mQ#g=9&K-CzVF8DmeU&>A6$j+7*dp?cyva9B?hH)D|D&AUO?BO$n<&k_7o45~^7lGK8QL9E2Eq*UK^;-l3qc4=w$
+iCvIjL~5W>Hy*L0=0H)bXP5TlBmPr5Cbuz3gR#vS$`d>G)tF)sVu~Ovvg7)~%2luRl#g>t!G@Yp)n1WJpTA4^r_yy&)Yf{_-SAlo
+Uv03)hQ%}L=rii*GvgaQztZy?J--`gI6G+?AE{O|D_HxaxGY%;uWZ7F{$l?r?yaf6E8^~5SF#mHF7f$@2Hio9BnZD0W}@<rY3Ay!
+*og1rBX6@}o5sdy&jWK8heBkCt}}DS;_8*@f+zwAN3RZ4uQqr+T)1InISUVK+SYPyv@=*V!=3}Lpi)2JC=EtT$O6(P>kZFdI`X09
+#gUd5xh1s)W>|Ad;z(i%-A!D&4Llv#356s>qXukl?J;R>JQ8$iCZ7yp#RL_QuX?OXDqg{i#V103ArY~LXK*PNLp(h+CtNVk+hGl8
+Dii@X{?-laF+qU=5)-lXF2h7G6!kG))PGk^7BMAyn?ej_#~auA!Q^d|LW(nMN?93bWrY+58R<rp{NCB1fAVWm@ch7oZnJQ>r;6U#
+!qAVv0tGHDd8OIhI9TAdh&4l0+B5oj^LAnX2)KuJzA&hz^8kOrnyO8KwYBY;#KU~*2>`2e$G(s1+p8$*Upw{~*5Z`WC5Z4|o!~l<
+u=ncpR4+ct^kSn-uNNO>Sh_Q}7{7pbd)?T`5Q}`rkwsR&M1RhBgiY+xVkX`@H~}NhO+K85%p&YX(Wm|x8j0Hm^n5e)je{Za{}B9t
+Li~S12~Q~D2_-zCgeR2ngc6=m!V^yT>1o0tu1)L)=1v_F9HejBe8lf*oh~WyB_+HhFqZ`4l0aOhK7KUbP{bQ5<qbu?p@=sW@rGbu
+ratMwuk?IVk%;*GLFM|kljF;WSaDx>BEKRs3Gd)65@Lc<J!!)1&nBriDDdPDul?d0jpO%&PBOVH`u)!b-MK{*+k0njt_T%SmDwyv
+lg)xO*(^v)%z`w<EJ%yZf;8DINK4FuG?iJ9rkDk3va!3Swg=MG_CQ*pJ&<N(52U5-fiy#VAg#zANHekr(hTi^R1aE93&)ZZHLh`u
+Yh2^H)VL-!u5*oRT;sabxTb1clN#5!#x-5znyzs@tZ^->ab4HA7S^~P)wmYbxE9seXsY!G97Qx~5cg-s!9Zr_95jQW$<<=3;wq(J
+iKDIjQLgcSij-7vgh;VQ<A8dVm*v7@ply(PQ7iK~NOcIamR&leg;9NJ!n<+ojZv%4ZF|iM9nODKdYpvZSQP1Rsri=2noq6duGg;T
+u-%GUm8PL9Ilbft6nQ+cAzTT!F#ZWIArmaUZ#Z?mNa35Qy&_Rmt86L5jH<*|LTd$QMT!Nqty-A~6b%pvSqdG`sGg{eH6|Dp5>jj-
+VT1vzmVdCQGO#08ymc2eY3BF5H6b|&K=}>zAPR02NLlwKFe9MScP=%pgrc#40eD!KCycV)wcLcp2AgV^8_#gaieQue<9MohMy)=A
+AqW!4?jn%v`88FFYmi%zLdhk<7n{nEr#Np$dRwhHrD?sr;iLs@v8<-lt+m`b*f_v<0lg)eiUh!!D6}oC2cUK7PHgI<0!6Le71~mr
+x<HDLB^Mk0L>XuzLsFZH$WkYO-iuQ#CrGhnqAl2vXWw+FI1a*s&^NH&O@))jEez4Vw>)2W=mYlQ7~L?60(?
+?!^J*pzQb#G=glr)H
+D?H3P-b^4>7#|aALVy;Rr!=-qa5$4HRWEC-m=3VHq-in(tB|rB&}3OrMb%!8?8PE1GYhpB{~s)$sfBV$H)Nd^-2Byw6PxC2J}cS<
+8trU|OYp5&4<&T{AT82UL;&N!8zz-HT+^*BbUw5}sU}EfNouu_bx!%(tL1M=k>j_rHO1LyRa;5z2<cU@a4@q?W(7vh?JbS;3!${)
+!Wt3nX?n)wklsrN$K02|%f_WiGa=Rt?H|FE+5<M8S-|y0zztZy^;y6TM8Nfxfa{BZtJYxR?B86>!4c6W<k))Vj7|10C<il9<RKT?
+mm&|P$UYZ&P}@mb&fHS?|6&{*FD<pPhB1jbOk47@j3Z-2&zPPGJ*3PUxAaWup~;8g&~r!6oSp?eG%qz)^tklUgv$6%&xRh49-p3o
+o_l&8==nj<mYzo%ljH`>AM<{S>j!-U*AQSHcFiVY`vk2|(E0|P9tHH=)AK;j4|=xrJQ~#onntLL8aX7eLjpS_utNenB(OsQJ0!3}
+0y`wILjpS_utNenB(OsQJ0!3}0y`wILjpS_utNenB(OsQJ0!3}0y`wIov@M5pfvSYp|jfMK77*3bAo$LaL)<uIl(<AxaZW$b86)|
+!9FM0=LGwlV4oB0bAo+Nu+IthIl(?B*yjZMoM4|5>~n&BPO#4j_Bp{mhY_`~m1hL)jG&znv@?QsM$pa(+8IGR!zLd=J0oak1nrEV
+oe{J%f_6sG&IsBWK|3R8X9Vqxpq&x4GlF(T(9Q_j8F!_!@DnyNrMfXq-IrF~mfq>E)Sv1q>Ym%w3sj%_6J4}h`~Qet)V$r0avN-7
+tvoSCsS|>ELNHGV<_Y!H3BfucSSJMQgkYTztP_HDLa<J#&rS%=3BfrbI41<>gy5VIoD*Z4>V_?f3<ge=0l`~kU~r}k4BjatgRmpG
+R0acGWsLB<G9KtD!-PR(ypXL7ZrOTa^-z|4um&HD=dpHOQoAk*@+CpOB*>S<)RzSHlAvA^)JuYTX)Gzs&0G?cOM-GqP%a6|B|*6)
+D3{cp<FGw{4|=Hfm=>RQ(**&)AmA4S{DOdA5bz5EenG&oO@BeaF9`Sr0ly&N7X<u*fL{>s3j%&Yz%K~+1p&Vx;1>k^f`DHT@CyQd
+LBNl~rkVuJBxoi<GYOhW&`g465;T*bnFP%wXeL2337SdJOoC<-G?Sp21kEI9CP6a^nn}=1f@Tsllc1SsYR9uy-g}S6_}f@R{~n<G
+VM9*|+9^RhC1|Gv?UbOM60}o-c1qAr3EC+^J0)nR1nrcdof5QDf_6&KP6^s6K|3XArv&Ykpq&!5Q-XF%&`trZwlj=h5zs3FdPP95
+2<R07y&|Aj1oVo4UJ=kM0(wP2uL$TB0lgxiR|NEmfL;;MD*}2&K(7es6#=~>pjQO+ihy1b(37x<#0d0^jU8s7XJ+hS2zplZxb&>)
+`A*Nqc!5Fap(Z{Z#@`XxcLeqwfqh3{-x1h%1oj<)eMey55!iPG_8ozJM_}I(*mnf>9f5sEVBZngcLeqwfqh3{-x1h%1oj<)eMey5
+5!kb^k$(@A_MaKbZwU4c!M-8bHw62JVBZkz8-jg9ux|+V4Z*%4*f#|GhG5?i>>Gl8L$GfM_6@<lA=ozr`-WiO5bPU*eM7Ks2=<$>
+rPl=QnxI`1v}=NPP0+3h+BHGDCTQ0L?V6xn6SQlBc1_T(3EDM5yC!JY1nrujT@$oxf_6>Nt_j*TLAxes*I>;yP6v2vtZzr{{CkX0
+hhaNuT%u=e?2JwH%;<59pNvuTY>XGiDS9AnRc8v&iR&*g&tqwtuC|hFyMUeaqs++m>0fq=0|fM+CZhPx+v@!AQRa~oq$L?n&mouN
+^5@*5*%bX>Sj!3hhs&2ExOX{9{lHl?cj=6AOy>x`6pq+X^ihS2P>XPs)#C#SM{LsgC?9CBY|Q^CJ?38uq?GQ`o?1pLyRt?L`d?O<
+<#zO?9eve~zG_E5Y)4<((N9Y<X-8k$(O2#0t9JC!jy~GaM?3mqJNjscGI(8<)mN#0Up1r8&FF{C=yNmr+>AaqqpzERO-J9M5-?@7
+vHwUPMysYOtP#{o;;U8Rs)nB>DnI(5iiID=br@0Y?D9C{Y$!MzDx3`!&W0h*hJv$UT9OIQhJv%9!r4&aYzUkUfwLiSHVkn#1kQ$x
+vthC=Lxr><BW)NWZOBL)GSY^Ow4p*;NA-Ot(f5CU8cy{6A1C3?{=V<*_I)RbuTHY>JMq5n#QVMz@B6`CA<u|A7sQ<_#GNa|orj1!
+7sQ>XC7B@ZTo8Az5O=N+cMimz199g-+<Az&b0F@V5qF+!(7D3gIb-fT#N0V!?wm1q&X_w_m>Vbp7$gYbOxkg#+Ht1ZaTd1YOxkgl
+mSob7Gik?}YR8#s#~IpjhIX8x9cN)X&d`oCZpT@I0M1l1&bS$8VKdIS8E4##Gj7J2ZpMBB80-?jAc?O*k^lyA0vN;zU=SyOlbBk%
+X9Tzs<XtJ`T`A;Ug~+=S<XxpDnIP{<kawk!ccqYb1>{`;c~?N*RfxPRAn%Hica?0^mBQW?WA7@&-W6l-im`Xa*t=5LJ5fY%k|2Uh
+X~(5%$E9k=W!R2OX~$(+l1V!*r5%^59ha&dmuSZ&+Hr|?T!!tqL_03I9hV6rxKz!!<Yruk&A8-dTyirmxfz$b8T*OgWS0m|lK47F
+62VEF2u|Wea1tYell>#Wjo|D?;p|4?>?Xw7jo|DiEy)CDH-fVpg|i!lvm4;-1~|I`&Tc}S-2i7djI*0$TW%E6ZWw7dA<}LbX*Z0t
+8%ElVLfRYE_iqw?e=Y5}R_(Y}?YIuxaV_n*PD?Ur$F;QMTD9X^wc{G?xJEm!(T?k|9oJ~bHMiqB(f8M?8Q0v5>#!Nu+>C2(#x*zN
+S~p{V-@n=I`!`8^y-D`{n|R;9iTC}R#OR;k`iUb*YE_kzDBtN;+-E>P{cl)_?kATpV#S_wvFBXug%o=(#a?i+=UnWC6nn0UJy*qc
+V{$B3<|&tX%4MEOnWs|b8JBs=Wu8fyr>e|TDYGwIKC#j+xwK0z?TwUnDW$#P(k{8QH&WWAD(zC$uoKNPVnv>CktbZ_sT6r4MV@kz
+CtT#I6nUbGJW<Q>Y_R@e!+T;TES<c^?HAYwuzwiMiaNC?pRGc$)-fgbp88sSl(D5}hhK7LPkq&+^2`x-Uz*K$p(^Z{Q~9%CIWl1@
+eiM)Fb>w4XIoJuBuc+4-wlU0&gZ0{;&<n$#P{*1$2HR{UAaEpsja6jnOeR!9vz<t&LwiqBN<A*?|37)}_T<Xa<p-&Bms(P{T9>}=
+?%KW2+2?%ceEsdd?#p-{C`r{)?UqzJRZ{oXe&P%M0{#Nej0Zf%He-xEHoh>-IIzPQ>;NKw2>XSA8O9I}GXv(4Ai@vuz~zw_2w1<h
+GOMzrQtv(<Vj>7f?AFf8T$#BtbLGmFnJd>yVt_}Ks^;SzsPqVI6eR&2y_ivy3iti#N1yti_P<+ZOV78=`p$I&&vi9l6=B|n0?nfo
+%*FT(r*aF7ve-C{8j@}|u2JGu!;fn!2aki*JV>iUrG35LM|iczij*>p(q%2KMPf97^{Q%u?5lnXXE0{3VZ8w%bhO&5X6kh%?#APz
+)y__oa}q}<YPs`+N9Z5Fs>!$N@9&D-@PYM{A}k{zrXT~*eWfvHCyMDEV0B+6hee}l;`FX+P{I4W5c;v%$+pz3>VS64u>=#T26dgS
+)wkYhUp0kB5^>!X1a-HZx1~c?qF2yVFdNWRsWF<}7s=ex)p7PqP3&FUEQguO0D1#PSwE?HQ{(fjsY^3@Wu>~6zOjB%jZ3!PWT@5z
+yisk0;Y~?TwC~DstL@E$qpI57fpQZ#v(n@Xt+Rrf1iI0$45I#Nk*F0mRA{#2BHzqu5Kq(QxtN}+`0KH7=uIW;v)UDIRHIaxCsucV
+<htYZq!%f%QiV|S*`}-}(0*FFB)!;}U(#QuB_&C<xkvPuiv70*+lOoN=85W>l(Gb1pO?C{GMcBG`b`h{#g;kIE}`!#478K6I-Q7(
+%$)JWzH{K}CA7MEwA<=djhx+W?h7-<<e|r<Xl{0yWD>+EJg}%Vd(ILloht%7E>f;JR=+%G4VF&K%3{R3^_3p3vqzKuA|UY}?maVB
+vy4vX&TD6^_6`Tl;yPy2I(1Htd&cObT_dNiu(N_dYfEaD3J)^YZb6imnt2S|k7!9%D1pm4YOFH74Bpv@veVx7YK!*F7VWLHXfLjF
+?;wV==l(*Jp=4ct(bD9g*aqu$Gz-jvQl%0B*iT!gC27wP%vMqiAuX9wlRTOnj?$|Ys`=L7R?U|iDl-|)4woini{9tU9Rixo%;obZ
+MKNP#oi*?j8mvmK$1g;K)RYrdSrp&gQ5|7KHF)kC5!=#kBj(UVX+^|*A?xysIu8~6*YPNll+8lWuGv*uGTJlCGo~R8R02Ga^lbty
+bMl&DEK#=^Ey|j}u_&92-CeJeBG)U!60kPTngkBh2uvp)q>Q>s+sg|@9i-5j&VI69EibMSfW1-BjX)Y)MxeFwt>!m^QxvndG)JPo
+>h~BjvG_|iF)7)s#kCOG95q%*<tSpHdiTMgI&y~zF%i`?>W;wTN)(DOO*!#wZ3l8xknuYzC`#Jq_HhX+#$+6c%94!3OxitG?0h}V
+_NjvpxssGLBG7NM-jr5Xo}E^+)7N{(WZenQlt?);sb#J3jP4^fP%_|(XX#OGm=GpsFrp4knAK@tPwpR@O@nBn*=!adz^Vx^G%38;
+O0?`CiAAErU+4~BPehNm+OxE5nx&*A9ZNr^l}8=<9Y*OV)SD+8krEcaYeV!*NsX!Us-U{*YqOhDVY%*W)O|$@b<>~$B``HR2DO?)
+&@~ChO!z7_g9;8jX9%;0*154#oeNk0rfTfGzp3<Stx@4E^WfmDt3&`*N3={`NHJ%5Hl}-4jzplZw;y5-B1pbs0Y14e3f7>`)|z5M
+$&7lXrJL<|W(h^wTB1$qDo()RGqgz0GO#QqqD-@6PPcfOd4(||z-Bc*nIR@)vuJu;=Pr&q_odOfFY_xB>2W)4vuu5}Wl9}iC1%QT
+Q`UAk=F~f-;~hS#NJO<182jpswp6vm4(s@U^KslN^MnwtnpCUt60cs2Tf1fbYS`K>Df|g$7&zhVX_z`5H{ZJ&s1*aXjDmW>BK$&S
+)nL)n5IZr%P7JXfE`mE82FgKfXtkrXdh3UU>wczn79*~UY1fozLG{^?)Tr#XayA=9bSf^DBWK68-McZ{R5nZ8O_sR3TH@|%i7m6l
+gHT~9C2OySAc)%WgvJf(+UG*eMC`mk3kkm}2>G5=!??VoZ85xT#2n~sM%k)}H>!xEjuOU&Z-jj>41FS;&i*4M&&JMF)0V9t6?6{n
+#=ak<r=7;xl=*?^U`#4}Q=GU1Z!sYZ1e2R=IJaI`9|PXTk7+eO-PVuOHM2=1zuq#t>T=6Avlc{NIo(%pIiuQjhyIANsy%-4%4mP3
+(f&%IeOl}L!Bl$yuwLu**DC#WIZ!X6EW0{#X@CXrYYq6dE{J&VCzbe0C%%em`RolpJHt)2oNmor=RVw2cI~@4tcs7%<5AIAov#j*
+by1XVr)|60DX*Kxa4XPD4SJaXeNhTW4nHM$(R6}|%}!gR>G7@3^sSgva!oSV+|+g+o#m$9_!gvcLfa9r)^Jmwe9ut3n(rC~ey>5l
+SD+V6dn*P0Ohf%lL0to?W3P3?DrsNnj29~7Ei!&%(wn_T+KJ?E65V-~AV*t~w!N9OlV!EdSs%e%C(x0X&~}oRztQdZMz!N*9t3RJ
+2Boge2RlirYh~C8N?jYY+D{dw8oeBm>N){lX<E8U^w>8$YgD~~R8JyOt-X$jFwQKJhknT^IG<~r&lS#B7~Zd&c>8&-<Vb<M)R317
+@-0Ii@=|@SOHE|?1)b%zO2Wo$BiE@?S8PoEs-`v5xW%V?@EV}nqUkOj!S8CCsM6C<TUr)#r!nn*RUfF$sAT)8&Q?3v%w|sYfSgt$
+N4{3=Fl7+*2%YXr<s*`h#BvI)Ha6g>iQHSMDcn=3Dcmh7DYc(&L_4*h1J$W%X(#6FORH-$*=cB;xy-H8-9!_0WTJICGSM)JtbOz4
+HmU6GmFB4EgS3{Y!oN>x1S1jgb6Ct$<Z-3R<4RFg=e04jSK97+<M@5$Tg^mXCi}t!(o}z26DchElvK6k=v4J-zfAUHqCiEkI!pBV
+RCV@Yatsp9xQ&+O&8%%Tt7UgrheanGr4Ecrt(`|hv$2yoLE(0zyZAIYqhb)<#Oq{>uUjVT&>i~=EB$<$oQ+1Qs#~v<y?kAJs!n@9
+IfadOT<bpm_8EQ5DVDuT_$oS;@FlHwy193s5=&l}<@q^n6>XEz+a_PPtK7P9>fDnYnHSMcH|y|;RngY0)lRH+wXf2URos=WosP$}
+3GBR#=P;x<bA8e^d{>uNMc>I`ijviL=Z#UJQKs(9M=si|;QdMk?~`QlK3U)UmHOT%$)xkj;7Tm@sQQHuugVgg?+t7d@JW0n+b=}f
+PS>|eoGsL#KZ`)mQ?^bDHm#0d)ER4ggXPqjczv7Q{;>HYwFgv$(azsFL}2ZF2qlnq0q<2Q7B9M;Peg9C`}MF7rJDT(%rYi6ob4Sv
+;$7N&;~*Bg+9lfW5Ae9TmS+o0J9#_sCRXz(ZK;k#g8bYY&#l9jNohLqaC>E`vkrGwr;l||((mqTKfM!WAMJuezooaQK8)0<gDF&q
+HvFWDd$&LiMX$?Ie68&+-5&K?7>mq{8A*UscR}COg<@u=c034NXR@>-a0MVG9@ls)tuq~?w)jJXQo*$y!b~hw>GV$YBEM56!kXUW
+I;U2lib8d2RaS=q1FKn-H{aHF-R==9zt_ajjgLXLw}@U~azrv$9<g_q@D|6bBAQL4OcNV`?SlPCrCQq+SoI+UaH%9c(5>E$7jt<=
+ZEf!jozHIC7{4y*36|Wiv{MKDn+W>bB=pV-F%XS5SE+&Gb`3Dl1rKSR<PVp26SKwL9RanXv1}E?MISmVwI<I1TLHqkmvvB7$8QHY
+Op;pOb%M~U)tH=g3C(D%ntH54SlJj35vXlDUO?l*rW5$AaHonI)hqm+Hj)%e)0{e_XuzyR*Xqh*p*N*ba|wAotOw<{`N6*$#t5~8
+=veU}LUOkdPCQ&URqTke_VY{&y9MHNG^}Y!TYO2YCfZ(9?p{oudvbw%WMn?hFC8uq6H+c_Z6o=mB=6?$J=&*s%XUhsyNWUG#i{$z
+kafo1jK(x@MMuXUx?o4vcGDIgK75u5jhevP+2Q{sic_gKRj2V@md0#b51*bvM=?7U8(*+=C1VE_mpdo0TD7r?0WMZ+hbCO4sK8Ns
+9pmPj56#3lL#u6m+M4gST9|pE?F=2*%Mp5{SkXsFAYdKV5+&C2E_DD+?|Aa=R{W{9Pj+O)ck+zeK?1br&0WE{)=lBrAED^bFlHPg
+YWXR)`o!{y&aGP2{nV#YxWL+OIPw=`oH>s?sFFd2@}Q!bGSzZq?%fPfR8H(QA$+VQA4PGBabuO9&~oTuqd|=hLO+EYA>hJ}#qpMM
+|HMZcyCyH1KYC(^qjn}#)AI+*WHrD8XZUk!#?IJdT`34^a)Q?^kJ;wP`K7gQUD4k){oT;tE&aWvzjs!xDC@aZ+aLS=wG9{4R;`Y?
++DTNqWRFBAwNoHoO~c(O4BQ$1uc#%2hNDy9=3AW_P*Zj&2-5<LYdW-&#BTd)6_^j}`_Pa^I{&|Am|)zgZQpq~lvWO}&abRPxVobD
+98!A@t+&})OY<lb$}}W+LajcbR-ah!>F<Me0{c>@R;nSo-!EsrgDsM&;(yAE;GK(GXOE3xh{F@wE093bYDSKo)EoPuReX_fx2lz`
+VHuCWD19$cbX35-RkTxcj-|$)OR`Gw>qO?U`&r>bbQSnGCliN}tzA{$(#YJZMU_!|tkzEyOdv4q*>UU+*+c3|dF>Yh!`Fr>>BaA&
+=IHo7-xQ=FS4?)U8;%lAWO~HfURSslT-3#FnJdSUh%CNVxg!gN!!fM13S}99^^Tf!aK2^4H#%v<L&zN`d)QX?{KAoR?8yLqo}h)9
+LnK3G2*9y1UfhUeatEZ8lI<`#7|BE(tI<d)_hgQKd;+gdL@O(0uQzCwm~2nE1Y#48Y2)AO_#3jWqqUZ`pB}#z#=})=9S!7*q@r`-
+LfY3WV2{R6rcR$s4W3L5pG=)^PW>N}2HeKZ(1$yZe&pQw^8ybq7xzp0j}`;hIxZ<FyukEHuBZP=?4ILE<mZw1;LhFbi-J2Df8@uP
+pGQz!fFmI&`14oBIxY@Ay1@e#k-vvWrQ_20<6_`_MCp@dIEGQk<H8h9$*kj?k5`(-nSbwpM5O_7YWz?8vIojqoIeEKfC9P2J;9NP
+<^dPlVg-xbaXuXJlTgl5?2iHuwdO*8Pr4)!emeakN9;6<XUfMFnOVz4m_3GX@Z%<4-C*uU34~<N8%k(fr$#aC_N|yP{U35q_Ltzs
+(PL-4-0QjYLre8(Za6}4fFBRv=qH=sczYBDM~_)o>@Dz%?(7VZu2@<)h1Ym~(4BSf=x4-F`$CtW^5Hk+H;1aR$hf3He(?D-j3bBr
+(IX}A_m=M14;EqQIn(pSJ;?&f<??BkhUK&jOKniNuuiM-rjO!jo{DG5%*(iii=J9(5^Tz`Y&6+MlWlIYjV9Y@vdv9?$p$Apin<3d
+H`%Aa3{Y+;1|`r+8?Cgtl{UB1=2qGjSjiHDkG8bf-lmF#{ueVg0Bdh<tDPHAr<`S}z|6%L2GG@hw8bJV4aVs%YE+EXp><`6$Zp(S
+CWAW5ypQMIO3|vqO=$kh8GE|)oO>|o*~00MNbVj@WMSltB*C2I;A!wAM|&EQCHQBApDBJmamqb{ef*5^1Muu;PU#B;A%cMh91DMW
+*#O@U4qhb9xfuS<-r<MSe!$O?GjMQ*;3tXT@L<fjXZSBSaz^w!;V{R*%Ku3&Kv5P<9yrPj$b!v&oU-W;m&y3Vdd%+?VIcjyrwmbj
+R2GavWw44iO55zs8I}l1Obyw4+I+-^y=5&`T6WQaZCE0<np&uPfx{f=)1&?A(c0f#j>isGeGyt++70FQs{h}-nJVnn$No@EF;W+Q
+wDzj{)j{9+&$F4v+@Je;V5tLZ*&cr8_!;2m9zR3;KybwX*X5JOuSRnN!6kkk@$(Ts92ek+y1YjHTdT;vc}a7imh~32Pl+Pv!@{3y
+Kv6jB`UVs}Xl!a($2DT{K_gh$;X!~i2(}S8b$2s6k1*XBHOz6W?Tpnx+Zv$B2HMs@I~qW~k;Aje2GDJwg$<BZ1D&v)<%B!@gwf|m
+{CvjGBYqz6L;chs6dPG*K|cYaCMfxybKr-X*r3j6<Y4i*L5*(Y$73Y$T-fG3G|)qecN`q(WD(A>xjZ-}Ze(F&Ge>DCgVA1a%+ecK
+r83*{pTpiX+*Z_b_r52=l1WN+CZ#%)QbS0oE~M08QmQj4HH4Jvij?Y1O2txz_OVlDf4`s0w5QI{o-C#VC-5Rq<5t_6(chT<mR1`L
+Xwe9@Y3j7C9wI2#qP;iuL!0JNJ3AOqV6Gw;^naiJ5J&R1McaGoG|Dxlk0Jd{=#RqLIpxUWQm!K2)Ia(It67*VMt(s5&;2F-&wKYC
+KEuU)0Slu>FYIzJ>~b%(q!)Ij7h2p4yW9&c>4ja@3%lG4|8pVJrCq+~&%jUh%pHy3zLFZyp_X;BL~ore723^EgrD8r8ZH872rwd;
+-8}v0X@Kl*RV7X+@`xg{2e}_q&^pdo2f3d9I>_B85{8MdyBKVyi^`l#uz1+_9tlDVFGhHBadAnp)?xn2zK8jTYx^D^Qr_O$_b8(9
+0Rf75_tw7mVaWaFy$#>brOS682oye_FD`Cq$)UWrwCkt;-rA3__HlVd0WRb6Jq4`80)bHxl;MUTxr`4KwSc3pn`;7rQIU(cm-gcW
+M}43GjFntoBLsic7Z>kHyqr=|?`>FuJuG|x=@IZP1@MrfNF`2SVx)X|OQD4WFIevZg(tbii^~fVp$NxIS~|JWJx2AGqVbxyc=6#K
+g%EXdZTGmr*Y7D{?H4XCuWi_@xPg(n+%1VE`^C$**EX7%zqqi`QtCG3$=|%QIqN&ymD+$b^$$D?qDz5R;oW;%A@zYK6GdEI*rCJV
+A!GIS$_}Li-%@}YcTN9G4^roc(t{M`@hDu~+HiG7-9JVl@9Z%K^8F1>N|f>L+QtcLk-BBfWnA7;4BX#QpQ!yVBl8xXosb`PKl1PG
+0T=UuBoOYG_ZPG|^%=_nqjGg+&poCbwjXjs%m?FeN!uONdwWX(?odh*<lla<*(bo&d;24Dey~5nh{g4V{ZU5ao&8bTeN6#SBc-UU
+6azCem+x)`>5m+JeQ7U+h?hddOD^c*0|`gmD#CinSlkdK59<{IocD(Ik~}(hLcMpup9bfSvT`(MyuPOOoin_rB<cHi1Pd3NG>7hJ
+NQppc#HWftr;0$Q3#43LQVLTjwVplV6=+Jq01i!uOB=>|ikI&x28dtWTtLASv_diHftxGrqX2^>3Y0J2UjxPisZ&Q%D(9p@CBcIc
+zQEIH#Jzt9KNlE#D#hi*4+O^3<l+W(@-+EyVNZu}@K&PPNFjJpe1C-ym0Y>JyhRXLl_(E_)<OA}L+H@b6=#QkM4F7q4$pR1?>Ila
+++R@Zc*r>Ge&g~Y{zd_{_t){a5Dt(jTwdC2<K*pod&rb^VG9;--%<qTSMePMWTxLxZkOA2i<;5I%H=x*0RRGeZ_iNbhYt{QsFn*7
+Zb9IeB)T!ZBEZCRWzQ7Ry`>Nn&#g_eG;^sd3NdrKLTJG~Nz944NcoaTM1rM@cSz?*4q@sLBcuS(MUDlWRT0<YwgdE_c5$n}&@o#y
+`1%t}fH?Jxk@$cR=<nSP1r`_>1Z19Gyho7YE&+vdinoYD;OfR6N;_!$hSCn=>qBV=(Z;Z+3VDYhBHz&{2=W&QfD$PR9$br8L@i($
+pmp$!0uc(BMu~X96kOw=c!?w~=PixJKy?BfY+$+*je!9aKOn%(AaLdYC7PVmk33(A5+7umJ~%Q=4?It=?FTi*DMhCEjs2jw<U0zX
+>)+mBFC%pE9s)405bua$mkW;lfLKh=(pyCO(_EtxTMcfrgwPQQp)C?Zhb4qIO9&m25ZX#YXe;aL-FWLYUC_t|V2RTZ_JC+VT~@wl
+C|H?~`~}=+;DVRm=;_bXX5^tJjw?^Fjq|7BcbNl+Hae5|d{oJ~WA6?J(hhvDb@F4!nb3a|&!hh!{C27&BU6WXOJXh^?0Y-89tQ)6
+F9_T@BEyg@+sO@xJ#}&noO{IeLk>)>le>4QnyeOi@*lYZHtf-XsN2c^;4s7x*&(WSva~o*5Q&hNJ1iG>av-u!?lZ1jb0E<U@3V`|
+<i;MYYN=MWq*X0xRST_ZnXPJ}RV{8+3$20#*+Q!zbGE2eEpAndTh-!LwYXI+ZdD7df+X6KR<*cQEwrj7t!klFEpAl{t!i<rT4+^^
+Th-!LwYXI+ZdFTKwT*@tn>?$y^WZ<a<3!Z<(4DAj4Dno1ER389Z8nO#uu1OI>N1ZGf2`t>0_RsNYpI3l;+_`g(vA~S-Jj!93q?~L
+uCX{=V`8rhvDbvy>rCu5Cic1zdrc90P4<_?eNUafxu5z(k_P6D`VR{?jK2STG1FydVI;ULogehnK-Dd-x-C_=r0O<T-Qud-QgusJ
+-I96MVlM{m0=sac|JnZ&0l~KqedoP9{$v+WR=db93zoRFMIi{Vy8;Sq86KhN3$HfxSG&f~HKIg$t`Vhf;W2fbld3XuqQW?_E=Qwr
+NvPfU<n5c9>+}gEqR)1nv51rFj7FSZ^BxkpfryctF^Q8KuCja)700-kwVUwm2KTTT!Ch^Z$bD{BiOx3xcoYnPZ5a*&WLw6?jFAB{
+VrcT;kF32c@$p&(VWG5IO%c<*6VTRgAL*^yEO76<PdHU1VmW3Kdm$utEF|`VN$i+O?1hlnu_Cc!A+g%lZ0z)1cxAv<Vf!v{M70H@
+r4)l<637`7yKBhP9u*z(qZnG06^d<zVx&ZC8;3euW`EaOF-+9PNoL=l&wY5wSerf_E~G1M>qy(W+_nz4tt)NosJ3;aZ5^IIT{V5W
+YWj54^y$j<>8R<`)zhb=r%y*upH5=>bQ062o18wK<n-w#rcWm^eY(l%(^;85o#gcCB&Sa&Ieoe-)2FjCeY(l%(@9RB?#lG(tWKZK
+%Jk_Zr%!iv`gB*PPiJ-dbXTTNXLb5?*QQTrZTfW9rca|xloU8~oFKJh8q+cg(U2`PbSgAtGYy?G4cS6Nr;3J7g@#U<hE9{idYTx>
+)8ts#2~uw~6ElkE(Gio}=)bTs`%d8WXuU`{O>p4+sh#V&BVzF+EKcZS;Ec0vUd!A0&ko6ZZ9e)X@r{3%faT@Aoueg+fF_(TKZQs8
+c0R--w02H1-Z60K5Rc0Jz*z#s6vB}}&FQO?8*%mbTuXjFg1t(@0(m|osxTaJX<ORpEYLlc`i{AZV-%jH1w^f$0)X~pk5PK=Mb;Tn
+aLKU1{g`n-7Tk4Ng8MP!t_ue4Qv9*P`k1kP!B`(N)>JZ~O8|^$sl7FKJRAxGfx;1bFMEW#>6dEF9!YgaQr!`%qZCwh#1$P$MY$s>
+{D=!blESk`HQfs+B>PHQUXSmj(e@K*`w6%GG|LC~bN)pSoS+A?C(`y4LFPn|IpMaSaNAE9r4z2;M78~d+kVPzKN0j!c&JWzs7};S
+otQ(FeU0L1bfD!+2r|tbG0hzb&7p;3`bDWnOnFB_dE9sOJLli12Pv6xPw7bdz2j1%?xbJPoa$5*#^cI$3C$e|&2c}|FB+nHyV!0f
+4bB1SGeP={C(0S4dnV|fF}i1r?ir(d#^|02x@Us!nV@@?lPo~@jL|(~bk7*wGllLMqx*`{Jri`#1l==6_l(g!6LfFeuc(KKC&BLz
+)u>b~9IayFK$8n*9-}B~!mnpD-H9{$h`sTg$kuk95SP%zQ0mo?)w$%O^6171Q#e}JAJ|z90=#*!>NR)@o5r8)H8A>Yf-(7bc7No6
+RbgSTH^I`9agAMGV^#onnK7<FHnG~QmI#))S|YDID}XIod{*n>6=)^0p)l_`I8Q)?LR&{Pwl&TX$hJl}f@vsh<5Co=aVZ+l2xKQh
+GA>wS7?-0vRurmZ^mIgwUIY@M7r|)s;!<=^Mx{jEs6k@%;)0_N)G_(lcrmf+ML(b&AdyT_5Vz{}{wP?|>V-9lA;OvXG%7466A}mO
+MQ1TzOo()fL~IZc>xGa0J^s(*-nNiA8u+wn^M!Ute&Buf*(V=6{puFaFD~exb!1)A-xd8`)87sK-O}G%Yd?Sabn?~H$=6RO-#nds
+`*iZ#r;=-RTz`t|BQ&+Gn|ffe`)m5UroS8dyQROkB!pf*oqY9l^7YfnH%}+uKArsbiR5~wNgIbHU%o?SfSX&dLp>h;T4&AxBvw}h
+uf7`%P460@p~+oC)D^WyB`9K#O3<{f0k$JjkIK}P9%GTr()bAF0wZGQe!5!7HniW9xkM{gN93Z$j^NDCXsr5<8><1L#%c)N*r){6
+*r){ESPc+2HY!s$HpU{EC2FjWFd7>b8#Ok{r5mdwDp*f=l4tANs^J6AnfN%jt8c5OM=^~Z-S`-2M>ju)+EyK4l%%@AC`orh4AhLe
+!6;pKgo)K^#vR=manx?y9YzIFhZuQvm&8$9>~>doOHFl4f4t~XVofu9{%q7ERxio*h|x=WO|yBGTQhl;J7V#Y+=v;xDlTI0y7mNo
+T{m2PZ^y0HB}PrwS#*2V_m)Tvn$h3+ur*wQzt!3KrPU%9(IOVnA{Nmi7SSRO(z4#s-+TJ|V6~u++a_MpCcriUwh6FJfNcV76JVPF
++YETcfLob%e1K=i>cm@0#kg3(>Z-%&YYCUC+|eqb%Dt>o;K4G=f&SGwxN}v4IAM?SbGOPz_SJOQbLNqW%yj$2<=0bpD1LdL2F&c~
+bZ()jHnCspa*NhpuRr$t_m5ua$_p#2{A%Ej$4<cN2?CC{24lw)?kjmSU&Wf$pQ&uob6!0~|08j#lX(N*p*~tbax;xzj|8`ScfJX$
+(8_!rnI9GN<*9Ie>np0gob3<j=kc>;HT>C<6*83t?97Syci!0gKMLP0<?QHzekS+{2Udl^%emPMpO1Yj^UWHSY{2z3;rg0zeNDK&
+CR|?=uCEE#*M#e9!u2)b`kHWkO}M@$TwfEeuL;-JgzIa<^)=!8nks)yxV|P_UlXpc3D?(z>ubXGHAYHXPn+~b_pe+W=z!3hm5H^g
+`c`FsBmI?YBX)Fq=MCXY(`e@x#^jHroo|$-So?Wc&8$po4btmdO{h;bp)b|UIz9Tqh*p$S@xe!{n5S+UTa_GmWI2C_6Q^>PWbATo
+>OK-J4C&Lqr_Ye~3FZBT(q&(}U?^uFD7_@du9UqVx_y7j?+~yNEf>J|2&~9#jshj&UKDDu8PpkGknj;|c{^k_XT-GUd~SD+LL?d|
+WaW|^#mxx7IQO&#n4?o3Phc*Nh%&N+z^W9y^MFLAa(PU>jUxxN6w@KM7@-p${DGC(nK<FS{pbhxYTkaxoCWN4S1g&66pcNzq{Vdd
+N8!aT(^g|S@@S9jOdZ<8+~a<0VBb4)=N>Wl{=LsM&?q1FKi<Qu>zxPk(Ee1<-(KCoHsx*a_MLT_yQX<l-iophsQ)+QyK&$5k?+GL
+6g}U6aIg96>I40E<2pC=-`lseNS@^1U0z+{>-GcEZm(_zRM8#fKFwXeA8<<Vf>SQ>^=@!;MM<}pcPO{-aHjWn7Zi7MjgPl?mpAlr
+_2Cu>-`;YCv<G;J2Q~Q*7dJrYcHq9{ge#PJdwmD=-d<n4L!pCrsPFC7Eh682cz;O+Iqx{z&Bc2px$jZmyNeH0Dk9$9UUU1d-Z5@H
+l>OoIW>CmnZ(Ke$^!K}~zV!wef3PmI?-9Q3z5hV}y}Rh)KSqnb-VWX&?P@SU<n8Uda^@&ncyw_#`=Fk~cW|rF@4K`4cBT{fFmX1}
+L<zOny9J3XV_c`=xfq2%c~+|&Li1#ZV6N|Yf7QyA`b%2SVdB4V=MRTVE3>WMQZ6RFfSTvfj1ZYjDLLaMXr>!3rf>tV48y~XFkbCh
+rHqwn_PzNsB$h=I!rUG#!h0*zA^6Z$cI0~tk9}=ZIVC7R_ehG!Z1)0hFyt&;9dY(Y2U81A{0Z>EANQRpi6@nbH@;s|G~s%{{>t(C
+rsvx3BJgMKxpNoL6t!w)XW}9x`xoaNewYJVy&ZU{=M3_Af`CYJCfqaI#004=vD=Hx(WCQ;w~_%XgU^$x2X|f&&LiVDiL^tNbLjPY
+{vu2!?y%Un3P0Tlzdv?1)pMlsrDIr6L|d8NsD<*P2M_Bq$0^M)l8@FaH&R=1Q;gU;4Y&DS8>)A}ARi=;e19H)Z{hXo#Gk;+H>Jw%
+Wk91z+?57g1biyesx%c9%JZqQzZh86TF)JMc(28u-Ku)fgA-FG=EcB>*~*7gBDbvydm(3c-CHG^&{JnXw3VYdKm?4V%IN8`w4gNd
+iI$O?pF4d5E%g>b;LRyiW)m;d1)*9FU3b6_uQS*q2XekS$2yy7z{~q!fx(rC3Y+tmaIx?7=L@32D(acJ{B$={m@md2E%ptnAqbX0
+DGdDy;XvX7<tmT7o)`9!uR`5(C(nBcH4Rsz`GKv{#37;ED&=WDP&PcF>46HdIFDV2U%@{hXLaJtSRLNEqfxnoxr?d#+GD`@**h(T
+a-^FnPZr@Q@KIk8_oV2PinHiZ^VxSu5qyi5-ArNP;*q7A*y^K#_t7X3ENJXPl{8cA(NZ*Z&_xvQ!0a=HvDmBdmUOK8%Fn2oRxaBg
+$zag9pgMlf^4LSqQSOm5p%KHo(@Y~I8J;(#Gw<_fs-`w^9mpPbk2&Gi%wLS>)Zb&52C{}uqxl6UA6SKa55^=iTYWLz&pm3@7Z@IX
+n&t`p&s}H2_OJcNv1OHK&TvGMf=6xau}%0)jij$>pC*VP+YWr1W?<ouF7e43ULR3E76#Ni^nczTkX)51gbO^KLT0Qn)a~A6W?6?`
+I3gMGUa_?B(F?|Szrq4?BlKwtB5fd~EQ`A0f#pSXY8;;_5B$Y&#B^Ll>pW^$ZRGd;G43kyFw)9X6R9&vei{>D(yo`*j|JxN06k2d
+w*=;(#u2TNz=*;y^yyPaeBz$vy*+Kx2gr+Bc(U9<+(Q4+{{N0Lb*TUPO8mr&bGV$rP`5&~vgfn8Sb3y513_UoJS0XHVzSWw6qjmI
+#5{n`ILuSvnLDB1bHT|LRPip%B;1Rka*3l1TRo?@RF#0sCva1*7||!hm=z`x=g($h$DAbOOo=}6z@9oY08a-qdZdYfTP-}?$3t;q
+bsnu>17~SVU-6;Xxqm)(aC|-GnGf?SB$6sdv2*9J<&h|!h|3FHh^r*cR&WRy+>eC|5TP>HuffUFlJR5yN}~E5h|v~OuG0*3dL#g<
+D(ZSOayNF+9ov|ML{8Kic~=88XU>$`U}NhaB8wBu_<=bVT^SG>n-R>TWIDV$Jb3P-m|Y4m$(JC^J}m=dJ9KavNr*JWjtXxxNPM70
+kx%*5g_JkL45h~NBS#uKS|@*4xI$0N`7qWb9MDdQCga4#Jz-`$fSMK_%j;1%B6h{paPKaAKF)}_eDpjO&<y8`f#=)oYil-Qeoz||
+FDE?5-az*skrWj$^?Q`%q=!}$Z{qi2Y(hlUF!kp&w@dr#DcO1w@mLQo9Rex<l{<rp7lvp*tR1*>CTEAFyU@jp*#Jzxb_WI*+K+6I
+mbS<=1Z-Fo{DaVgWn?zGF!R+MK?Hbv+$3wur}3aprqOaR-D!j;;J0{5uUg%JXE0j%X_dkrhX@L9n@7$Z%#Wl}tYb{XMZpyvGj^2K
+0OknW6sF0;e2`CTGt~#kvG&jbT~x(h4ea?)tHLp{hKU1v5zI88a0y$JG+hC14?Lg%cFG*1Ekkabhy5WqxzWE?wk>90R(rh?I-m65
+7KaOug^-<9x<HF@iioBaA3T2yfugRVLYfYgeJ@x{SpW;6TB7(bA9(Fi?@Vc&XyITo#Yo76+X?SI{>1-19}KhAqfMtf@9_&#N}-9N
+)_uwwsJTcT58;K8!$=oVHwR$hmjV{?SL$a?`$aIm5zVw3lMXQ9zH2JU81Lu&x!}|Y7DHlsaYTt$5x!N+)F0K`V(*R#tT^<?s4df!
+0!jKK0SfyF5;167K`HHiz%*gwTrzHW^#QcHl#e6YCXLZj0$hrD4+Hc73)5QKY|$sydOYWsG^&4R4%>&0v$oMmU?A*JNNr89+BlOL
+x4%Ubwy!R=qg{^GR=X0`=fn-Z@Vaei%(&*Br4sFLXpm_jT#_d6=-LG1m4#LxxpIpli^K`sU~Uylwik|}hm)y`$|)NF<aL9VQ#OZ|
+X{;1k++vJ}7=0k--`$~;;?mm@Tb}tL_~IR}@om`{In!ixdE|$DszlNS$y@i(`dP62hC>yXnMyPt3nZ3;+f*Sa+Ulc8J@w#DJ(6Q!
+W`yTMQJ6Xr`M|}p1A{0!twf?Ug|Nr;K0Ei$(y^n3Zac!Ac5J-vZbxYAn7V8PW;E`Ote(74h`yV&Rb<0p48}92R23MRJ|&3F%*#~P
+=({j>dT7$i9#}BRE7QchrEN3Tc}Nx{6A^VGQjWhfB_b=DU&K9M(Zcr8iyw&JdGpURXO5|0&zH0{y*$6NZ0nl-Zs_lp{@&7_BLGV+
+OfcA1CJQmCE<4}e;*LacY)ks6s4(|fd@YS#f5!Z&7&yHixF^jzFe#-uK@=L0*fxN*qfFtE4JDE2I3<~gq~v=UPF_o>ZtNz8KBE9F
+65={VTApdzad-K$rj&>bXev_CIo<>1W*&Az;6y}7?%17;cmzs54e$*6k(xGXj3W}t(1Wy<W1un%ig@pk*%~{8B}6YC-@GhT^+;Zm
+?=p5`5-iRa0fRP15E{h3rU#x-WtmNV?6KLpbMcg9n<;q`xWL$nW{B@YqQ3VXoN*LqB$6`O(Y_P>Gg$KS2-esmvJE^YM2;wt)HB1I
+A6ip+ipmzTOrxZNRURt!u_dDvK{-0OCF7;O8X;{v#IT)=SXH>Tf|Wthh0rMIAPt2IR;bxJT%-L?IFE3sJQB~=;U0E{3Q?ML14llr
+5|soCU$jMV9&PAWV9ll-l{cF#z##Il!)E0&mX*c8=NXtucg}+&=9V&Q0+RU7r?)Z&{d>sp%8g9%m`%iOPUdTqjma+pUXV7WXV~=z
+e7Eu3<z3K@;tfVr&A&H48|=IwWaoc~C{@HvJSVnTw9y5GDpveEnK3Xu{m5HfC=7=pE>)@9crOCkqXauea~5Xi=PWc(u8%GsKothC
+=tVtw@4<y9Ho_ilPH4l|Q037^9am@sI$Q7zE}`}wm|I~6Yg;%U10Zd{z~*SPK++pD|M`0d*4@q_IP&h1K~%}m3Z=E6RDeJNQ4OMi
+rh(nwf;~=9E621dG0)6zhbu8w)?b2~(C(AwI-ZLX_wo7v;vH>=$4f}xG>_2foM1!0JL*+z`yPEfD_x1tw+MPIHq#&pS2prk(IEOt
+p<<|kWTU0ccI)J9QSH(mT;hV6u2>CFpkv%!upO^VD=J{PaO@dzbH}$T;5$9Eqr&>={1mpR+m;7|0f`uL1K%G2r82s(&!bw8mN<V%
+%VCA&s2<Cdg&{4)bIrqW90Cm8Pjgr+2#6%WeV~8qfdkk1f4sRB-kie`05R|T1sLs~H-*S8n<$bt?zMe{OobXmGO`TEz?pK7m0|U4
+&a80@>jO3o%xP<EQIhtTAx@e>W)S)3yg3e_w2a*aq?KjB?oTrL8EjHzDllm$mqf(fAuPxZ3C^roNU03n2?PR26=MGmQa$hFSfW_W
+^nRK*f0X*@4n)4G6XOySvz%gW!QRGH!&O=RUDQG{+p-Uifiv}CAm@4Nd&k&Ys+F8%1z6mWbalj}zG_Qa#)!S^PnvzeQ++m#vh+4{
+CvZvHeTZrdqbkjv^r=$XfRWjmYPUnX>bZ9Il4;Rg#q!g)`NWdwdfX!f_|Pmm=cSc+(nG7qw1V?)M4vSGaZ<xON*x8ye~#=B!$+KZ
+>4cI#akZ)rypE{otr?W%a9HLON2<d{5}U>8yEClw1Ml<aWdux%nCtdOc69czjq@AEJ35Wf;+Y&)cJw_SbMr7NsWRc?BxY^R{vyC>
+*%CLABZuh?eg3et4c!CmOQ|4QY5Oc4bs^Pa$0yyobQLpiY?+xF708(?T%F+}MK2kG0cU;`(f?~`dCs-f8S#ZM58(U)EG?=blMh`m
+{-(@5n!9~}GF$L8s1Pr5??|M@+D)RSH}Jwf4g$vhY)0+za9vXKXQHhqiMheUK+Xza%#~lnWOjJ%Nklbfux1cj87owj1cWm(k~_vO
+Y(@}TbE3m@;+l3GSM5ixi!5tzLo2N<cAa9zP<xz!m0xk}*C%$O_s%2+j%K`N=G!Sd`mW4~)M1|#JKV^KPO#ups~wiKh6{|3imKC!
+bPtYV)4mU@BQ0Jm2$wOqNVLjbZL>$F7VFdSiT0Md&0;WO-{>?6S7m~$1fKd5-l8JlN=Cl09^zoAI>jjjZ4ZXB%fYb=4fKR$ep(;r
+ECb_OI&k~0$5j_F908xBe~Ncf&CtQ-3R3`kpDB*H4`+)W)JkY43jx5!oka*Q5Xim@Lzv>~%^f=G)MAT7F8G+B-lL_biaRv@QJRr7
+#7w*Ho=?Ej^^|JTO62otj7$4AqBj?N78TT1@bvI9PqdvLOipIBeN_~Pnv}`D$M|TXy`@w&WT*9lJ30Ywrtj7gnQ>SeqCHl=#HQh}
+Bdko_$B;<{$2xuwlrF8WooH4|gp<H_uFeJ<4_+^b>@vDMm*WB;FyK~`L=7XB&);N3w5cb^4n=iHR@_n-TB6QWlanlcf>s3qJTRlB
+fe&a04_?VIeF%QM$!zdp-z@Myy4VNffXol%ECWlq>tjiCme~2Z4g{P7w#Ui049S*K+HI_dWv0?ZLl?-GVY*i5yFE}0LftEKcd)w5
+(yD%I3_lg5=YC2tnYT$*u;*v&U>WT(%2UvKv@Ah1O-r!VOi*}3a2bzfY{lXhE}ctlrTGJUq0Dah+PK~n6_q%O#SI4%$r2MpudTB&
+_NOQ4y7OpTF>!`d?{29K=s{9BW%QncXrfC57g(f*3E@mz&7L@kx7RuT%_CNGCJE<z*fZx3Hn-R+DV7K!i!EQP&Z;r#k&rN-vv|Sg
+%4D`iRFRn3Cs@3m0=Usq@~RS0oJ$CBg=2)#mGJsB6_De|R;H$xWHQZ945v76<0DA$Yu(Z+^<LkZ;S|uyy!NKFyqf9{X?jzkwO2Ql
+gF>rWk|%fwY42#wy5!X`IF`WaRU;x6oOWWr`^YzV6rjB}pOn_73w7M-kLP^K(jQ?LH=|k1IP(#F*k{gL0n1R~T0dBZ@(^LnB=3C^
+c?jFIxf9!n6knE9_HneCFdE%+hn}1WH|E&!Oy{;cA@(xCnI|83Dg7Z$A1!sYo{ZfQ-vD6G%I<Y>i`Pf})le&>5?-xhjg$3frY*hv
+1*rYSES^cM$;C@QwiSoqCz}#a%zVmHcmlvq=1v27DYpkgxFma14oa8aP_4|o6cfl#!n7mpL-y`7^NA2>dY&0y`e9Y<`-rADjH+j#
+h3LyeJW&&cJz@coD=$&6!*;x^(bx=<**7Qw6EuWaHe;c)DOjsX!QQd70G)`d5vRdvf%>fYlUS8x;EN(Sabuhu7499U=kRGEEb`-0
+WjS?*KA!*`(r%qbU!AeDt}?C1(>@<vY~vD#b@-P<&xJlthZhn)g^~q{zpX9a(y5QymME&Lq%BcXS7}vNQrEdyMP26-1$C8FQ|jru
+5K&H#YBM0QG?+Q-^GA1VRs#Ekb9uSVc<K+qGfHASqcq?d=OR4gT&OKd5<KHVfTvNL0jcnezXebIO~SX(jglto>FZ=GZJjLBR&&g<
+SXryxn8`KBq;hjUmMtj6WfGU<roK6WFg2ceE;I~eVLMbz2uBridk;G6iSSh+evdQbJ{H9hpDvu@FovkJw+KCv2^Jniya#VCt`RbI
++VSGmArvxaxL6oqWeOM5=)A2M&iLB4n71EY+9Q`g`b&M{f#Puz!bQoMBOeH+N%P0+k=md!WNmdMxiR~J%s{q?F9riO5T!}Cq^HG&
+u|fM8tMiadOFX@c1zB_u6Y_Cpr>9<3#B%-)EhCc|8{gJZdr8qhR*1@M-;I~aZNdSh6IR|^FQ*9!1RHq0tqbF;8NKIg3cr<OU0OB0
+F_9`3JJIijn6!nr?0i=zpVb)!=j;L1+A8)*Fs8N1+Cd4Afj8IZfV7Ay<JHOIT)p4mC}qEzUA@{k|5&;M%lcLuB>y64W%Y1)$2c6W
+&|ZM=wFIAvQI1-%l>;01(;PMdspgy23UO5yc~4NeM4bp4Xv#-z=9PLNn>ag<$yS|ypW)!>(OHIStxBGy3($6Z<p^D(D~c3<M3&51
+T9zMsVsEeDY~CHH>RZWXD}?u?_UFQ9>~;7bc{fqe2Z%Ub#e|H{c6K9`62Pk)y#rybQyN^H2@fK8Y(@Bh9XIzoKHr!3opFCLc6fJq
+EU1d*W1i)SGooYZsZGgUR{KgxXv}fa*rztI!Y%F=JP1dz+QSaGjR=Ff5j$9k6H!)^o0W_!LrYF%*p5FQ*lFiqjIf|mRPO~cHPsKc
+*M|UF#)*jpo90QFirXFd{RLkviws2b%G#}of&k4#yzgj~bSSgS+BIsLsmQGYUI2&IR-RS>qKcZjB~}M%MI8|5FZ!z$pOFzd*xb_?
+7Rr1E$Lei04)z`RE#rHi$!xw9Rg`K$7K*wx;EOX{ps1)4q8b9LTSm(jr&X<xZ~IhiMq=}b-Fk$=kLZo?fj8f`@_FaX8Ca#7KHTF^
+sGkbCLNyDg-F)~sfnKOpaz05YQ<AfQnU(o&<$NJJS}<i$wW+u2<{tGEv^S<uDrDbN>_6<Y8*5Du+>L2lpc5Q{@i|HfB*dHK7ArXo
+&e@YxbSl&}&O4PD&a{x(qU{z9r#h9a4V)p^uTm`(2QZl<7KzmH{9xrKi|C!HI{-(L{peOf#P+Q`A2Dqe0?|_6l|E6&-iuz3)f6MC
+%Z%N{Bud0l*R@3OO2%edTxxW7t_n~bcs07oz;YuH)uji`jNF>|{vi75L@T~+#y2v2bUubYR&;nL-&U!t?7x4qO3f%SimPmm2gX-h
+XZFo#+Fr^_M)vhAhZu)z^&tyG@ZEJV#@XXcF5HP|?iL?CsEzygOP_=yzDQ`2WHMjy7G><wo}Q#%Yd0EFMDv!J@2i)N$2UTr=x*`#
+cYRmumWwA!zU$6(c~heJj6)&;%E2|~v4)EQ<jj*V!;hPyH)59cvfAg4z@>}zvNcC9jF;!?aEL*6VbBVekxA-?i2bOPQ{}S$WWCBH
+vM<EVyYoPM4#W<in&d&_Toi8W&{cAw{3`{%S}%|nw{yOY(l}KOaXMEG41{XhnVWhG;C|ARm+iTzw*ZT&Gg*XDrR}&fqd#Z~aHk=*
+aVi&-RO4LvE%m}hRg8<n7!N6urmWoXIkwy@o|sT6{k6Mg_I>8i0GltMhr5_-7gC2ia%ru`gECmBsUw(a(n96T^x=&{mnfJOww2Na
+&B{Qla@4fehtl)t2g~?t2MZ{q)Hv!O#&Qg2EJTmAkS`{)5j8kbH!aQf%7DLMKW7`MHq*e>ix-Y!%<qUE?iPB4t29;-=39K*xQta^
+f+$;qrq)F6o+M%yR~qA`ooHP<9f_^c!oc8F8jx%rW9lh1Lsnu}?-GDCEr|}UnUk#<n?={7>r&MOxyw`-NA-dX1hq;Xs+BB`;E^C9
+7qJkn)sr?Y50i;WJ`%wufs796HrFR*W-kf;7%XjZZ<l$gsXhsjAkrO8bg?qhwi=o^rXhnJM|8unP`sTWBiaC&e1uA0%plI6vmC9m
+#)x1kkNT#%O}qXfR-YkU&5&qTtrAh|k4#(XY4l`f4`{rgMY0>Z?)lU|cON|LeMMcZg>G7lZSy+67X5-clW12Jj}0JO6<||n*i?SI
+lG5|}5D%I@I4+}2xw>GYHBt8lt%>R(fH9+MH5MNST4`lpSwn(-Bx4VUCpP=af>K(N<YIG6>ABL9PSwtMW0j@NRhBkaS$d+%7io1p
+;FwLNr&VaCr`5Wie`ES9In{g`i{clsD1HHp;+L@4ORK-PAiCO1t65Ug>NNADq`cVNTBH{@)>hnDTXAD;){)OTFh4B3@m${-;N=`|
+O^$c?q|UfyfQ;>ry}^bIM=2S0;!CK&mq!H+eL18fn#O&Sj@yavA9d7`5;%!vIp8HWUW(|tGcTp%o`gAwqL~>d(oWUk`9_H1E{@3p
+Xw@0n_QOZ0)}$m^e=Ih}p*36BA)T7SZ0du0GIBSFbIvID{)?y6o8MyKREbZ6@}nE7p7-N{-*dng<8~W1L((C>Rz3SAxLtOmtbjo#
+3)+rvD<6STOs3A8fcQ;GM?)mzt%4f%>IgEgFV`MB{0tAbs{X`>RtPKOdgDiaa205MNNm1vIfQ2dJ58-VNE^<%tu$OE4G$RSu#i%f
+9Sn*Rg?&-x%Fm%rozF|zxgP65`&#FMKdbXVo<J<*fISrBF_{uJ;~ZJRJH;{f)2#6WqMXV*%BoU#<kDMFxn^vBPCI$(v?x)&tE|}1
+N5p1MGqxS@u3SAucyLD^-)}Xrh2W85n}$%4fE_U$QSpT~zpX6I14k4Z%1~S7Zpk*(S+44Dtl5i@WqjX=Z0h$JI5io&9M^DM)^|j2
+azs8HL0700@Y@%DUWgHs@V;TjjdDO0RF1Mq=!lG-tt2!Ps+w|Md=&R%XveyHD#xComIRd*Tbyj;L}mat_nA7$F>qA7)Y`=1gx@yC
+$~OeC8h3(A>#?U?N!s2#wAt!$1kfJ%IMLBCQ8b>1Vk*l!f#{j|)W@}FT2iU!$pf9t7U7{jLVjn3AUwxrcB8Q{BC8~FiUKMcg)5rq
+8=IZ}$Qus=S6v|T<-r!s?^t`I&YHXNcbU~$`LVD(v(yR2x$p6F@0wuF@+uxRgd^GC=X(wb!};8Nfw#*u+K)ne##WE<)Js%<!j})u
+aEPO!{@C#*{C@9_`f$OKv}o#UU@ecz&Qg0r&TP*D9}lbf@|_3sFtWm6DA&?58So_S`OCO{HE2J_pN&2)b>!^Kfu3$R+H*L4Fk*io
+%mXiNMZvtsk1lJtRih}mUCZK#a7So^HV(9%lqu2h`*S=Yz(WhsSqybCiqTkBe!iIT0|x>e;IT6v%P(jbGQs0%E6eZJaf^sk=R&58
+(_prZ!WAxuqP@qDANe&2zdEc0!qTvVX^Q%TY>>4|1mWk7@i?4D)gA<R&s64jVmzbknhS$--1D&xY^unNeqrA4NAEcuPuu~+utOAV
+D4&ZuBC{58#BvUVnYhe2byo*%d98#!N2Tlp@FqDO=J8NaDeKXsi}+@OE7N}8#p_ISk!gTBUD41L))n@BUyK__OQY`sj9TDSGKAA_
+sMqo?EOZvEpIr^_9q2gn+E)j|#tZX%+6q46=zxNYnP$y3^%9h`<TGc^nAXUNJXVY~14tO7^%&?8@pf}idhd#cOSiz*G+>w<GtlZ*
+9TLl6AlnPA!=eo%IPl(heq|jMa0TniN4EsYcS!5ci>&f~+%1NS@g0nzw`Rm4{Lr6`_&!a=s`GaJ*(CDmFTgvY2Z<MG);B2XTNG99
+(-zyo^Yd;#bjEYSZ|co~FV#y^nWh=n+pR$Kvl--+Bl1Jqc>x!1j62wF*$ZIqnzEj7dIQg-7Q7Wliq$3YgIK&7Q|<fWJstIJBktUc
+X+;RLK{|P0-Q9`HRZ*`|-(FL4LUWGRNe|8J9s=JOGLg7<XqKJ?q~=na;M$f3r(1#!2V+zo<20LtHC5J9K066qb(*!et;&sKj?=1*
+lDjQ6+$*t0-$k)MLAzgMV#0u1>~7H+-@~KGu?!o@pM5999P8GowsYbp=zu;oi`HUy>LEn3$v7gh?v}G4!QC6ODB0cWdErE~0H};2
+u?sxtmC~z3@3@`BOZ0A`N5aV`>j){wpsl<EQ?uP1F)7f=%nLj!uS~ru_e9;?kkcP2SGPFxA8`-V&C`^k@4|dBhk^cj-<k0d5%CW|
+Z-=nT;|6lX^MFC=I|G`}3mz#^%mUb4T(3qkm9dYt6<7E~>b^6hIu>jhqpRM64HmS*b_=wJpvAjefi(pcF7&_`h^7Te9REo~$(f+%
+CLjPjC|OKsmd*GgpTDf{nKr9x%&``Aw`L>_dQhFipp*u13Qw!hL4m~b2R(a=Gs5j|Y3-9t>)weic{G)nk%xN(hB7^z6DnhO(!+4p
+u$GHq5)vR!N)OJAR#R$5F>qmB2`&}bmqI~o0d*?_XL+u|1tJfysS0$eU@dw={D>AQKC>EY0~0hDqA1-bX;n+;_3>g#gzK`Ff?I&*
+-eTf9Seu-CcfvLp%Cw#i@kgr|@jrgzSnvb3vhvgTt~*{%ywDGEAQY;LvPjFU_?5YmZ3g>hMXPi(<m;qn+h)K{bX2EI<tTl%eVkts
+3Gn?&QkAWl61OY+vt;C+v2#nN9OKQBJ8{S9$={iuEVw!1t4XZ}2~2Aucg&%R2$5as$auug)M>$5BlRi5u58at-9|j@l9nf9%|=Jr
+P26?ldZTs9hDPh;HwhKXwMKKX3G`3u3R7J|UFFqXv1@ciq+7Xb6ck0abxDcn%%xHzQBRMa!b#^jZK$H6LK-@I8d_ujGsK@HT2W*Y
+EghZtsZv*w?@ja(f$zZIuZ>3>_mN7Y416MPS5=mX+~HwQM0FU`wfKTklT5%Ktqyr2wZ@2H-DJJtx*!#O>z<4vYH~js!RrGQ^_@5<
+(UE(r7(^+DQXN}aq#e>d8zzCtCfrvXsk+ls4;Yd3G<7PJo_K1Ym=5vPD!v;qP<`cnO2I()TUz42^kG`kf$E^Nv=g&$(*Rzr^>Z53
+k)Z9WOaGPBV}<yJ<U>Y%L*kLtx*^pz(BA-ZGFB=B&@zZ_24z06*^^U+-DZgW%}HmenQ8yY+e8KQLQy0XcGC(u(L}ikU~gl}%e1U3
+)qkr`3{%k9fN5l*bfvl%2JNP%8zh>RejL+KTJnLJu!7oYf{0SP(WHYkfLCkOlG>$d0ISF-q7s$pRH~9vHbZpkD`oCPDm;;r{=u3p
+;yA4l8L`$2^tyR#NwK=Pm(eJw)tIU*Wm@viK|NE@j~nXhsjvQ4PD-L=_4GGN?&0<?`egqmT0oIk6Z)&JDvG{UMfzJ+6eX*QqGYK^
+J_}lX-=)v7SRdHQoUgv&F^nZfhhCgAVjFbdCm-H?0s3ca4|%?j;e7Qq;g>2%MPIX+lng&j!T$;HH|Y&{BFE2CTku4N^brs`d+rEq
+hTbp&n=_=3z$W-Y=Hdwga&e7^gCUqAFmT#PLmM(&K1D_w@?1PYNgJ|!m)evKz~81cVgu;+>F965A{FsXtyGta&quuYe8h`C3i0BP
+LA-eJ1l4cI^0SSEzahirQ?$PcuP4ZV6LrQ-(G%nxDek~5Vk+Tq<lwdOoA{CZGjm)Sjd^yaOY`mhbMri_Ia+LaeshvJp4psarsp+h
+1+`~2NA?1e<NO(oG2t(s*Az3$n`bp7QOUEKp@c=r^0Q~OBaz|qc@0VAxp-Df5?OAa)f97^CHbzO(Vq2OZ=ctw^^CXAYT0_eqquqU
+3g?_{=qZCS2f7g{X~zbtDal7MLMf?xakbjLgG%Y>Dp%t7jp|mC_Ts8mQV!#4wBo%{qONH@>By*TJ@qiIZ#~gi-K3+}K~8kVn*d%K
+)o+3^ED~%2>8zrn;#<l3Rcv>yQeDhyO&nh_JJ(Q#S?%2QB(rnZQ;p6|$!aKqt)&(_tkRW|%TV}A$(3H3%nbc1Ijw#2Ol>u(lzIIK
+-B308;yzN=jhvvT%BV$sw4P-4(R!-UM=4p2K3YrNl|D+zW%N->uJqDs?YMbn^sa808QC$Klqe%^Oak0!hKb5HqnLm+P)|Uv=B*jb
+PG1uksS&eFNi&&UO0vQ1(lQ%OSx?^WGUjRdjE1G<+fZQbaCP3N65V>z(HaNXKy)ctjV7+8DxyotWi&7)S9)o+)3|xYdS*hr&~4n1
+Zd&Zv0CF0)c2glnlhZ+V54mNV@*9oclz(&K6?x8`T=7jg|8Q0QFcV*-h#6-3@wzmTIA@5fmgA;a#PFu+`*e-XGvQ4s^_f`=DfO8-
+UZ(Eqw8e@!D?gs5Y~zv;XX*R4B+$#$jam}s$XH!PJR_)q*fPK+H2XUDU<G`?9Jw?<E^wTcd1bI-e?Ipocup~h4g}S*^_9tl8O%-t
+GnOs9s7wPfWt5FD#_ER~<usUArnWO*6Q@C)8G6&3fy_m7Q+?l=OIH8>eC~}|4=!o`L;-)FShKzeZOGDWpZ7`VpPKUXm%)!rqJD}x
+a+%ix6y2gnoM7Zm4X$Nvn;pi9{YAh^p|MuIpLvzE00aF%ZS#e%8rU|=VHpT;u${sAxxCpQYp=(v@ZG9m*k!Mz^LBHv{j-x{#ZZ|r
+wleWIg7uA^nw~Q9S;v3cup4FUn8|TGdwAgZ$kKpvs;O;Z%F(m7q{+~+{e|Xd4;o45@-j<30b<*UiKve80?KsvQ<=I!^dbw)$arAb
+O*~8-ocCa)7MH)(z^C~c**abfhjFGRJEFw9xDh*f=9iRx92HLV>z<af_@M1%NG!iT&{m`GSp8KV8zkc@{E}w`Ws&@AZR!he!uip^
+Y4IVnl`9PzFwbUds7rrgTB%4phJ5V#OJy;*KaSr{HKxu2_9Ww1eEJEM@`rIZ_SxdqVmK0`D1*TFjrUm9vGM4x!ZpJ65Ht&>uKPJo
+J2u{*5eIdbE(Tti$DriIgW1?0m^|fb9U+e#uJO|bn3$0h+9j3!b(}|;!(a=I{NzlTN8@+d-(s`CPgdhP#4=Z$LEgn#w@*HY6+a5{
+P%x2CJ(FF1QuyFcJTWQ*%gFtE)!o|o*=+0&^lNcwcn0neR_ASH1h@gWJ|R(x>x!}3Cc2mnhRpq;3yOzUtUJDg>F1(Y1%^7PSh$%l
+KDh(mvbOyd?=G;)9>6x8wpcvymAi|%QpGKQB<dHZ7{xnR%=$KAAtqo$Dsz~CX8XU7P`w^wdRrA%v7Y%bE?*W4((Ke|z<RIhabx{a
+7_PR|+J+jh;u;iUBRbHfh+ODIHh1dt1<Z~G+9+NjoU!TG^3aEg0%(gAXh+CeN8)@;RGXFGie2SRG7;Hi_MMEY^?Y%%HfD=)?Fk+y
+@Okb$WJi3&jPZnI5sbyz7+c5Lqat`(t~s43!)Au+3Z;lE23TQG-wQ*raqm3%efAbs?l1amJ`Pqw9X3r-)Q+2qeXKHbwjMu}7wF3I
+lQJwEI%9mbh>`Fu;LMpuo{_Ab`Qq+QtYgkqwwyb})aD*#%{gz(UWQy}x`6es%DwmK-31G{11M8ra45vKBNmg{IC8QCr8rwTcgk$d
+2?noQ*?2{@Kk{dKP{l@<%qbbWhIYrqii3}qRrIOFtUOLkqTeTm!+rr=N(tQgXP3=6ELa<F!Y{nbc=7b;K|Oq{?@aNkNuH%|;nAEZ
+(eNW1c6nu$eRc!H?h2?6QQn*I%QIdUPHl3zwsee#s+sP30dsyUd=^KDvm~q=Vo^jssR7kP>O9y4i|TrWK&qI^Hki!FWYcx{S2eh6
+fe`uVu;x^VSJn~W9#^i7oAa8)Z-lMFu5va-6c9fr&WBFm!F0FNgV!IB<j^M;!2X0ro_MojuQC<TkFxWg?*~qgqQ+k2ai9zzHZxX?
+gn@H@7h9uggO?B*XV>BD_WXcV%yT{ED1xmv<lx&ZQ@-;*MV<xNJKP<f=;jA5dyW|TfyZ7Xi(~IItFc!DTBdyBQ$CyLQa;S`KP<d~
+yq|E0_Vv>B8SiX0z9Sg^9l-$w(Gt9afO-n^^8l88O3LR9CEgPSIRVU77sjwzDf5KAci{QMZ02K{PN30QoT+(Q3h*F<&5n%yo|slI
+vu!&#`Ll|!+}Ly3H=S4?&WDd+{G|!>l|cddfe)@wfG497bVk|kIc(xghl@E|o(S*Rk3yNo1uqG}Ct!_?*M=T#Zvdb7*jzhINRQcS
+J51NJ*NxhYP!R49KDICJMsTo6d~G^s6NhZYey0kSw^SeSST~?JZ7;~<$280ebL`;`KGQL*bDt5fuzv6ezQ7Bm2MnG!g-!4~mnOmk
+B;!om)ix<H(d119gdBd{!2Z2?aq4qr)(){K;>u=J-Gv=*ew*MBkKPhQYA|(7eEAXMOnttX$^749C3F_K0)84p9pwy_(VZd<_1Np9
+!>3|4=8jnF9r#7@kw|IGgSHSO^i@`C*M8vmz1ISxS{36bn0Nf#kBvJ+LtDIdX&d_6_arcl&6uqL+#>3)X3R$L5{?yF3(jD{)<F5K
+6f~0Ag@B4}z!?X2VY-Np>6rk+Mo25komFZ;rx4E>mo`72DwS#7o%H0{In0&%^94*!hMsziIAKA#a7X=(H+m27egs9C%ES$HWjT^Z
+;C}#4e5jW``&1zFTY2wTQyMGU!akgGVW;D;!vV&Nx*v-#*iv74k@3Zm8mMvT(LN`(6vyuwwI{_)>!UXe;b>&>`7><S!BQZbMJ0J)
+E~7GY=YfYcc!W2;a8E2xSn<e{r##U<OBh9m*e2$4Qy%Ahf+WY5ECP01=8u_Hl$Ly^2*bT#6(#*D%&PhPs!MzQ+s3jtmR*E$*vQVg
+C}QcrJasjc3Bl&=s>Jo#kqs-0_jrJ;f-=oi2Q{(fOfg#o4+{LU0vi6XPw2BgYl)2o&hP?m>JX>2i9xY7{-!dr0_&Nf%?=YAg&!7J
+EF1X%8@)!c=i%WO1@1*jzLB3f@I!L0RIVkf`0))OqVVENE896MvkhD<zSMo^qN4R|_&3uea$nBzO#&mf?y8_+<Ps*Z6lCp~+qg0L
+2u<IZ`a*hSbNULZYo(+AHl=31Np#cyPaE-*=^9~ef^9tAjK-7AXndg=jW0B#@pLnO;RzB?_=#tWs4LX?3s2Dd7c>9jlf?hU?0Y8S
+>X|>!?v|R}Et%adJ-b_acDK~*-ZQcPXDZ<!*#xtUjw+)gWps2I9bHC8mGRU7uum4<36CVC{FnjwV&<m@;EUOBHnJi!E9@^#%~|!6
+<Xm_X_S?k7coOuxm09vM@DpuaM<OwQo&wF>Y-DWz+;+*^C)ngu85=*MQyS0jl*W(gl*W(gl*W(fl=n}~dD(%htatDl>Q0TUPtEwJ
+v;M-<^Zn_}T@z(!|BaMC<gSU3nXsR%&P+N_FKpu?b)H_wM))_Is@|Ame|<#G(-(ov{`v@{gVr;xPq-KS!Q;IpZ4;m_Y1PUToWs*5
+ih_~z$C`2~Su4Trrbj!<dcm1aX`4|ig*e-wek&`x(7L2XTv8)0si8`0L?vyjk{Y_CoQUJDoNnNm7woZ%v2i%A4f!0b$i9~3l);zt
+p!vw>=k@IDPMe}M{eHnM&@%d%!MTRM_ke#a2=2WxA6xA>1L{GnDABdV7VXfe2IbYE@addA@)Y~QV%{I+GlivpzVzAe87vA^W)AIz
+Mhg!2XwTqcyTzN-q1U$``BI`tC^&Nm7Di}e#7C0ibGtM_ZayNu8&er&*m|d(1fP-08LMoz;g9AsY?S1jPpE0&vEx<t8b_FaB!spj
+GYhn{njmilry;?Bx001H`b>;C&@K<B0W~L>DRU>VM6d<(dyllOW?SdQu`^(Ux%rXUgr9gp00fHK_H1c3UQGEEr5=h~aN1Y1+4wv>
+cJYQ?+4B((n=}_-{gY29#3Z=*s#Zt3B^(R$;Zi>E#k4zDsm^s<{J`3~^ZMGkc)-Vw@I<41!4%*y(}C|u!^xn1$4>vyjj$bzwy-T|
+g3HM%*CQV>7qtu13J#e9-@zegZH5yd8IC!FveWxJ*OA+R0&m$dOg`p9WG<LbSQ_|G-8~Fp5Tra>;u4AvXg<2*@lrgZ=Fxju+QR#6
+sc6R`V)4c3gCg4kx|+Qux<31?lgl#r8d6snxWK3s)tP{`W1K&*H_HkvrgG`UfwG>*4_kWhLk<(RRoIxGxxyI>{+MlGRE)Fh;vA3A
+T{f&d9l$|Eaqc=ZJ|3SbTcu-94gd>1@r9ZDh`sdIQ0|HXKB2-Xo;~vig-mS%M-|c0YCUwurWMU^R&IEb_d#sOUXE?6TQk><OnO%F
+s8!6Vs8ijYfsEl8Z-~^9WKWFG!+)7o)CPNNIGxf6lr!JPrrqUkP~CaS3H4&qi*E+EO|>GP@(n{lNg{BUB>Hq5Q7A2DD(P5?k8PXG
+`AYD?bNS9@OI!{r+k@S>U|8mluW<Ja9L$t*X1m9(IYRf-oJi&T(rQ>&RwH{!Kh`w@__?B=+$Dak8^qz~>W1SGyyhVPUg0-?$^Tim
+fW^<%EyE&seald{0)?0xPUPRK8;R$SYx$7>uK2&grTlNbMalTNddnpvc+Elny}~cbNBj-P)9*Hw|CS4WD+Rxmg5Row0es8A{CjmP
+h49C<e8_)S{2%gg+Kr^ie^)muO+K&Hr~3bj|Ihp}!&`#%e?*s(qHdYRNVKma`(Vhfb*n5>A1ePf&w;husmVprw_e2|wOol*8Q-dM
+k6xzYn+p4~otpgeWol*>sj?mmaNK}o@?o-d8}p_WefU(poz=V&UwoT3bY`<Q6lgzHoBebv?WbC4cUJSN_?M~Vk;t3*Mbi<|kEX|%
+7QRf6>$H%h$J@>Q`V@)9Q{v0yxIQHk$@VkI@eegn$A1U{*+h=-o|wje2<rdC%(@Nq`0^R_SiBa`D3MbF1~Clu$wm-Q9pGg{noavo
+WhGx{hzt30)`haoq&y(}Gu0ZG@w{3K#|8ur6IHq{`AiD@0?=ArX+UdjNdY>Fj485e5Q-g1+WD1rNV32ot^J3zrXSMkduYAGYx&qR
+V@e(vU^=Ee$CT%o@*E@2=}P~u=CdkYY4%z|#-NA|Al2@MLNmtTYy^3#HMH=*Cn+kfH`#f`mW;6E(F0uE<>Sbe$aX3*6kDOF9wdO3
+-1bLVV>eb^jGyMgGT@$efVG|?-IA6fot=`>_NHRAAsKyR6eZj&9x{$h&9?QEwCL5WTwXSF9XD`eE~BZcTXqxXXyKNbHgt!&fV9Mp
+s52W>CGjWH#3cU<lwAq}DDJB%t<xA%l1@_@lZoe7(fnFt3?|r_i9`&N=vD30X;XUUm5KYtQjVXjB=Zg~K?Z@t4!G45n~f`&v36M3
+Y8^j5dP?AU)miCH6@UEw6J@VKUvDhsiCjjZg6a3i8|qXI`NgMDGIUSVak>6F=8sRc<-^HlJf&m5dRA+W|JV~!)++S+xZFhXKV~3~
+OWHnF>(rQ8`f;bMU&@DWW<PrCpj|77kq|iYO3Ym4q^1*dhF~Fju&nyoHP}HS;X7SQ>g$HNH;dm95NliWznhR5HZ4oH>)v&rm2d5R
+f6Nosfmf^yJO#QFcanCS)inA?$L&7&9<*K(hO<;h@`;Upsml84v2B-V>Pwd0<0q+THzJ43w~<17Y%FVo{ok*Z?<J_4O0IOrci*VG
+zYO_W`)&FX;7Qa_-TogIIQ3Ol+HuUpDyw(i5auas%2>G*OhT=tU9XK@XQ~|oS{=m(>s6(=%a(l)w3ofumLO63L*P$eXWF65b~VxY
+-q4%dpP>o1lfyylPHz6_Tg^NK25Tpe2Mbm+hx5LjT<CqG6vzzLPJxMnAaG0ZYrl4psg1$jp|dr2hNqbd{o3J-J^SpeI+nKbjihmU
+E59Xfnnh_ozl9TUM}O7eb<$-|V)(2?#`Ud21#hYY*q)_o#6cl->U54{`_RfO!c4@KBhy*=$_(aArPKl&&8NynODb)8KJlgtg09@b
+lPQ~U&zH2#`h3;sw<`BrmHTZ=`mHMcw#EHc<$l|eeygf}t8%|_tx(<0SJ>s6gd4EUd_EsJQ{5Ye2_S0I5LVpXz=WtLi6~!3W2n<u
+ReEmayJ^m{ZO1yWdi2+)zXAQZ^mj*pL;4%hpGSWm>F=KY#`HI#zbXCs^f#lwALuWjzmWds^tYhD2l{)YzfbhHq`%KrVVB*fDF@W7
+8b%nc`2i@j<e~8jTocb{7L&U%USIS<1vG*<)*o~K)rNsXb4jPPrJbe=aBAfqwQ`SIxks(sqgL)wEBC0Cd(_H3YULiaa*tZMN3GnW
+R_;+N_o$V7)XF_-<sP+ik6O7$t=ywl?oliEsFi!v$~|i39$MK%D@7?YLcSiYNP?|$8n*%kPlXVKs^SM8^XHdgt<WKfN$ilbUvfV<
+zkFx4t@rfz!D?l%E+}wGe^>N(O@BA^cT0b7>CXhbelFn6a{+Ik3;6cAfbX6Q`2M+oAD#)AyS%utIt1Av$PPhv2(m+v9fIr-WQQO-
+1li7BJ{R!nxq#Qt1-yAK;O%n(-#!=c-E#roKNs-B^8j19tA9?0=5LlVIatXr=E_t5am>2WMJqoh?qQX(#F745&C1UD)^A$bgV|W$
+an1stxZgy)z0hL#o0fGFI6bdV41?AK;wARf*Y|w)?#LZwf4BCx>pRCwccfj`Pd+>1{Zfe;ZuW21{z?7&94)03`dhW1m1#w}4;O($
+pZ~D-odtmZw*Fn#N8oqs-&qU#|G%n#mwR*`DfD}_@3Koo{a(HN4Rc}mUx~fwI8?Ay1tfYfkL_B&QOi{DCPKu8vXynm)a=%D=!`wh
+#qUSnbm`>&V(TBZ{?k@@FKQtS-Ybw`<Ya%l^$%JvvV`q#QQ$bYTsqmmM<FZgPptpv|ISe_j;vp?tQIYy_fW{5czpRca!J;rcw+Kp
+tFeS#^Z+W{yqZ$J?A2#jJSSOrvIrCQ_UE(-aqRGZ%$Dc-qrjgy_JadS<9B|GhLw1_wV%roU$^#)Rd!hF^sxi^3s$xs5QiVahd8wI
+th$x$k0{>C4nJD|xM;OBEUgG|7{glMm3H2S*Nk7YI`VYn<06djy{$iGS%=~-BPIe5-vjnG@K>pc0V)bTgnzP_y8MKS#Rz-4xV)6B
+Qx5eOfqYTG`X|4WZ|CRkbYcDXzmw1G44k=xMeW{pLy{^;Iwa&Tt!9>pdpAqe-O7UDW~oE}oW%qB$8$M%?pl95d-mW=ogpo5cG@5g
+1_K(#-`f2LyQkSZC;N90$PY&p_m?<$kKk``@()h-FCviRf#(p9Hz$5}vVV;NxgCB1pt^*mvi3F$Y|ZT=oSaODgy43856G<6PL_nY
+T`N1L24%7?1fE@7C*Rp5+6H1v$aSp0WR>!~qE|~rIn1yQN)4Kib6Tejpt`KwI_6JOHg;c|D{lqPG@N+i1~=a-s?F72mc)%hF28_A
+e}SlWY*jJ;53(eB<cWGwER7z@%92ELl*^&>kF4yxhs>X>Tqb*WXVt7a{1k_9dBLuxkF7F>8E+RUkw)b>OM=h;@-JAqhw#$+(-%1!
+w?9L_*Vdn<-y7@KFEV>W*AIps$(U+r7U#X-<8YDvr!Rk{Xf<e4H8U!BfkIzcCyQXRpt+hlwiwU$KWM*D<H<o8PXu!$@n`=d4$)>k
+`=24i!$^V5$%qe+?2rC*7`m+BLmPnMl0<qJ7W4o2SIr&$aZdHSgoO2fygDj)OV_`*{?}KBTb$uuzW=vZRvQl|i7ibXjh=gcY5ns5
+RJ3-$v3wdf+Bnc=iYD7HTiL_FF=2b&z`0-0j3*|Q{crxozw+}V;*7t~|9jbg#Q*!*|BnA(WdAY!Ph&YlIjz{0kuj+|dQx{cOllhb
+N|wabKV@M`{hF1@(SFkURV$aJP35mz*?q%njUE#r_v0>;`)OCv_=`Qz_(`U9?@Xu8AZpPVPq_ZagKTH++#3ybXd6VE?d;$G`Cs{Y
+$C_pT&wq*j&(8hq?@>gT8uwq)|2wrrfBc=FOMm=_KbQXa4}LEF@gM(O`s44>|5n3Y661*M80WtG_5UmPPo2`1?5uc~lzY!{^*qkB
+bGQ7_$WfzmH!1;}sN4tnKr?ff5-#w`cJ7^I$$Fo1Z&d<!Lhf26Jo>pSRTTDexeJAau^G+1;yCMgG~pM`Q@A@<dr|sy`8{9u58nKR
+H%Hk%0{_aJ<Ln55fA!4^YV;qx`L#F4{QsXMhyfD*H5Kt^D1ssX9SYnd@Jl-HFRQ$NLV^AYL5z{`TPotOQp5y-zf6HCQvP+yJ4DQ{
+Dv*DZB9;jJsW(Tt85jE(Rk43bf&2z#4iNY&6bJ$Fn;L_^P63Yjw<&3kz_071Kc`Ch^Qx48<IQny&MANT%?Zc+S<3T(z+a;P<M402
+DW2j8WadtxsbxR-kM7v)#2;LO`g?D_BKr7)H-GERt8B2Oz~6cEwT1ux{Wryik;QQ)+5hCt@4ji4Rc2KF+i#k*%xC{T#b=sh$B)>K
+Pn>6I{pO49EKR1r{$eXT_N{-H{-e$N-*}PzE^TM5UU=adu{;vxeP;HTvcFV3-tmV-YH~5*^cQnC`>WYsE`B51I12xXV&}+kTCO**
+c&6@9aoPXc`ZLAvi&8dy{A%&IHGrEB7Q^B~e}fABP8IqaRA@@Qf7z(_F9W2N*l^nH&phk??c$rNk?S8?f4g{7kOuu8g*&<7$gzGq
+*V*$nH2dF6Z}#6cs{gxacI~4+_(ar4#Ei|DF=8fW%!FbN{r|VIbN`O2y5e~DnLOkfG)fRG#IAO&_6OEdM2W8ckRgQ3K$v7@CZXx?
+U0v<!W3Bcd2pIzc2`D(g;5ehssF^|L6(%zy%1Z?VeB%Q|#Rn+CM+>dC7HjuD-#uXn!R0U6_i^s$eD^-*-kg2rKE_SomT7Mvr~QpG
+?XQdWsh#DxPQiJvjq~ym^<7ta3HGRU2kcSyxa8XC#KFH%=KTdOQvI_lryZ^l%T-LCeKoD0X+Kw5KhtiUs$B?2ou%IDx*zOSqui^0
+S?X1z+^c3!*sHd3J-^U;wsJiaNC}on2}+R(d)05_)$_|+<{Y=i0*&5hyj*8{Rn$>eFSm%w9p=rhl^PTrak5hC!4W4b*}vKDu{V~C
+*X{WInrablOUp`c$qQK#H?9iw4hi(!GVdnBri^g!P?W6sS;w-8bfCx|Y>6wo^&e%+72WzzyoK|ZvP}Rv{(QRncXdD1;r}u&tQX6|
+dV!a3oFQ}P?d5Si&T*WlMUG1xuRJIIDjxm7Iq^4!){bwR6U>~e%oD<_(+7vT%S#PZt*X9NOAS<UscW8F=gsA|KF<wP>R;z4?t&M~
+y5L1FLihZbcaZ9%qvL-D`nH>BDNUy9>>Zvm0-jtoxoq?`r52;Fbwo3G5Y8#Ve6LF$Yn5@+^yzkFK(%BzMNBlwu=#A0jLA3f-*(#B
+WWWB<vefC8XO74JBXQANr>giLbSu4ms;cxcyRm&=pQ^f9_I-1z%1q<&X{&tH5w9o-5Y@VyIUka*$?CTTUvyPX<*0UzeSGk+iySMw
+9rQsHEo@)H1ICuIv9^5G!a3h2-&nLSyyuapyn#q=sg~s1oT)ljHFKWqDl30gsdH6lI2Y;m(uUiJR*JM)Jx&kj#+Q?G=L#RE>O6w{
+^0=vRc$~}WCNhg%<R@cT;3J%Jmwxx)M1O3O<0eCG)K8{b=W{2UnqT{{*w2Gr&VH!UvzP&?CYsuA-><P8$+};@YuLu)U@lZqF{_<(
+d8ZFw-sBPG<w=o;iEinX+u^S{V=(iXnRD!n0WWZB)y#)fI69n5sFxhmm*9t!QqtZl19<xa5}ZKni}XqwplOxza~rLvX*Emb6NtQ#
+mrYj(?<2EhDLrMo&bcN|E@hXYF4@EVC`|M#Ni#h9dx*`)MdVmN?kxM*QJdW6-fVwHFHInCyW}v_+}+ORo`w}Iwihvzdw5HO+*dE1
+_yL+~f1cPxQw%3Lyvpg`CW)Y|7`sw2qq9Yx2Pn(w=9(#(qsMPogLK`bwy|?)kj1<Cues;Pys!5fr{<+@n``f|vH8@VRvYbUm28rH
+a&Cpg+w7+8@`SY9L11%cpS+RC*Fu|RqNJIEL^bwob$h6`nzI8RO*hm-JFUK2bF+Qv-B=Tr&xUNLnp^mi)ZubBPh22KHB)dYK<>1W
+BxRrtRDB&T5%U-D$~4ZJH<II4m$S_|K0)Z@WQxHo+}Y!F9GNrNw0q91DvmI(?Vcm+^))?Zd!L>|>^(c+BAe-LV=p?W!H|=-Na8Q`
+8C#!hT5S`<5O+$s1$_K0#TJ@W<HCDIh$fAnp5VRXrYBbObrCZn+h`IdDvYVMx9<C7rp#kIMab&fOfuPExCbq!*^U~{R(<l2%WN~t
+v&89<H$0SvL7no5N^^soo?S$y$3rt6(`1&+BQJn*%L5@Z4R>&7GrkPzk=IVx-@zKZ%Uf3J`(tVC^a=-Gu{j5p=UB>u+-$bjzf?bi
+T&8I4G83|Pxe2hn-gv#0vXHkM+e}tAvK?l71KVA8`wEk^)?<e3{#FyT)?=c!oX5oNdXEX)avdgNZKp}w?VToL*S)4-*Ij1BTCYL9
+J`=O+J`=I)-6m&kk4dqup6c!4E2sT#x6{e~?BSwrwujkvu|38`Ti71tb+LzdUH0$Qa{G9_o$V1`7kiY~<+%NN{DJyfhl|NYB^Q-k
+RB}<tMI{%NTvT#V$weg>m0YysWlRn!Ii%!}l0!-kDLJI%kdi}64k<aL<d7xvnZvCJazM!eB?puoP;x-Y0VM~N91yaDFNzLygF13*
+huFi*Ze2di%U!yBj2pZ~mk;vx(()nRUMj!0?AU$0y<L}&@b=R3QQlr+?l0pXu$~6g(}4A~jXlk(r&;whtDa`n)2w=$RZp|xsXcO-
+k7R9Z4@;eFkJ%%J`N$irJ!Fp<<|9#VU;Xv=$X$p6TN?qk)_b<rbGFuNwtKal^_H#ml&$rW?S4J}fQ|Yv@4vy?qt=&U-VbF5Z0lsT
+b+X#-S&c^4Mq>plOKLQd8jYkzBdO6yYBZ7>jik1FQprgrCzYJEWDk>vlsu&5Atetfc}U2PRxTOTxCS+@L5*ur;~Lbs1~slhi7VF~
+RPTf8eNep*TJNRiy{bT3P&7rgrl{5w)taJOQ&ek;YE4nwf^uYBTQIII7}pkzYYWD;1>@R+ac#l4wqRUaFs>~a*A|Sb4^j0Ysy;-u
+1&1`wLmKBHjq{M~cl5Bbu=*5MpTg=>SbYksPhs^btkDZ=&0(!MtTl&i3wAI$p)Huu7EEXhCbR_;+BXs!=Y;l+glbNx=7efaSTg^U
+=F2(AX(gwXoK|vL$!R60m7G>`+Foshlu_?9>U~DN&#3nq^**ECXVm+QdY@76GwOXtuN!IAoVJ?1TvI_c7gTdWH5XKK!S-jl{*S1p
+5!E!JnnqO9h-w;9O(UvlL^X|wCP$~+T`B+G(sr*<_A3p&yP&ZtXlx1^n*y%HtRt^F@~R`RI`XO`uR8LoBd<F0sw1zl$!pD}YidDb
+Q?Rk|aZNFeO-y4G)7Zo`HZg6_m}-ux=9p@ZS<OO<sOE@jj;Q8{YL2Mph-!|g=7?&JsOE@jj;Q9CYK~dW-CR>nHRn`wPBrILb51qq
+RC7)>=Tvh}dv{LBIZKu^GNt5{l2b}fDLJL&l#)|QPANI1<dl+AOs1c@7q|GFxbLW8@p9*Ud0e}-q1D~6qP4xDvy}(8^y<8d>0KTf
+xR0e4^JI8Guj2B|Qh7dJH<phZ@9ork$>E^eXze9OC7U<;8Y}5`Ixc1by(#7ndP~egdRxq$^p2Rj=!BR>bW%(sy({K!I@Q<c;KSDe
+_8wsG1NH%6rvdvAu#W)y7_d(OI|JBRfi0l*fPD(sXMmjpY!tBbfPD_w7l3^U*jIr4U0`?60AT+B>;hmH0sALl{{rl5z`g<O-+=uG
+ux|ynkOl$!FJPAd`wp=G0rov$y?zT@<+rdtzlHhz7Iv?nVRzC7!210bw%TuDYy1{=pWnjP`Ymi7VCw-J0BjJj4FbE1HUhR0u=@df
+0I*GfZ3gT?zyg460c<N^+XS|Vdc}v^C<xegz#alD1lYrXg#n8I_6T5)0`{1|8fg_^QNUt=Jr39tfISJ=5MXh@5`gUh>?wiWO?`mv
+1S|<y3a~U_8NjlD4Fk3dupD3`{zl2sSK&nPgP8}j0A>-)r@`C}<}+YE3+5g$_ky|4Z%>4K0oxDQ0l=OE?0LXm0PG-OhX6Ya*o%N2
+@!J!jAF!i<9Rutoz+MLI6~JBv>@~n%2kZ^Nj{EJ2uo|#80ecIuw*h+xuoHlt1ngbFP675FVDJ0wiLeH+4*)w2*oT091lY%beFE4S
+z|I2pDPW)BM7R&IbAXKkb{??L0s8{5F9G`seSU49?XBzjY(HDyXM4y%U!&yneQ4W3T%I=I!m<&Ug!^$aKhS4u-_&Pen*n<eumE6N
+1h$a;fNceA8(=}ewgdJMU?IRB1}qF%1h7X0b|>8n*rR|w23QoZ7+{YB_5@&00yYF#9I%AI?xKFcb^!JiU^@Xz0+s?S4Oj-SEMUWc
+?Go4`S`AnZuo1xWfE55M0`@duy8(L!uxA0=Bd|tV1K3``_5rpZumgZS2iWs~y#UxjzzzX+SYUV4eSp0P*b%^v0(K0rmjHViuvY+k
+6|mO;d%dqwrgx^ue9Jnj_{qu^cT1<dnpa*I)7Iwh;QyQrOS?SH_P^$~#YD^KbW_Fb9(TjojDp)|=S5351_$<;3de6&E~CLFgNfDe
+zhkM(XrRf?)2?s&KL
+"""
+
+
+def _read_varint(data: bytes, pos: int) -> Any:
+    value = 0
+    shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        value += (byte & 127) << shift
+        if byte < 128:
+            return (value, pos)
+        shift += 7
+
+
+def _ensure_raw() -> Any:
+    global _RAW, _OFFSETS
+    if _RAW is not None:
+        return _RAW
+    text = _BLOB.replace("\n", "")
+    packed = bytearray()
+    i = 0
+    while i < len(text):
+        chunk = text[i:i + 5]
+        value = 0
+        for j in range(5):
+            if j < len(chunk):
+                digit = _B85.find(chunk[j])
+            else:
+                digit = 84
+            value = value * 85 + digit
+        if len(chunk) == 5:
+            count = 4
+        else:
+            count = len(chunk) - 1
+        for k in range(count):
+            packed.append((value >> (24 - 8 * k)) & 255)
+        i += 5
+    out, _consumed, status, errmsg = _pyaot_zlib.inflate(
+        bytes(packed), -15, b"")
+    if status != 0:
+        raise RuntimeError("unicodedata table corrupt: " + errmsg)
+    offsets = []
+    pos = 0
+    lengths = []
+    for _section in range(5):
+        length, pos = _read_varint(out, pos)
+        lengths.append(length)
+    for length in lengths:
+        offsets.append(pos)
+        pos += length
+    _RAW = out
+    _OFFSETS = offsets
+    return _RAW
+
+
+def _ensure_props() -> None:
+    global _PROP_ENDS, _PROP_RUNS, _PROP_TUPLES
+    if _PROP_ENDS is not None:
+        return
+    data = _ensure_raw()
+    pos = _OFFSETS[0]
+    count, pos = _read_varint(data, pos)
+    tuples = []
+    for _i in range(count):
+        cat, pos = _read_varint(data, pos)
+        bidi, pos = _read_varint(data, pos)
+        eaw, pos = _read_varint(data, pos)
+        comb, pos = _read_varint(data, pos)
+        mirr, pos = _read_varint(data, pos)
+        tuples.append((_CATS[cat], _BIDI[bidi], _EAW[eaw],
+                       comb, mirr))
+    runs, pos = _read_varint(data, pos)
+    ends = []
+    run_tuples = []
+    end = -1
+    for _i in range(runs):
+        length, pos = _read_varint(data, pos)
+        tuple_index, pos = _read_varint(data, pos)
+        end += length + 1
+        ends.append(end)
+        run_tuples.append(tuple_index)
+    _PROP_TUPLES = tuples
+    _PROP_RUNS = run_tuples
+    _PROP_ENDS = ends
+
+
+def _prop(cp: int) -> Any:
+    _ensure_props()
+    lo = 0
+    hi = len(_PROP_ENDS) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if cp <= _PROP_ENDS[mid]:
+            hi = mid
+        else:
+            lo = mid + 1
+    return _PROP_TUPLES[_PROP_RUNS[lo]]
+
+
+def _find(cps: Any, cp: int) -> int:
+    lo = 0
+    hi = len(cps) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if cps[mid] == cp:
+            return mid
+        if cps[mid] < cp:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return -1
+
+
+def _ensure_decomp() -> None:
+    global _DECOMP_CPS, _DECOMP_TAGS, _DECOMP_PARTS, _COMP
+    if _DECOMP_CPS is not None:
+        return
+    data = _ensure_raw()
+    pos = _OFFSETS[1]
+    count, pos = _read_varint(data, pos)
+    cps = []
+    tags = []
+    all_parts = []
+    cp = 0
+    for _i in range(count):
+        delta, pos = _read_varint(data, pos)
+        cp += delta
+        tag, pos = _read_varint(data, pos)
+        nparts, pos = _read_varint(data, pos)
+        parts = []
+        for _j in range(nparts):
+            part, pos = _read_varint(data, pos)
+            parts.append(part)
+        cps.append(cp)
+        tags.append(tag)
+        all_parts.append(tuple(parts))
+    excluded_count, pos = _read_varint(data, pos)
+    excluded = []
+    cp = 0
+    for _i in range(excluded_count):
+        delta, pos = _read_varint(data, pos)
+        cp += delta
+        excluded.append(cp)
+    comp: Any = {}
+    for i in range(len(cps)):
+        parts = all_parts[i]
+        if (tags[i] == 0 and len(parts) == 2
+                and _find(excluded, cps[i]) < 0):
+            comp[parts[0] * 1114112 + parts[1]] = cps[i]
+    _DECOMP_CPS = cps
+    _DECOMP_TAGS = tags
+    _DECOMP_PARTS = all_parts
+    _COMP = comp
+
+
+def _ensure_numeric() -> None:
+    global _NUMERIC_TABLES
+    if _NUMERIC_TABLES is not None:
+        return
+    data = _ensure_raw()
+    pos = _OFFSETS[2]
+    tables: Any = []
+    for table_index in range(3):
+        count, pos = _read_varint(data, pos)
+        cps = []
+        values: Any = []
+        cp = 0
+        for _i in range(count):
+            delta, pos = _read_varint(data, pos)
+            cp += delta
+            cps.append(cp)
+            if table_index == 2:
+                size, pos = _read_varint(data, pos)
+                values.append(float(
+                    data[pos:pos + size].decode()))
+                pos += size
+            else:
+                value, pos = _read_varint(data, pos)
+                values.append(value)
+        tables.append((cps, values))
+    _NUMERIC_TABLES = tables
+
+
+def _ensure_names() -> None:
+    global _NAME_CPS, _NAME_TEXTS, _NAME_BUCKETS
+    if _NAME_CPS is not None:
+        return
+    data = _ensure_raw()
+    pos = _OFFSETS[3]
+    count, pos = _read_varint(data, pos)
+    cps = []
+    texts = []
+    buckets: Any = []
+    for _i in range(128):
+        buckets.append([])
+    cp = 0
+    previous = ""
+    for i in range(count):
+        delta, pos = _read_varint(data, pos)
+        cp += delta
+        prefix, pos = _read_varint(data, pos)
+        size, pos = _read_varint(data, pos)
+        suffix = data[pos:pos + size].decode()
+        pos += size
+        full = previous[:prefix] + suffix
+        cps.append(cp)
+        texts.append(full)
+        buckets[ord(full[0])].append(i)
+        previous = full
+    _NAME_CPS = cps
+    _NAME_TEXTS = texts
+    _NAME_BUCKETS = buckets
+
+
+def _ensure_aliases() -> None:
+    global _ALIAS_NAMES, _ALIAS_TEXTS
+    if _ALIAS_NAMES is not None:
+        return
+    data = _ensure_raw()
+    pos = _OFFSETS[4]
+    count, pos = _read_varint(data, pos)
+    names = []
+    texts = []
+    previous = ""
+    for _i in range(count):
+        prefix, pos = _read_varint(data, pos)
+        size, pos = _read_varint(data, pos)
+        suffix = data[pos:pos + size].decode()
+        pos += size
+        full = previous[:prefix] + suffix
+        nparts, pos = _read_varint(data, pos)
+        chars = ""
+        for _j in range(nparts):
+            part, pos = _read_varint(data, pos)
+            chars += chr(part)
+        names.append(full)
+        texts.append(chars)
+        previous = full
+    _ALIAS_NAMES = names
+    _ALIAS_TEXTS = texts
+
+
+def _decode_utf8(data: bytes) -> Any:
+    # Codepoints in a pyaot byte string, or None if the bytes
+    # are not valid UTF-8.  Surrogate codepoints encoded as
+    # three-byte sequences (chr(0xD800) standalone) are kept,
+    # matching CPython's handling of lone surrogates.
+    out = []
+    i = 0
+    size = len(data)
+    while i < size:
+        first = data[i]
+        if first < 128:
+            out.append(first)
+            i += 1
+            continue
+        if 194 <= first <= 223:
+            width = 2
+            cp = first & 31
+            minimum = 128
+        elif 224 <= first <= 239:
+            width = 3
+            cp = first & 15
+            minimum = 2048
+        elif 240 <= first <= 244:
+            width = 4
+            cp = first & 7
+            minimum = 65536
+        else:
+            return None
+        if i + width > size:
+            return None
+        for j in range(1, width):
+            cont = data[i + j]
+            if cont < 128 or cont > 191:
+                return None
+            cp = cp * 64 + (cont & 63)
+        if cp < minimum or cp > 1114111:
+            return None
+        out.append(cp)
+        i += width
+    return out
+
+
+def _encode_text(text: str) -> Any:
+    try:
+        return text.encode()
+    except UnicodeEncodeError:
+        return None
+
+
+def _check_char(ch: Any, func: str, argument1: bool) -> int:
+    if isinstance(ch, str):
+        data = _encode_text(ch)
+        if data is None:
+            # Lone surrogate under CPython (standalone chr()
+            # encodes it as a three-byte sequence instead).
+            if len(ch) == 1:
+                return ord(ch)
+        else:
+            cps = _decode_utf8(data)
+            if cps is not None and len(cps) == 1:
+                return cps[0]
+    if argument1:
+        raise TypeError(
+            func + "() argument 1 must be a unicode "
+            "character, not " + type(ch).__name__)
+    raise TypeError(
+        func + "() argument must be a unicode character, "
+        "not " + type(ch).__name__)
+
+
+def category(ch: Any) -> str:
+    return _prop(_check_char(ch, "category", False))[0]
+
+
+def bidirectional(ch: Any) -> str:
+    return _prop(_check_char(ch, "bidirectional", False))[1]
+
+
+def east_asian_width(ch: Any) -> str:
+    return _prop(_check_char(ch, "east_asian_width", False))[2]
+
+
+def combining(ch: Any) -> int:
+    return _prop(_check_char(ch, "combining", False))[3]
+
+
+def mirrored(ch: Any) -> int:
+    return _prop(_check_char(ch, "mirrored", False))[4]
+
+
+def _hex4(cp: int) -> str:
+    digits = "0123456789ABCDEF"
+    text = ""
+    value = cp
+    while value > 0 or len(text) < 4:
+        text = digits[value % 16] + text
+        value //= 16
+    return text
+
+
+def decomposition(ch: Any) -> str:
+    cp = _check_char(ch, "decomposition", False)
+    _ensure_decomp()
+    index = _find(_DECOMP_CPS, cp)
+    if index < 0:
+        return ""
+    tag = _DECOMP_TAGS[index]
+    parts = _DECOMP_PARTS[index]
+    pieces = []
+    if _TAGS[tag] != "":
+        pieces.append(_TAGS[tag])
+    for part in parts:
+        pieces.append(_hex4(part))
+    return " ".join(pieces)
+
+
+def _hangul_name(cp: int) -> str:
+    index = cp - 44032
+    lead = index // 588
+    vowel = (index % 588) // 28
+    tail = index % 28
+    return ("HANGUL SYLLABLE " + _HANGUL_L[lead]
+            + _HANGUL_V[vowel] + _HANGUL_T[tail])
+
+
+def _algo_name(cp: int) -> Any:
+    if 44032 <= cp <= 55203:
+        return _hangul_name(cp)
+    for prefix, ranges in _ALGO:
+        for first, last in ranges:
+            if first <= cp <= last:
+                return prefix + "-" + _hex4(cp)
+    return None
+
+
+def name(ch: Any, *args: Any) -> Any:
+    if len(args) > 1:
+        raise TypeError(
+            "name expected at most 2 arguments, got "
+            + str(len(args) + 1))
+    cp = _check_char(ch, "name", True)
+    _ensure_names()
+    index = _find(_NAME_CPS, cp)
+    if index >= 0:
+        return _NAME_TEXTS[index]
+    algo = _algo_name(cp)
+    if algo is not None:
+        return algo
+    if args:
+        return args[0]
+    raise ValueError("no such name")
+
+
+def _parse_hex(text: str) -> Any:
+    if len(text) < 4 or len(text) > 5:
+        return None
+    value = 0
+    for ch in text:
+        if "0" <= ch <= "9":
+            digit = ord(ch) - 48
+        elif "A" <= ch <= "F":
+            digit = ord(ch) - 55
+        else:
+            return None
+        value = value * 16 + digit
+    return value
+
+
+def lookup(name_arg: Any) -> str:
+    if isinstance(name_arg, bytes):
+        original = name_arg.decode()
+    elif isinstance(name_arg, bytearray):
+        raise TypeError(
+            "lookup() argument must be read-only bytes-like "
+            "object, not bytearray")
+    elif not isinstance(name_arg, str):
+        raise TypeError(
+            "a bytes-like object is required, not '"
+            + type(name_arg).__name__ + "'")
+    else:
+        original = name_arg
+    key = original.upper()
+    _ensure_names()
+    if key and ord(key[0]) < 128:
+        for index in _NAME_BUCKETS[ord(key[0])]:
+            if _NAME_TEXTS[index] == key:
+                return chr(_NAME_CPS[index])
+    for prefix, ranges in _ALGO:
+        head = prefix + "-"
+        if key.startswith(head):
+            cp = _parse_hex(key[len(head):])
+            if cp is not None:
+                for first, last in ranges:
+                    if first <= cp <= last:
+                        return chr(cp)
+    if key.startswith("HANGUL SYLLABLE "):
+        syllable = key[16:]
+        for lead in range(19):
+            for vowel in range(21):
+                for tail in range(28):
+                    if (_HANGUL_L[lead] + _HANGUL_V[vowel]
+                            + _HANGUL_T[tail] == syllable):
+                        return chr(44032 + (lead * 21 + vowel)
+                                   * 28 + tail)
+    _ensure_aliases()
+    lo = 0
+    hi = len(_ALIAS_NAMES) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if _ALIAS_NAMES[mid] == key:
+            return _ALIAS_TEXTS[mid]
+        if _ALIAS_NAMES[mid] < key:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    raise KeyError(
+        "undefined character name '" + original + "'")
+
+
+def _numeric_value(ch: Any, args: Any, func: str,
+                   message: str) -> Any:
+    if len(args) > 1:
+        raise TypeError(
+            func + " expected at most 2 arguments, got "
+            + str(len(args) + 1))
+    cp = _check_char(ch, func, True)
+    _ensure_numeric()
+    if func == "digit":
+        cps, values = _NUMERIC_TABLES[0]
+    elif func == "decimal":
+        cps, values = _NUMERIC_TABLES[1]
+    else:
+        cps, values = _NUMERIC_TABLES[2]
+    index = _find(cps, cp)
+    if index >= 0:
+        return values[index]
+    if args:
+        return args[0]
+    raise ValueError(message)
+
+
+def digit(ch: Any, *args: Any) -> Any:
+    return _numeric_value(ch, args, "digit", "not a digit")
+
+
+def decimal(ch: Any, *args: Any) -> Any:
+    return _numeric_value(ch, args, "decimal", "not a decimal")
+
+
+def numeric(ch: Any, *args: Any) -> Any:
+    return _numeric_value(ch, args, "numeric",
+                          "not a numeric character")
+
+
+def _decompose_cp(cp: int, compat: bool, out: Any) -> None:
+    if 44032 <= cp <= 55203:
+        index = cp - 44032
+        out.append(4352 + index // 588)
+        out.append(4449 + (index % 588) // 28)
+        tail = index % 28
+        if tail:
+            out.append(4519 + tail)
+        return
+    index = _find(_DECOMP_CPS, cp)
+    if index >= 0:
+        if _DECOMP_TAGS[index] == 0 or compat:
+            for part in _DECOMP_PARTS[index]:
+                _decompose_cp(part, compat, out)
+            return
+    out.append(cp)
+
+
+def _compose_pair(starter: int, cp: int) -> Any:
+    if 4352 <= starter <= 4370 and 4449 <= cp <= 4469:
+        return (44032 + ((starter - 4352) * 21
+                         + (cp - 4449)) * 28)
+    if (44032 <= starter <= 55203
+            and (starter - 44032) % 28 == 0
+            and 4520 <= cp <= 4546):
+        return starter + (cp - 4519)
+    key = starter * 1114112 + cp
+    if key in _COMP:
+        return _COMP[key]
+    return None
+
+
+def _check_form(form: Any, text: Any, func: str) -> None:
+    if not isinstance(form, str):
+        raise TypeError(
+            func + "() argument 1 must be str, not "
+            + type(form).__name__)
+    if not isinstance(text, str):
+        raise TypeError(
+            func + "() argument 2 must be str, not "
+            + type(text).__name__)
+    if form not in ("NFC", "NFD", "NFKC", "NFKD"):
+        raise ValueError("invalid normalization form")
+
+
+def normalize(form: Any, text: Any) -> str:
+    _check_form(form, text, "normalize")
+    _ensure_decomp()
+    compat = form == "NFKC" or form == "NFKD"
+    data = _encode_text(text)
+    if data is None:
+        cps = [ord(ch) for ch in text]
+    else:
+        cps = _decode_utf8(data)
+    if cps is None:
+        raise ValueError(
+            "normalize() argument contains invalid UTF-8")
+    decomposed: Any = []
+    for cp in cps:
+        _decompose_cp(cp, compat, decomposed)
+    # Canonical ordering: stable insertion sort of each run of
+    # non-starters by combining class.
+    ordered: Any = []
+    for cp in decomposed:
+        ccc = _prop(cp)[3]
+        if ccc == 0:
+            ordered.append(cp)
+            continue
+        pos = len(ordered)
+        while pos > 0:
+            prev_ccc = _prop(ordered[pos - 1])[3]
+            if prev_ccc == 0 or prev_ccc <= ccc:
+                break
+            pos -= 1
+        ordered.insert(pos, cp)
+    if form == "NFD" or form == "NFKD":
+        return "".join(chr(cp) for cp in ordered)
+    # Canonical composition.
+    out: Any = []
+    starter_pos = -1
+    last_ccc = 0
+    for cp in ordered:
+        ccc = _prop(cp)[3]
+        composite = None
+        if starter_pos >= 0 and (last_ccc == 0
+                                 or last_ccc < ccc):
+            composite = _compose_pair(out[starter_pos], cp)
+        if composite is not None:
+            out[starter_pos] = composite
+            continue
+        if ccc == 0:
+            starter_pos = len(out)
+        last_ccc = ccc
+        out.append(cp)
+    return "".join(chr(cp) for cp in out)
+
+
+def is_normalized(form: Any, text: Any) -> bool:
+    _check_form(form, text, "is_normalized")
+    return normalize(form, text) == text
+'''
+
+_PTY = r'''
+# pty subset (embedded pyaot shim, standalone only; under --ffi
+# the real stdlib module is used).
+#
+# Real POSIX pseudo-terminals: openpty(), fork(), spawn(),
+# master_open(), slave_open(), CHILD, STDIN_FILENO,
+# STDOUT_FILENO, STDERR_FILENO (plus close/waitpid re-exports,
+# as in CPython).  The pyaot os shim has no openpty()/login_tty()/
+# execlp(), so openpty/login_tty/ptsname come from libc (libutil
+# fallback) through the ctypes shim, and spawn()'s PATH search +
+# execve are done here over os.fork()/os.execve().  spawn() puts
+# a tty stdin into raw mode via libc tcgetattr/cfmakeraw/
+# tcsetattr and restores it afterwards, like CPython (which uses
+# the tty/termios modules; those re-exports -- setraw, tcgetattr,
+# tcsetattr -- are not provided here).
+#
+# Limits: POSIX/glibc only (libc.so.6, then libutil.so.1);
+# openpty() takes no termios/winsize arguments (CPython's
+# os.openpty() does not either; pty.openpty() never has);
+# master_open()/slave_open() are deprecated in CPython and warn
+# here too.  fork() returns (0, -1) in the child and
+# (pid, master_fd) in the parent, matching CPython/os.forkpty.
+import ctypes
+import os
+import warnings
+from typing import Any
+
+import _pyaot_io
+
+__all__ = ["openpty", "fork", "spawn"]
+
+STDIN_FILENO = 0
+STDOUT_FILENO = 1
+STDERR_FILENO = 2
+
+CHILD = 0
+
+
+def close(fd: int) -> None:
+    os.close(fd)
+
+
+def waitpid(pid: int, options: int) -> Any:
+    return os.waitpid(pid, options)
+
+
+_libc: Any = None
+
+
+def _load_libc() -> Any:
+    global _libc
+    if _libc is not None:
+        return _libc
+    last_error: Any = None
+    for name in ("libc.so.6", "libutil.so.1"):
+        try:
+            lib = ctypes.CDLL(name, use_errno=True)
+            # Probe the symbols we need; a missing one raises
+            # AttributeError in the ctypes shim.
+            probe = lib.openpty
+            probe = lib.login_tty
+            _libc = lib
+            return lib
+        except (OSError, AttributeError) as exc:
+            last_error = exc
+    raise OSError(
+        "pty: no libc with openpty/login_tty found: "
+        + str(last_error))
+
+
+def _os_error(what: str) -> Any:
+    err = ctypes.get_errno()
+    if err:
+        return OSError(err, os.strerror(err))
+    return OSError(what + " failed")
+
+
+def openpty() -> Any:
+    lib = _load_libc()
+    master = ctypes.c_int(-1)
+    slave = ctypes.c_int(-1)
+    func = lib.openpty
+    func.argtypes = [ctypes.POINTER(ctypes.c_int),
+                     ctypes.POINTER(ctypes.c_int),
+                     ctypes.c_void_p, ctypes.c_void_p,
+                     ctypes.c_void_p]
+    func.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    result = func(ctypes.byref(master), ctypes.byref(slave),
+                  None, None, None)
+    if result != 0:
+        raise _os_error("openpty")
+    # CPython's os.openpty() returns non-inheritable fds
+    # (PEP 446); libc openpty() does not.
+    os.set_inheritable(master.value, False)
+    os.set_inheritable(slave.value, False)
+    return (master.value, slave.value)
+
+
+def _login_tty(fd: int) -> None:
+    lib = _load_libc()
+    func = lib.login_tty
+    func.argtypes = [ctypes.c_int]
+    func.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if func(fd) != 0:
+        raise _os_error("login_tty")
+
+
+def _ptsname(fd: int) -> str:
+    lib = _load_libc()
+    func = lib.ptsname
+    func.argtypes = [ctypes.c_int]
+    func.restype = ctypes.c_char_p
+    ctypes.set_errno(0)
+    name = func(fd)
+    if name is None:
+        raise _os_error("ptsname")
+    return name.decode()
+
+
+def master_open() -> Any:
+    warnings.warn("Use pty.openpty() instead.",
+                  DeprecationWarning)
+    master_fd, slave_fd = openpty()
+    try:
+        # ptsname() takes the master fd.
+        slave_name = _ptsname(master_fd)
+    finally:
+        os.close(slave_fd)
+    return (master_fd, slave_name)
+
+
+def slave_open(tty_name: str) -> int:
+    warnings.warn("Use pty.openpty() instead.",
+                  DeprecationWarning)
+    return os.open(tty_name, os.O_RDWR)
+
+
+def fork() -> Any:
+    master_fd, slave_fd = openpty()
+    pid = os.fork()
+    if pid == CHILD:
+        os.close(master_fd)
+        _login_tty(slave_fd)
+        return (CHILD, -1)
+    os.close(slave_fd)
+    return (pid, master_fd)
+
+
+def _read(fd: int) -> bytes:
+    return os.read(fd, 1024)
+
+
+def _copy(master_fd: int, master_read: Any,
+          stdin_read: Any) -> None:
+    # Mirrors CPython pty._copy, with _pyaot_io.poll standing in
+    # for select.select.
+    if os.get_blocking(master_fd):
+        os.set_blocking(master_fd, False)
+        try:
+            _copy(master_fd, master_read, stdin_read)
+        finally:
+            os.set_blocking(master_fd, True)
+        return
+    high_waterlevel = 4096
+    stdin_avail = master_fd != STDIN_FILENO
+    stdout_avail = master_fd != STDOUT_FILENO
+    i_buf = b""
+    o_buf = b""
+    while True:
+        rfds: Any = []
+        wfds: Any = []
+        if stdin_avail and len(i_buf) < high_waterlevel:
+            rfds.append(STDIN_FILENO)
+        if stdout_avail and len(o_buf) < high_waterlevel:
+            rfds.append(master_fd)
+        if stdout_avail and len(o_buf) > 0:
+            wfds.append(STDOUT_FILENO)
+        if len(i_buf) > 0:
+            wfds.append(master_fd)
+        ready_read, ready_write = _pyaot_io.poll(rfds, wfds, -1)
+        if STDOUT_FILENO in ready_write:
+            try:
+                n = os.write(STDOUT_FILENO, o_buf)
+                o_buf = o_buf[n:]
+            except OSError:
+                stdout_avail = False
+        if master_fd in ready_read:
+            try:
+                data = master_read(master_fd)
+            except OSError:
+                data = b""
+            if not data:
+                return
+            o_buf += data
+        if master_fd in ready_write:
+            n = os.write(master_fd, i_buf)
+            i_buf = i_buf[n:]
+        if stdin_avail and STDIN_FILENO in ready_read:
+            data = stdin_read(STDIN_FILENO)
+            if not data:
+                stdin_avail = False
+            else:
+                i_buf += data
+
+
+def _execvp(argv: Any) -> None:
+    # os.execlp() equivalent over os.execve(): PATH search when
+    # argv[0] contains no slash.  Only returns by raising.
+    program = str(argv[0])
+    argv_typed: list[str] = [str(arg) for arg in argv]
+    env_copy: Any = os.environ.copy()
+    env_typed: dict[str, str] = env_copy
+    if "/" in program:
+        os.execve(program, argv_typed, env_typed)
+        return
+    path = os.environ.get("PATH", "/bin:/usr/bin")
+    last_error: Any = None
+    for directory in path.split(":"):
+        candidate = (directory if directory else ".") \
+            + "/" + program
+        try:
+            os.execve(candidate, argv_typed, env_typed)
+        except OSError as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise OSError("execvp: empty PATH")
+
+
+def _stdin_raw() -> Any:
+    # (saved termios buffer, libc) or None when stdin is not a
+    # tty or termios calls fail.  struct termios is 60 bytes on
+    # glibc; 128 leaves slack.
+    if not os.isatty(STDIN_FILENO):
+        return None
+    try:
+        lib = _load_libc()
+        saved = ctypes.create_string_buffer(128)
+        raw = ctypes.create_string_buffer(128)
+        tcgetattr = lib.tcgetattr
+        tcgetattr.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        tcgetattr.restype = ctypes.c_int
+        if tcgetattr(STDIN_FILENO, saved) != 0:
+            return None
+        ctypes.memmove(raw, saved, 128)
+        cfmakeraw = lib.cfmakeraw
+        cfmakeraw.argtypes = [ctypes.c_void_p]
+        cfmakeraw.restype = None
+        cfmakeraw(raw)
+        tcsetattr = lib.tcsetattr
+        tcsetattr.argtypes = [ctypes.c_int, ctypes.c_int,
+                              ctypes.c_void_p]
+        tcsetattr.restype = ctypes.c_int
+        # TCSANOW = 0 (CPython tty.setraw defaults to
+        # TCSAFLUSH = 2; flushing pending input here could eat
+        # type-ahead, so apply immediately).
+        if tcsetattr(STDIN_FILENO, 0, raw) != 0:
+            return None
+        return (saved, lib)
+    except (OSError, AttributeError):
+        return None
+
+
+def _stdin_restore(saved_state: Any) -> None:
+    if saved_state is None:
+        return
+    saved, lib = saved_state
+    try:
+        tcsetattr = lib.tcsetattr
+        tcsetattr.argtypes = [ctypes.c_int, ctypes.c_int,
+                              ctypes.c_void_p]
+        tcsetattr.restype = ctypes.c_int
+        tcsetattr(STDIN_FILENO, 2, saved)
+    except (OSError, AttributeError):
+        pass
+
+
+def spawn(argv: Any, master_read: Any = None,
+          stdin_read: Any = None) -> int:
+    if master_read is None:
+        master_read = _read
+    if stdin_read is None:
+        stdin_read = _read
+    if isinstance(argv, str):
+        argv = (argv,)
+    pid, master_fd = fork()
+    if pid == CHILD:
+        # Like CPython: an exec failure raises in the child.
+        _execvp(argv)
+        os._exit(127)
+    saved_state = _stdin_raw()
+    try:
+        _copy(master_fd, master_read, stdin_read)
+    finally:
+        _stdin_restore(saved_state)
+    os.close(master_fd)
+    return os.waitpid(pid, 0)[1]
+'''
+
+
+def _missing_module(name: str) -> str:
+    return ("# No shim for " + name + " (standalone): importing\n"
+            "# raises ModuleNotFoundError so optional-dependency\n"
+            "# fallbacks run, exactly as when the package is not\n"
+            "# installed.  Under --ffi the real package is used.\n"
+            "def __getattr__(name: str):\n"
+            "    raise ModuleNotFoundError(name)\n"
+            "raise ModuleNotFoundError("
+            + repr("No module named " + repr(name)) + ")\n")
+
+
+_MISSING_GPT4ALL = _missing_module("gpt4all")
+_MISSING_HEADROOM = _missing_module("headroom")
+_MISSING_LANGCHAIN = _missing_module("langchain_community")
+_MISSING_LANGCHAIN_CM = _missing_module(
+    "langchain_community.chat_models")
+_MISSING_LANGCHAIN_OPENAI = _missing_module(
+    "langchain_community.chat_models.openai")
+_MISSING_PYDANTIC_AI = _missing_module("pydantic_ai")
+_MISSING_PYDANTIC_AI_USAGE = _missing_module("pydantic_ai.usage")
+_MISSING_PYDANTIC_AI_MODELS = _missing_module(
+    "pydantic_ai.models")
+_MISSING_PYDANTIC_AI_OPENAI = _missing_module(
+    "pydantic_ai.models.openai")
+
+_STAT = r'''
+# stat subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  Linux/POSIX values,
+# as in the errno shim.
+ST_MODE = 0
+ST_INO = 1
+ST_DEV = 2
+ST_NLINK = 3
+ST_UID = 4
+ST_GID = 5
+ST_SIZE = 6
+ST_ATIME = 7
+ST_MTIME = 8
+ST_CTIME = 9
+S_IFMT_MASK = 0o170000
+S_IFDIR = 0o040000
+S_IFCHR = 0o020000
+S_IFBLK = 0o060000
+S_IFREG = 0o100000
+S_IFIFO = 0o010000
+S_IFLNK = 0o120000
+S_IFSOCK = 0o140000
+S_IFDOOR = 0
+S_IFPORT = 0
+S_IFWHT = 0
+S_ISUID = 0o4000
+S_ISGID = 0o2000
+S_ISVTX = 0o1000
+S_ENFMT = 0o2000
+S_IRWXU = 0o700
+S_IRUSR = 0o400
+S_IWUSR = 0o200
+S_IXUSR = 0o100
+S_IREAD = 0o400
+S_IWRITE = 0o200
+S_IEXEC = 0o100
+S_IRWXG = 0o70
+S_IRGRP = 0o40
+S_IWGRP = 0o20
+S_IXGRP = 0o10
+S_IRWXO = 0o7
+S_IROTH = 0o4
+S_IWOTH = 0o2
+S_IXOTH = 0o1
+SF_APPEND = 262144
+SF_ARCHIVED = 65536
+SF_IMMUTABLE = 131072
+SF_NOUNLINK = 1048576
+SF_SNAPSHOT = 2097152
+UF_APPEND = 4
+UF_COMPRESSED = 32
+UF_HIDDEN = 32768
+UF_IMMUTABLE = 2
+UF_NODUMP = 1
+UF_NOUNLINK = 16
+UF_OPAQUE = 8
+
+def S_IFMT(mode):
+    return mode & 0o170000
+
+def S_IMODE(mode):
+    return mode & 0o7777
+
+def S_ISDIR(mode):
+    return (mode & 0o170000) == 0o040000
+
+def S_ISCHR(mode):
+    return (mode & 0o170000) == 0o020000
+
+def S_ISBLK(mode):
+    return (mode & 0o170000) == 0o060000
+
+def S_ISREG(mode):
+    return (mode & 0o170000) == 0o100000
+
+def S_ISFIFO(mode):
+    return (mode & 0o170000) == 0o010000
+
+def S_ISLNK(mode):
+    return (mode & 0o170000) == 0o120000
+
+def S_ISSOCK(mode):
+    return (mode & 0o170000) == 0o140000
+
+def S_ISDOOR(mode):
+    return False
+
+def S_ISPORT(mode):
+    return False
+
+def S_ISWHT(mode):
+    return False
+
+def filemode(mode):
+    if S_ISDIR(mode):
+        out = "d"
+    elif S_ISCHR(mode):
+        out = "c"
+    elif S_ISBLK(mode):
+        out = "b"
+    elif S_ISREG(mode):
+        out = "-"
+    elif S_ISFIFO(mode):
+        out = "p"
+    elif S_ISLNK(mode):
+        out = "l"
+    elif S_ISSOCK(mode):
+        out = "s"
+    else:
+        out = "?"
+    perms = [(0o400, "r"), (0o200, "w"), (0o100, "x"),
+             (0o040, "r"), (0o020, "w"), (0o010, "x"),
+             (0o004, "r"), (0o002, "w"), (0o001, "x")]
+    for bit, ch in perms:
+        if mode & bit:
+            out += ch
+        else:
+            out += "-"
+    if mode & 0o4000:
+        out = out[:3] + ("s" if mode & 0o100 else "S") + out[4:]
+    if mode & 0o2000:
+        out = out[:6] + ("s" if mode & 0o010 else "S") + out[7:]
+    if mode & 0o1000:
+        out = out[:9] + ("t" if mode & 0o001 else "T")
+    return out
+'''
+
+_QUEUE = r'''
+# queue subset (embedded pyaot shim, standalone only; under
+# --ffi the real stdlib module is used).  Thread-safe FIFO /
+# LIFO / priority queues; blocking get/put poll with short
+# sleeps under a lock, like the threading shim (GIL-serialised
+# threads interleave on sleep).
+import _thread
+import time
+from typing import Any
+
+__all__ = ["Empty", "Full", "Queue", "PriorityQueue",
+           "LifoQueue", "SimpleQueue"]
+
+class Empty(Exception):
+    pass
+
+class Full(Exception):
+    pass
+
+class Queue:
+    def __init__(self, maxsize: int = 0):
+        self.maxsize = maxsize
+        self._items: list = []
+        self._mutex = _thread.allocate_lock()
+        self._unfinished = 0
+
+    def _put(self, item: Any) -> None:
+        self._items.append(item)
+
+    def _get(self) -> Any:
+        return self._items.pop(0)
+
+    def qsize(self) -> int:
+        return len(self._items)
+
+    def empty(self) -> bool:
+        return len(self._items) == 0
+
+    def full(self) -> bool:
+        return self.maxsize > 0 and \
+            len(self._items) >= self.maxsize
+
+    def put(self, item: Any, block: bool = True,
+            timeout: Any = None) -> None:
+        if timeout is not None and timeout < 0:
+            raise ValueError("'timeout' must be a non-negative number")
+        waited = 0.0
+        while True:
+            with self._mutex:
+                if not self.full():
+                    self._put(item)
+                    self._unfinished += 1
+                    return
+            if not block:
+                raise Full()
+            if timeout is not None and waited >= timeout:
+                raise Full()
+            time.sleep(0.001)
+            waited += 0.001
+
+    def put_nowait(self, item: Any) -> None:
+        self.put(item, False)
+
+    def get(self, block: bool = True,
+            timeout: Any = None) -> Any:
+        if timeout is not None and timeout < 0:
+            raise ValueError("'timeout' must be a non-negative number")
+        waited = 0.0
+        while True:
+            with self._mutex:
+                if len(self._items) > 0:
+                    return self._get()
+            if not block:
+                raise Empty()
+            if timeout is not None and waited >= timeout:
+                raise Empty()
+            time.sleep(0.001)
+            waited += 0.001
+
+    def get_nowait(self) -> Any:
+        return self.get(False)
+
+    def task_done(self) -> None:
+        with self._mutex:
+            if self._unfinished <= 0:
+                raise ValueError(
+                    "task_done() called too many times")
+            self._unfinished -= 1
+
+    def join(self) -> None:
+        while self._unfinished > 0:
+            time.sleep(0.001)
+
+class PriorityQueue(Queue):
+    def _put(self, item: Any) -> None:
+        self._items.append(item)
+        self._items.sort()
+
+    def _get(self) -> Any:
+        return self._items.pop(0)
+
+class LifoQueue(Queue):
+    def _get(self) -> Any:
+        return self._items.pop()
+
+class SimpleQueue(Queue):
+    def __init__(self):
+        super().__init__(0)
+
+    def put(self, item: Any, block: bool = True,
+            timeout: Any = None) -> None:
+        with self._mutex:
+            self._put(item)
+            self._unfinished += 1
+
+    def put_nowait(self, item: Any) -> None:
+        self.put(item)
+
+    def task_done(self) -> None:
+        raise NotImplementedError(
+            "SimpleQueue has no task_done()")
+
+    def join(self) -> None:
+        raise NotImplementedError("SimpleQueue has no join()")
+'''
+
+_ASYNCIO_EVENTS = r'''
+# asyncio.events subset (embedded pyaot shim): re-exports the
+# event-loop API of the asyncio shim under the CPython
+# submodule name.  Under --ffi the real stdlib module is used.
+import asyncio as _asyncio
+from typing import Any
+
+class AbstractEventLoop(_asyncio.AbstractEventLoop):
+    pass
+
+Handle = _asyncio.Handle
+
+class TimerHandle(_asyncio._Handle):
+    pass
+
+def get_event_loop() -> Any:
+    return _asyncio.get_event_loop()
+
+def get_running_loop() -> Any:
+    return _asyncio.get_running_loop()
+
+def new_event_loop() -> Any:
+    return _asyncio.new_event_loop()
+
+def set_event_loop(loop: Any) -> None:
+    _asyncio.set_event_loop(loop)
+
+def get_event_loop_policy() -> Any:
+    return _asyncio.get_event_loop_policy()
+
+def set_event_loop_policy(policy: Any) -> None:
+    _asyncio.set_event_loop_policy(policy)
+
+class AbstractEventLoopPolicy:
+    def get_event_loop(self) -> Any:
+        raise NotImplementedError()
+
+    def set_event_loop(self, loop: Any) -> None:
+        raise NotImplementedError()
+
+    def new_event_loop(self) -> Any:
+        raise NotImplementedError()
+
+class BaseDefaultEventLoopPolicy(AbstractEventLoopPolicy):
+    def get_event_loop(self) -> Any:
+        return get_event_loop()
+
+    def set_event_loop(self, loop: Any) -> None:
+        set_event_loop(loop)
+
+    def new_event_loop(self) -> Any:
+        return new_event_loop()
+
+def _get_running_loop() -> Any:
+    try:
+        return get_running_loop()
+    except RuntimeError:
+        return None
+
+def _set_running_loop(loop: Any) -> None:
+    if loop is not None:
+        set_event_loop(loop)
+'''
+
+
+_CONFIGPARSER = r'''
+# configparser subset (embedded pyaot shim, standalone only;
+# under --ffi the real stdlib module is used).  INI parsing
+# with defaults, basic %(name)s and extended ${name}
+# interpolation, SectionProxy, typed getters and write().
+# Limits: no inline-comment prefixes unless requested via
+# the constructor argument (supported), converters are
+# stored but get<name> accessors are not synthesised.
+import os
+from typing import Any
+
+DEFAULTSECT = "DEFAULT"
+MAX_INTERPOLATION_DEPTH = 10
+_UNSET = object()
+
+class Error(Exception):
+    pass
+
+class NoSectionError(Error):
+    def __init__(self, section: Any):
+        super().__init__("No section: " + repr(section))
+        self.section = section
+
+class DuplicateSectionError(Error):
+    def __init__(self, section: Any, source: Any = None,
+                 lineno: Any = None):
+        super().__init__("Section " + repr(section) +
+                         " already exists")
+        self.section = section
+        self.source = source
+        self.lineno = lineno
+
+class DuplicateOptionError(Error):
+    def __init__(self, section: Any, option: Any,
+                 source: Any = None, lineno: Any = None):
+        super().__init__("option " + repr(option) +
+                         " in section " + repr(section) +
+                         " already exists")
+        self.section = section
+        self.option = option
+        self.source = source
+        self.lineno = lineno
+
+class NoOptionError(Error):
+    def __init__(self, option: Any, section: Any):
+        super().__init__("No option " + repr(option) +
+                         " in section: " + repr(section))
+        self.option = option
+        self.section = section
+
+class InterpolationError(Error):
+    pass
+
+class InterpolationMissingOptionError(InterpolationError):
+    def __init__(self, option: Any, section: Any,
+                 rawval: Any, reference: Any):
+        super().__init__(
+            "Bad value substitution: option " + repr(option) +
+            " in section " + repr(section) +
+            " contains an interpolation key " +
+            repr(reference) + " which is not a valid option name")
+        self.option = option
+        self.section = section
+        self.rawval = rawval
+        self.reference = reference
+
+class InterpolationSyntaxError(InterpolationError):
+    pass
+
+class InterpolationDepthError(InterpolationError):
+    def __init__(self, option: Any, section: Any,
+                 rawval: Any):
+        super().__init__(
+            "Value interpolation too deeply recursive: " +
+            repr(rawval))
+        self.option = option
+        self.section = section
+        self.rawval = rawval
+
+class MissingSectionHeaderError(Error):
+    def __init__(self, filename: Any, lineno: Any,
+                 line: Any):
+        super().__init__(
+            "File contains no section headers.\nfile: " +
+            str(filename) + ", line: " + str(lineno) +
+            "\n" + str(line))
+        self.filename = filename
+        self.lineno = lineno
+        self.line = line
+
+class ParsingError(Error):
+    def __init__(self, filename: Any):
+        super().__init__(
+            "Source contains parsing errors: " + str(filename))
+        self.filename = filename
+        self.errors: list = []
+
+    def append(self, lineno: Any, line: Any) -> None:
+        self.errors.append((lineno, line))
+        self.args = (self.args[0] + "\n\t[line " +
+                     str(lineno) + "]: " + str(line),)
+
+class BasicInterpolation:
+    def before_get(self, parser: Any, section: Any,
+                   option: Any, value: Any,
+                   defaults: Any) -> Any:
+        return parser._interpolate_basic(section, option,
+                                         value, defaults)
+
+    def before_set(self, parser: Any, section: Any,
+                   option: Any, value: Any) -> Any:
+        return value
+
+    def before_read(self, parser: Any, section: Any,
+                    option: Any, value: Any) -> Any:
+        return value
+
+    def before_write(self, parser: Any, section: Any,
+                     option: Any, value: Any) -> Any:
+        return value
+
+class ExtendedInterpolation:
+    def before_get(self, parser: Any, section: Any,
+                   option: Any, value: Any,
+                   defaults: Any) -> Any:
+        return parser._interpolate_extended(section, option,
+                                            value, defaults)
+
+    def before_set(self, parser: Any, section: Any,
+                   option: Any, value: Any) -> Any:
+        return value
+
+    def before_read(self, parser: Any, section: Any,
+                    option: Any, value: Any) -> Any:
+        return value
+
+    def before_write(self, parser: Any, section: Any,
+                     option: Any, value: Any) -> Any:
+        return value
+
+class SectionProxy:
+    def __init__(self, parser: Any, name: Any):
+        self._parser = parser
+        self._name = name
+
+    @property
+    def name(self) -> Any:
+        return self._name
+
+    @property
+    def parser(self) -> Any:
+        return self._parser
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._parser.get(self._name, key)
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._parser.set(self._name, key, value)
+
+    def __delitem__(self, key: Any) -> None:
+        if not self._parser.remove_option(self._name, key):
+            raise KeyError(key)
+
+    def __contains__(self, key: Any) -> bool:
+        return self._parser.has_option(self._name, key)
+
+    def __iter__(self) -> Any:
+        return iter(self._parser.options(self._name))
+
+    def __len__(self) -> int:
+        return len(self._parser.options(self._name))
+
+    def get(self, option: Any, fallback: Any = None,
+            **kwargs: Any) -> Any:
+        return self._parser.get(self._name, option,
+                                fallback=fallback, **kwargs)
+
+    def getint(self, option: Any, fallback: Any = None,
+               **kwargs: Any) -> Any:
+        return self._parser.getint(self._name, option,
+                                   fallback=fallback, **kwargs)
+
+    def getfloat(self, option: Any, fallback: Any = None,
+                 **kwargs: Any) -> Any:
+        return self._parser.getfloat(self._name, option,
+                                     fallback=fallback,
+                                     **kwargs)
+
+    def getboolean(self, option: Any, fallback: Any = None,
+                   **kwargs: Any) -> Any:
+        return self._parser.getboolean(self._name, option,
+                                       fallback=fallback,
+                                       **kwargs)
+
+    def keys(self) -> list:
+        return self._parser.options(self._name)
+
+    def items(self) -> list:
+        return self._parser.items(self._name)
+
+    def values(self) -> list:
+        out: list = []
+        for k, v in self._parser.items(self._name):
+            out.append(v)
+        return out
+
+class RawConfigParser:
+    def __init__(self, defaults: Any = None,
+                 dict_type: Any = None,
+                 allow_no_value: bool = False,
+                 *, delimiters: Any = ("=", ":"),
+                 comment_prefixes: Any = ("#", ";"),
+                 inline_comment_prefixes: Any = None,
+                 strict: bool = True,
+                 empty_lines_in_values: bool = True,
+                 default_section: Any = DEFAULTSECT,
+                 interpolation: Any = None,
+                 converters: Any = None):
+        self._defaults: dict = {}
+        self._sections: dict = {}
+        self._allow_no_value = allow_no_value
+        self._delimiters = delimiters
+        self._comment_prefixes = comment_prefixes
+        self._inline_comment_prefixes = inline_comment_prefixes
+        self._strict = strict
+        self._empty_lines_in_values = empty_lines_in_values
+        self._default_section = default_section
+        self._interpolation = interpolation
+        self._converters = converters
+        self._proxies: dict = {}
+        if defaults is not None:
+            for k in defaults:
+                self._defaults[self.optionxform(k)] = defaults[k]
+
+    def optionxform(self, optionstr: Any) -> Any:
+        return optionstr.lower()
+
+    def defaults(self) -> dict:
+        return dict(self._defaults)
+
+    def sections(self) -> list:
+        return list(self._sections.keys())
+
+    def add_section(self, section: Any) -> None:
+        if section == self._default_section:
+            raise ValueError("Invalid section name: " +
+                             str(section))
+        if section in self._sections:
+            raise DuplicateSectionError(section)
+        self._sections[section] = {}
+
+    def has_section(self, section: Any) -> bool:
+        return section in self._sections
+
+    def options(self, section: Any) -> list:
+        if section != self._default_section and \
+                section not in self._sections:
+            raise NoSectionError(section)
+        out: list = []
+        for k in self._defaults:
+            out.append(k)
+        if section in self._sections:
+            for k in self._sections[section]:
+                if k not in out:
+                    out.append(k)
+        return out
+
+    def has_option(self, section: Any, option: Any) -> bool:
+        if section is None or \
+                section == self._default_section:
+            return self.optionxform(option) in self._defaults
+        if section not in self._sections:
+            return False
+        opt = self.optionxform(option)
+        return opt in self._sections[section] or \
+            opt in self._defaults
+
+    def _raw_value(self, section: Any, option: Any,
+                   vars: Any) -> Any:
+        opt = self.optionxform(option)
+        if vars is not None:
+            for k in vars:
+                if self.optionxform(k) == opt:
+                    return vars[k]
+        if section is not None and \
+                section != self._default_section:
+            if section not in self._sections:
+                raise NoSectionError(section)
+            if opt in self._sections[section]:
+                return self._sections[section][opt]
+        if opt in self._defaults:
+            return self._defaults[opt]
+        raise NoOptionError(option, section)
+
+    def get(self, section: Any, option: Any, *,
+            raw: bool = False, vars: Any = None,
+            fallback: Any = _UNSET) -> Any:
+        try:
+            value = self._raw_value(section, option, vars)
+        except (NoSectionError, NoOptionError):
+            if fallback is _UNSET:
+                raise
+            return fallback
+        if value is None or raw or \
+                self._interpolation is None:
+            return value
+        merged: dict = dict(self._defaults)
+        if section in self._sections:
+            for k in self._sections[section]:
+                merged[k] = self._sections[section][k]
+        if vars is not None:
+            for k in vars:
+                merged[self.optionxform(k)] = vars[k]
+        return self._interpolation.before_get(
+            self, section, option, value, merged)
+
+    def _get_conv(self, section: Any, option: Any,
+                  conv: Any, raw: bool, vars: Any,
+                  fallback: Any) -> Any:
+        try:
+            value = self.get(section, option, raw=raw,
+                             vars=vars)
+        except (NoSectionError, NoOptionError):
+            if fallback is _UNSET:
+                raise
+            return fallback
+        return conv(value)
+
+    def getint(self, section: Any, option: Any, *,
+               raw: bool = False, vars: Any = None,
+               fallback: Any = _UNSET) -> Any:
+        return self._get_conv(section, option, int, raw,
+                              vars, fallback)
+
+    def getfloat(self, section: Any, option: Any, *,
+                 raw: bool = False, vars: Any = None,
+                 fallback: Any = _UNSET) -> Any:
+        return self._get_conv(section, option, float, raw,
+                              vars, fallback)
+
+    def getboolean(self, section: Any, option: Any, *,
+                   raw: bool = False, vars: Any = None,
+                   fallback: Any = _UNSET) -> Any:
+        def conv(v: Any) -> bool:
+            if isinstance(v, bool):
+                return v
+            low = str(v).lower()
+            if low in ("1", "yes", "true", "on"):
+                return True
+            if low in ("0", "no", "false", "off"):
+                return False
+            raise ValueError("Not a boolean: " + str(v))
+        return self._get_conv(section, option, conv, raw,
+                              vars, fallback)
+
+    def items(self, section: Any = None, raw: bool = False,
+              vars: Any = None) -> list:
+        if section is None:
+            out: list = []
+            for name in self._sections:
+                out.append((name, self[name]))
+            return out
+        result: list = []
+        for opt in self.options(section):
+            result.append((opt, self.get(section, opt,
+                                         raw=raw, vars=vars)))
+        return result
+
+    def set(self, section: Any, option: Any,
+            value: Any = None) -> None:
+        if value is not None and not isinstance(value, str):
+            raise TypeError("option values must be strings")
+        opt = self.optionxform(option)
+        if section is None or \
+                section == self._default_section:
+            self._defaults[opt] = value
+            return
+        if section not in self._sections:
+            raise NoSectionError(section)
+        self._sections[section][opt] = value
+
+    def remove_option(self, section: Any,
+                      option: Any) -> bool:
+        opt = self.optionxform(option)
+        if section is None or \
+                section == self._default_section:
+            if opt in self._defaults:
+                del self._defaults[opt]
+                return True
+            return False
+        if section not in self._sections:
+            raise NoSectionError(section)
+        if opt in self._sections[section]:
+            del self._sections[section][opt]
+            return True
+        return False
+
+    def remove_section(self, section: Any) -> bool:
+        if section in self._sections:
+            del self._sections[section]
+            if section in self._proxies:
+                del self._proxies[section]
+            return True
+        return False
+
+    def __getitem__(self, section: Any) -> Any:
+        if section == self._default_section or \
+                section in self._sections:
+            if section not in self._proxies:
+                self._proxies[section] = SectionProxy(
+                    self, section)
+            return self._proxies[section]
+        raise KeyError(section)
+
+    def __setitem__(self, section: Any, value: Any) -> None:
+        if section == self._default_section:
+            self._defaults = {}
+            for k in value:
+                self._defaults[self.optionxform(k)] = \
+                    str(value[k])
+            return
+        if section not in self._sections:
+            self._sections[section] = {}
+        else:
+            self._sections[section] = {}
+        for k in value:
+            v = value[k]
+            self._sections[section][self.optionxform(k)] = \
+                v if v is None else str(v)
+
+    def __delitem__(self, section: Any) -> None:
+        if not self.remove_section(section):
+            raise KeyError(section)
+
+    def __contains__(self, section: Any) -> bool:
+        return section == self._default_section or \
+            section in self._sections
+
+    def __iter__(self) -> Any:
+        names: list = [self._default_section]
+        for s in self._sections:
+            names.append(s)
+        return iter(names)
+
+    def __len__(self) -> int:
+        return len(self._sections) + 1
+
+    def _interpolate_basic(self, section: Any, option: Any,
+                           value: Any, defaults: Any,
+                           depth: int = 0) -> Any:
+        if depth > MAX_INTERPOLATION_DEPTH:
+            raise InterpolationDepthError(option, section,
+                                          value)
+        out = ""
+        i = 0
+        while i < len(value):
+            c = value[i]
+            if c != "%":
+                out += c
+                i += 1
+                continue
+            if i + 1 < len(value) and value[i + 1] == "%":
+                out += "%"
+                i += 2
+                continue
+            if i + 1 >= len(value) or value[i + 1] != "(":
+                raise InterpolationSyntaxError(
+                    "'%' must be followed by '%' or '('")
+            j = value.find(")s", i + 2)
+            if j < 0:
+                raise InterpolationSyntaxError(
+                    "bad interpolation variable reference")
+            name = self.optionxform(value[i + 2:j])
+            if name not in defaults:
+                raise InterpolationMissingOptionError(
+                    option, section, value, name)
+            ref = defaults[name]
+            if ref is None:
+                raise InterpolationMissingOptionError(
+                    option, section, value, name)
+            out += self._interpolate_basic(
+                section, option, str(ref), defaults,
+                depth + 1)
+            i = j + 2
+        return out
+
+    def _interpolate_extended(self, section: Any,
+                              option: Any, value: Any,
+                              defaults: Any,
+                              depth: int = 0) -> Any:
+        if depth > MAX_INTERPOLATION_DEPTH:
+            raise InterpolationDepthError(option, section,
+                                          value)
+        out = ""
+        i = 0
+        while i < len(value):
+            if value[i] != "$":
+                out += value[i]
+                i += 1
+                continue
+            if i + 1 < len(value) and value[i + 1] == "$":
+                out += "$"
+                i += 2
+                continue
+            if i + 1 >= len(value) or value[i + 1] != "{":
+                raise InterpolationSyntaxError(
+                    "'$' must be followed by '$' or '{'")
+            j = value.find("}", i + 2)
+            if j < 0:
+                raise InterpolationSyntaxError(
+                    "bad interpolation variable reference")
+            ref = value[i + 2:j]
+            if ":" in ref:
+                sec, _, opt = ref.partition(":")
+                raw = self._raw_value(sec, opt, None)
+                merged: dict = dict(self._defaults)
+                if sec in self._sections:
+                    for k in self._sections[sec]:
+                        merged[k] = self._sections[sec][k]
+            else:
+                opt = self.optionxform(ref)
+                if opt not in defaults:
+                    raise InterpolationMissingOptionError(
+                        option, section, value, ref)
+                raw = defaults[opt]
+                merged = defaults
+            if raw is None:
+                raise InterpolationMissingOptionError(
+                    option, section, value, ref)
+            out += self._interpolate_extended(
+                section, option, str(raw), merged, depth + 1)
+            i = j + 1
+        return out
+
+    def read_string(self, string: Any,
+                    source: Any = "<string>") -> None:
+        self._parse(string.splitlines(), source)
+
+    def read_dict(self, dictionary: Any,
+                  source: Any = "<dict>") -> None:
+        for section in dictionary:
+            if section != self._default_section and \
+                    section not in self._sections:
+                self._sections[section] = {}
+            values = dictionary[section]
+            for k in values:
+                v = values[k]
+                val = v if v is None or isinstance(v, str) \
+                    else str(v)
+                if section == self._default_section:
+                    self._defaults[self.optionxform(k)] = val
+                else:
+                    self._sections[section][
+                        self.optionxform(k)] = val
+
+    def read_file(self, f: Any,
+                  source: Any = None) -> None:
+        text = f.read()
+        if isinstance(text, bytes):
+            text = text.decode("utf-8")
+        self._parse(text.splitlines(),
+                    source if source is not None else
+                    getattr(f, "name", "<file>"))
+
+    def read(self, filenames: Any,
+             encoding: Any = None) -> list:
+        if isinstance(filenames, (str, bytes)) or \
+                hasattr(filenames, "__fspath__"):
+            filenames = [filenames]
+        read_ok: list = []
+        for name in filenames:
+            try:
+                with open(name, "r",
+                          encoding=encoding or "utf-8") as f:
+                    self.read_file(f, str(name))
+            except OSError:
+                continue
+            read_ok.append(name)
+        return read_ok
+
+    def _is_comment(self, stripped: Any) -> bool:
+        if self._comment_prefixes is None:
+            return False
+        for p in self._comment_prefixes:
+            if stripped.startswith(p):
+                return True
+        return False
+
+    def _parse(self, lines: Any, source: Any) -> None:
+        section: Any = None
+        target: Any = None
+        last_opt: Any = None
+        errors: Any = None
+        for lineno, raw_line in enumerate(lines, 1):
+            line = raw_line.rstrip("\r\n")
+            stripped = line.strip()
+            if stripped == "":
+                continue
+            if self._is_comment(stripped):
+                continue
+            indented = line[:1] in (" ", "\t")
+            if indented and target is not None and \
+                    last_opt is not None:
+                cur = target[last_opt]
+                if cur is not None:
+                    if cur.endswith("\n"):
+                        target[last_opt] = cur + stripped
+                    else:
+                        target[last_opt] = cur + "\n" + stripped
+                    continue
+            if stripped.startswith("[") and \
+                    "]" in stripped:
+                name = stripped[1:stripped.index("]")].strip()
+                if name == self._default_section:
+                    section = name
+                    target = self._defaults
+                else:
+                    if name in self._sections and \
+                            self._strict and \
+                            section != name:
+                        # Re-opening in a later read is fine;
+                        # CPython only errors within one file
+                        # when the section was created there.
+                        pass
+                    if name not in self._sections:
+                        self._sections[name] = {}
+                    section = name
+                    target = self._sections[name]
+                last_opt = None
+                continue
+            if section is None:
+                raise MissingSectionHeaderError(
+                    source, lineno, line)
+            key: Any = None
+            value: Any = None
+            best = -1
+            for d in self._delimiters:
+                idx = stripped.find(d)
+                if idx > 0 and (best < 0 or idx < best):
+                    best = idx
+                    key = stripped[:idx].strip()
+                    value = stripped[idx + len(d):].strip()
+            if key is None:
+                if self._allow_no_value:
+                    key = stripped
+                    value = None
+                else:
+                    if errors is None:
+                        errors = ParsingError(source)
+                    errors.append(lineno, line)
+                    continue
+            if value is not None and \
+                    self._inline_comment_prefixes:
+                for p in self._inline_comment_prefixes:
+                    marker = " " + p
+                    idx = value.find(marker)
+                    if idx >= 0:
+                        value = value[:idx].rstrip()
+            opt = self.optionxform(key)
+            if self._strict and opt in target and \
+                    last_opt != opt:
+                raise DuplicateOptionError(section, opt,
+                                           source, lineno)
+            target[opt] = value
+            last_opt = opt
+        if errors is not None:
+            raise errors
+        # Trim trailing blank lines added to values.
+        for sect in [self._defaults] + \
+                list(self._sections.values()):
+            for k in sect:
+                v = sect[k]
+                if isinstance(v, str):
+                    sect[k] = v.rstrip("\n")
+
+    def write(self, fileobject: Any,
+              space_around_delimiters: bool = True) -> None:
+        delim = " = " if space_around_delimiters else "="
+        if self._defaults:
+            self._write_section(fileobject,
+                                self._default_section,
+                                self._defaults, delim)
+        for section in self._sections:
+            self._write_section(fileobject, section,
+                                self._sections[section], delim)
+
+    def _write_section(self, fp: Any, name: Any,
+                       values: Any, delim: Any) -> None:
+        fp.write("[" + name + "]\n")
+        for key in values:
+            value = values[key]
+            if value is None:
+                fp.write(key + "\n")
+            else:
+                text = str(value).replace("\n", "\n\t")
+                fp.write(key + delim + text + "\n")
+        fp.write("\n")
+
+class ConfigParser(RawConfigParser):
+    def __init__(self, defaults: Any = None,
+                 dict_type: Any = None,
+                 allow_no_value: bool = False, **kwargs: Any):
+        if "interpolation" not in kwargs:
+            kwargs["interpolation"] = BasicInterpolation()
+        super().__init__(defaults, dict_type,
+                         allow_no_value, **kwargs)
+'''
+
+
+_ANNOTATIONLIB = '\n# annotationlib subset (embedded pyaot shim, standalone only;\n# under --ffi the real stdlib module is used on Python 3.14+).\n# Format/get_annotations/ForwardRef/type_repr/\n# annotations_to_string/call_annotate_function/\n# get_annotate_from_class_namespace.  Limits: annotations are\n# the compiled __annotations__ dicts (string annotations stay\n# strings for VALUE; eval_str and ForwardRef.evaluate cannot\n# evaluate standalone and raise NotImplementedError).\nfrom enum import IntEnum\nfrom typing import Any\n\n\nclass Format(IntEnum):\n    VALUE = 1\n    VALUE_WITH_FAKE_GLOBALS = 2\n    FORWARDREF = 3\n    STRING = 4\n\n\nclass ForwardRef:\n    def __init__(self, arg: str, *, owner: Any = None,\n                 is_class: bool = False, module: Any = None):\n        self.__forward_arg__: Any = arg\n        self.__forward_evaluated__: Any = False\n        self.__forward_value__: Any = None\n        self.__forward_is_argument__: Any = False\n        self.__forward_is_class__: Any = is_class\n        self.__owner__: Any = owner\n        self.__module__: Any = module\n\n    def evaluate(self, format: Any = None, *, owner: Any = None,\n                 globals: Any = None, locals: Any = None,\n                 type_params: Any = None) -> Any:\n        raise NotImplementedError(\n            "pyaot: ForwardRef.evaluate() is not supported "\n            "standalone (no eval); use --ffi")\n\n    def __repr__(self) -> str:\n        return "ForwardRef(" + repr(self.__forward_arg__) + ")"\n\n    def __eq__(self, other: Any) -> bool:\n        if not isinstance(other, ForwardRef):\n            return False\n        return self.__forward_arg__ == other.__forward_arg__\n\n    def __hash__(self) -> int:\n        return hash(self.__forward_arg__)\n\n\ndef type_repr(value: Any) -> str:\n    if isinstance(value, str):\n        return value\n    name: Any = getattr(value, "__name__", None)\n    if name is not None:\n        module: Any = getattr(value, "__module__", None)\n        if module and module != "builtins":\n            return str(module) + "." + str(name)\n        return str(name)\n    return repr(value)\n\n\ndef annotations_to_string(annotations: Any) -> Any:\n    result: Any = {}\n    for key in annotations:\n        result[key] = type_repr(annotations[key])\n    return result\n\n\ndef get_annotations(obj: Any, *, globals: Any = None,\n                    locals: Any = None, eval_str: bool = False,\n                    format: Any = None) -> Any:\n    if format is None:\n        format = Format.VALUE\n    annotations: Any = None\n    namespace: Any = getattr(obj, "__dict__", None)\n    if isinstance(namespace, dict):\n        annotations = namespace.get("__annotations__")\n    if annotations is None:\n        annotations = getattr(obj, "__annotations__", None)\n    if annotations is None:\n        annotate: Any = getattr(obj, "__annotate__", None)\n        if annotate is not None:\n            return call_annotate_function(annotate, format)\n        return {}\n    result: Any = {}\n    for key in annotations:\n        result[key] = annotations[key]\n    if format == Format.STRING:\n        return annotations_to_string(result)\n    if format == Format.FORWARDREF:\n        wrapped: Any = {}\n        for key in result:\n            value: Any = result[key]\n            if isinstance(value, str):\n                wrapped[key] = ForwardRef(value, owner=obj)\n            else:\n                wrapped[key] = value\n        return wrapped\n    if eval_str:\n        raise NotImplementedError(\n            "pyaot: get_annotations(eval_str=True) is not "\n            "supported standalone (no eval); use --ffi")\n    return result\n\n\ndef call_annotate_function(annotate: Any, format: Any,\n                           *, owner: Any = None) -> Any:\n    try:\n        return annotate(format)\n    except TypeError:\n        return annotate()\n\n\ndef get_annotate_from_class_namespace(ns: Any) -> Any:\n    annotate: Any = ns.get("__annotate__")\n    if annotate is not None:\n        return annotate\n    return ns.get("__annotate_func__")\n'
+_TRIO = '\n# trio stub (embedded pyaot shim, standalone only; under --ffi\n# the real trio package is used).  Importing works so optional\n# trio code paths compile; calling/constructing anything raises\n# NotImplementedError clearly -- no trio behaviour is faked.\n# Exception types are real so except clauses work.\n\nclass _TrioStub:\n    def __init__(self, *args, **kwargs):\n        raise NotImplementedError(\n            "pyaot: trio is not supported standalone; "\n            "use --ffi with the real trio package")\n\nclass Nursery(_TrioStub):\n    pass\n\nclass CancelScope(_TrioStub):\n    pass\n\nclass Event(_TrioStub):\n    pass\n\nclass Lock(_TrioStub):\n    pass\n\nclass StrictFIFOLock(_TrioStub):\n    pass\n\nclass Semaphore(_TrioStub):\n    pass\n\nclass CapacityLimiter(_TrioStub):\n    pass\n\nclass MemorySendChannel(_TrioStub):\n    pass\n\nclass MemoryReceiveChannel(_TrioStub):\n    pass\n\ndef run(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef sleep(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef sleep_forever(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef current_time(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef current_effective_deadline(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef open_nursery(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef open_memory_channel(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef fail_after(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef fail_at(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef move_on_after(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef move_on_at(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef checkpoint(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef checkpoint_if_cancelled(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef open_tcp_stream(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef open_ssl_over_tcp_stream(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef open_unix_socket(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef serve_tcp(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef serve_ssl_over_tcp(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef serve_listeners(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef open_tcp_listeners(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef open_ssl_over_tcp_listeners(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef open_unix_listeners(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\n\nclass Cancelled(BaseException):\n    pass\n\n\nclass TooSlowError(Exception):\n    pass\n\n\nclass EndOfChannel(Exception):\n    pass\n\n\nclass BrokenResourceError(Exception):\n    pass\n\n\nclass ClosedResourceError(BrokenResourceError):\n    pass\n\n\nclass BusyResourceError(Exception):\n    pass\n\n\nclass WouldBlock(Exception):\n    pass\n'
+_TRIO_ABC = '\n# trio.abc stub (see trio shim).  Base classes are subclassable;\n# instantiating them raises NotImplementedError.\n\nclass _TrioStub:\n    def __init__(self, *args, **kwargs):\n        raise NotImplementedError(\n            "pyaot: trio is not supported standalone; "\n            "use --ffi with the real trio package")\n\nclass AsyncResource(_TrioStub):\n    pass\n\nclass Channel(_TrioStub):\n    pass\n\nclass SendChannel(_TrioStub):\n    pass\n\nclass ReceiveChannel(_TrioStub):\n    pass\n\nclass Stream(_TrioStub):\n    pass\n\nclass SendStream(_TrioStub):\n    pass\n\nclass ReceiveStream(_TrioStub):\n    pass\n\nclass Listener(_TrioStub):\n    pass\n\nclass Instrument(_TrioStub):\n    pass\n\nclass Clock(_TrioStub):\n    pass\n\nclass HostnameResolver(_TrioStub):\n    pass\n\nclass SocketFactory(_TrioStub):\n    pass\n'
+_TRIO_LOWLEVEL = '\n# trio.lowlevel stub (see trio shim).\n\nclass _TrioStub:\n    def __init__(self, *args, **kwargs):\n        raise NotImplementedError(\n            "pyaot: trio is not supported standalone; "\n            "use --ffi with the real trio package")\n\nclass TrioToken(_TrioStub):\n    pass\n\nclass Task(_TrioStub):\n    pass\n\nclass RunStatistics(_TrioStub):\n    pass\n\ndef checkpoint(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef checkpoint_if_cancelled(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef cancel_shielded_checkpoint(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef current_task(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef current_clock(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef current_statistics(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef wait_readable(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef wait_writable(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef notify_closing(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef add_instrument(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef remove_instrument(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef current_trio_token(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n'
+_TRIO_FROM_THREAD = '\n# trio.from_thread stub (see trio shim).\n\nclass _TrioStub:\n    def __init__(self, *args, **kwargs):\n        raise NotImplementedError(\n            "pyaot: trio is not supported standalone; "\n            "use --ffi with the real trio package")\n\ndef run(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef run_sync(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n'
+_TRIO_TO_THREAD = '\n# trio.to_thread stub (see trio shim).\n\nclass _TrioStub:\n    def __init__(self, *args, **kwargs):\n        raise NotImplementedError(\n            "pyaot: trio is not supported standalone; "\n            "use --ffi with the real trio package")\n\ndef run_sync(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n'
+_TRIO_SOCKET = '\n# trio.socket stub (see trio shim).\n\nclass _TrioStub:\n    def __init__(self, *args, **kwargs):\n        raise NotImplementedError(\n            "pyaot: trio is not supported standalone; "\n            "use --ffi with the real trio package")\n\nclass socket(_TrioStub):\n    pass\n\nclass SocketType(_TrioStub):\n    pass\n\ndef getaddrinfo(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef getnameinfo(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef from_stdlib_socket(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef set_custom_hostname_resolver(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef set_custom_socket_factory(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n'
+_TRIO_TESTING = '\n# trio.testing stub (see trio shim).\n\nclass _TrioStub:\n    def __init__(self, *args, **kwargs):\n        raise NotImplementedError(\n            "pyaot: trio is not supported standalone; "\n            "use --ffi with the real trio package")\n\nclass MockClock(_TrioStub):\n    pass\n\nclass Sequencer(_TrioStub):\n    pass\n\ndef wait_all_tasks_blocked(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef memory_stream_pair(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef memory_stream_pump(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n\ndef open_stream_to_socket_listener(*args, **kwargs):\n    raise NotImplementedError(\n        "pyaot: trio is not supported standalone; "\n        "use --ffi with the real trio package")\n'
+_IMPORTLIB_MACHINERY = '\n# importlib.machinery subset (embedded pyaot shim, standalone\n# only; under --ffi the real stdlib module is used).  Suffix\n# constants and finder/loader classes for isinstance and\n# find_spec checks against compiled modules; dynamic loading\n# of .py/.so files standalone raises NotImplementedError.\nimport importlib.abc\nimport importlib.util\nfrom typing import Any\n\nSOURCE_SUFFIXES = [".py"]\nBYTECODE_SUFFIXES = [".pyc"]\nDEBUG_BYTECODE_SUFFIXES = [".pyc"]\nOPTIMIZED_BYTECODE_SUFFIXES = [".pyc"]\nEXTENSION_SUFFIXES = [".cpython-312-x86_64-linux-gnu.so",\n                      ".abi3.so", ".so"]\n\n\nclass ModuleSpec(importlib.util.ModuleSpec):\n    pass\n\n\ndef all_suffixes() -> Any:\n    return (SOURCE_SUFFIXES + BYTECODE_SUFFIXES +\n            EXTENSION_SUFFIXES)\n\n\nclass _Loader(importlib.abc.Loader):\n    def __init__(self, fullname: str, path: Any = None):\n        self.name: Any = fullname\n        self.path: Any = path\n\n    def create_module(self, spec: Any) -> Any:\n        return None\n\n    def exec_module(self, module: Any) -> None:\n        raise NotImplementedError(\n            "pyaot: dynamic loading is not supported "\n            "standalone; use --ffi")\n\n    def get_source(self, fullname: str) -> Any:\n        if self.path is None:\n            return None\n        try:\n            with open(self.path, "r") as handle:\n                return handle.read()\n        except OSError:\n            raise ImportError(\n                "source not available through get_data()")\n\n    def get_filename(self, fullname: str) -> Any:\n        return self.path\n\n    def is_package(self, fullname: str) -> bool:\n        if self.path is None:\n            return False\n        return self.path.endswith("__init__.py")\n\n    def __repr__(self) -> str:\n        return ("<" + type(self).__name__ + " name=" +\n                repr(self.name) + " path=" + repr(self.path) +\n                ">")\n\n\nclass SourceFileLoader(_Loader):\n    pass\n\n\nclass SourcelessFileLoader(_Loader):\n    pass\n\n\nclass ExtensionFileLoader(_Loader):\n    pass\n\n\nclass NamespaceLoader(_Loader):\n    def __init__(self, fullname: str, path: Any,\n                 path_finder: Any = None):\n        _Loader.__init__(self, fullname, None)\n        self._path: Any = path\n\n\nclass FileFinder(importlib.abc.PathEntryFinder):\n    def __init__(self, path: str, *loader_details: Any):\n        self.path: Any = path\n        self._loaders: Any = loader_details\n\n    def find_spec(self, fullname: str,\n                  target: Any = None) -> Any:\n        # No filesystem loading standalone.\n        return None\n\n    def invalidate_caches(self) -> None:\n        return None\n\n    @classmethod\n    def path_hook(cls, *loader_details: Any) -> Any:\n        def hook(path: str) -> Any:\n            return cls(path, *loader_details)\n        return hook\n\n\nclass PathFinder(importlib.abc.MetaPathFinder):\n    @classmethod\n    def find_spec(cls, fullname: str, path: Any = None,\n                  target: Any = None) -> Any:\n        return importlib.util.find_spec(fullname)\n\n    @classmethod\n    def invalidate_caches(cls) -> None:\n        return None\n\n\nclass BuiltinImporter(importlib.abc.MetaPathFinder):\n    @classmethod\n    def find_spec(cls, fullname: str, path: Any = None,\n                  target: Any = None) -> Any:\n        return importlib.util.find_spec(fullname)\n\n    @classmethod\n    def invalidate_caches(cls) -> None:\n        return None\n\n\nclass FrozenImporter(importlib.abc.MetaPathFinder):\n    @classmethod\n    def find_spec(cls, fullname: str, path: Any = None,\n                  target: Any = None) -> Any:\n        return None\n\n    @classmethod\n    def invalidate_caches(cls) -> None:\n        return None\n\n\nclass WindowsRegistryFinder(importlib.abc.MetaPathFinder):\n    @classmethod\n    def find_spec(cls, fullname: str, path: Any = None,\n                  target: Any = None) -> Any:\n        return None\n\n    @classmethod\n    def invalidate_caches(cls) -> None:\n        return None\n'
+_IMPORTLIB_READERS = '\n# importlib.readers subset (embedded pyaot shim, standalone\n# only; under --ffi the real stdlib module is used).  Path\n# containers for importlib.resources-style code; reading\n# resources from compiled modules is limited to the\n# filesystem paths given.\nimport os\nfrom typing import Any\n\n\nclass MultiplexedPath:\n    def __init__(self, *paths: Any):\n        self._paths: Any = list(paths)\n\n    @property\n    def name(self) -> str:\n        if not self._paths:\n            return ""\n        return os.path.basename(\n            str(self._paths[0]).rstrip("/"))\n\n    def is_dir(self) -> bool:\n        return True\n\n    def is_file(self) -> bool:\n        return False\n\n    def __repr__(self) -> str:\n        return "MultiplexedPath(" + repr(self._paths) + ")"\n\n\nclass NamespaceReader:\n    def __init__(self, namespace: Any):\n        self.namespace: Any = namespace\n\n    def resource_path(self, resource: str) -> Any:\n        raise FileNotFoundError(resource)\n\n    def contents(self) -> Any:\n        return iter([])\n\n    def is_resource(self, path: str) -> bool:\n        return False\n\n    def open_resource(self, resource: str) -> Any:\n        raise FileNotFoundError(resource)\n\n\nclass FileReader:\n    def __init__(self, package: Any):\n        self.package: Any = package\n        self.path: Any = getattr(package, "__file__", None)\n\n    def resource_path(self, resource: str) -> Any:\n        if self.path is None:\n            raise FileNotFoundError(resource)\n        return os.path.join(os.path.dirname(self.path),\n                            resource)\n\n    def contents(self) -> Any:\n        if self.path is None:\n            return iter([])\n        directory = os.path.dirname(self.path)\n        try:\n            return iter(os.listdir(directory))\n        except OSError:\n            return iter([])\n\n    def is_resource(self, path: str) -> bool:\n        try:\n            return os.path.isfile(self.resource_path(path))\n        except FileNotFoundError:\n            return False\n\n    def open_resource(self, resource: str) -> Any:\n        return open(self.resource_path(resource), "rb")\n\n\nclass ZipReader:\n    def __init__(self, archive: str, prefix: str = ""):\n        self.archive: Any = archive\n        self.prefix: Any = prefix\n\n    def resource_path(self, resource: str) -> Any:\n        raise FileNotFoundError(resource)\n\n    def contents(self) -> Any:\n        return iter([])\n\n    def is_resource(self, path: str) -> bool:\n        return False\n\n    def open_resource(self, resource: str) -> Any:\n        raise FileNotFoundError(resource)\n'
+_IMPORTLIB_SIMPLE = '\n# importlib.simple subset (embedded pyaot shim, standalone\n# only; under --ffi the real stdlib module is used).\nfrom typing import Any\n\n\nclass ResourceHandle:\n    def __init__(self, name: str, reader: Any):\n        self.name: Any = name\n        self.reader: Any = reader\n\n\nclass ResourceContainer:\n    def __init__(self, reader: Any):\n        self.reader: Any = reader\n\n\nclass SimpleReader:\n    def __init__(self, *args: Any, **kwargs: Any):\n        raise NotImplementedError(\n            "pyaot: importlib.simple.SimpleReader is not "\n            "supported standalone; use --ffi")\n\n\nclass TraversableReader:\n    def __init__(self, *args: Any, **kwargs: Any):\n        raise NotImplementedError(\n            "pyaot: importlib.simple.TraversableReader is "\n            "not supported standalone; use --ffi")\n'
+_IMPORTLIB_BOOTSTRAP = '\n# importlib._bootstrap subset (embedded pyaot shim,\n# standalone only; under --ffi the real stdlib module is\n# used).  Re-exports the machinery/util pieces deps import.\nimport importlib.machinery\nimport importlib.util\nimport sys\nfrom typing import Any\n\n\nclass BuiltinImporter(importlib.machinery.BuiltinImporter):\n    pass\n\n\nclass FrozenImporter(importlib.machinery.FrozenImporter):\n    pass\n\n\nclass ModuleSpec(importlib.util.ModuleSpec):\n    pass\n\n\ndef module_from_spec(spec: Any) -> Any:\n    return importlib.util.module_from_spec(spec)\n\n\ndef spec_from_loader(name: str, loader: Any,\n                     origin: Any = None,\n                     is_package: Any = None) -> Any:\n    return importlib.util.spec_from_loader(\n        name, loader, origin=origin, is_package=is_package)\n'
+_IMPORTLIB_BOOTSTRAP_EXTERNAL = '\n# importlib._bootstrap_external subset (embedded pyaot shim,\n# standalone only; under --ffi the real stdlib module is\n# used).\nimport importlib.machinery\nimport importlib.util\nimport sys\nfrom typing import Any\n\nSOURCE_SUFFIXES = importlib.machinery.SOURCE_SUFFIXES\nBYTECODE_SUFFIXES = importlib.machinery.BYTECODE_SUFFIXES\nDEBUG_BYTECODE_SUFFIXES = \\\n    importlib.machinery.DEBUG_BYTECODE_SUFFIXES\nOPTIMIZED_BYTECODE_SUFFIXES = \\\n    importlib.machinery.OPTIMIZED_BYTECODE_SUFFIXES\nEXTENSION_SUFFIXES = importlib.machinery.EXTENSION_SUFFIXES\nMAGIC_NUMBER = importlib.util.MAGIC_NUMBER\npath_sep = "/"\npath_separators = ["/"]\npath_sep_tuple = ("/",)\n\n\nclass ExtensionFileLoader(\n        importlib.machinery.ExtensionFileLoader):\n    pass\n\n\nclass FileFinder(importlib.machinery.FileFinder):\n    pass\n\n\nclass NamespaceLoader(importlib.machinery.NamespaceLoader):\n    pass\n\n\nclass PathFinder(importlib.machinery.PathFinder):\n    pass\n\n\nclass SourceFileLoader(importlib.machinery.SourceFileLoader):\n    pass\n\n\nclass SourcelessFileLoader(\n        importlib.machinery.SourcelessFileLoader):\n    pass\n\n\nclass WindowsRegistryFinder(\n        importlib.machinery.WindowsRegistryFinder):\n    pass\n\n\nclass FileLoader(importlib.machinery.SourceFileLoader):\n    pass\n\n\nclass SourceLoader(importlib.machinery.SourceFileLoader):\n    pass\n\n\ndef cache_from_source(path: str, debug_override: Any = None,\n                      optimization: Any = None) -> str:\n    return importlib.util.cache_from_source(\n        path, debug_override=debug_override,\n        optimization=optimization)\n\n\ndef source_from_cache(path: str) -> str:\n    return importlib.util.source_from_cache(path)\n\n\ndef decode_source(source_bytes: Any) -> str:\n    return importlib.util.decode_source(source_bytes)\n\n\ndef spec_from_file_location(name: str, location: Any = None,\n                            submodule_search_locations: Any = None,\n                            loader: Any = None) -> Any:\n    return importlib.util.spec_from_file_location(\n        name, location,\n        submodule_search_locations=submodule_search_locations,\n        loader=loader)\n'
+_IMPORTLIB__ABC = '\n# importlib._abc subset (embedded pyaot shim, standalone\n# only; under --ffi the real stdlib module is used).\nimport importlib.abc\nfrom typing import Any\n\n\nclass Finder(importlib.abc.Finder):\n    pass\n\n\nclass MetaPathFinder(importlib.abc.MetaPathFinder):\n    pass\n\n\nclass PathEntryFinder(importlib.abc.PathEntryFinder):\n    pass\n\n\nclass Loader(importlib.abc.Loader):\n    pass\n\n\nclass ResourceLoader(importlib.abc.ResourceLoader):\n    pass\n\n\nclass InspectLoader(importlib.abc.InspectLoader):\n    pass\n\n\nclass ExecutionLoader(importlib.abc.ExecutionLoader):\n    pass\n\n\nclass SourceLoader(importlib.abc.SourceLoader):\n    pass\n'
+_SELECT = '# select subset (embedded pyaot shim, standalone only; under\n# --ffi the real stdlib module is used).\n#\n# Real readiness via poll(2) and, on Linux, epoll(7) through\n# the native _pyaot_io layer -- nothing is faked or busy-waited.\n# select()/poll()/epoll() accept int fds and objects with\n# fileno().  Limits: no kqueue/devpoll (not on Linux CPython\n# either); epoll raises OSError(ENOSYS) off Linux; select()\n# is implemented over poll(2) but keeps CPython\'s\n# FD_SETSIZE ValueError for fds >= 1024; timeouts are\n# rounded to whole milliseconds.\nimport os\nimport time\nfrom typing import Any\n\nimport _pyaot_io\n\n__all__ = ["select", "poll", "epoll", "error",\n           "POLLIN", "POLLOUT", "POLLPRI", "POLLERR", "POLLHUP",\n           "POLLNVAL", "POLLRDNORM", "POLLRDBAND", "POLLWRNORM",\n           "POLLWRBAND", "POLLMSG", "POLLRDHUP",\n           "EPOLLIN", "EPOLLOUT", "EPOLLPRI", "EPOLLERR",\n           "EPOLLHUP", "EPOLLRDNORM", "EPOLLRDBAND",\n           "EPOLLWRNORM", "EPOLLWRBAND", "EPOLLMSG",\n           "EPOLLRDHUP", "EPOLLET", "EPOLLONESHOT",\n           "EPOLLEXCLUSIVE", "EPOLL_CLOEXEC", "PIPE_BUF"]\n\nerror = OSError\n\nPOLLIN = 1\nPOLLPRI = 2\nPOLLOUT = 4\nPOLLERR = 8\nPOLLHUP = 16\nPOLLNVAL = 32\nPOLLRDNORM = 64\nPOLLRDBAND = 128\nPOLLWRNORM = 256\nPOLLWRBAND = 512\nPOLLMSG = 1024\nPOLLRDHUP = 8192\n\nEPOLLIN = 1\nEPOLLPRI = 2\nEPOLLOUT = 4\nEPOLLERR = 8\nEPOLLHUP = 16\nEPOLLRDNORM = 64\nEPOLLRDBAND = 128\nEPOLLWRNORM = 256\nEPOLLWRBAND = 512\nEPOLLMSG = 1024\nEPOLLRDHUP = 8192\nEPOLLEXCLUSIVE = 268435456\nEPOLLET = 2147483648\nEPOLLONESHOT = 1073741824\nEPOLL_CLOEXEC = 524288\n\nPIPE_BUF = 4096\n\n_EPOLL_CTL_ADD = 1\n_EPOLL_CTL_DEL = 2\n_EPOLL_CTL_MOD = 3\n\n\ndef _fileno(obj: Any) -> int:\n    if isinstance(obj, int):\n        return obj\n    fd = obj.fileno()\n    if not isinstance(fd, int):\n        raise TypeError("fileno() returned a non-integer")\n    return fd\n\n\ndef _timeout_ms(timeout: Any) -> int:\n    if timeout is None:\n        return -1\n    value = float(timeout)\n    if value < 0:\n        raise ValueError("timeout must be non-negative")\n    return int(value * 1000.0 + 0.5)\n\n\ndef select(rlist: Any, wlist: Any, xlist: Any,\n           timeout: Any = None) -> Any:\n    # Map each fd to the union of events wanted, remember the\n    # original objects per list, and translate revents back.\n    # CPython returns the original objects, in input order,\n    # duplicates preserved.\n    wanted: Any = {}\n    order: Any = []\n    groups: Any = []\n    for objects, events in ((rlist, POLLIN), (wlist, POLLOUT),\n                            (xlist, POLLPRI)):\n        group: Any = []\n        for obj in objects:\n            fd = _fileno(obj)\n            if fd < 0 or fd >= 1024:\n                raise ValueError(\n                    "filedescriptor out of range in select()")\n            group.append((fd, obj))\n            if fd in wanted:\n                wanted[fd] = wanted[fd] | events\n            else:\n                wanted[fd] = events\n                order.append(fd)\n        groups.append(group)\n    if not order:\n        # CPython sleeps for the timeout with no fds.\n        if timeout is not None:\n            time.sleep(float(timeout))\n        else:\n            # Block forever, like select(2) with no fds would\n            # not; CPython actually blocks.  Sleep in a loop.\n            while True:\n                time.sleep(3600.0)\n        return ([], [], [])\n    fds: list[int] = []\n    events_list: list[int] = []\n    for fd in order:\n        fds.append(int(fd))\n        events_list.append(int(wanted[fd]))\n    flat = _pyaot_io.poll_fds(fds, events_list,\n                              _timeout_ms(timeout))\n    ready: Any = {}\n    index = 0\n    while index < len(flat):\n        ready[flat[index]] = flat[index + 1]\n        index += 2\n    result: Any = []\n    masks = (POLLIN | POLLHUP | POLLERR | POLLNVAL,\n             POLLOUT | POLLHUP | POLLERR | POLLNVAL,\n             POLLPRI | POLLERR | POLLNVAL)\n    for group_index in range(3):\n        out: Any = []\n        for fd, obj in groups[group_index]:\n            revents = ready.get(fd, 0)\n            if revents & masks[group_index]:\n                out.append(obj)\n        result.append(out)\n    return (result[0], result[1], result[2])\n\n\nclass poll:\n    def __init__(self):\n        self._fds: Any = {}\n\n    def register(self, fd: Any, eventmask: int = 7) -> None:\n        # CPython default: POLLIN | POLLPRI | POLLOUT\n        self._fds[_fileno(fd)] = eventmask\n\n    def modify(self, fd: Any, eventmask: int) -> None:\n        number = _fileno(fd)\n        if number not in self._fds:\n            raise OSError(2, "No such file or directory")\n        self._fds[number] = eventmask\n\n    def unregister(self, fd: Any) -> None:\n        number = _fileno(fd)\n        if number not in self._fds:\n            raise KeyError(number)\n        del self._fds[number]\n\n    def poll(self, timeout: Any = None) -> Any:\n        if timeout is None:\n            timeout_ms = -1\n        elif isinstance(timeout, int):\n            # poll timeouts are milliseconds in CPython.\n            timeout_ms = timeout\n        else:\n            timeout_ms = int(float(timeout))\n        fds: list[int] = []\n        events_list: list[int] = []\n        for fd in self._fds:\n            fds.append(int(fd))\n            events_list.append(int(self._fds[fd]))\n        if not fds:\n            if timeout_ms > 0:\n                time.sleep(timeout_ms / 1000.0)\n            elif timeout_ms < 0:\n                while True:\n                    time.sleep(3600.0)\n            return []\n        flat = _pyaot_io.poll_fds(fds, events_list, timeout_ms)\n        result: Any = []\n        index = 0\n        while index < len(flat):\n            result.append((int(flat[index]), int(flat[index + 1])))\n            index += 2\n        return result\n\n\nclass epoll:\n    def __init__(self, sizehint: int = -1):\n        self._fd = _pyaot_io.epoll_create()\n        self._closed = False\n        self._registered: Any = {}\n\n    def _check(self) -> None:\n        if self._closed:\n            raise ValueError("I/O operation on closed epoll object")\n\n    def fileno(self) -> int:\n        return self._fd\n\n    @property\n    def closed(self) -> bool:\n        return self._closed\n\n    def close(self) -> None:\n        if not self._closed:\n            self._closed = True\n            os.close(self._fd)\n\n    def __enter__(self) -> Any:\n        self._check()\n        return self\n\n    def __exit__(self, *args: Any) -> None:\n        self.close()\n\n    def register(self, fd: Any, eventmask: int = 7) -> None:\n        # CPython default: EPOLLIN | EPOLLPRI | EPOLLOUT\n        self._check()\n        number = _fileno(fd)\n        _pyaot_io.epoll_ctl(self._fd, _EPOLL_CTL_ADD, number,\n                            eventmask)\n        self._registered[number] = eventmask\n\n    def modify(self, fd: Any, eventmask: int) -> None:\n        self._check()\n        number = _fileno(fd)\n        _pyaot_io.epoll_ctl(self._fd, _EPOLL_CTL_MOD, number,\n                            eventmask)\n        self._registered[number] = eventmask\n\n    def unregister(self, fd: Any) -> None:\n        self._check()\n        number = _fileno(fd)\n        _pyaot_io.epoll_ctl(self._fd, _EPOLL_CTL_DEL, number, 0)\n        if number in self._registered:\n            del self._registered[number]\n\n    def poll(self, timeout: Any = None,\n             maxevents: int = -1) -> Any:\n        self._check()\n        if maxevents == -1:\n            maxevents = max(1, len(self._registered))\n        if maxevents <= 0:\n            raise ValueError("maxevents must be greater than 0")\n        if timeout is None or float(timeout) < 0:\n            timeout_ms = -1\n        else:\n            timeout_ms = _timeout_ms(timeout)\n        flat = _pyaot_io.epoll_wait(self._fd, maxevents,\n                                    timeout_ms)\n        result: Any = []\n        index = 0\n        while index < len(flat):\n            result.append((int(flat[index]), int(flat[index + 1])))\n            index += 2\n        return result\n\n    def ipoll(self, timeout: Any = None,\n              maxevents: int = -1) -> Any:\n        for item in self.poll(timeout, maxevents):\n            yield item\n'
+_PATHLIB_TYPES = '# pathlib.types subset (embedded pyaot shim, standalone only;\n# under --ffi on Python 3.14+ the real module is used; older\n# CPython has no pathlib.types, so --ffi imports raise\n# ModuleNotFoundError there, like CPython).\n#\n# PathInfo is the cached file-type info object returned by\n# Path.info (Python 3.14): exists()/is_dir()/is_file()/\n# is_symlink() answer from one stat/lstat snapshot taken on\n# first use, instead of stat-ing on every call.\nfrom pathlib import PathInfo\n\n__all__ = ["PathInfo"]\n'
+_EMAIL_POLICY = '# email.policy subset (embedded pyaot shim, standalone only;\n# under --ffi the real stdlib module is used).\n#\n# Policy / EmailPolicy / Compat32 with the standard instances\n# (default, SMTP, SMTPUTF8, HTTP, compat32, strict), clone(),\n# header source/store/fetch parsing, and header folding with\n# RFC 2047 encoding of non-ASCII unstructured/address headers.\n# Limits: folding is word-based (no header-specific structured\n# folding); utf8 policies emit raw UTF-8 headers instead of\n# RFC 2047, like CPython\'s SMTPUTF8.\nimport base64\nimport re\nfrom typing import Any\n\nfrom email.headerregistry import HeaderRegistry\n\n__all__ = ["Policy", "EmailPolicy", "Compat32", "compat32",\n           "default", "SMTP", "SMTPUTF8", "HTTP", "strict"]\n\n\ndef _encode_header_value(name: str, value: str,\n                         utf8: bool) -> str:\n    if utf8:\n        return value\n    try:\n        value.encode("ascii")\n        return value\n    except Exception:\n        pass\n    # Encode non-ASCII words as RFC 2047 Q encoded-words,\n    # keeping ASCII words (and address punctuation) readable.\n    words = value.split(" ")\n    out: Any = []\n    for word in words:\n        try:\n            word.encode("ascii")\n            out.append(word)\n        except Exception:\n            encoded = ""\n            for byte in word.encode("utf-8"):\n                ch = chr(byte)\n                if ch.isalnum() or ch in "!*+-/":\n                    encoded += ch\n                elif ch == " ":\n                    encoded += "_"\n                else:\n                    encoded += "=%02X" % byte\n            out.append("=?utf-8?q?" + encoded + "?=")\n    return " ".join(out)\n\n\ndef _fold_line(name: str, value: str, max_line_length: Any,\n               linesep: str) -> str:\n    line = name + ": " + value\n    if max_line_length is None or len(line) <= max_line_length:\n        return line + linesep\n    # Word-wrap with continuation lines starting with a space.\n    # A parameter value ("; boundary=...") breaks before the\n    # parameter, matching CPython\'s common output shape.\n    words: Any = []\n    for chunk in value.split("; "):\n        chunk_words = chunk.split(" ")\n        for index in range(len(chunk_words)):\n            word = chunk_words[index]\n            if index == len(chunk_words) - 1 and \\\n                    chunk != value.split("; ")[-1]:\n                word = word + ";"\n            if word:\n                words.append(word)\n    lines: Any = []\n    current = name + ":"\n    for word in words:\n        if len(current) + 1 + len(word) > max_line_length \\\n                and current != name + ":":\n            lines.append(current)\n            current = " " + word\n        else:\n            current = current + " " + word\n    lines.append(current)\n    return linesep.join(lines) + linesep\n\n\nclass Policy:\n    _registry: Any = None\n\n    def __init__(self, **kw: Any):\n        self.linesep = "\\n"\n        self.max_line_length: Any = 78\n        self.utf8 = False\n        self.cte_type = "8bit"\n        self.raise_on_defect = False\n        self.mangle_from_ = False\n        self._message_factory: Any = None\n        self.header_factory: Any = None\n        self.content_manager: Any = None\n        for key in kw:\n            if key == "message_factory":\n                self._message_factory = kw[key]\n            elif hasattr(self, key):\n                setattr(self, key, kw[key])\n            else:\n                raise TypeError(\n                    "unknown policy keyword " + repr(key))\n\n    @property\n    def message_factory(self) -> Any:\n        if self._message_factory is not None:\n            return self._message_factory\n        return self._default_message_factory()\n\n    @message_factory.setter\n    def message_factory(self, factory: Any) -> None:\n        self._message_factory = factory\n\n    def _default_message_factory(self) -> Any:\n        from email.message import Message\n        return Message\n\n    def clone(self, **kw: Any) -> Any:\n        cls = type(self)\n        new = cls()\n        new.linesep = self.linesep\n        new.max_line_length = self.max_line_length\n        new.utf8 = self.utf8\n        new.cte_type = self.cte_type\n        new.raise_on_defect = self.raise_on_defect\n        new.mangle_from_ = self.mangle_from_\n        new._message_factory = self._message_factory\n        new.header_factory = self.header_factory\n        new.content_manager = self.content_manager\n        for key in kw:\n            if key == "message_factory":\n                new._message_factory = kw[key]\n            elif hasattr(new, key):\n                setattr(new, key, kw[key])\n            else:\n                raise TypeError(\n                    "unknown policy keyword " + repr(key))\n        return new\n\n    def header_source_parse(self, sourcelines: Any) -> Any:\n        text = "".join(sourcelines)\n        # Unfold continuation lines.\n        text = re.sub(r"\\r?\\n[ \\t]+", " ", text)\n        text = text.rstrip("\\r\\n")\n        name, sep, value = text.partition(":")\n        if not sep:\n            return (name.strip(), value.strip())\n        return (name.strip(), value.strip())\n\n    def header_store_parse(self, name: str, value: Any) -> Any:\n        return (name, value)\n\n    def header_fetch_parse(self, name: str, value: Any) -> Any:\n        return value\n\n    def fold(self, name: str, value: Any) -> str:\n        text = _encode_header_value(name, str(value), self.utf8)\n        return _fold_line(name, text, self.max_line_length,\n                          self.linesep)\n\n    def fold_binary(self, name: str, value: Any) -> bytes:\n        return self.fold(name, value).encode(\n            "utf-8" if self.utf8 else "ascii", "replace")\n\n    def body_line_iterator(self, msg: Any,\n                           _factory: Any = None) -> Any:\n        payload = msg.get_payload()\n        if isinstance(payload, str):\n            for line in payload.splitlines():\n                yield line\n\n    def __repr__(self) -> str:\n        parts: Any = []\n        if self.linesep != "\\n":\n            parts.append("linesep=" + repr(self.linesep))\n        if self.max_line_length != 78:\n            parts.append("max_line_length="\n                         + repr(self.max_line_length))\n        if self.utf8:\n            parts.append("utf8=True")\n        if self.raise_on_defect:\n            parts.append("raise_on_defect=True")\n        if self.cte_type != "8bit":\n            parts.append("cte_type=" + repr(self.cte_type))\n        if self.mangle_from_:\n            parts.append("mangle_from_=True")\n        return (type(self).__name__ + "("\n                + ", ".join(parts) + ")")\n\n\nclass EmailPolicy(Policy):\n    def __init__(self, **kw: Any):\n        super().__init__(**kw)\n        if self.header_factory is None:\n            if Policy._registry is None:\n                Policy._registry = HeaderRegistry()\n            self.header_factory = Policy._registry\n\n    def _default_message_factory(self) -> Any:\n        from email.message import EmailMessage\n        return EmailMessage\n\n    def header_store_parse(self, name: str, value: Any) -> Any:\n        if isinstance(value, str) and \\\n                type(value).__name__ in (\n                    "UnstructuredHeader",\n                    "UniqueUnstructuredHeader", "AddressHeader",\n                    "UniqueAddressHeader", "DateHeader",\n                    "UniqueDateHeader", "ContentTypeHeader",\n                    "ContentDispositionHeader",\n                    "ContentTransferEncodingHeader",\n                    "MIMEVersionHeader", "MessageIDHeader",\n                    "BaseHeader"):\n            return (name, value)\n        return (name, self.header_factory(name, str(value)))\n\n    def header_fetch_parse(self, name: str, value: Any) -> Any:\n        if isinstance(value, str) and hasattr(value, "defects"):\n            return value\n        return self.header_factory(name, str(value))\n\n\nclass Compat32(Policy):\n    def __init__(self, **kw: Any):\n        super().__init__(**kw)\n        self.mangle_from_ = True\n\n    def header_store_parse(self, name: str, value: Any) -> Any:\n        return (name, str(value))\n\n    def header_fetch_parse(self, name: str, value: Any) -> Any:\n        return value\n\n    def fold(self, name: str, value: Any) -> str:\n        # compat32 folds only over-long lines, no RFC 2047\n        # encoding of already-encoded values.\n        return _fold_line(name, str(value),\n                          self.max_line_length, self.linesep)\n\n\ncompat32 = Compat32()\ndefault = EmailPolicy()\nSMTP = EmailPolicy(linesep="\\r\\n")\nSMTPUTF8 = EmailPolicy(linesep="\\r\\n", utf8=True)\nHTTP = EmailPolicy(linesep="\\r\\n", max_line_length=None)\nstrict = EmailPolicy(raise_on_defect=True)\n'
+_EMAIL_HEADERREGISTRY = '# email.headerregistry subset (embedded pyaot shim, standalone\n# only; under --ffi the real stdlib module is used).\n#\n# Address/Group and the header classes HeaderRegistry produces\n# for EmailPolicy: unstructured, address (with .addresses /\n# .groups), date (.datetime), content-type / disposition /\n# transfer-encoding (parameterized), MIME-Version, Message-ID.\n# Header values are str subclasses carrying .name and .defects;\n# RFC 2047 encoded-words are decoded on fetch.  Limits: address\n# parsing covers the common mailbox/group forms (quoted\n# strings, comments, route addrs are simplified); defects are\n# recorded for unparseable dates/addresses only.\nimport base64\nimport re\nfrom typing import Any\n\nfrom email import errors\nfrom email.utils import parseaddr, parsedate_to_datetime\n\n__all__ = ["Address", "Group", "BaseHeader", "UnstructuredHeader",\n           "UniqueUnstructuredHeader", "DateHeader",\n           "UniqueDateHeader", "AddressHeader",\n           "UniqueAddressHeader", "SingleAddressHeader",\n           "UniqueSingleAddressHeader", "MIMEVersionHeader",\n           "ParameterizedMIMEHeader", "ContentTypeHeader",\n           "ContentDispositionHeader",\n           "ContentTransferEncodingHeader", "MessageIDHeader",\n           "HeaderRegistry"]\n\n\ndef _decode_rfc2047(value: str) -> str:\n    # Decode =?charset?B/Q?text?= encoded-words; whitespace\n    # between adjacent encoded-words is dropped (RFC 2047).\n    if "=?" not in value:\n        return value\n    parts: Any = []\n    pos = 0\n    last_was_word = False\n    pattern = re.compile(r"=\\?([^?]+)\\?([bBqQ])\\?([^?]*)\\?=")\n    for match in pattern.finditer(value):\n        between = value[pos:match.start()]\n        if last_was_word and between.strip() == "":\n            between = ""\n        parts.append(between)\n        charset, encoding, text = match.groups()\n        encoding = encoding.lower()\n        try:\n            if encoding == "b":\n                raw = base64.b64decode(text)\n            else:\n                raw = _qp_decode(text.replace("_", " "))\n            parts.append(raw.decode(charset, "replace"))\n        except Exception:\n            parts.append(match.group())\n        pos = match.end()\n        last_was_word = True\n    parts.append(value[pos:])\n    return "".join(parts)\n\n\ndef _qp_decode(text: str) -> bytes:\n    out: Any = bytearray()\n    index = 0\n    while index < len(text):\n        ch = text[index]\n        if ch == "=" and index + 2 < len(text) + 1 \\\n                and index + 3 <= len(text):\n            try:\n                out.append(int(text[index + 1:index + 3], 16))\n                index += 3\n                continue\n            except ValueError:\n                pass\n        out.extend(ch.encode("utf-8", "replace"))\n        index += 1\n    return bytes(out)\n\n\ndef _split_params(value: str) -> Any:\n    # Split "main; a=b; c=\\"d;e\\"" respecting quoted strings.\n    parts: Any = []\n    current: Any = []\n    in_quote = False\n    escaped = False\n    for ch in value:\n        if escaped:\n            current.append(ch)\n            escaped = False\n        elif ch == "\\\\" and in_quote:\n            current.append(ch)\n            escaped = True\n        elif ch == \'"\':\n            in_quote = not in_quote\n            current.append(ch)\n        elif ch == ";" and not in_quote:\n            parts.append("".join(current))\n            current = []\n        else:\n            current.append(ch)\n    parts.append("".join(current))\n    main = parts[0].strip()\n    params: Any = {}\n    for part in parts[1:]:\n        part = part.strip()\n        if not part:\n            continue\n        if "=" in part:\n            key, _sep, val = part.partition("=")\n            key = key.strip().lower()\n            val = val.strip()\n            if len(val) >= 2 and val[0] == \'"\' and val[-1] == \'"\':\n                val = val[1:-1].replace(\'\\\\"\', \'"\').replace(\n                    "\\\\\\\\", "\\\\")\n            # RFC 2231 continuations/charset form: keep the\n            # plain value; decode charset\'\'value when present.\n            if key.endswith("*"):\n                key = key[:-1]\n                if "\'\'" in val:\n                    charset, _q, rest = val.partition("\'\'")\n                    try:\n                        val = _qp_decode(\n                            rest.replace("%", "=")).decode(\n                                charset or "utf-8", "replace")\n                    except Exception:\n                        val = rest\n            params[key] = _decode_rfc2047(val)\n        else:\n            params[part.lower()] = ""\n    return (main, params)\n\n\nclass Address:\n    def __init__(self, display_name: str = "",\n                 username: str = "", domain: str = ""):\n        if "@" in username and not domain:\n            # Convenience: Address(addr_spec=...) style misuse\n            # is not CPython, but a bare addr-spec username is\n            # split so Address("a@x.com") does not corrupt.\n            username, _sep, domain = username.partition("@")\n        self.display_name = display_name\n        self.username = username\n        self.domain = domain\n\n    @property\n    def addr_spec(self) -> str:\n        if self.domain:\n            return self.username + "@" + self.domain\n        return self.username\n\n    def __str__(self) -> str:\n        if self.display_name:\n            name = self.display_name\n            if re.search(r\'[][\\\\()<>@,:;".]\', name) is not None:\n                name = \'"\' + name.replace("\\\\", "\\\\\\\\").replace(\n                    \'"\', \'\\\\"\') + \'"\'\n            return name + " <" + self.addr_spec + ">"\n        return self.addr_spec\n\n    def __repr__(self) -> str:\n        return ("Address(display_name=" + repr(self.display_name)\n                + ", username=" + repr(self.username)\n                + ", domain=" + repr(self.domain) + ")")\n\n    def __eq__(self, other: Any) -> bool:\n        if not isinstance(other, Address):\n            return False\n        return (self.display_name == other.display_name\n                and self.username == other.username\n                and self.domain == other.domain)\n\n    def __hash__(self) -> int:\n        return hash((self.display_name, self.username,\n                     self.domain))\n\n\nclass Group:\n    def __init__(self, display_name: Any = None,\n                 addresses: Any = ()):\n        self.display_name = display_name\n        self.addresses = tuple(addresses)\n\n    def __str__(self) -> str:\n        inner = ", ".join(str(a) for a in self.addresses)\n        if self.display_name is None:\n            return inner\n        return self.display_name + ": " + inner + ";"\n\n    def __repr__(self) -> str:\n        return ("Group(display_name=" + repr(self.display_name)\n                + ", addresses=" + repr(self.addresses) + ")")\n\n    def __eq__(self, other: Any) -> bool:\n        if not isinstance(other, Group):\n            return False\n        return (self.display_name == other.display_name\n                and self.addresses == other.addresses)\n\n\ndef _split_addresses(value: str) -> Any:\n    # Split on top-level commas/semicolons, respecting quotes,\n    # angle brackets, comments and group colons.\n    parts: Any = []\n    current: Any = []\n    in_quote = False\n    depth = 0\n    escaped = False\n    for ch in value:\n        if escaped:\n            current.append(ch)\n            escaped = False\n            continue\n        if ch == "\\\\" and in_quote:\n            current.append(ch)\n            escaped = True\n            continue\n        if ch == \'"\':\n            in_quote = not in_quote\n            current.append(ch)\n            continue\n        if not in_quote:\n            if ch in "(<":\n                depth += 1\n            elif ch in ")>":\n                if depth > 0:\n                    depth -= 1\n            elif ch in ",;" and depth == 0:\n                parts.append("".join(current))\n                current = []\n                if ch == ";":\n                    parts.append(";")\n                continue\n        current.append(ch)\n    tail = "".join(current).strip()\n    if tail:\n        parts.append(tail)\n    return parts\n\n\ndef _parse_address_list(value: str) -> Any:\n    groups: Any = []\n    addresses: Any = []\n    current_group: Any = None\n    current_addresses: Any = []\n    for part in _split_addresses(value):\n        part = part.strip()\n        if part == ";":\n            groups.append(Group(current_group,\n                                tuple(current_addresses)))\n            current_group = None\n            current_addresses = []\n            continue\n        if not part:\n            continue\n        # Group start: "Name: addr" (colon outside <>/quotes).\n        colon = -1\n        in_quote = False\n        depth = 0\n        for index in range(len(part)):\n            ch = part[index]\n            if ch == \'"\':\n                in_quote = not in_quote\n            elif not in_quote and ch in "(<":\n                depth += 1\n            elif not in_quote and ch in ")>":\n                depth -= 1\n            elif not in_quote and depth == 0 and ch == ":":\n                colon = index\n                break\n        if colon >= 0 and "@" not in part[:colon]:\n            if current_addresses or current_group is not None:\n                groups.append(Group(current_group,\n                                    tuple(current_addresses)))\n            current_group = _decode_rfc2047(\n                part[:colon].strip().strip(\'"\'))\n            current_addresses = []\n            part = part[colon + 1:].strip()\n            if not part:\n                continue\n        name, addr = parseaddr(part)\n        if not addr and not name:\n            continue\n        username, _sep, domain = addr.partition("@")\n        address = Address(_decode_rfc2047(name), username, domain)\n        current_addresses.append(address)\n        addresses.append(address)\n    if current_addresses or current_group is not None:\n        groups.append(Group(current_group,\n                            tuple(current_addresses)))\n    if not groups:\n        groups.append(Group(None, ()))\n    return (tuple(groups), tuple(addresses))\n\n\nclass BaseHeader(str):\n    def __new__(cls, name: str, value: str):\n        obj = str.__new__(cls, value)\n        obj.name = name\n        obj.defects: Any = ()\n        return obj\n\n    def __repr__(self) -> str:\n        return repr(str(self))\n\n\nclass UnstructuredHeader(BaseHeader):\n    def __new__(cls, name: str, value: str):\n        return BaseHeader.__new__(cls, name,\n                                  _decode_rfc2047(value.strip()))\n\n\nclass UniqueUnstructuredHeader(UnstructuredHeader):\n    pass\n\n\nclass DateHeader(BaseHeader):\n    def __new__(cls, name: str, value: str):\n        obj = BaseHeader.__new__(cls, name, value.strip())\n        try:\n            obj.datetime: Any = parsedate_to_datetime(value.strip())\n        except Exception:\n            obj.datetime = None\n            obj.defects = (errors.InvalidDateDefect(\n                "Invalid date value or format " + repr(value)),)\n        return obj\n\n\nclass UniqueDateHeader(DateHeader):\n    pass\n\n\nclass AddressHeader(BaseHeader):\n    def __new__(cls, name: str, value: str):\n        obj = BaseHeader.__new__(cls, name,\n                                 _decode_rfc2047(value.strip()))\n        groups, addresses = _parse_address_list(value.strip())\n        obj.groups: Any = groups\n        obj.addresses: Any = addresses\n        return obj\n\n\nclass UniqueAddressHeader(AddressHeader):\n    pass\n\n\nclass SingleAddressHeader(AddressHeader):\n    @property\n    def address(self) -> Any:\n        if self.addresses:\n            return self.addresses[0]\n        return Address()\n\n\nclass UniqueSingleAddressHeader(SingleAddressHeader):\n    pass\n\n\nclass MIMEVersionHeader(BaseHeader):\n    def __new__(cls, name: str, value: str):\n        obj = BaseHeader.__new__(cls, name, value.strip())\n        obj.version: Any = value.strip()\n        obj.major: Any = None\n        obj.minor: Any = None\n        if "." in value:\n            major, _sep, minor = value.strip().partition(".")\n            try:\n                obj.major = int(major)\n                obj.minor = int(minor)\n            except ValueError:\n                obj.defects = (errors.InvalidHeaderDefect(\n                    "Invalid MIME version " + repr(value)),)\n        return obj\n\n\nclass ParameterizedMIMEHeader(BaseHeader):\n    def __new__(cls, name: str, value: str):\n        obj = BaseHeader.__new__(cls, name, value.strip())\n        main, params = _split_params(value.strip())\n        obj._main: Any = main\n        obj.params: Any = params\n        return obj\n\n\nclass ContentTypeHeader(ParameterizedMIMEHeader):\n    def __new__(cls, name: str, value: str):\n        obj = ParameterizedMIMEHeader.__new__(cls, name, value)\n        content_type = obj._main.lower()\n        if "/" in content_type:\n            obj.maintype: Any = content_type.split("/")[0]\n            obj.subtype: Any = content_type.split("/", 1)[1]\n        else:\n            obj.maintype = content_type\n            obj.subtype = ""\n        obj.content_type: Any = content_type\n        return obj\n\n\nclass ContentDispositionHeader(ParameterizedMIMEHeader):\n    def __new__(cls, name: str, value: str):\n        obj = ParameterizedMIMEHeader.__new__(cls, name, value)\n        obj.content_disposition: Any = obj._main.lower()\n        return obj\n\n\nclass ContentTransferEncodingHeader(ParameterizedMIMEHeader):\n    def __new__(cls, name: str, value: str):\n        obj = ParameterizedMIMEHeader.__new__(cls, name, value)\n        obj.cte: Any = obj._main.lower()\n        return obj\n\n\nclass MessageIDHeader(UnstructuredHeader):\n    pass\n\n\n_UNIQUE_ADDRESS = ("from", "sender", "reply-to", "resent-from",\n                   "resent-sender", "resent-reply-to")\n_ADDRESS = ("to", "cc", "bcc", "resent-to", "resent-cc",\n            "resent-bcc")\n_UNIQUE_DATE = ("date", "resent-date")\n_UNIQUE_UNSTRUCTURED = ("subject", "comments", "keywords",\n                        "message-id", "in-reply-to", "references",\n                        "resent-message-id")\n\n\nclass HeaderRegistry:\n    def __init__(self):\n        self._registry: Any = {}\n\n    def map_to_type(self, name: str, cls: Any) -> None:\n        self._registry[name.lower()] = cls\n\n    def __call__(self, name: str, value: Any) -> Any:\n        if isinstance(value, BaseHeader):\n            return value\n        text = str(value)\n        lower = name.lower()\n        cls = self._registry.get(lower)\n        if cls is not None:\n            return cls(name, text)\n        if lower in _UNIQUE_ADDRESS:\n            return UniqueAddressHeader(name, text)\n        if lower in _ADDRESS:\n            return AddressHeader(name, text)\n        if lower in _UNIQUE_DATE:\n            return UniqueDateHeader(name, text)\n        if lower == "content-type":\n            return ContentTypeHeader(name, text)\n        if lower == "content-disposition":\n            return ContentDispositionHeader(name, text)\n        if lower == "content-transfer-encoding":\n            return ContentTransferEncodingHeader(name, text)\n        if lower == "mime-version":\n            return MIMEVersionHeader(name, text)\n        if lower in ("message-id", "resent-message-id"):\n            return MessageIDHeader(name, text)\n        if lower in _UNIQUE_UNSTRUCTURED:\n            return UniqueUnstructuredHeader(name, text)\n        return UnstructuredHeader(name, text)\n'
+_EMAIL_FEEDPARSER = '# email.feedparser subset (embedded pyaot shim, standalone\n# only; under --ffi the real stdlib module is used).\n#\n# FeedParser/BytesFeedParser: feed() text/bytes in chunks,\n# close() returns the parsed Message/EmailMessage.  Handles\n# unixfrom lines, folded headers, multipart boundaries\n# (preamble/epilogue, nested multiparts, message/rfc822),\n# and records defects (missing header/body separator, missing\n# boundary, malformed headers) like CPython.  Limits: header\n# defects beyond those are not diagnosed; uuencoded payloads\n# are kept as text.\nimport re\nfrom typing import Any\n\nfrom email import errors\nfrom email import policy as _policy_module\n\n__all__ = ["FeedParser", "BytesFeedParser", "BufferedSubFile"]\n\n\nclass BufferedSubFile:\n    pass\n\n\ndef _is_boundary_line(line: str, boundary: str) -> Any:\n    # Returns 0 (no), 1 (separator), 2 (close).\n    stripped = line.rstrip("\\r\\n")\n    stripped = stripped.rstrip(" \\t")\n    if stripped == "--" + boundary:\n        return 1\n    if stripped == "--" + boundary + "--":\n        return 2\n    return 0\n\n\ndef _parse_message(lines: Any, policy: Any,\n                   headersonly: bool) -> Any:\n    factory = policy.message_factory\n    msg = factory(policy=policy)\n    index = 0\n    total = len(lines)\n    # Unix From line.\n    if total > 0 and lines[0].startswith("From ") and \\\n            ":" not in lines[0].split(" ")[0]:\n        # Heuristic matching CPython: first line "From " with\n        # no colon before the first space-separated token end.\n        first = lines[0].rstrip("\\r\\n")\n        if re.match(r"^From \\S+ ", first) is not None or \\\n                first == "From ":\n            msg.set_unixfrom(first)\n            index = 1\n    # Headers.\n    header_lines: Any = []\n    found_separator = False\n    while index < total:\n        line = lines[index]\n        stripped = line.rstrip("\\r\\n")\n        if stripped == "":\n            found_separator = True\n            index += 1\n            break\n        if stripped[0] in " \\t":\n            if header_lines:\n                header_lines[-1].append(line)\n            else:\n                msg.defects.append(\n                    errors.FirstHeaderLineIsContinuationDefect())\n                header_lines.append([line])\n            index += 1\n            continue\n        if ":" not in stripped:\n            break\n        header_lines.append([line])\n        index += 1\n    if header_lines and not found_separator and index < total:\n        # A non-header line where headers were expected and no\n        # blank separator: CPython treats the whole input as\n        # payload when the first line is not a header; when\n        # some headers parsed, the rest is the body.\n        pass\n    if not header_lines and total > index:\n        # No headers at all.\n        if lines[index].rstrip("\\r\\n") != "":\n            msg.defects.append(\n                errors.MissingHeaderBodySeparatorDefect())\n            body = "".join(lines[index:])\n            _set_body(msg, body, policy, headersonly)\n            return msg\n    for group in header_lines:\n        name, value = policy.header_source_parse(group)\n        if not name:\n            msg.defects.append(errors.MalformedHeaderDefect(\n                "Malformed header: " + repr("".join(group))))\n            continue\n        stored_name, stored_value = policy.header_store_parse(\n            name, value)\n        msg._names.append(stored_name)\n        msg._values.append(stored_value)\n    body = "".join(lines[index:])\n    if headersonly:\n        msg.set_payload(body)\n        return msg\n    _set_body(msg, body, policy, headersonly)\n    return msg\n\n\ndef _set_body(msg: Any, body: str, policy: Any,\n              headersonly: bool) -> None:\n    content_type = msg.get_content_type()\n    if content_type.startswith("multipart/"):\n        boundary = msg.get_boundary()\n        if boundary is None:\n            msg.defects.append(\n                errors.NoBoundaryInMultipartDefect())\n            msg.defects.append(\n                errors.MultipartInvariantViolationDefect())\n            msg.set_payload(body)\n            return\n        lines = body.splitlines(True)\n        preamble_lines: Any = []\n        epilogue_lines: Any = []\n        parts: Any = []\n        current: Any = None\n        closed = False\n        for line in lines:\n            kind = _is_boundary_line(line, boundary)\n            if kind == 1:\n                if current is not None:\n                    parts.append(current)\n                current = []\n                continue\n            if kind == 2:\n                if current is not None:\n                    parts.append(current)\n                    current = None\n                closed = True\n                continue\n            if current is None:\n                if closed:\n                    epilogue_lines.append(line)\n                else:\n                    preamble_lines.append(line)\n            else:\n                current.append(line)\n        if current is not None:\n            parts.append(current)\n        if not closed and parts:\n            msg.defects.append(\n                errors.CloseBoundaryNotFoundDefect())\n        if not parts:\n            msg.defects.append(\n                errors.StartBoundaryNotFoundDefect())\n            msg.set_payload(body)\n            return\n        preamble = "".join(preamble_lines).strip("\\r\\n")\n        msg.preamble = preamble if preamble else None\n        epilogue = "".join(epilogue_lines)\n        msg.epilogue = epilogue if epilogue else None\n        payload: Any = []\n        for part_lines in parts:\n            # The newline before a boundary belongs to the\n            # delimiter, not the part body.\n            text = "".join(part_lines)\n            # The newline immediately before the boundary is\n            # part of the delimiter, not the payload.\n            if text.endswith("\\r\\n"):\n                text = text[:-2]\n            elif text.endswith("\\n"):\n                text = text[:-1]\n            payload.append(_parse_message(\n                text.splitlines(True), policy, False))\n        msg.set_payload(payload)\n        return\n    if content_type == "message/rfc822":\n        inner = _parse_message(body.splitlines(True), policy,\n                               False)\n        msg.set_payload([inner])\n        return\n    if content_type == "message/delivery-status":\n        msg.set_payload(body)\n        return\n    msg.set_payload(body)\n\n\nclass FeedParser:\n    def __init__(self, _factory: Any = None,\n                 policy: Any = None):\n        if policy is None:\n            policy = _policy_module.compat32\n        self.policy = policy\n        self._factory = _factory\n        self._chunks: Any = []\n        self._headersonly = False\n\n    def feed(self, data: str) -> None:\n        self._chunks.append(data)\n\n    def close(self) -> Any:\n        text = "".join(self._chunks)\n        self._chunks = []\n        lines = text.splitlines(True)\n        msg = _parse_message(lines, self.policy,\n                             self._headersonly)\n        if self._factory is not None:\n            # Custom factory: re-wrap headers/payload.\n            custom = self._factory()\n            custom._names = msg._names\n            custom._values = msg._values\n            custom._payload = msg._payload\n            custom.preamble = msg.preamble\n            custom.epilogue = msg.epilogue\n            custom.defects = msg.defects\n            custom.policy = msg.policy\n            return custom\n        return msg\n\n\nclass BytesFeedParser(FeedParser):\n    def feed(self, data: bytes) -> None:\n        if isinstance(data, bytes):\n            text = data.decode("utf-8", "surrogateescape")\n        else:\n            text = str(data)\n        self._chunks.append(text)\n'
+_EMAIL_PARSER = '# email.parser subset (embedded pyaot shim, standalone only;\n# under --ffi the real stdlib module is used).\nfrom typing import Any\n\nfrom email import policy as _policy_module\nfrom email.feedparser import BytesFeedParser, FeedParser\n\n__all__ = ["Parser", "BytesParser", "HeaderParser",\n           "BytesHeaderParser", "FeedParser", "BytesFeedParser"]\n\n\nclass Parser:\n    def __init__(self, _class: Any = None, *,\n                 policy: Any = None):\n        if policy is None:\n            policy = _policy_module.compat32\n        self.policy = policy\n        self._class = _class\n\n    def parse(self, fp: Any, headersonly: bool = False) -> Any:\n        return self.parsestr(fp.read(), headersonly)\n\n    def parsestr(self, text: str,\n                 headersonly: bool = False) -> Any:\n        feed = FeedParser(self._class, policy=self.policy)\n        feed._headersonly = headersonly\n        feed.feed(text)\n        return feed.close()\n\n\nclass BytesParser(Parser):\n    def parse(self, fp: Any, headersonly: bool = False) -> Any:\n        return self.parsebytes(fp.read(), headersonly)\n\n    def parsebytes(self, text: bytes,\n                   headersonly: bool = False) -> Any:\n        feed = BytesFeedParser(self._class, policy=self.policy)\n        feed._headersonly = headersonly\n        feed.feed(text)\n        return feed.close()\n\n\nclass HeaderParser(Parser):\n    def parse(self, fp: Any, headersonly: bool = True) -> Any:\n        return self.parsestr(fp.read(), True)\n\n    def parsestr(self, text: str,\n                 headersonly: bool = True) -> Any:\n        return Parser.parsestr(self, text, True)\n\n\nclass BytesHeaderParser(BytesParser):\n    def parse(self, fp: Any, headersonly: bool = True) -> Any:\n        return self.parsebytes(fp.read(), True)\n\n    def parsebytes(self, text: bytes,\n                   headersonly: bool = True) -> Any:\n        return BytesParser.parsebytes(self, text, True)\n'
+_EMAIL_GENERATOR = '# email.generator subset (embedded pyaot shim, standalone\n# only; under --ffi the real stdlib module is used).\nfrom typing import Any\n\n__all__ = ["Generator", "BytesGenerator", "DecodedGenerator"]\n\n\nclass Generator:\n    def __init__(self, outfp: Any, mangle_from_: bool = True,\n                 maxheaderlen: int = 78, *,\n                 policy: Any = None):\n        self._outfp = outfp\n        self._mangle_from = mangle_from_\n        self._maxheaderlen = maxheaderlen\n        self.policy = policy\n\n    def flatten(self, msg: Any, unixfrom: bool = False,\n                linesep: Any = None) -> None:\n        policy = self.policy\n        if policy is None:\n            policy = msg.policy\n        if linesep is not None:\n            policy = policy.clone(linesep=linesep)\n        text = msg.as_string(unixfrom=unixfrom, policy=policy)\n        if self._mangle_from and policy.mangle_from_:\n            lines = text.split(policy.linesep)\n            for index in range(len(lines)):\n                if lines[index].startswith("From "):\n                    lines[index] = ">" + lines[index]\n            text = policy.linesep.join(lines)\n        self._outfp.write(text)\n\n\nclass BytesGenerator(Generator):\n    def flatten(self, msg: Any, unixfrom: bool = False,\n                linesep: Any = None) -> None:\n        policy = self.policy\n        if policy is None:\n            policy = msg.policy\n        if linesep is not None:\n            policy = policy.clone(linesep=linesep)\n        self._outfp.write(\n            msg.as_bytes(unixfrom=unixfrom, policy=policy))\n\n\nclass DecodedGenerator(Generator):\n    def _handle_text(self, msg: Any) -> None:\n        payload = msg.get_payload(decode=True)\n        if payload is not None:\n            charset = msg.get_content_charset() or "us-ascii"\n            self._outfp.write(payload.decode(charset, "replace"))\n\n    def flatten(self, msg: Any, unixfrom: bool = False,\n                linesep: Any = None) -> None:\n        for part in msg.walk():\n            if part.get_content_maintype() == "text" and \\\n                    not part.is_multipart():\n                self._handle_text(part)\n'
+_EMAIL_HEADER = '# email.header subset (embedded pyaot shim, standalone only;\n# under --ffi the real stdlib module is used).\nimport base64\nfrom typing import Any\n\nfrom email.headerregistry import _decode_rfc2047, _qp_decode\n\n__all__ = ["Header", "decode_header", "make_header",\n           "HeaderParseError"]\n\n\nclass HeaderParseError(Exception):\n    pass\n\n\ndef decode_header(header: Any) -> Any:\n    text = str(header)\n    result: Any = []\n    # Split into encoded-word and plain segments.\n    index = 0\n    while index < len(text):\n        start = text.find("=?", index)\n        if start < 0:\n            tail = text[index:]\n            if tail:\n                result.append((tail.encode("ascii", "replace"),\n                               None))\n            break\n        if start > index:\n            plain = text[index:start]\n            if plain:\n                result.append(\n                    (plain.encode("ascii", "replace"), None))\n        end = text.find("?=", start)\n        if end < 0:\n            result.append((text[start:].encode(\n                "ascii", "replace"), None))\n            break\n        word = text[start:end + 2]\n        pieces = word[2:-2].split("?")\n        if len(pieces) != 3:\n            result.append((word.encode("ascii", "replace"),\n                           None))\n        else:\n            charset, encoding, encoded = pieces\n            if encoding.lower() == "b":\n                raw = base64.b64decode(encoded)\n            else:\n                raw = _qp_decode(encoded.replace("_", " "))\n            result.append((raw, charset.lower()))\n        index = end + 2\n        # Skip whitespace between encoded words.\n        rest = text[index:]\n        stripped = rest.lstrip(" \\t")\n        if stripped.startswith("=?"):\n            index = len(text) - len(stripped)\n    if not result:\n        result.append((b"", None))\n    return result\n\n\nclass _DecodedHeader(str):\n    pass\n\n\ndef make_header(decoded_seq: Any) -> Any:\n    parts: Any = []\n    for raw, charset in decoded_seq:\n        if isinstance(raw, bytes):\n            parts.append(raw.decode(charset or "ascii",\n                                    "replace"))\n        else:\n            parts.append(str(raw))\n    joined = ""\n    for part in parts:\n        if joined and not joined.endswith((" ", "\\t")) and \\\n                not part.startswith((" ", "\\t")):\n            joined += " "\n        joined += part\n    return _DecodedHeader(joined)\n\n\nclass Header:\n    def __init__(self, s: Any = None, charset: Any = None,\n                 maxlinelen: Any = None, header_name: Any = None,\n                 continuation_ws: str = " ",\n                 errors: str = "strict"):\n        self._s = "" if s is None else str(s)\n        self._charset = charset\n        self._maxlinelen = maxlinelen\n        self._header_name = header_name\n        self._continuation_ws = continuation_ws\n\n    def append(self, s: Any, charset: Any = None,\n               errors: str = "strict") -> None:\n        if self._s:\n            self._s += " " + str(s)\n        else:\n            self._s = str(s)\n\n    def encode(self, splitchars: str = " ", maxlinelen: Any = None,\n               linesep: str = "\\n") -> str:\n        charset = self._charset\n        if charset is None:\n            try:\n                self._s.encode("ascii")\n                return self._s\n            except Exception:\n                charset = "utf-8"\n        charset = str(charset)\n        words: Any = []\n        for word in self._s.split(" "):\n            try:\n                word.encode("ascii")\n                words.append(word)\n            except Exception:\n                raw = word.encode(charset)\n                q_encoded = ""\n                for byte in raw:\n                    ch = chr(byte)\n                    if ch.isalnum() or ch in "!*+-/":\n                        q_encoded += ch\n                    elif ch == " ":\n                        q_encoded += "_"\n                    else:\n                        q_encoded += "=%02X" % byte\n                b_encoded = base64.b64encode(raw).decode("ascii")\n                if len(b_encoded) <= len(q_encoded):\n                    words.append("=?" + charset + "?b?"\n                                 + b_encoded + "?=")\n                else:\n                    words.append("=?" + charset + "?q?"\n                                 + q_encoded + "?=")\n        return " ".join(words)\n\n    def __str__(self) -> str:\n        return self._s\n\n    def __repr__(self) -> str:\n        return "Header(" + repr(self._s) + ")"\n'
+_EMAIL_CHARSET = '# email.charset subset (embedded pyaot shim, standalone only;\n# under --ffi the real stdlib module is used).\nfrom typing import Any\n\n__all__ = ["Charset", "add_charset", "add_alias", "add_codec",\n           "BASE64", "QP", "SHORTEST", "UNKNOWN8BIT", "ALIASES",\n           "CHARSETS", "CODEC_MAP"]\n\nBASE64 = 1\nQP = 2\nSHORTEST = 3\nUNKNOWN8BIT = 4\n\nCHARSETS: Any = {\n    "iso-8859-1": (QP, QP, None),\n    "iso-8859-2": (QP, QP, None),\n    "iso-8859-15": (QP, QP, None),\n    "utf-8": (SHORTEST, BASE64, None),\n    "us-ascii": (None, None, None),\n    "iso-2022-jp": (BASE64, None, None),\n    "shift_jis": (BASE64, None, None),\n    "euc-jp": (BASE64, None, None),\n    "gb2312": (BASE64, None, None),\n    "big5": (BASE64, None, None),\n    "koi8-r": (BASE64, QP, None),\n    "windows-1251": (BASE64, QP, None),\n}\nALIASES: Any = {"latin1": "iso-8859-1", "latin-1": "iso-8859-1",\n                "utf8": "utf-8", "ascii": "us-ascii"}\nCODEC_MAP: Any = {}\n\n\ndef add_charset(charset: str, header_enc: Any = None,\n                body_enc: Any = None,\n                output_charset: Any = None) -> None:\n    CHARSETS[charset.lower()] = (header_enc, body_enc,\n                                 output_charset)\n\n\ndef add_alias(alias: str, canonical: str) -> None:\n    ALIASES[alias.lower()] = canonical.lower()\n\n\ndef add_codec(charset: str, codec: str) -> None:\n    CODEC_MAP[charset.lower()] = codec\n\n\nclass Charset:\n    def __init__(self, input_charset: Any = "us-ascii"):\n        name = str(input_charset).lower()\n        name = ALIASES.get(name, name)\n        self.input_charset = name\n        entry = CHARSETS.get(name, (SHORTEST, BASE64, None))\n        self.header_encoding = entry[0]\n        self.body_encoding = entry[1]\n        self.output_charset = entry[2] or name\n        self.input_codec = CODEC_MAP.get(name, name)\n        self.output_codec = CODEC_MAP.get(\n            self.output_charset, self.output_charset)\n\n    def __str__(self) -> str:\n        return self.output_charset\n\n    def __repr__(self) -> str:\n        return "Charset(" + repr(self.input_charset) + ")"\n\n    def __eq__(self, other: Any) -> bool:\n        return str(self) == str(other)\n\n    def header_encode(self, string: str) -> str:\n        try:\n            string.encode("ascii")\n            return string\n        except Exception:\n            pass\n        encoded = ""\n        for byte in string.encode(self.input_codec):\n            ch = chr(byte)\n            if ch.isalnum() or ch in "!*+-/":\n                encoded += ch\n            elif ch == " ":\n                encoded += "_"\n            else:\n                encoded += "=%02X" % byte\n        return ("=?" + self.output_charset + "?q?" + encoded\n                + "?=")\n\n    def body_encode(self, string: Any) -> str:\n        if isinstance(string, bytes):\n            raw = string\n        else:\n            raw = str(string).encode(self.input_codec)\n        if self.body_encoding == BASE64:\n            import base64\n            return base64.b64encode(raw).decode("ascii")\n        try:\n            return raw.decode("ascii")\n        except Exception:\n            out = ""\n            for byte in raw:\n                ch = chr(byte)\n                if 33 <= byte <= 126 and ch != "=":\n                    out += ch\n                elif ch in " \\t\\n":\n                    out += ch\n                else:\n                    out += "=%02X" % byte\n            return out\n'
+_EMAIL_ENCODERS = '# email.encoders subset (embedded pyaot shim, standalone\n# only; under --ffi the real stdlib module is used).\nimport base64\nfrom typing import Any\n\n__all__ = ["encode_base64", "encode_quopri", "encode_7or8bit",\n           "encode_noop"]\n\n\ndef _payload_bytes(msg: Any) -> bytes:\n    payload = msg.get_payload()\n    if payload is None:\n        return b""\n    if isinstance(payload, bytes):\n        return payload\n    return str(payload).encode("utf-8", "surrogateescape")\n\n\ndef encode_base64(msg: Any) -> None:\n    raw = _payload_bytes(msg)\n    encoded = base64.b64encode(raw).decode("ascii")\n    lines: Any = []\n    for index in range(0, len(encoded), 76):\n        lines.append(encoded[index:index + 76])\n    msg.set_payload("\\n".join(lines) + "\\n")\n    if "Content-Transfer-Encoding" in msg:\n        msg.replace_header("Content-Transfer-Encoding", "base64")\n    else:\n        msg["Content-Transfer-Encoding"] = "base64"\n\n\ndef encode_quopri(msg: Any) -> None:\n    raw = _payload_bytes(msg)\n    out: Any = []\n    line_len = 0\n    for byte in raw:\n        if byte == 10:\n            out.append("\\n")\n            line_len = 0\n            continue\n        if 33 <= byte <= 126 and byte != 61:\n            chunk = chr(byte)\n        elif byte in (9, 32):\n            chunk = chr(byte)\n        else:\n            chunk = "=%02X" % byte\n        if line_len + len(chunk) > 75:\n            out.append("=\\n")\n            line_len = 0\n        out.append(chunk)\n        line_len += len(chunk)\n    msg.set_payload("".join(out))\n    if "Content-Transfer-Encoding" in msg:\n        msg.replace_header("Content-Transfer-Encoding",\n                           "quoted-printable")\n    else:\n        msg["Content-Transfer-Encoding"] = "quoted-printable"\n\n\ndef encode_7or8bit(msg: Any) -> None:\n    raw = _payload_bytes(msg)\n    try:\n        raw.decode("ascii")\n        cte = "7bit"\n    except Exception:\n        cte = "8bit"\n    if "Content-Transfer-Encoding" in msg:\n        msg.replace_header("Content-Transfer-Encoding", cte)\n    else:\n        msg["Content-Transfer-Encoding"] = cte\n\n\ndef encode_noop(msg: Any) -> None:\n    if "Content-Transfer-Encoding" not in msg:\n        msg["Content-Transfer-Encoding"] = "7bit"\n'
+_EMAIL_CONTENTMANAGER = '# email.contentmanager subset (embedded pyaot shim,\n# standalone only; under --ffi the real stdlib is used).\nfrom typing import Any\n\n__all__ = ["ContentManager", "raw_data_manager",\n           "get_text_content", "get_non_text_content",\n           "get_message_content", "set_text_content",\n           "set_bytes_content", "set_message_content"]\n\n\ndef get_text_content(msg: Any, errors: str = "replace") -> Any:\n    return msg.get_content(errors=errors)\n\n\ndef get_non_text_content(msg: Any) -> Any:\n    return msg.get_content()\n\n\ndef get_message_content(msg: Any) -> Any:\n    return msg.get_content()\n\n\ndef set_text_content(msg: Any, content: Any, *args: Any,\n                     **kwargs: Any) -> None:\n    msg.set_content(content, *args, **kwargs)\n\n\ndef set_bytes_content(msg: Any, content: Any, *args: Any,\n                      **kwargs: Any) -> None:\n    msg.set_content(content, *args, **kwargs)\n\n\ndef set_message_content(msg: Any, content: Any, *args: Any,\n                        **kwargs: Any) -> None:\n    msg.set_content(content, *args, **kwargs)\n\n\nclass ContentManager:\n    def __init__(self):\n        self._get_handlers: Any = {}\n        self._set_handlers: Any = {}\n\n    def add_get_handler(self, key: str, handler: Any) -> None:\n        self._get_handlers[key] = handler\n\n    def add_set_handler(self, typekey: str,\n                        handler: Any) -> None:\n        self._set_handlers[typekey] = handler\n\n    def get_content(self, msg: Any, *args: Any,\n                    **kwargs: Any) -> Any:\n        key = msg.get_content_type()\n        handler = self._get_handlers.get(key)\n        if handler is None:\n            handler = self._get_handlers.get(\n                msg.get_content_maintype())\n        if handler is not None:\n            return handler(msg, *args, **kwargs)\n        return msg.get_content(*args, **kwargs)\n\n    def set_content(self, msg: Any, content: Any, *args: Any,\n                    **kwargs: Any) -> None:\n        handler = self._set_handlers.get(type(content))\n        if handler is not None:\n            handler(msg, content, *args, **kwargs)\n            return\n        msg.set_content(content, *args, **kwargs)\n\n\nraw_data_manager = ContentManager()\nraw_data_manager.add_get_handler("text", get_text_content)\nraw_data_manager.add_set_handler(str, set_text_content)\nraw_data_manager.add_set_handler(bytes, set_bytes_content)\n'
+_EMAIL_ITERATORS = '# email.iterators subset (embedded pyaot shim).\nfrom typing import Any\n\n__all__ = ["walk", "body_line_iterator",\n           "typed_subpart_iterator"]\n\n\ndef walk(msg: Any) -> Any:\n    for part in msg.walk():\n        yield part\n\n\ndef body_line_iterator(msg: Any, decode: bool = False) -> Any:\n    for part in msg.walk():\n        if part.is_multipart():\n            continue\n        payload = part.get_payload(decode=decode)\n        if payload is None:\n            continue\n        if isinstance(payload, bytes):\n            payload = payload.decode("utf-8", "replace")\n        for line in str(payload).splitlines(True):\n            yield line\n\n\ndef typed_subpart_iterator(msg: Any, maintype: str = "text",\n                           subtype: Any = None) -> Any:\n    for part in msg.walk():\n        if part.get_content_maintype() != maintype:\n            continue\n        if subtype is not None and \\\n                part.get_content_subtype() != subtype:\n            continue\n        yield part\n'
+_EMAIL_BASE64MIME = '# email.base64mime subset (embedded pyaot shim).\nimport base64\nfrom typing import Any\n\n__all__ = ["body_encode", "body_decode", "header_encode",\n           "header_decode"]\n\n\ndef body_encode(body: Any, maxlinelen: int = 76,\n                eol: str = "\\n") -> str:\n    if isinstance(body, str):\n        raw = body.encode("utf-8")\n    else:\n        raw = bytes(body)\n    encoded = base64.b64encode(raw).decode("ascii")\n    lines: Any = []\n    for index in range(0, len(encoded), maxlinelen):\n        lines.append(encoded[index:index + maxlinelen])\n    return eol.join(lines) + eol\n\n\ndef body_decode(body: Any) -> bytes:\n    if isinstance(body, bytes):\n        text = body.decode("ascii", "replace")\n    else:\n        text = str(body)\n    cleaned = "".join(text.split())\n    return base64.b64decode(cleaned)\n\n\ndef header_encode(header: Any, charset: str = "utf-8") -> str:\n    if isinstance(header, str):\n        raw = header.encode(charset)\n    else:\n        raw = bytes(header)\n    return ("=?" + charset + "?b?"\n            + base64.b64encode(raw).decode("ascii") + "?=")\n\n\ndef header_decode(encoded: str) -> Any:\n    text = encoded.strip()\n    if text.startswith("=?") and text.endswith("?="):\n        pieces = text[2:-2].split("?")\n        if len(pieces) == 3:\n            return (base64.b64decode(pieces[2]), pieces[0])\n    return (text.encode("ascii", "replace"), None)\n'
+_EMAIL_QUOPRIMIME = '# email.quoprimime subset (embedded pyaot shim).\nfrom typing import Any\n\nfrom email.message import _qp_decode_bytes, _qp_encode_bytes\n\n__all__ = ["body_encode", "body_decode", "header_encode",\n           "header_decode"]\n\n\ndef body_encode(body: Any, maxlinelen: int = 76,\n                eol: str = "\\n", quotetabs: bool = False) -> str:\n    if isinstance(body, str):\n        raw = body.encode("utf-8")\n    else:\n        raw = bytes(body)\n    return _qp_encode_bytes(raw).decode("ascii")\n\n\ndef body_decode(body: Any) -> bytes:\n    if isinstance(body, str):\n        raw = body.encode("ascii", "replace")\n    else:\n        raw = bytes(body)\n    return _qp_decode_bytes(raw)\n\n\ndef header_encode(header: Any, charset: str = "utf-8") -> str:\n    if isinstance(header, str):\n        raw = header.encode(charset)\n    else:\n        raw = bytes(header)\n    encoded = ""\n    for byte in raw:\n        ch = chr(byte)\n        if ch.isalnum() or ch in "!*+-/":\n            encoded += ch\n        elif ch == " ":\n            encoded += "_"\n        else:\n            encoded += "=%02X" % byte\n    return "=?" + charset + "?q?" + encoded + "?="\n\n\ndef header_decode(encoded: str) -> Any:\n    text = encoded.strip()\n    if text.startswith("=?") and text.endswith("?="):\n        pieces = text[2:-2].split("?")\n        if len(pieces) == 3:\n            return (_qp_decode_bytes(\n                pieces[2].replace("_", " ").encode("ascii")),\n                pieces[0])\n    return (text.encode("ascii", "replace"), None)\n'
+_EMAIL_MIME = '# email.mime subset (embedded pyaot shim, standalone only).\n__all__: list = []\n'
+_EMAIL_MIME_BASE = '# email.mime.base subset (embedded pyaot shim, standalone\n# only; under --ffi the real stdlib module is used).\nfrom typing import Any\n\nfrom email.message import Message\n\n__all__ = ["MIMEBase"]\n\n\nclass MIMEBase(Message):\n    def __init__(self, _maintype: str, _subtype: str,\n                 policy: Any = None, **_params: Any):\n        super().__init__(policy)\n        self["Content-Type"] = _maintype + "/" + _subtype\n        for key in _params:\n            self.set_param(key, _params[key])\n        self["MIME-Version"] = "1.0"\n'
+_EMAIL_MIME_NONMULTIPART = '# email.mime.nonmultipart subset (embedded pyaot shim).\nfrom typing import Any\n\nfrom email.mime.base import MIMEBase\n\n__all__ = ["MIMENonMultipart"]\n\n\nclass MIMENonMultipart(MIMEBase):\n    def is_multipart(self) -> bool:\n        return False\n\n    def attach(self, payload: Any) -> None:\n        raise TypeError(\n            "Attach is not valid on a non-multipart payload")\n'
+_EMAIL_MIME_MULTIPART = '# email.mime.multipart subset (embedded pyaot shim).\nfrom typing import Any\n\nfrom email.mime.base import MIMEBase\nfrom email.message import _make_boundary\n\n__all__ = ["MIMEMultipart"]\n\n\nclass MIMEMultipart(MIMEBase):\n    def __init__(self, _subtype: str = "mixed",\n                 boundary: Any = None, _subparts: Any = None,\n                 policy: Any = None, **_params: Any):\n        super().__init__("multipart", _subtype, policy,\n                         **_params)\n        if boundary is None:\n            boundary = _make_boundary()\n        self.set_param("boundary", boundary)\n        self._payload = []\n        if _subparts:\n            for part in _subparts:\n                self.attach(part)\n'
+_EMAIL_MIME_TEXT = '# email.mime.text subset (embedded pyaot shim).\nfrom typing import Any\n\nfrom email.encoders import encode_base64, encode_quopri\nfrom email.mime.nonmultipart import MIMENonMultipart\n\n__all__ = ["MIMEText"]\n\n\nclass MIMEText(MIMENonMultipart):\n    def __init__(self, _text: str, _subtype: str = "plain",\n                 _charset: Any = None, policy: Any = None):\n        super().__init__("text", _subtype, policy)\n        if _charset is None:\n            try:\n                _text.encode("ascii")\n                _charset = "us-ascii"\n            except Exception:\n                _charset = "utf-8"\n        self.set_param("charset", str(_charset))\n        self.set_payload(_text)\n        if str(_charset).lower() in ("us-ascii", "ascii"):\n            self["Content-Transfer-Encoding"] = "7bit"\n        else:\n            # Re-encode payload bytes in the charset, base64.\n            raw = _text.encode(str(_charset))\n            self.set_payload(raw)\n            encode_base64(self)\n'
+_EMAIL_MIME_APPLICATION = '# email.mime.application subset (embedded pyaot shim).\nfrom typing import Any\n\nfrom email.encoders import encode_base64\nfrom email.mime.nonmultipart import MIMENonMultipart\n\n__all__ = ["MIMEApplication"]\n\n\nclass MIMEApplication(MIMENonMultipart):\n    def __init__(self, _data: Any, _subtype: str = "octet-stream",\n                 _encoder: Any = None, policy: Any = None,\n                 **_params: Any):\n        super().__init__("application", _subtype, policy,\n                         **_params)\n        self.set_payload(_data)\n        if _encoder is None:\n            encode_base64(self)\n        else:\n            _encoder(self)\n'
+_EMAIL_MIME_IMAGE = '# email.mime.image subset (embedded pyaot shim).\nfrom typing import Any\n\nfrom email.encoders import encode_base64\nfrom email.mime.nonmultipart import MIMENonMultipart\n\n__all__ = ["MIMEImage"]\n\n\ndef _guess_subtype(data: bytes) -> str:\n    if data[:8] == b"\\x89PNG\\r\\n\\x1a\\n":\n        return "png"\n    if data[:3] == b"\\xff\\xd8\\xff":\n        return "jpeg"\n    if data[:6] in (b"GIF87a", b"GIF89a"):\n        return "gif"\n    if data[:2] == b"BM":\n        return "bmp"\n    return "octet-stream"\n\n\nclass MIMEImage(MIMENonMultipart):\n    def __init__(self, _imagedata: Any, _subtype: Any = None,\n                 _encoder: Any = None, policy: Any = None,\n                 **_params: Any):\n        if _subtype is None:\n            _subtype = _guess_subtype(bytes(_imagedata))\n        super().__init__("image", _subtype, policy, **_params)\n        self.set_payload(_imagedata)\n        if _encoder is None:\n            encode_base64(self)\n        else:\n            _encoder(self)\n'
+_EMAIL_MIME_AUDIO = '# email.mime.audio subset (embedded pyaot shim).\nfrom typing import Any\n\nfrom email.encoders import encode_base64\nfrom email.mime.nonmultipart import MIMENonMultipart\n\n__all__ = ["MIMEAudio"]\n\n\ndef _guess_subtype(data: bytes) -> str:\n    if data[:4] == b"RIFF":\n        return "x-wav"\n    if data[:3] == b"ID3" or data[:2] == b"\\xff\\xfb":\n        return "mpeg"\n    if data[:4] == b"OggS":\n        return "ogg"\n    return "octet-stream"\n\n\nclass MIMEAudio(MIMENonMultipart):\n    def __init__(self, _audiodata: Any, _subtype: Any = None,\n                 _encoder: Any = None, policy: Any = None,\n                 **_params: Any):\n        if _subtype is None:\n            _subtype = _guess_subtype(bytes(_audiodata))\n        super().__init__("audio", _subtype, policy, **_params)\n        self.set_payload(_audiodata)\n        if _encoder is None:\n            encode_base64(self)\n        else:\n            _encoder(self)\n'
+_EMAIL_MIME_MESSAGE = '# email.mime.message subset (embedded pyaot shim).\nfrom typing import Any\n\nfrom email.mime.nonmultipart import MIMENonMultipart\n\n__all__ = ["MIMEMessage"]\n\n\nclass MIMEMessage(MIMENonMultipart):\n    def __init__(self, _msg: Any, _subtype: str = "rfc822",\n                 policy: Any = None):\n        super().__init__("message", _subtype, policy)\n        self.set_payload([_msg])\n\n    def is_multipart(self) -> bool:\n        return False\n'
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -54443,6 +59711,29 @@ SHIM_SOURCES = {
     "email": _EMAIL,
     "email.utils": _EMAIL_UTILS,
     "email.message": _EMAIL_MESSAGE,
+    "email.policy": _EMAIL_POLICY,
+    "email.headerregistry": _EMAIL_HEADERREGISTRY,
+    "email.feedparser": _EMAIL_FEEDPARSER,
+    "email.parser": _EMAIL_PARSER,
+    "email.generator": _EMAIL_GENERATOR,
+    "email.header": _EMAIL_HEADER,
+    "email.charset": _EMAIL_CHARSET,
+    "email.encoders": _EMAIL_ENCODERS,
+    "email.contentmanager": _EMAIL_CONTENTMANAGER,
+    "email.iterators": _EMAIL_ITERATORS,
+    "email.base64mime": _EMAIL_BASE64MIME,
+    "email.quoprimime": _EMAIL_QUOPRIMIME,
+    "email.mime": _EMAIL_MIME,
+    "email.mime.base": _EMAIL_MIME_BASE,
+    "email.mime.nonmultipart": _EMAIL_MIME_NONMULTIPART,
+    "email.mime.multipart": _EMAIL_MIME_MULTIPART,
+    "email.mime.text": _EMAIL_MIME_TEXT,
+    "email.mime.application": _EMAIL_MIME_APPLICATION,
+    "email.mime.image": _EMAIL_MIME_IMAGE,
+    "email.mime.audio": _EMAIL_MIME_AUDIO,
+    "email.mime.message": _EMAIL_MIME_MESSAGE,
+    "select": _SELECT,
+    "pathlib.types": _PATHLIB_TYPES,
     "concurrent": _CONCURRENT,
     "concurrent.futures": _CONCURRENT_FUTURES,
     "xml": _XML,
@@ -54502,6 +59793,7 @@ SHIM_SOURCES = {
     "asyncio.runners": _ASYNCIO_RUNNERS,
     "asyncio.subprocess": _ASYNCIO_SUBPROCESS,
     "asyncio.exceptions": _ASYNCIO_EXCEPTIONS,
+    "asyncio.events": _ASYNCIO_EVENTS,
     "builtins": _BUILTINS,
     "signal": _SIGNAL,
     "cryptography": _CRYPTOGRAPHY,
@@ -54575,4 +59867,49 @@ SHIM_SOURCES = {
     "ctypes": _CTYPES,
     "ctypes.util": _CTYPES_UTIL,
     "copyreg": _COPYREG,
+    "errno": _ERRNO,
+    "glob": _GLOB,
+    "_thread": _THREAD,
+    "azure": _AZURE,
+    "azure.core": _AZURE_CORE,
+    "azure.core.credentials": _AZURE_CREDENTIALS,
+    "azure.core.exceptions": _AZURE_EXCEPTIONS,
+    "azure.core.pipeline": _AZURE_PIPELINE,
+    "azure.core.pipeline.policies": _AZURE_POLICIES,
+    "azure.identity": _AZURE_IDENTITY,
+    "azure.ai": _AZURE_AI,
+    "azure.ai.documentintelligence": _AZURE_DOCINTEL,
+    "azure.ai.documentintelligence.models":
+        _AZURE_DOCINTEL_MODELS,
+    "azure.ai.contentunderstanding": _AZURE_CU,
+    "unicodedata": _UNICODEDATA,
+    "stat": _STAT,
+    "queue": _QUEUE,
+    "configparser": _CONFIGPARSER,
+    "pty": _PTY,
+    "gpt4all": _MISSING_GPT4ALL,
+    "headroom": _MISSING_HEADROOM,
+    "langchain_community": _MISSING_LANGCHAIN,
+    "langchain_community.chat_models": _MISSING_LANGCHAIN_CM,
+    "langchain_community.chat_models.openai":
+        _MISSING_LANGCHAIN_OPENAI,
+    "pydantic_ai": _MISSING_PYDANTIC_AI,
+    "pydantic_ai.usage": _MISSING_PYDANTIC_AI_USAGE,
+    "pydantic_ai.models": _MISSING_PYDANTIC_AI_MODELS,
+    "pydantic_ai.models.openai": _MISSING_PYDANTIC_AI_OPENAI,
+    "annotationlib": _ANNOTATIONLIB,
+    "trio": _TRIO,
+    "trio.abc": _TRIO_ABC,
+    "trio.lowlevel": _TRIO_LOWLEVEL,
+    "trio.from_thread": _TRIO_FROM_THREAD,
+    "trio.to_thread": _TRIO_TO_THREAD,
+    "trio.socket": _TRIO_SOCKET,
+    "trio.testing": _TRIO_TESTING,
+    "importlib.machinery": _IMPORTLIB_MACHINERY,
+    "importlib.readers": _IMPORTLIB_READERS,
+    "importlib.simple": _IMPORTLIB_SIMPLE,
+    "importlib._bootstrap": _IMPORTLIB_BOOTSTRAP,
+    "importlib._bootstrap_external":
+        _IMPORTLIB_BOOTSTRAP_EXTERNAL,
+    "importlib._abc": _IMPORTLIB__ABC,
 }

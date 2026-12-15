@@ -1,0 +1,6 @@
+d = dict.fromkeys(["a", "b", "a"])
+print(d)
+print(list(d))
+print(list(dict.fromkeys(["x", "y"], 0)))
+print(dict.fromkeys("ab", 1))
+print(dict.fromkeys([1, 2]))

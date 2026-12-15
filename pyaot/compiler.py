@@ -169,7 +169,7 @@ SHIM_MODULES = {"math", "cmath", "typing", "__future__", "dataclasses",
                 "_pyaot_import", "_pyaot_zlib", "_pyaot_ssl",
                 "_pyaot_crypto",
                 "_pyaot_signal", "_pyaot_asyncio", "_pyaot_enum",
-                "_pyaot_ctypes"}
+                "_pyaot_ctypes", "_pyaot_thread"}
 SHIM_FUNCS = {
     "dataclasses": {"field", "is_dataclass", "asdict", "astuple",
                     "fields", "replace"},
@@ -196,7 +196,8 @@ SHIM_FUNCS = {
                   "sock_getsockname", "sock_getpeername",
                   "sock_shutdown", "sock_settimeout", "sock_resolve",
                   "sock_gethostname", "poll",
-                  "sock_getsockopt_int"},
+                  "sock_getsockopt_int", "poll_fds",
+                  "epoll_create", "epoll_ctl", "epoll_wait"},
     # Private native TLS primitives for the ssl shim (OpenSSL
     # dlopen()ed at runtime; see py_ssl_* in C_RUNTIME).
     "_pyaot_ssl": {"available", "version", "error", "error_kind",
@@ -233,6 +234,13 @@ SHIM_FUNCS = {
                     "set_class_attr", "new_member", "register",
                     "check_unique", "make_global", "set_boundary",
                     "verify", "class_by_tid"},
+    # Private native pthread primitives for the _thread /
+    # threading shims (GIL-serialised; see py_thread_*).
+    "_pyaot_thread": {"start", "join", "is_alive", "count",
+                      "get_ident", "get_native_id", "lock_new",
+                      "lock_acquire", "lock_release",
+                      "lock_locked", "stack_size",
+                      "interrupt_main", "call"},
     # Private native dlopen/foreign-call primitives for the
     # ctypes shim (libffi dlopen()ed; see py_ct_*).
     "_pyaot_ctypes": {"dlopen", "dlsym", "dlerror", "dlclose",
@@ -1491,6 +1499,7 @@ C_RUNTIME = r"""
 #include <ucontext.h>
 #endif
 #include <time.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <errno.h>
 #include <limits.h>
@@ -1518,6 +1527,9 @@ C_RUNTIME = r"""
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
+#if defined(__linux__)
+#include <sys/epoll.h>
+#endif
 #include <dlfcn.h>
 #endif
 #if defined(_WIN32)
@@ -3092,6 +3104,7 @@ static PYAOT_UNUSED char *py_complex_part_str(double v) {
     return s;
 }
 static PYAOT_UNUSED char *py_complex_to_str(PyAotComplex *a) {
+    if (!a) return py_strdup("None");
     a = py_complex_or_zero(a);
     char *im = py_complex_part_str(fabs(a->im));
     char *result;
@@ -5645,12 +5658,26 @@ PY_DICT_OPS(c, void *, py_dict_find_c, py_dict_slot_c,
             py_complex_to_str((PyAotComplex *)k))
 #undef PY_DICT_OPS
 static PYAOT_UNUSED void py_dict_clear(Dict *d) { d->len = 0; }
+/* Mixed key-kind update helpers (defined after PyAny below):
+   a dict[Any, V] entry stores the key PyAny* in kp and its repr
+   in key, so copying it raw into a dict[str, V] would install
+   the quoted repr ("'usage'") as the key -- the g4f usage:null
+   bug, where **filter_none(...) splatted into explicit kwargs.
+   Normalize the key representation to the destination kind. */
+static PYAOT_UNUSED char *py_dict_src_key_str(Dict *src,
+                                              DictEntry *e);
+static PYAOT_UNUSED void py_dict_entry_normalize_key(
+    Dict *dst, Dict *src, DictEntry *e, DictEntry *src_e);
 static PYAOT_UNUSED void py_dict_update(Dict *d, Dict *other) {
     if (d->len == 0 && d->key_kind != other->key_kind)
         d->key_kind = other->key_kind;
     for (long long i = 0; i < other->len; i++) {
         DictEntry *src = &other->data[i];
-        long long j = py_dict_find_entry(d, src);
+        long long j;
+        if (d->key_kind == 2 && other->key_kind == 7)
+            j = py_dict_find_s(d, py_dict_src_key_str(other, src));
+        else
+            j = py_dict_find_entry(d, src);
         DictEntry *e;
         if (j >= 0) {
             e = &d->data[j];
@@ -5660,6 +5687,8 @@ static PYAOT_UNUSED void py_dict_update(Dict *d, Dict *other) {
             e->ki = src->ki;
             e->kf = src->kf;
             e->kp = src->kp;
+            if (d->key_kind != other->key_kind)
+                py_dict_entry_normalize_key(d, other, e, src);
         }
         e->i = src->i; e->f = src->f; e->s = src->s; e->p = src->p;
     }
@@ -5700,6 +5729,7 @@ static PYAOT_UNUSED char *py_dict_key_repr(Dict *d, DictEntry *e) {
     return py_strdup(e->key);
 }
 static PYAOT_UNUSED char *py_dict_to_str(Dict *d, int kind) {
+    if (!d) return py_strdup("None");
     size_t cap = 128, n = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) py_die("MemoryError");
@@ -6224,6 +6254,7 @@ static PYAOT_UNUSED char *py_type_repr(const char *name) {
     return out;
 }
 static PYAOT_UNUSED char *py_list_to_str(List *l, int kind) {
+    if (!l) return py_strdup("None");
     size_t cap = 128, n = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) py_die("MemoryError");
@@ -6788,6 +6819,7 @@ static PYAOT_UNUSED char *py_int_base(long long n, int base,
     return out;
 }
 static PYAOT_UNUSED char *py_set_to_str(List *l, int kind) {
+    if (!l) return py_strdup("None");
     if (l->len == 0) return py_strdup("set()");
     char *inner = py_list_to_str(l, kind);
     size_t n = strlen(inner);
@@ -6883,6 +6915,10 @@ static PYAOT_UNUSED int (*py_any_foreign_to_slot_hook)(void *,
     const char **, ListEntry *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_classobj_getattr_hook)(
     long long, const char *, int *) = NULL;
+static PYAOT_UNUSED PyAny *py_any_classobj_by_name(const char *name);
+static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a,
+                                              const char *name,
+                                              int *found);
 static PYAOT_UNUSED int (*py_any_classobj_setattr_hook)(
     long long, const char *, PyAny *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_construct_hook)(long long, List *, Dict *) = NULL;
@@ -6975,6 +7011,56 @@ static PYAOT_UNUSED PyAny *py_any_bytesval(void *v, int mutable_) {
 static PYAOT_UNUSED PyAny *py_any_classval(void *v) {
     if (!v) return py_any_none();
     PyAny *a = py_any_new(PY_ANY_CLASS); a->p = v; return a;
+}
+static PYAOT_UNUSED char *py_dict_src_key_str(Dict *src,
+                                              DictEntry *e) {
+    if (src->key_kind == 7) {
+        PyAny *k = (PyAny *)e->kp;
+        if (k && k->tag == PY_ANY_STR) return k->s ? k->s : (char *)"";
+    }
+    return e->key;
+}
+static PYAOT_UNUSED void py_dict_entry_normalize_key(
+        Dict *dst, Dict *src, DictEntry *e, DictEntry *se) {
+    if (src->key_kind == 7) {
+        PyAny *k = (PyAny *)se->kp;
+        if (!k) return;
+        if (dst->key_kind == 2 && k->tag == PY_ANY_STR)
+            e->key = py_strdup(k->s ? k->s : "");
+        else if ((dst->key_kind == 0 || dst->key_kind == 3) &&
+                 (k->tag == PY_ANY_INT || k->tag == PY_ANY_BOOL)) {
+            e->ki = k->i;
+            e->key = dst->key_kind == 3
+                ? py_strdup(k->i ? "True" : "False")
+                : py_int_to_str(k->i);
+        } else if (dst->key_kind == 1 &&
+                   (k->tag == PY_ANY_FLOAT || k->tag == PY_ANY_INT ||
+                    k->tag == PY_ANY_BOOL)) {
+            e->kf = k->tag == PY_ANY_FLOAT ? k->f : (double)k->i;
+            e->key = py_float_to_str(e->kf);
+        } else if (dst->key_kind == 5 &&
+                   (k->tag == PY_ANY_BYTES ||
+                    k->tag == PY_ANY_BYTEARRAY))
+            e->kp = k->p;
+        else if (dst->key_kind == 6 && k->tag == PY_ANY_COMPLEX)
+            e->kp = k->p;
+        else if (dst->key_kind == 4 && k->tag == PY_ANY_CLASS)
+            e->kp = k->p;
+    } else if (dst->key_kind == 7) {
+        if (src->key_kind == 2) e->kp = py_any_strval(se->key);
+        else if (src->key_kind == 0) e->kp = py_any_int(se->ki);
+        else if (src->key_kind == 3)
+            e->kp = py_any_bool((int)se->ki);
+        else if (src->key_kind == 1) e->kp = py_any_float(se->kf);
+        else if (src->key_kind == 5)
+            e->kp = py_any_bytesval(se->kp, 0);
+        else if (src->key_kind == 6) {
+            PyAny *r = py_any_new(PY_ANY_COMPLEX);
+            r->p = se->kp; e->kp = r;
+        } else if (src->key_kind == 4)
+            e->kp = py_any_classval(se->kp);
+        if (e->kp) e->key = py_any_repr((PyAny *)e->kp);
+    }
 }
 static PYAOT_UNUSED const char *py_any_class_name_of(void *obj);
 static PYAOT_UNUSED PyAny *py_any_typeobjval(char *name) {
@@ -7786,6 +7872,13 @@ static PYAOT_UNUSED PyAny *py_dynclass_lookup_name(const char *name) {
     }
     return NULL;
 }
+static PYAOT_UNUSED PyAny *py_dynclass_name_own_getattr(
+        const char *cls_name, const char *name, int *found) {
+    *found = 0;
+    PyAny *cls = py_dynclass_lookup_name(cls_name);
+    if (!cls) return NULL;
+    return py_dynclass_own_raw(cls, name, found);
+}
 static PYAOT_UNUSED int py_dynclass_has_own(void *obj,
                                             const char *name) {
     PyAny *cls = py_dynclass_of_obj(obj);
@@ -7914,6 +8007,7 @@ static PYAOT_UNUSED char *py_any_join_pieces(List *pieces) {
 }
 static PYAOT_UNUSED char *py_default_repr(void *obj,
         const char *name) {
+    if (!obj) return py_strdup("None");
     char buf[256];
     snprintf(buf, sizeof buf, "<%s object at %p>", name, obj);
     return py_strdup(buf);
@@ -9292,7 +9386,9 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
             return py_any_bound_builtin(a, name);
         break;
     case PY_ANY_FILE:
-        if (strcmp(name, "write") == 0 || strcmp(name, "read") == 0)
+        if (strcmp(name, "write") == 0 || strcmp(name, "read") == 0 ||
+                strcmp(name, "flush") == 0 ||
+                strcmp(name, "close") == 0)
             return py_any_bound_builtin(a, name);
         break;
     case PY_ANY_JSONCODEC:
@@ -9408,6 +9504,19 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
             return py_any_strval(a->s);
         if (strcmp(name, "__new__") == 0)
             return py_any_bound_builtin(a, "__new__");
+        if (a->s && strcmp(a->s, "dict") == 0 &&
+                strcmp(name, "fromkeys") == 0)
+            return py_any_bound_builtin(a, "fromkeys");
+        if (a->s) {
+            /* A type object naming a compiled class (type(self),
+               captured cls): delegate to the class object. */
+            PyAny *cls = py_any_classobj_by_name(a->s);
+            if (cls->tag == PY_ANY_CLASSOBJ) {
+                int found6 = 0;
+                PyAny *r = py_any_getattr_opt(cls, name, &found6);
+                if (found6) return py_any_or_none(r);
+            }
+        }
         break;
     case PY_ANY_GEN:
         if (py_any_name_in(name, (const char *const []){
@@ -9675,6 +9784,23 @@ static PYAOT_UNUSED char *py_any_json_encode(PyAny *a, int ensure,
 static PYAOT_UNUSED PyAny *py_any_call_builtin_method(PyAny *recv,
     const char *name, List *args, Dict *kwargs) {
     long long nargs = args ? args->len : 0;
+    if (recv->tag == PY_ANY_TYPEOBJ && recv->s &&
+            strcmp(recv->s, "dict") == 0 &&
+            strcmp(name, "fromkeys") == 0) {
+        if (nargs < 1 || nargs > 2)
+            py_die("TypeError: fromkeys expected 1 or 2 arguments");
+        PyAny *keys = py_any_or_none(py_any_arg(args, 0));
+        PyAny *value = nargs > 1
+            ? py_any_or_none(py_any_arg(args, 1)) : py_any_none();
+        List *items = py_any_iter_list(keys);
+        Dict *d = py_dict_new_kind(7);
+        PyAny *result = py_any_container(PY_ANY_DICT, d, "any;any");
+        for (long long i = 0; i < items->len; i++) {
+            PyAny *k = py_any_or_none((PyAny *)items->data[i].p);
+            py_any_setitem(result, k, value);
+        }
+        return result;
+    }
     if (recv->tag == PY_ANY_JSONCODEC) {
         PyAny *a0 = nargs ? py_any_or_none(py_any_arg(args, 0))
                           : py_any_none();
@@ -9843,6 +9969,15 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_method(PyAny *recv,
             if (size >= 0)
                 py_die("NotImplementedError: sized text read is not supported");
             return py_any_strval(py_file_read_all(file));
+        }
+        if (strcmp(name, "flush") == 0) {
+            fflush(file);
+            return py_any_none();
+        }
+        if (strcmp(name, "close") == 0) {
+            if (file != stdout && file != stderr && file != stdin)
+                fclose(file);
+            return py_any_none();
         }
     }
     if (recv->tag == PY_ANY_STR) {
@@ -10976,6 +11111,22 @@ static PYAOT_UNUSED PyAny *py_any_classobj(long long tid,
     a->i = tid; a->s = py_strdup(name);
     return a;
 }
+/* Class object for a class name (the typeobj representation is the
+   name string; captured cls parameters read back through closure
+   cells lose their static owner, so attribute access resolves the
+   class by name at runtime). */
+static PYAOT_UNUSED PyAny *py_any_classobj_by_name(const char *name) {
+    PyAny *dyn = py_dynclass_lookup_name(name);
+    if (dyn) return dyn;
+    if (name && py_any_class_names) {
+        for (int tid = 1; tid < py_any_class_count; tid++) {
+            const char *candidate = py_any_class_names[tid];
+            if (candidate && strcmp(candidate, name) == 0)
+                return py_any_classobj(tid, name);
+        }
+    }
+    return py_any_typeobjval(py_strdup(name ? name : ""));
+}
 static PYAOT_UNUSED void py_any_kwargs_update(Dict *kwargs, PyAny *src) {
     src = py_any_or_none(src);
     if (src->tag != PY_ANY_DICT)
@@ -11011,6 +11162,11 @@ static PYAOT_UNUSED int py_any_isinstance_any(PyAny *a, PyAny *cls) {
         return 0;
     }
     if (cls->tag == PY_ANY_TYPEOBJ)
+        return py_any_isinstance_builtin(a, cls->s);
+    if (cls->tag == PY_ANY_FUNCTION && cls->s &&
+            (strcmp(cls->s, "property") == 0 ||
+             strcmp(cls->s, "staticmethod") == 0 ||
+             strcmp(cls->s, "classmethod") == 0))
         return py_any_isinstance_builtin(a, cls->s);
     if (cls->tag == PY_ANY_CLASSOBJ && cls->p) {
         if (a->tag != PY_ANY_CLASS || !a->p) return 0;
@@ -12291,6 +12447,277 @@ static PYAOT_UNUSED void py_signal_set_ignore(long long sig) {
     py_signal_handlers[sig] = NULL;
     signal((int)sig, SIG_IGN);
 }
+
+/* ---- _thread / threading: real pthreads under a GIL ----
+   Compiled code and the runtime prelude keep mutable global
+   state (exception handler/message, registries, caches), so
+   Python-level execution is serialised by a recursive GIL,
+   exactly the CPython model: threads are real OS threads and
+   interleave when one blocks in time.sleep(), a _thread lock
+   acquire, join, or poll; CPU-bound code does not preempt
+   (no switch-interval checkpoint exists).  Blocking socket
+   recv/accept and subprocess waits still hold the GIL. */
+static pthread_mutex_t py_gil;
+static pthread_once_t py_gil_once = PTHREAD_ONCE_INIT;
+static _Thread_local int py_gil_depth = 0;
+static _Thread_local long long py_thread_ident_tls = 0;
+static void py_gil_init(void) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&py_gil, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+static PYAOT_UNUSED void py_gil_acquire(void) {
+    pthread_once(&py_gil_once, py_gil_init);
+    pthread_mutex_lock(&py_gil);
+    py_gil_depth++;
+}
+static PYAOT_UNUSED int py_gil_release_all(void) {
+    int depth = py_gil_depth;
+    py_gil_depth = 0;
+    for (int i = 0; i < depth; i++)
+        pthread_mutex_unlock(&py_gil);
+    return depth;
+}
+static PYAOT_UNUSED void py_gil_restore(int depth) {
+    for (int i = 0; i < depth; i++)
+        pthread_mutex_lock(&py_gil);
+    py_gil_depth = depth;
+}
+typedef struct PyThreadRec {
+    long long ident;
+    pthread_t tid;
+    int done;
+    int daemon;
+    PyAny *fn;
+    PyAny *args;
+    PyAny *kwargs;
+    struct PyThreadRec *next;
+} PyThreadRec;
+static PyThreadRec *py_threads = NULL;
+static pthread_mutex_t py_threads_mu = PTHREAD_MUTEX_INITIALIZER;
+static long long py_thread_next_ident = 1000003;
+static pthread_t py_main_tid;
+static long long py_thread_stack_size = 0;
+static PyThreadRec *py_thread_find(long long ident) {
+    for (PyThreadRec *r = py_threads; r; r = r->next)
+        if (r->ident == ident) return r;
+    return NULL;
+}
+static void *py_thread_entry(void *arg) {
+    PyThreadRec *rec = (PyThreadRec *)arg;
+    py_thread_ident_tls = rec->ident;
+    py_gil_acquire();
+    jmp_buf buf;
+    jmp_buf *prev = py_handler;
+    py_handler = &buf;
+    if (setjmp(buf) == 0) {
+        List *args = py_list_new();
+        PyAny *a = py_any_or_none(rec->args);
+        if (a->tag == PY_ANY_LIST || a->tag == PY_ANY_TUPLE) {
+            long long n = py_any_container_len(a);
+            for (long long i = 0; i < n; i++)
+                py_list_append_p(args, py_any_elem_at(a, i));
+        } else if (a->tag != PY_ANY_NONE) {
+            py_list_append_p(args, a);
+        }
+        Dict *kwargs = NULL;
+        PyAny *k = py_any_or_none(rec->kwargs);
+        if (k->tag == PY_ANY_DICT) kwargs = (Dict *)k->p;
+        py_any_call(rec->fn, args, kwargs);
+    } else {
+        const char *msg = py_exc_msg;
+        if (strcmp(msg, "SystemExit") != 0 &&
+            strncmp(msg, "SystemExit: ", 12) != 0) {
+            fflush(stdout);
+            fprintf(stderr, "Exception in thread %lld:\n%s\n",
+                    rec->ident, msg);
+            fflush(stderr);
+        }
+    }
+    py_handler = prev;
+    pthread_mutex_lock(&py_threads_mu);
+    rec->done = 1;
+    pthread_mutex_unlock(&py_threads_mu);
+    py_gil_release_all();
+    return NULL;
+}
+static PYAOT_UNUSED long long py_thread_start(
+        PyAny *fn, PyAny *args, PyAny *kwargs, long long daemon) {
+    PyThreadRec *rec = (PyThreadRec *)calloc(1, sizeof *rec);
+    if (!rec) py_die("MemoryError");
+    rec->fn = fn; rec->args = args; rec->kwargs = kwargs;
+    rec->daemon = daemon != 0;
+    pthread_mutex_lock(&py_threads_mu);
+    rec->ident = py_thread_next_ident++;
+    rec->next = py_threads;
+    py_threads = rec;
+    pthread_mutex_unlock(&py_threads_mu);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    if (py_thread_stack_size > 0)
+        pthread_attr_setstacksize(&attr,
+                                  (size_t)py_thread_stack_size);
+    int rc = pthread_create(&rec->tid, &attr, py_thread_entry, rec);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        pthread_mutex_lock(&py_threads_mu);
+        rec->done = 1;
+        pthread_mutex_unlock(&py_threads_mu);
+        py_die("RuntimeError: can't start new thread");
+    }
+    pthread_detach(rec->tid);
+    return rec->ident;
+}
+static int py_thread_done(long long ident) {
+    pthread_mutex_lock(&py_threads_mu);
+    PyThreadRec *rec = py_thread_find(ident);
+    int done = !rec || rec->done;
+    pthread_mutex_unlock(&py_threads_mu);
+    return done;
+}
+static PYAOT_UNUSED long long py_thread_is_alive(long long ident) {
+    return py_thread_done(ident) ? 0 : 1;
+}
+static PYAOT_UNUSED long long py_thread_count(void) {
+    long long n = 0;
+    pthread_mutex_lock(&py_threads_mu);
+    for (PyThreadRec *r = py_threads; r; r = r->next)
+        if (!r->done) n++;
+    pthread_mutex_unlock(&py_threads_mu);
+    return n;
+}
+static void py_thread_wait_ms(long long ms) {
+    int depth = py_gil_release_all();
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000);
+    req.tv_nsec = (long)((ms % 1000) * 1000000L);
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) { }
+    py_gil_restore(depth);
+}
+static PYAOT_UNUSED long long py_thread_join(
+        long long ident, double timeout) {
+    double waited = 0.0;
+    while (!py_thread_done(ident)) {
+        if (timeout >= 0 && waited >= timeout) return 0;
+        py_thread_wait_ms(1);
+        waited += 0.001;
+    }
+    return 1;
+}
+static PYAOT_UNUSED long long py_thread_get_ident(void) {
+    if (py_thread_ident_tls) return py_thread_ident_tls;
+    return 1;  /* main thread */
+}
+static PYAOT_UNUSED long long py_thread_get_native_id(void) {
+#if defined(__linux__)
+    return (long long)syscall(186);  /* gettid */
+#elif defined(__APPLE__)
+    uint64_t tid = 0;
+    pthread_threadid_np(NULL, &tid);
+    return (long long)tid;
+#elif defined(_WIN32)
+    return (long long)GetCurrentThreadId();
+#else
+    return (long long)(uintptr_t)pthread_self();
+#endif
+}
+static PYAOT_UNUSED long long py_thread_stack_size_fn(
+        long long size) {
+    long long prev = py_thread_stack_size;
+    if (size != 0 && size < 32768)
+        py_die("ValueError: size not valid");
+    py_thread_stack_size = size;
+    return prev;
+}
+static PYAOT_UNUSED void py_thread_interrupt_main(void) {
+    if (py_thread_ident_tls == 0)
+        py_die("KeyboardInterrupt");
+#ifndef _WIN32
+    pthread_kill(py_main_tid, SIGINT);
+#endif
+}
+typedef struct PyLockRec {
+    long long id;
+    pthread_mutex_t mu;
+    int locked;
+    struct PyLockRec *next;
+} PyLockRec;
+static PyLockRec *py_locks = NULL;
+static long long py_lock_next_id = 1;
+static PyLockRec *py_lock_find(long long id) {
+    for (PyLockRec *r = py_locks; r; r = r->next)
+        if (r->id == id) return r;
+    return NULL;
+}
+static PYAOT_UNUSED long long py_thread_lock_new(void) {
+    PyLockRec *rec = (PyLockRec *)calloc(1, sizeof *rec);
+    if (!rec) py_die("MemoryError");
+    pthread_mutex_init(&rec->mu, NULL);
+    pthread_mutex_lock(&py_threads_mu);
+    rec->id = py_lock_next_id++;
+    rec->next = py_locks;
+    py_locks = rec;
+    pthread_mutex_unlock(&py_threads_mu);
+    return rec->id;
+}
+static PYAOT_UNUSED long long py_thread_lock_acquire(
+        long long id, long long blocking, double timeout) {
+    PyLockRec *rec = py_lock_find(id);
+    if (!rec) py_die("RuntimeError: invalid lock");
+    double waited = 0.0;
+    for (;;) {
+        if (pthread_mutex_trylock(&rec->mu) == 0) {
+            rec->locked = 1;
+            return 1;
+        }
+        if (!blocking) return 0;
+        if (timeout >= 0 && waited >= timeout) return 0;
+        py_thread_wait_ms(1);
+        waited += 0.001;
+    }
+}
+static PYAOT_UNUSED void py_thread_lock_release(long long id) {
+    PyLockRec *rec = py_lock_find(id);
+    if (!rec || !rec->locked)
+        py_die("RuntimeError: release unlocked lock");
+    rec->locked = 0;
+    pthread_mutex_unlock(&rec->mu);
+}
+static PYAOT_UNUSED long long py_thread_lock_locked(long long id) {
+    PyLockRec *rec = py_lock_find(id);
+    return rec && rec->locked ? 1 : 0;
+}
+static PYAOT_UNUSED PyAny *py_thread_call(
+        PyAny *fn, PyAny *args, PyAny *kwargs) {
+    List *list = py_list_new();
+    PyAny *a = py_any_or_none(args);
+    if (a->tag == PY_ANY_LIST || a->tag == PY_ANY_TUPLE) {
+        long long n = py_any_container_len(a);
+        for (long long i = 0; i < n; i++)
+            py_list_append_p(list, py_any_elem_at(a, i));
+    }
+    Dict *kw = NULL;
+    PyAny *k = py_any_or_none(kwargs);
+    if (k->tag == PY_ANY_DICT) kw = (Dict *)k->p;
+    return py_any_or_none(py_any_call(fn, list, kw));
+}
+static PYAOT_UNUSED void py_thread_main_init(void) {
+    py_main_tid = pthread_self();
+    py_gil_acquire();
+}
+static PYAOT_UNUSED void py_thread_wait_nondaemon(void) {
+    for (;;) {
+        long long ident = 0;
+        pthread_mutex_lock(&py_threads_mu);
+        for (PyThreadRec *r = py_threads; r; r = r->next)
+            if (!r->done && !r->daemon) { ident = r->ident; break; }
+        pthread_mutex_unlock(&py_threads_mu);
+        if (!ident) return;
+        py_thread_join(ident, -1.0);
+    }
+}
 /* Descriptor protocol for Any-typed class variables: if the
    value's class defines __get__, call it with (instance, type). */
 static PYAOT_UNUSED PyAny *py_any_maybe_descriptor_get(
@@ -12601,7 +13028,10 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_fn(const char *name,
     }
     if (strcmp(name, "__pyaot_json_loads") == 0)
         return py_json_parse_any(
-            py_any_to_slot(a0, "str").s);
+            a0 && (a0->tag == PY_ANY_BYTES ||
+                   a0->tag == PY_ANY_BYTEARRAY)
+                ? py_bytes_decode_utf8((PyBytes *)a0->p, "strict")
+                : py_any_to_slot(a0, "str").s);
     if (strncmp(name, "__pyaot_math_", 13) == 0) {
         const char *fn = name + 13;
         double x = a0 && a0->tag == PY_ANY_FLOAT ? a0->f
@@ -13708,9 +14138,11 @@ static PYAOT_UNUSED List *py_io_poll(List *read_fds, List *write_fds,
         pfds[read_fds->len + i].events = POLLOUT;
     }
     int r;
+    int gil_depth = py_gil_release_all();
     do {
         r = poll(pfds, (nfds_t)total, (int)timeout_ms);
     } while (r < 0 && errno == EINTR);
+    py_gil_restore(gil_depth);
     if (r < 0) { free(pfds); py_os_error2(""); }
     List *rout = py_list_new();
     List *wout = py_list_new();
@@ -13727,6 +14159,94 @@ static PYAOT_UNUSED List *py_io_poll(List *read_fds, List *write_fds,
     py_list_append_p(out, rout);
     py_list_append_p(out, wout);
     return out;
+}
+/* select shim primitives: real poll(2)/epoll(7).  Results are
+   flat [fd, revents, fd, revents, ...] int lists. */
+static PYAOT_UNUSED List *py_io_poll_fds(List *fds, List *events,
+                                         long long timeout_ms) {
+    long long total = fds->len;
+    struct pollfd *pfds = (struct pollfd *)calloc(
+        (size_t)(total > 0 ? total : 1), sizeof(struct pollfd));
+    if (!pfds) py_die("MemoryError");
+    for (long long i = 0; i < total; i++) {
+        pfds[i].fd = (int)fds->data[i].i;
+        pfds[i].events = (short)events->data[i].i;
+    }
+    int r;
+    int gil_depth = py_gil_release_all();
+    do {
+        r = poll(pfds, (nfds_t)total, (int)timeout_ms);
+    } while (r < 0 && errno == EINTR);
+    py_gil_restore(gil_depth);
+    if (r < 0) { free(pfds); py_os_error2(""); }
+    List *out = py_list_new();
+    for (long long i = 0; i < total; i++) {
+        if (pfds[i].revents) {
+            py_list_append_i(out, pfds[i].fd);
+            py_list_append_i(out, pfds[i].revents);
+        }
+    }
+    free(pfds);
+    return out;
+}
+static PYAOT_UNUSED long long py_epoll_create(void) {
+#if defined(__linux__)
+    int fd = epoll_create1(EPOLL_CLOEXEC);
+    if (fd < 0 && errno == ENOSYS) fd = epoll_create(1);
+    if (fd < 0) py_os_error2("");
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return (long long)fd;
+#else
+    errno = ENOSYS;
+    py_os_error2("");
+    return -1;
+#endif
+}
+static PYAOT_UNUSED void py_epoll_ctl(long long epfd, long long op,
+                                      long long fd, long long events) {
+#if defined(__linux__)
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.events = (uint32_t)events;
+    ev.data.fd = (int)fd;
+    if (epoll_ctl((int)epfd, (int)op, (int)fd,
+                  op == EPOLL_CTL_DEL ? NULL : &ev) != 0)
+        py_os_error2("");
+#else
+    (void)epfd; (void)op; (void)fd; (void)events;
+    errno = ENOSYS;
+    py_os_error2("");
+#endif
+}
+static PYAOT_UNUSED List *py_epoll_wait(long long epfd,
+                                        long long maxevents,
+                                        long long timeout_ms) {
+#if defined(__linux__)
+    if (maxevents <= 0) py_die("ValueError: maxevents must be positive");
+    struct epoll_event *evs = (struct epoll_event *)calloc(
+        (size_t)maxevents, sizeof(struct epoll_event));
+    if (!evs) py_die("MemoryError");
+    int r;
+    int gil_depth = py_gil_release_all();
+    do {
+        r = epoll_wait((int)epfd, evs, (int)maxevents,
+                       (int)timeout_ms);
+    } while (r < 0 && errno == EINTR);
+    py_gil_restore(gil_depth);
+    if (r < 0) { free(evs); py_os_error2(""); }
+    List *out = py_list_new();
+    for (int i = 0; i < r; i++) {
+        py_list_append_i(out, evs[i].data.fd);
+        py_list_append_i(out, (long long)evs[i].events);
+    }
+    free(evs);
+    return out;
+#else
+    (void)epfd; (void)maxevents; (void)timeout_ms;
+    errno = ENOSYS;
+    py_os_error2("");
+    return NULL;
+#endif
 }
 /* _pyaot_ssl: real TLS via OpenSSL dlopen()ed at runtime.
    No link-time dependency on libssl: the library is loaded on
@@ -16172,6 +16692,20 @@ static PYAOT_UNUSED char *py_sock_gethostname(void) {
 static PYAOT_UNUSED List *py_io_poll(List *a, List *b, long long t) {
     (void)a; (void)b; (void)t; py_posix_unsupported(); return NULL;
 }
+static PYAOT_UNUSED List *py_io_poll_fds(List *a, List *b, long long t) {
+    (void)a; (void)b; (void)t; py_posix_unsupported(); return NULL;
+}
+static PYAOT_UNUSED long long py_epoll_create(void) {
+    py_posix_unsupported(); return -1;
+}
+static PYAOT_UNUSED void py_epoll_ctl(long long a, long long b,
+                                      long long c, long long d) {
+    (void)a; (void)b; (void)c; (void)d; py_posix_unsupported();
+}
+static PYAOT_UNUSED List *py_epoll_wait(long long a, long long b,
+                                        long long c) {
+    (void)a; (void)b; (void)c; py_posix_unsupported(); return NULL;
+}
 /* _pyaot_ssl on Windows: no dlopen/OpenSSL path (documented
    limit); available() is 0 and the ssl shim raises SSLError. */
 static PYAOT_UNUSED long long py_ssl_available(void) { return 0; }
@@ -16573,7 +17107,9 @@ static PYAOT_UNUSED void py_sleep_seconds(double seconds) {
     struct timespec req;
     req.tv_sec = (time_t)seconds;
     req.tv_nsec = (long)((seconds - (double)req.tv_sec) * 1e9);
+    int depth = py_gil_release_all();
     while (nanosleep(&req, &req) != 0 && errno == EINTR) { }
+    py_gil_restore(depth);
 }
 /* os extras + os.path extras (POSIX semantics) */
 static PYAOT_UNUSED char *py_readlink_str(const char *path) {
@@ -25105,6 +25641,10 @@ def c_escape(s: str) -> str:
             out.append("\\t")
         elif ch == "\r":
             out.append("\\r")
+        elif ch == "?":
+            # Escape so a literal "??x" cannot form a C trigraph
+            # (cc replaces e.g. "??!" with "|", corrupting data).
+            out.append("\\?")
         elif 32 <= byte < 127:
             out.append(ch)
         else:
@@ -25119,6 +25659,8 @@ def c_bytes_escape(data: bytes) -> str:
             out.append('\\"')
         elif byte == 92:
             out.append("\\\\")
+        elif byte == 63:  # '?' -- avoid C trigraphs, see c_escape
+            out.append("\\?")
         elif 32 <= byte < 127:
             out.append(chr(byte))
         else:
@@ -25132,6 +25674,69 @@ def annotation_type(node, owner, compiler=None, module=None):
         return standalone_type(t)
     return t
 
+
+
+def _type_alias_type(node, owner, compiler, module, depth=0):
+    """Resolve a type-alias name (Messages = List[Message]) to a
+    container type with unknown elements: element classes from
+    aliases are often TypedDicts, whose values are plain dicts."""
+    if depth > 8 or module is None or compiler is None:
+        return None
+    rhs = None
+    rhs_module = module
+    for stmt in module.tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
+                and isinstance(stmt.targets[0], ast.Name) \
+                and stmt.targets[0].id == node.id:
+            rhs = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) \
+                and isinstance(stmt.target, ast.Name) \
+                and stmt.target.id == node.id and stmt.value is not None:
+            rhs = stmt.value
+    if rhs is None and node.id in module.from_imports:
+        target, orig = module.from_imports[node.id]
+        dep = compiler.modules.get(target)
+        if dep is not None:
+            fake = ast.Name(id=orig, ctx=ast.Load())
+            return _type_alias_type(fake, owner, compiler, dep,
+                                    depth + 1)
+        return None
+    if rhs is None:
+        return None
+    if isinstance(rhs, ast.Name):
+        if rhs.id in ("list", "List"):
+            return make_list("unknown")
+        if rhs.id in ("dict", "Dict"):
+            return make_dict("unknown")
+        if rhs.id in ANNOTATIONS:
+            return ANNOTATIONS[rhs.id]
+        key = compiler.resolve_class_name(rhs_module, rhs.id)
+        if key:
+            return "class:" + key
+        return _type_alias_type(rhs, owner, compiler, rhs_module,
+                                depth + 1)
+    if isinstance(rhs, ast.Subscript):
+        head = rhs.value
+        head_name = head.id if isinstance(head, ast.Name) else \
+            head.attr if isinstance(head, ast.Attribute) else None
+        if head_name in ("List", "list", "Sequence", "Collection"):
+            return make_list("unknown")
+        if head_name in ("Dict", "dict", "Mapping"):
+            return make_dict("unknown")
+        if head_name in ("Set", "set", "FrozenSet", "frozenset"):
+            return make_set("unknown")
+        if head_name in ("Optional", "Annotated"):
+            inner = rhs.slice.elts[0] \
+                if isinstance(rhs.slice, ast.Tuple) else rhs.slice
+            if isinstance(inner, ast.Name):
+                return _type_alias_type(inner, owner, compiler,
+                                        rhs_module, depth + 1)
+            return annotation_type(inner, owner, compiler, rhs_module)
+        if head_name == "Union":
+            return "unknown"
+    if isinstance(rhs, ast.BinOp) and isinstance(rhs.op, ast.BitOr):
+        return "unknown"
+    return None
 
 def _annotation_type(node, owner, compiler=None, module=None):
     """Resolve a type annotation to a pyaot type, or None if absent."""
@@ -25153,9 +25758,9 @@ def _annotation_type(node, owner, compiler=None, module=None):
         lt = annotation_type(node.left, owner, compiler, module)
         rt = annotation_type(node.right, owner, compiler, module)
         if lt in (None, "none"):
-            return "any" if rt in NUMERIC or rt == "complex" else rt
+            return "any" if rt in NUMERIC or rt in ("complex", "unknown") else rt
         if rt in (None, "none"):
-            return "any" if lt in NUMERIC or lt == "complex" else lt
+            return "any" if lt in NUMERIC or lt in ("complex", "unknown") else lt
         if "unknown" in (lt, rt):
             # An unresolved member (e.g. Exception | str): the union
             # is not the other member's type; infer from call sites.
@@ -25175,8 +25780,11 @@ def _annotation_type(node, owner, compiler=None, module=None):
             inner = node.slice.elts[0] if isinstance(node.slice, ast.Tuple) else node.slice
             t = annotation_type(inner, owner, compiler, module)
             if head_name == "Optional" and (t in NUMERIC
-                                            or t == "complex"):
-                return "any"  # None has no numeric representation
+                                            or t in ("complex", "unknown")):
+                # None has no numeric representation; an
+                # unresolved inner type (Optional[Mapping])
+                # must not narrow to the None default type.
+                return "any"
             return t
         if head_name == "Union":
             result = "unknown"
@@ -25308,6 +25916,20 @@ def _annotation_type(node, owner, compiler=None, module=None):
                 and module.from_imports[node.id][0] == "typing":
             return "unknown"
         if module is not None and node.id in module.from_imports \
+                and module.from_imports[node.id][0] == "pathlib" \
+                and module.from_imports[node.id][1] in (
+                    "Path", "PurePath"):
+            # Shim Path subclasses PosixPath (CPython is the
+            # reverse: PosixPath subclasses Path), and path
+            # operations return PosixPath; annotate as PosixPath
+            # so Any->Path conversion checks accept them.
+            _orig = module.from_imports[node.id][1]
+            _name = "PosixPath" if _orig == "Path" else "PurePosixPath"
+            if compiler is not None and "pathlib" in compiler.modules:
+                return "class:" + compiler.modules["pathlib"].prefix \
+                    + "." + _name
+            return "unknown"
+        if module is not None and node.id in module.from_imports \
                 and module.from_imports[node.id][0] == "re":
             return {"Pattern": "re_pattern",
                     "Match": "re_match"}.get(
@@ -25333,6 +25955,9 @@ def _annotation_type(node, owner, compiler=None, module=None):
             key = compiler.resolve_class_name(module, node.id)
             if key:
                 return "class:" + key
+            alias_t = _type_alias_type(node, owner, compiler, module)
+            if alias_t is not None:
+                return alias_t
         # Unresolved annotation name (foreign/typing/conditional
         # class not modelled statically): annotations are hints,
         # infer the type from usage instead of rejecting.
@@ -26723,6 +27348,14 @@ class _ClosureLowerer:
                     value=ast.Name(id="self", ctx=ast.Load()),
                     attr=fields[node.id], ctx=ast.Load()),
                 slice=ast.Constant(value=0), ctx=node.ctx)
+        if isinstance(node, ast.Attribute) and isinstance(
+                node.value, ast.Name) and node.value.id == "self" \
+                and node.attr in fields.values():
+            # Already a capture-field access on the closure
+            # instance (nested closure instantiation argument
+            # self.__pyaot_cell_self): the base `self` is the
+            # closure instance, not the captured outer self.
+            return node
         for field, value in ast.iter_fields(node):
             if isinstance(value, list):
                 setattr(node, field, [
@@ -30110,7 +30743,18 @@ class Compiler:
                 "weakref", "webbrowser", "hmac", "shlex",
                 "traceback", "collections", "collections.abc",
                 "tempfile", "email", "email.utils",
-                "email.message", "concurrent",
+                "email.message", "email.policy", "email.parser",
+                "email.feedparser", "email.generator",
+                "email.header", "email.headerregistry",
+                "email.charset", "email.encoders",
+                "email.contentmanager", "email.iterators",
+                "email.base64mime", "email.quoprimime",
+                "email.mime", "email.mime.base",
+                "email.mime.nonmultipart",
+                "email.mime.multipart", "email.mime.text",
+                "email.mime.application", "email.mime.image",
+                "email.mime.audio", "email.mime.message",
+                "select", "pathlib.types", "concurrent",
                 "concurrent.futures", "xml", "xml.etree",
                 "xml.etree.ElementTree", "fnmatch",
                 "posixpath", "zlib", "gzip", "zipfile",
@@ -30173,7 +30817,25 @@ class Compiler:
                 "numbers", "calendar", "linecache", "contextvars",
                 "bisect", "colorsys", "email.errors",
                 "sysconfig", "exceptiongroup", "pytest",
-                "pickle", "ctypes", "ctypes.util", "copyreg"):
+                "pickle", "ctypes", "ctypes.util", "copyreg",
+                "errno", "glob", "_thread", "threading",
+                "stat", "queue", "configparser",
+                "asyncio.events",
+                "unicodedata", "pty",
+                "annotationlib", "trio", "trio.abc",
+                "trio.lowlevel", "trio.from_thread",
+                "trio.to_thread", "trio.socket",
+                "trio.testing", "importlib.machinery",
+                "importlib.readers", "importlib.simple",
+                "importlib._bootstrap",
+                "importlib._bootstrap_external",
+                "importlib._abc",
+                "azure", "azure.core", "azure.core.credentials",
+                "azure.core.exceptions", "azure.core.pipeline",
+                "azure.core.pipeline.policies", "azure.identity",
+                "azure.ai", "azure.ai.documentintelligence",
+                "azure.ai.documentintelligence.models",
+                "azure.ai.contentunderstanding"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -30499,6 +31161,36 @@ class Compiler:
                     module.imports[bind] = \
                         self.modules[target].imports[alias.name]
                     progressed = True
+                    continue
+                elif any((a2.asname or a2.name) == alias.name
+                         and _t2 != target
+                         for _st2, _t2 in
+                         self.modules[target].pending_from_imports
+                         for a2 in _st2.names):
+                    # Package re-exports this name but its own
+                    # imports have not resolved yet (circular
+                    # graph): follow the pending re-export
+                    # directly instead of binding the submodule
+                    # of the same name.
+                    for _st2, _t2 in \
+                            self.modules[target].pending_from_imports:
+                        for a2 in _st2.names:
+                            if (a2.asname or a2.name) == alias.name \
+                                    and _t2 != target:
+                                module.from_imports[bind] = \
+                                    (_t2, a2.name)
+                    progressed = True
+                    continue
+                elif self.modules[target].pending_from_imports and \
+                        not final and alias.name not in \
+                        self.modules[target].declared_names:
+                    # The target package may re-export this name
+                    # (from .raise_for_status import
+                    # raise_for_status): that function shadows
+                    # the submodule attribute in CPython, so wait
+                    # for the package's own imports to resolve
+                    # before binding the submodule.
+                    deferred = True
                     continue
                 elif (f"{target}.{alias.name}" in self.modules or
                       f"{target}.{alias.name}" in SHIM_SOURCES) and not any(
@@ -31843,6 +32535,13 @@ class Compiler:
         fn.pinned_params = set()
         for a in all_args:
             ann = annotation_type(a.annotation, a.arg, self, module)
+            # Bare dict/list/set parameter: element type is Any,
+            # not inferred from assignments in the body (a
+            # kwargs: dict param receiving timeout=600 must not
+            # narrow to dict[str, list] from kwargs["media"] = []).
+            ann = {"dict(str;unknown)": "dict(str;any)",
+                   "list:unknown": "list:any",
+                   "set:unknown": "set:any"}.get(ann, ann)
             if ann and ann != "unknown":
                 fn.pinned_params.add(a.arg)
             if ann:
@@ -32080,7 +32779,15 @@ class Compiler:
         if new_type == "void":
             raise CompileError(f"cannot assign the result of a void call/None to {what} {name!r}", node)
         old = table.get(name, "unknown")
-        merged = self.promote_type(old, new_type)
+        if what == "parameter" and "none" in (old, new_type) and \
+                {old, new_type} - {"none", "unknown"}:
+            # Optional parameter (annotation/default None plus a
+            # concrete type): None has no int/float/class
+            # representation, so the parameter must be Any or
+            # `x is None` / truthiness checks read 0/NULL-object.
+            merged = "any"
+        else:
+            merged = self.promote_type(old, new_type)
         if merged is None and what == "parameter":
             # Parameter seen with conflicting types (annotation
             # vs default, e.g. characterID: str = 1, or call
@@ -32233,6 +32940,14 @@ class Compiler:
             for fn in self.all_functions():
                 for param, default in fn.defaults.items():
                     t = self.expr_type(default, Scope(fn.module))
+                    if t == "none" and fn.owner_class and \
+                            self.classes[fn.owner_class].name.startswith(
+                                "__pyaot_closure_"):
+                        # Placeholder default for a captured
+                        # default stored in __pyaot_default_<param>;
+                        # the real default type comes from the
+                        # field / call sites, not None.
+                        continue
                     self.set_type(fn.param_types, param, t, default,
                                   what="parameter")
                 self.infer_stmts(fn.node.body, Scope(fn.module, fn))
@@ -33370,7 +34085,13 @@ class Compiler:
                         f"{sorted(set().union(*[c.slots for c in hierarchy]))})",
                         node)
             if attr not in owner.fields:
-                owner.fields[attr] = "unknown"
+                # Seed from the class variable type: an
+                # Optional[int] class var is Any (None has no
+                # int representation), so the instance field
+                # must stay Any even if assignments are int.
+                _cvo = self.find_class_var(info.key, attr)
+                owner.fields[attr] = _cvo.class_vars[attr] \
+                    if _cvo is not None else "unknown"
                 self.changed = True
             self.set_type(owner.fields, attr, value_type, node, what="field")
             return
@@ -34690,9 +35411,15 @@ class Compiler:
         for kw in node.keywords:
             if kw.arg is None:
                 if isinstance(kw.value, ast.Dict):
+                    leftover_keys = []
+                    leftover_values = []
                     for k_node, v_node in zip(kw.value.keys, kw.value.values):
                         if not (isinstance(k_node, ast.Constant)
                                 and isinstance(k_node.value, str)):
+                            # **merge / computed key inside the
+                            # literal: keep for runtime unpacking.
+                            leftover_keys.append(k_node)
+                            leftover_values.append(v_node)
                             continue
                         key = k_node.value
                         if key in params or key in fn.kwonly:
@@ -34704,6 +35431,18 @@ class Compiler:
                             kwarg_entries.append((key, v_node))
                         else:
                             pass
+                    if leftover_values and fn.kwarg:
+                        leftover = ast.copy_location(ast.Dict(
+                            keys=leftover_keys,
+                            values=leftover_values), node)
+                        if kwarg_starred is not None:
+                            kwarg_starred = ast.copy_location(
+                                ast.Dict(
+                                    keys=[None, None],
+                                    values=[kwarg_starred, leftover]),
+                                node)
+                        else:
+                            kwarg_starred = leftover
                 elif fn.kwarg:
                     # Named parameters still bind from **kwargs
                     # first (CPython semantics); only the rest
@@ -35891,11 +36630,14 @@ class Compiler:
                      "sock_settimeout": (2, 2),
                      "sock_resolve": (1, 1),
                      "sock_gethostname": (0, 0), "poll": (3, 3),
-                     "sock_getsockopt_int": (3, 3)}[name]
+                     "sock_getsockopt_int": (3, 3),
+                     "poll_fds": (3, 3), "epoll_create": (0, 0),
+                     "epoll_ctl": (4, 4),
+                     "epoll_wait": (3, 3)}[name]
             self._shim_arg_types(mod, name, node, scope,
                                  arity[0], arity[1], None)
             if name in ("sock_create", "sock_send",
-                        "sock_getsockopt_int"):
+                        "sock_getsockopt_int", "epoll_create"):
                 return "int"
             if name == "sock_accept":
                 return make_tuple(["int", "str", "int"])
@@ -35908,6 +36650,8 @@ class Compiler:
             if name == "poll":
                 return make_tuple([make_list("int"),
                                    make_list("int")])
+            if name in ("poll_fds", "epoll_wait"):
+                return make_list("int")
             return "void"
         if mod == "_pyaot_asyncio":
             arity = {"suspend": (1, 1), "step": (3, 3)}[name]
@@ -35923,6 +36667,25 @@ class Compiler:
             self._shim_arg_types(mod, name, node, scope,
                                  arity[0], arity[1], None)
             return "void"
+        if mod == "_pyaot_thread":
+            arity = {"start": (4, 4), "join": (2, 2),
+                     "is_alive": (1, 1), "count": (0, 0),
+                     "get_ident": (0, 0),
+                     "get_native_id": (0, 0),
+                     "lock_new": (0, 0),
+                     "lock_acquire": (3, 3),
+                     "lock_release": (1, 1),
+                     "lock_locked": (1, 1),
+                     "stack_size": (1, 1),
+                     "interrupt_main": (0, 0),
+                     "call": (3, 3)}[name]
+            self._shim_arg_types(mod, name, node, scope,
+                                 arity[0], arity[1], None)
+            if name in ("lock_release", "interrupt_main"):
+                return "void"
+            if name == "call":
+                return "any"
+            return "int"
         if mod == "_pyaot_ctypes":
             arity = {"dlopen": (2, 2), "dlsym": (2, 2),
                      "dlerror": (0, 0), "dlclose": (1, 1),
@@ -37208,6 +37971,8 @@ class Compiler:
 
     def dict_method_type(self, base, attr, node, scope):
         value_t = dict_value_type(base)
+        if value_t == "unknown":
+            value_t = "any"
         if attr == "get":
             if len(node.args) not in (1, 2) or node.keywords:
                 pass
@@ -39636,6 +40401,22 @@ class CodeGenerator:
                             f"{c_escape(mname)}) == 0) return "
                             f"py_any_bound_method(_obj, "
                             f"{c_escape(mname)});")
+            # Callable instance (closure endpoint): expose the
+            # __call__ parameter metadata so FastAPI-style
+            # injection can parse params from the instance.
+            _call_def, _call_m = c.find_method(info.key, "__call__")
+            if _call_m is not None:
+                _spec, _markers = self._function_params_spec(_call_m)
+                if _spec:
+                    L.append(
+                        '        if (strcmp(_name, '
+                        '"__pyaot_params__") == 0) return '
+                        f"py_any_strval({c_escape(_spec)});")
+                for _param, _expr in _markers:
+                    L.append(
+                        f"        if (strcmp(_name, "
+                        f"{c_escape('__pyaot_marker:' + _param)}) "
+                        f"== 0) return {_expr};")
             L.append('        if (strcmp(_name, "__name__") == 0) '
                      f"return py_any_strval(py_class_name_or("
                      f"{info.tid}, {c_escape(info.name)}));")
@@ -39998,6 +40779,70 @@ class CodeGenerator:
             L.append("    switch (_tid) {")
             for info in infos:
                 L.append(f"    case {info.tid}: {{")
+                if "getattr" in hook_name:
+                    _hier = c.class_hierarchy(info.key)
+                    _mro_items = ", ".join(
+                        f"py_list_append_p(_l, (void *)"
+                        f"py_any_classobj({_k.tid}, "
+                        f"{c_escape(_k.name)}))"
+                        for _k in _hier)
+                    L.append(
+                        '        if (strcmp(_name, "__mro__") == 0) '
+                        '{ List *_l = py_list_new(); '
+                        + (_mro_items + "; " if _mro_items else "")
+                        + 'py_list_append_p(_l, (void *)'
+                          'py_any_typeobjval("object")); '
+                          'return py_any_container(PY_ANY_LIST, '
+                          '_l, "any"); }')
+                    _anns = []
+                    if info.node is not None:
+                        for _stmt in info.node.body:
+                            if isinstance(_stmt, ast.AnnAssign) \
+                                    and isinstance(
+                                        _stmt.target, ast.Name):
+                                _anns.append((
+                                    _stmt.target.id,
+                                    ast.unparse(_stmt.annotation)
+                                    if _stmt.annotation else ""))
+                    _ann_items = "; ".join(
+                        f"py_any_setitem(_d, "
+                        f"py_any_strval({c_escape(_n)}), "
+                        f"py_any_strval({c_escape(_a)}))"
+                        for _n, _a in _anns)
+                    L.append(
+                        '        if (strcmp(_name, '
+                        '"__annotations__") == 0) '
+                        '{ PyAny *_d = py_any_container('
+                        'PY_ANY_DICT, py_dict_new_kind(2), '
+                        '"str;any"); '
+                        + (_ann_items + "; " if _ann_items else "")
+                        + 'return _d; }')
+                    _dict_parts = [
+                        'PyAny *_d = py_any_container(PY_ANY_DICT, '
+                        'py_dict_new_kind(2), "str;any")']
+                    if _ann_items:
+                        _dict_parts.append(
+                            '{ PyAny *_a = py_any_container('
+                            'PY_ANY_DICT, py_dict_new_kind(2), '
+                            '"str;any"); ' + _ann_items.replace(
+                                "py_any_setitem(_d,", "py_any_setitem(_a,") + '; '
+                            'py_any_setitem(_d, py_any_strval('
+                            '"__annotations__"), _a); }')
+                    for _vn, _vt in info.class_vars.items():
+                        try:
+                            _val = self.cast(
+                                f"g_{info.module.prefix}_"
+                                f"{info.name}_{_vn}", _vt, "any")
+                        except CompileError:
+                            continue
+                        _dict_parts.append(
+                            f"py_any_setitem(_d, "
+                            f"py_any_strval({c_escape(_vn)}), "
+                            f"{_val})")
+                    L.append(
+                        '        if (strcmp(_name, "__dict__") '
+                        '== 0) { ' + "; ".join(_dict_parts)
+                        + '; return _d; }')
                 seen = set()
                 for klass in c.class_hierarchy(info.key):
                     for vname, vtype in klass.class_vars.items():
@@ -40532,6 +41377,8 @@ class CodeGenerator:
         self.lines.extend(self.gen_atexit_handler())
         self.lines.append("int main(int argc, char **argv) {")
         self.emit(1, "py_argc = argc; py_argv = argv;")
+        if not c.ffi:
+            self.emit(1, "py_thread_main_init();")
         if not c.ffi and "atexit" in c.modules:
             self.emit(1, "atexit(py_pyaot_atexit_handler);")
         if infos:
@@ -40612,6 +41459,8 @@ class CodeGenerator:
                                  f"pyffi_from_any(py_any_classobj("
                                  f"{tid}, {c_escape(name)})));")
         self.emit(1, f"init_{c.entry.prefix}();")
+        if not c.ffi:
+            self.emit(1, "py_thread_wait_nondaemon();")
         self.emit(1, "return 0;")
         self.lines.append("}")
         text = "\n".join(self.lines)
@@ -40960,6 +41809,17 @@ class CodeGenerator:
         c = self.c
         t = self._visible_class_vars(info.key)[attr]
         self.lines.append(self.classvar_signature(info, attr) + " {")
+        try:
+            _dyn_val = self.cast("_v", "any", t)
+        except CompileError:
+            _dyn_val = None
+        if _dyn_val is not None:
+            # Instance attribute shadows the class variable
+            # (dynamic setattr, e.g. pydantic BaseModel.__init__).
+            self.emit(1, "if (v_self) { int _f = 0; "
+                         "PyAny *_v = py_dyn_get(v_self, "
+                         f"{c_escape(attr)}, &_f); "
+                         f"if (_f) return {_dyn_val}; }}")
         self.emit(1, "switch (v_self ? *(int *)v_self : 0) {")
         for sub in sorted(c.classes.values(), key=lambda i: i.tid):
             if not c.is_subclass(sub.key, info.key):
@@ -43592,6 +44452,9 @@ class CodeGenerator:
             elif kw_t == "any":
                 contains = (f"py_any_contains({kw_code}, "
                             f"py_any_strval({c_escape(param)}))")
+            elif is_dict(kw_t) and dict_key_type(kw_t) == "any":
+                contains = (f"py_dict_contains_a({kw_code}, "
+                            f"(void *)py_any_strval({c_escape(param)}))")
             else:
                 contains = (f"py_dict_contains_s({kw_code}, "
                             f"{c_escape(param)})")
@@ -43614,6 +44477,9 @@ class CodeGenerator:
             elif src_t == "any":
                 contains = (f"py_any_contains({src_code}, "
                             f"py_any_strval({c_escape(param)}))")
+            elif is_dict(src_t) and dict_key_type(src_t) == "any":
+                contains = (f"py_dict_contains_a({src_code}, "
+                            f"(void *)py_any_strval({c_escape(param)}))")
             else:
                 contains = (f"py_dict_contains_s({src_code}, "
                             f"{c_escape(param)})")
@@ -43777,9 +44643,13 @@ class CodeGenerator:
                 or is_class(value_t) or is_list(value_t)
                 or is_dict(value_t) or is_set(value_t)
                 or is_tuple(value_t) else "i")
+            key_t = "str" if kwarg_any else \
+                dict_key_type(fn.param_types[fn.kwarg])
+            ks = dict_key_suffix(key_t)
             tmp = self.temp("kwargs")
             self.extra_decl(f"Dict *{tmp};")
-            parts = [f"({tmp} = py_dict_new())"]
+            parts = [f"({tmp} = py_dict_new_kind("
+                     f"{dict_key_kind(key_t)}))"]
             for key, arg in kwarg_entries:
                 if value_t == "foreign" and self.c.ffi:
                     val = f"(void *)({self.gen_foreign_arg(arg, scope)})"
@@ -43790,8 +44660,10 @@ class CodeGenerator:
                 val = self.cast(code, t, value_t)
                 if suffix == "p":
                     val = f"(void *)({val})"
-                parts.append(f"py_dict_set_s{suffix}({tmp}, {c_escape(key)}, "
-                             f"{val})")
+                key_code = self.cast(c_escape(key), "str", key_t)
+                parts.append(
+                    f"py_dict_set_{ks}{suffix}({tmp}, "
+                    f"{key_arg(key_code, key_t)}, {val})")
             if kwarg_starred is not None:
                 code, t = self.gen_expr(kwarg_starred, scope)
                 if t == "foreign":
@@ -43801,6 +44673,13 @@ class CodeGenerator:
                     code = self.cast(code, t, "dict(str;any)")
                 elif kwarg_any and dict_value_type(t) != "any":
                     code = self.cast(code, t, "dict(str;any)")
+                elif not kwarg_any and is_dict(t) and \
+                        t != fn.param_types[fn.kwarg]:
+                    code = self.cast(code, t,
+                                     fn.param_types[fn.kwarg])
+                elif not kwarg_any and not is_dict(t):
+                    code = self.cast(code, t,
+                                     fn.param_types[fn.kwarg])
                 parts.append(f"py_dict_update({tmp}, {code})")
             parts.append(tmp)
             packed = "(" + ", ".join(parts) + ")"
@@ -44799,6 +45678,8 @@ class CodeGenerator:
         if len(targets) == 1 and isinstance(targets[0], (ast.Tuple, ast.List)) \
                 and not isinstance(value, ast.Tuple):
             code, t = self.gen_expr(value, scope)
+            if t == "unknown":
+                code, t = self.cast(code, t, "any"), "any"
             if t == "any":
                 code, t = f"py_any_iter_list({code})", make_list("any")
             if t == "foreign":
@@ -45426,6 +46307,27 @@ class CodeGenerator:
                     self.emit(indent + 1, f"{call};")
                     self.emit(indent, "}")
                     return
+            if obj_t == "any" and obj_code is not None:
+                # Augmented assignment on a dynamic attribute
+                # (provider.live += 1 where provider is a dynamic
+                # class): read through getattr, write through
+                # setattr; attribute_lvalue has no real lvalue
+                # for Any objects.
+                tmp_o = self.temp("aobj")
+                self.emit(indent, "{")
+                self.emit(indent + 1,
+                          f"PyAny *{tmp_o} = "
+                          f"{self.cast(obj_code, obj_t, 'any')};")
+                cur = (f"py_any_getattr({tmp_o}, "
+                       f"{c_escape(node.target.attr)})")
+                new = self.aug_code(cur, "any", node.op, rhs, rt,
+                                    node)
+                self.emit(indent + 1,
+                          f"py_any_setattr({tmp_o}, "
+                          f"{c_escape(node.target.attr)}, "
+                          f"{self.cast(new, 'any', 'any')});")
+                self.emit(indent, "}")
+                return
             lvalue, lt = self.attribute_lvalue(node.target, scope)
             # Attribute lvalue may contain a call; evaluate object once.
             if "py_field_ptr(" in lvalue and "(" in lvalue.split("py_field_ptr(")[1].split(",")[0]:
@@ -45632,15 +46534,18 @@ class CodeGenerator:
         if t == "foreign":
             return f"pyffi_truthy({code})"
         if t == "range":
-            return f"(py_range_len({code}) != 0)"
-        if t == "notimpl" or is_lazy_type(t) or is_stopiter_type(t):
+            return f"(({code}) && py_range_len({code}) != 0)"
+        if t == "notimpl" or is_stopiter_type(t):
             return f"(({code}), 1)"
+        if is_lazy_type(t):
+            # NULL is None for an Optional generator/coroutine
+            return f"(({code}) != NULL)"
         if t == "environ":
             return f"(({code}), py_environ_len() != 0)"
         if t in NUMERIC:
             return f"({code} != 0)"
         if t == "complex":
-            return f"py_complex_truthy({code})"
+            return f"(({code}) && py_complex_truthy({code}))"
         if t == "str":
             return f"py_str_truthy({code})"
         if is_bytes_like(t):
@@ -45652,16 +46557,25 @@ class CodeGenerator:
                  "re_pattern_bytes", "hash"):
             return f"(({code}) != NULL)"
         if is_class(t):
+            # NULL is None for an Optional instance (e.g. a module
+            # global initialized to None and later assigned a
+            # threading.Timer): it is falsy, and __bool__/__len__
+            # must not be called on it.  Assuming a non-None
+            # instance here made `if _timer:` always true and the
+            # atexit cleanup segfaulted calling cancel() on NULL.
             _, bool_m = self.c.find_method(class_key(t), "__bool__")
-            if bool_m is not None:
-                return self.method_call_code(code, t, "__bool__", None)
             _, len_m = self.c.find_method(class_key(t), "__len__")
-            if len_m is not None:
-                return (f"({self.method_call_code(code, t, '__len__', None)}"
-                        f" != 0)")
-            return f"(({code}), 1)"
+            if bool_m is not None or len_m is not None:
+                tmp = self.temp("truthy")
+                self.extra_decl(f"{c_type(t)} {tmp};")
+                name = "__bool__" if bool_m is not None else "__len__"
+                call = self.method_call_code(tmp, t, name, None)
+                if bool_m is None:
+                    call = f"({call} != 0)"
+                return f"({{ {tmp} = {code}; {tmp} && {call}; }})"
+            return f"(({code}) != NULL)"
         if t in ("file", "file_bytes"):
-            return f"(({code}), 1)"
+            return f"(({code}) != NULL)"
         if t == "typeobj":
             return f"(({code}) != NULL)"
         if t == "none":
@@ -45794,15 +46708,23 @@ class CodeGenerator:
                     f"{out} = py_str_concat({out}, {piece}); "
                     f"py_str_concat({out}, \"}}\"); }})")
         if is_class(t):
+            # NULL is None for an Optional instance: str() is
+            # "None", and __str__/__repr__ must not run on it.
+            obj_tmp = self.temp("obj")
+            self.extra_decl(f"{c_type(t)} {obj_tmp};")
+            orig_code = code
+            code = obj_tmp
             key = class_key(t)
             defining, method = self.c.find_method(key, "__str__")
+            result = None
             if method is None:
                 _rd, _rm = self.c.find_method(key, "__repr__")
                 if _rm is not None:
-                    return self.cast(
+                    result = self.cast(
                         self.method_call_code(code, t, "__repr__", None),
                         _rm.return_type, "str")
-                if self.c.classes[key].is_exception:
+                if result is None and \
+                        self.c.classes[key].is_exception:
                     tmp = self.temp("exc")
                     self.extra_decl(f"{c_type(t)} {tmp};")
                     args_t = self.field_storage.get(
@@ -45815,23 +46737,28 @@ class CodeGenerator:
                         # functools.partial in the same program);
                         # the synthesized exception __init__ still
                         # stores a List* of message strings.
-                        return (f"({{ {tmp} = {code}; "
+                        result = (f"({{ {tmp} = {code}; "
                                 f"{tmp}->f_args && "
                                 f"((List *){tmp}->f_args)->len > 0 "
                                 f"? py_list_get_s("
                                 f"(List *){tmp}->f_args, 0) "
                                 f": py_strdup(\"\"); }})")
-                    return (f"({{ {tmp} = {code}; "
+                    else:
+                        result = (f"({{ {tmp} = {code}; "
                             f"{tmp}->f_args && {tmp}->f_args->len > 0 "
                             f"? py_list_get_s({tmp}->f_args, 0) "
                             f": py_strdup(\"\"); }})")
-                # Default object repr (address differs from
-                # CPython, as it does between CPython runs).
-                return (f"py_default_repr((void *)({code}), "
-                        f"{c_escape(self.c.classes[key].name)})")
-            return self.cast(
-                self.method_call_code(code, t, "__str__", None),
-                method.return_type, "str")
+                if result is None:
+                    # Default object repr (address differs from
+                    # CPython, as it does between CPython runs).
+                    result = (f"py_default_repr((void *)({code}), "
+                            f"{c_escape(self.c.classes[key].name)})")
+            else:
+                result = self.cast(
+                    self.method_call_code(code, t, "__str__", None),
+                    method.return_type, "str")
+            return (f"({{ {obj_tmp} = {orig_code}; "
+                    f"{obj_tmp} ? ({result}) : py_strdup(\"None\"); }})")
         raise CompileError(f"cannot convert {t} to str", node)
 
     def to_repr(self, code, t, node=None):
@@ -45861,24 +46788,32 @@ class CodeGenerator:
             return (f"({{ {tmp} = {code}; {tmp} == NULL ? \"None\" "
                     f": py_str_repr({tmp}); }})")
         if is_class(t):
+            # NULL is None for an Optional instance (see to_str).
+            obj_tmp = self.temp("obj")
+            self.extra_decl(f"{c_type(t)} {obj_tmp};")
+            orig_code = code
+            code = obj_tmp
             key = class_key(t)
             _, method = self.c.find_method(key, "__repr__")
             if method is not None:
-                return self.cast(
+                result = self.cast(
                     self.method_call_code(code, t, "__repr__", None),
                     method.return_type, "str")
-            if self.c.classes[key].is_exception:
+            elif self.c.classes[key].is_exception:
                 msg = self.to_str(code, t, node)
                 name = self.c.classes[key].name
                 tmp = self.temp("excmsg")
                 self.extra_decl(f"char *{tmp};")
-                return (f"({{ {tmp} = {msg}; {tmp}[0] ? "
+                result = (f"({{ {tmp} = {msg}; {tmp}[0] ? "
                         f"py_str_concat({c_escape(name + '(')}, "
                         f"py_str_concat(py_str_repr({tmp}), \")\")) "
                         f": {c_escape(name + '()')}; }})")
-            # Fall back to __str__ (CPython would use a default object repr
-            # with an address; documented difference).
-            return self.to_str(code, t, node)
+            else:
+                # Fall back to __str__ (CPython would use a default
+                # object repr with an address; documented difference).
+                result = self.to_str(code, t, node)
+            return (f"({{ {obj_tmp} = {orig_code}; "
+                    f"{obj_tmp} ? ({result}) : py_strdup(\"None\"); }})")
         return self.to_str(code, t, node)
 
 
@@ -46013,8 +46948,10 @@ class CodeGenerator:
         if isinstance(op, ast.BitOr) and is_dict(result):
             tmp = self.temp("dict")
             self.extra_decl(f"Dict *{tmp};")
-            return (f"({tmp} = py_dict_copy({lc}), "
-                    f"py_dict_update({tmp}, {rc}), {tmp})")
+            _lc = lc if lt == result else self.cast(lc, lt, result)
+            _rc = rc if rt == result else self.cast(rc, rt, result)
+            return (f"({tmp} = py_dict_copy({_lc}), "
+                    f"py_dict_update({tmp}, {_rc}), {tmp})")
         if is_bytes_like(lt) and is_bytes_like(rt) \
                 and isinstance(op, ast.Add):
             mutable = 1 if lt == "bytearray" else 0
@@ -47438,10 +48375,20 @@ class CodeGenerator:
                             f"py_dynclass_own_getattr_obj({tmp}, "
                             f"{c_escape(node.attr)}, &(int){{0}})",
                             "any", _vt)
+                        _inst = self.cast(
+                            f"py_dyn_getattr_obj({tmp}, "
+                            f"{c_escape(node.attr)})",
+                            "any", _vt)
                     except CompileError:
                         _dyn = None
+                        _inst = None
                     if _dyn is not None:
+                        # Instance dynamic attribute shadows the
+                        # class variable (pydantic setattr), then
+                        # dynamic subclass namespace, then global.
                         return (f"({{ {tmp} = (void *)({obj_code}); "
+                                f"py_dyn_has({tmp}, "
+                                f"{c_escape(node.attr)}) ? {_inst} : "
                                 f"py_dynclass_has_own({tmp}, "
                                 f"{c_escape(node.attr)}) ? {_dyn} "
                                 f": g_{_cv_owner.module.prefix}_"
@@ -47546,9 +48493,42 @@ class CodeGenerator:
                                             f"? g_{info.module.prefix}_"
                                             f"{info.name}_{node.attr} "
                                             f": {code})")
+                                if getattr(c, "uses_dyn_type", False):
+                                    _vt = owner.class_vars[node.attr]
+                                    try:
+                                        _dyn = self.cast(
+                                            f"py_dynclass_name_own_getattr("
+                                            f"v_{node.value.id}, "
+                                            f"{c_escape(node.attr)}, "
+                                            f"&(int){{0}})",
+                                            "any", _vt)
+                                    except CompileError:
+                                        _dyn = None
+                                    if _dyn is not None:
+                                        _f = self.temp("found")
+                                        self.extra_decl(f"int {_f};")
+                                        _v = self.temp("dynval")
+                                        self.extra_decl(f"PyAny *{_v};")
+                                        code = (
+                                            f"({{ {_v} = "
+                                            f"py_dynclass_name_own_getattr("
+                                            f"v_{node.value.id}, "
+                                            f"{c_escape(node.attr)}, "
+                                            f"&{_f}); {_f} ? "
+                                            f"{self.cast(_v, 'any', _vt)} "
+                                            f": {code}; }})")
                                 return code, owner.class_vars[node.attr]
+                            if getattr(c, "uses_dyn_type", False):
+                                return (f"py_any_getattr("
+                                        f"py_any_classobj_by_name("
+                                        f"v_{node.value.id}), "
+                                        f"{c_escape(node.attr)})"), "any"
                             return "py_any_none()", "any"
-                    return obj_code, "str"  # __name__ is the stored name
+                    # Captured cls (closure cell) or other typeobj
+                    # value: resolve the class by its stored name.
+                    return (f"py_any_getattr("
+                            f"py_any_classobj_by_name({obj_code}), "
+                            f"{c_escape(node.attr)})"), "any"
                 if obj_t0 in ("re_match", "re_match_bytes"):
                     kind = re_kind_of_type(obj_t0)
                     code = {"re": f"({obj_code})->pat",
@@ -47901,7 +48881,10 @@ class CodeGenerator:
             for k_node, v_node in zip(node.keys, node.values):
                 if k_node is None:
                     vc, _vt = self.gen_expr(v_node, scope)
-                    if _vt in ("foreign", "any") or not is_dict(_vt):
+                    if _vt != result_t:
+                        # Entries must be converted to the result
+                        # dict's value representation; a raw update
+                        # copies slots of the wrong kind.
                         vc = self.cast(vc, _vt, result_t)
                     parts.append(f"py_dict_update({tmp}, {vc})")
                     continue
@@ -48341,7 +49324,38 @@ class CodeGenerator:
             marker = self._marker_expr(fn, ann, default)
             if marker is not None:
                 markers.append((name, marker))
+            ann_obj = self._annotation_class_expr(fn, ann)
+            if ann_obj is not None:
+                markers.append(("__ann__:" + name, ann_obj))
         return "\n".join(lines), markers
+
+    def _annotation_class_expr(self, fn, ann):
+        """C expr (Any) for the class named by a parameter
+        annotation, for FastAPI body-model construction."""
+        if ann is None or fn.module is None:
+            return None
+        node = ann
+        # Optional[X] / X | None / Annotated[X, ...]
+        if isinstance(node, ast.Subscript):
+            base = node.value
+            base_name = base.id if isinstance(base, ast.Name) else \
+                base.attr if isinstance(base, ast.Attribute) else None
+            if base_name in ("Optional", "Annotated"):
+                node = node.slice.elts[0] \
+                    if isinstance(node.slice, ast.Tuple) \
+                    else node.slice
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            for side in (node.left, node.right):
+                if not (isinstance(side, ast.Constant)
+                        and side.value is None):
+                    node = side
+                    break
+        key = self.c.resolve_class_expr(fn.module, node)
+        if key is None:
+            return None
+        info = self.c.classes[key]
+        return (f"py_any_classobj({info.tid}, "
+                f"{c_escape(info.name)})")
 
     _MARKER_NAMES = {"Depends", "Query", "Header", "Form", "Body",
                      "File", "Cookie", "Path"}
@@ -50682,9 +51696,24 @@ class CodeGenerator:
             ("_pyaot_asyncio", "step"): ["any", "int", "any"],
             ("_pyaot_io", "sock_getsockopt_int"):
                 ["int", "int", "int"],
+            ("_pyaot_io", "poll_fds"):
+                [make_list("int"), make_list("int"), "int"],
+            ("_pyaot_io", "epoll_ctl"):
+                ["int", "int", "int", "int"],
+            ("_pyaot_io", "epoll_wait"): ["int", "int", "int"],
             ("_pyaot_signal", "set_handler"): ["int", "any"],
             ("_pyaot_signal", "set_default"): ["int"],
             ("_pyaot_signal", "set_ignore"): ["int"],
+            ("_pyaot_thread", "start"):
+                ["any", "any", "any", "int"],
+            ("_pyaot_thread", "join"): ["int", "float"],
+            ("_pyaot_thread", "is_alive"): ["int"],
+            ("_pyaot_thread", "lock_acquire"):
+                ["int", "int", "float"],
+            ("_pyaot_thread", "lock_release"): ["int"],
+            ("_pyaot_thread", "lock_locked"): ["int"],
+            ("_pyaot_thread", "stack_size"): ["int"],
+            ("_pyaot_thread", "call"): ["any", "any", "any"],
             ("_pyaot_ctypes", "dlopen"): ["str", "int"],
             ("_pyaot_ctypes", "dlsym"): ["int", "str"],
             ("_pyaot_ctypes", "dlclose"): ["int"],
@@ -51043,9 +52072,16 @@ class CodeGenerator:
                   "sock_gethostname": "py_sock_gethostname",
                   "sock_getsockopt_int":
                       "py_sock_getsockopt_int",
-                  "poll": "py_io_poll"}[name]
+                  "poll": "py_io_poll",
+                  "poll_fds": "py_io_poll_fds",
+                  "epoll_create": "py_epoll_create",
+                  "epoll_ctl": "py_epoll_ctl",
+                  "epoll_wait": "py_epoll_wait"}[name]
             rtype = {"sock_create": "int", "sock_send": "int",
                      "sock_getsockopt_int": "int",
+                     "epoll_create": "int",
+                     "poll_fds": make_list("int"),
+                     "epoll_wait": make_list("int"),
                      "sock_accept": make_tuple(["int", "str", "int"]),
                      "sock_getsockname": make_tuple(["str", "int"]),
                      "sock_getpeername": make_tuple(["str", "int"]),
@@ -51080,6 +52116,41 @@ class CodeGenerator:
                 call_codes[1] = self.cast(codes[1], types[1],
                                           "any")
             return f"{fn}({', '.join(call_codes)})", "void"
+        if mod == "_pyaot_thread":
+            fn = {"start": "py_thread_start",
+                  "join": "py_thread_join",
+                  "is_alive": "py_thread_is_alive",
+                  "count": "py_thread_count",
+                  "get_ident": "py_thread_get_ident",
+                  "get_native_id": "py_thread_get_native_id",
+                  "lock_new": "py_thread_lock_new",
+                  "lock_acquire": "py_thread_lock_acquire",
+                  "lock_release": "py_thread_lock_release",
+                  "lock_locked": "py_thread_lock_locked",
+                  "stack_size": "py_thread_stack_size_fn",
+                  "interrupt_main":
+                      "py_thread_interrupt_main",
+                  "call": "py_thread_call"}[name]
+            arg_types = {
+                "start": ["any", "any", "any", "int"],
+                "join": ["int", "float"],
+                "is_alive": ["int"], "count": [],
+                "get_ident": [], "get_native_id": [],
+                "lock_new": [],
+                "lock_acquire": ["int", "int", "float"],
+                "lock_release": ["int"],
+                "lock_locked": ["int"],
+                "stack_size": ["int"], "interrupt_main": [],
+                "call": ["any", "any", "any"],
+            }[name]
+            call_codes = [
+                self.cast(code, typ, want)
+                for code, typ, want in zip(codes, types,
+                                           arg_types)]
+            rtype = "void" if name in ("lock_release",
+                                       "interrupt_main") \
+                else "any" if name == "call" else "int"
+            return f"{fn}({', '.join(call_codes)})", rtype
         if mod == "_pyaot_ctypes":
             fn = {"dlopen": "py_ct_dlopen",
                   "dlsym": "py_ct_dlsym",
@@ -51735,7 +52806,11 @@ class CodeGenerator:
                     f"{buf} = py_str_concat({buf}, "
                     f"{idx} ? {c_escape(sep)} : {c_escape(first)}); "
                     f"{buf} = py_str_concat({buf}, py_json_escape("
-                    f"{tmp}->data[{jdx}].key, {ensure})); "
+                    f"({tmp}->key_kind == 7 && "
+                    f"((PyAny *){tmp}->data[{jdx}].kp)->tag == "
+                    f"PY_ANY_STR ? "
+                    f"((PyAny *){tmp}->data[{jdx}].kp)->s : "
+                    f"{tmp}->data[{jdx}].key), {ensure})); "
                     f"{buf} = py_str_concat({buf}, {c_escape(ctx[2])}); "
                     f"{buf} = py_str_concat({buf}, {encoded}); }} "
                     f"if ({tmp}->len) {buf} = py_str_concat({buf}, "
@@ -51852,6 +52927,14 @@ class CodeGenerator:
     def _json_loads_code(self, node, scope):
         target = self.c.json_loads_targets.get(id(node), "any")
         code, _t = self.gen_expr(node.args[0], scope)
+        if _t in ("bytes", "bytearray"):
+            code = f"py_bytes_decode_utf8({code}, \"strict\")"
+        elif _t == "any":
+            code = (f"({code} && ({code})->tag == PY_ANY_BYTES || "
+                    f"{code} && ({code})->tag == PY_ANY_BYTEARRAY ? "
+                    f"py_bytes_decode_utf8((PyBytes *)({code})->p, "
+                    f"\"strict\") : py_any_to_slot({code}, "
+                    f"\"str\").s)")
         ptr, result = self.temp("json"), self.temp("parsed")
         parsed = self._json_decode_typed(target, ptr, node)
         return (f"({{ char *{ptr} = {code}; "
@@ -53643,7 +54726,11 @@ class CodeGenerator:
 
     def gen_dict_method(self, obj_code, obj_t, attr, codes, types, node, scope=None):
         value_t = dict_value_type(obj_t)
+        if value_t == "unknown":
+            value_t = "any"
         key_t = dict_key_type(obj_t)
+        if key_t == "unknown":
+            key_t = "str"
         suffix = dict_suffix(value_t)
         ks = dict_key_suffix(key_t)
 
@@ -53673,13 +54760,13 @@ class CodeGenerator:
                     if types and types[0] == "foreign":
                         desc = self.ffi_descriptor(obj_t) or "dict(foreign;foreign)"
                         src = f"(Dict *)pyffi_to_slot({codes[0]}, {c_escape(desc)}).p"
-                    elif not is_dict(types[0]):
+                    elif types[0] != obj_t:
                         src = self.cast(codes[0], types[0], obj_t)
                     parts.append(f"py_dict_update({tmp}, {src})")
                 for kw in node.keywords:
                     vc, vt = self.gen_expr(kw.value, scope)
                     if kw.arg is None:
-                        src = vc if is_dict(vt) else self.cast(vc, vt, obj_t)
+                        src = vc if vt == obj_t else self.cast(vc, vt, obj_t)
                         parts.append(f"py_dict_update({tmp}, {src})")
                     else:
                         val = store(vc, vt)
@@ -53694,7 +54781,9 @@ class CodeGenerator:
                 desc = self.ffi_descriptor(obj_t) or "dict(foreign;foreign)"
                 return (f"py_dict_update({obj_code}, (Dict *)"
                         f"pyffi_to_slot({codes[0]}, {c_escape(desc)}).p)"), "void"
-            return f"py_dict_update({obj_code}, {codes[0]})", "void"
+            _src = codes[0] if types[0] == obj_t else \
+                self.cast(codes[0], types[0], obj_t)
+            return f"py_dict_update({obj_code}, {_src})", "void"
         if attr == "clear":
             return f"py_dict_clear({obj_code})", "void"
         if attr in ("keys", "values", "items"):
@@ -54458,9 +55547,12 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         permissive = ["-Wno-error=incompatible-pointer-types",
                       "-Wno-error=implicit-function-declaration",
                       "-Wno-error=int-conversion"]
-        # -pthread: the FFI runtime spawns the --prewarm-code
-        # thread and parallel bundle-extraction workers.
-        thread_flags = ["-pthread"] if ffi else []
+        # -pthread: _thread/threading are real pthreads (GIL-
+        # serialised); the FFI runtime also spawns prewarm and
+        # parallel bundle-extraction workers.
+        thread_flags = (["-pthread"]
+                        if target_os(target) != "windows"
+                        else [])
         # -ldl: the ssl shim dlopen()s OpenSSL at runtime.
         dl_flags = ["-ldl"] if target_os(target) == "linux" else []
         # ld64 (macOS) spells section garbage collection -dead_strip.
