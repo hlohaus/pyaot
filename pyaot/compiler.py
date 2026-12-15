@@ -5745,6 +5745,8 @@ static PYAOT_UNUSED char *py_dict_to_str(Dict *d, int kind) {
             else if (kind == 2) vr = py_str_repr(d->data[i].s);
             else if (kind == 3)
                 vr = py_strdup(d->data[i].i ? "True" : "False");
+            else if (kind == 7)
+                vr = py_any_repr((PyAny *)d->data[i].p);
             else vr = py_int_to_str(d->data[i].i);
             size_t plen = strlen(kr) + strlen(vr) + 8;
             piece = (char *)malloc(plen);
@@ -6268,6 +6270,8 @@ static PYAOT_UNUSED char *py_list_to_str(List *l, int kind) {
             if (kind == 1) vr = py_float_to_str(l->data[i].f);
             else if (kind == 2) vr = py_str_repr(l->data[i].s);
             else if (kind == 3) vr = py_strdup(l->data[i].i ? "True" : "False");
+            else if (kind == 7)
+                vr = py_any_repr((PyAny *)l->data[i].p);
             else vr = py_int_to_str(l->data[i].i);
             size_t plen = strlen(vr) + 4;
             piece = (char *)malloc(plen);
@@ -6572,6 +6576,31 @@ static PYAOT_UNUSED List *py_str_splitlines(const char *s, int keepends) {
     if (start < len)
         py_list_append_s(out, py_str_slice_dup(s, start, len));
     return out;
+}
+static PYAOT_UNUSED char *py_str_expandtabs(const char *s,
+                                            long long tabsize) {
+    size_t cap = strlen(s) + 16, len = 0;
+    char *r = (char *)malloc(cap);
+    long long col = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\t' && tabsize > 0) {
+            long long spaces = tabsize - (col % tabsize);
+            while (len + (size_t)spaces + 1 >= cap) {
+                cap *= 2; r = (char *)realloc(r, cap);
+            }
+            memset(r + len, ' ', (size_t)spaces);
+            len += (size_t)spaces;
+            col += spaces;
+        } else {
+            if (len + 2 >= cap) {
+                cap *= 2; r = (char *)realloc(r, cap);
+            }
+            r[len++] = *p;
+            col = (*p == '\n' || *p == '\r') ? 0 : col + 1;
+        }
+    }
+    r[len] = '\0';
+    return r;
 }
 static PYAOT_UNUSED char *py_str_removeprefix(const char *s,
                                               const char *prefix) {
@@ -6884,6 +6913,7 @@ struct PyAny {
 #define PY_ANY_BOUND_DYN 26    /* p = receiver PyAny*, s = name, attrs = function PyAny* */
 #define PY_ANY_JSONCODEC 27    /* s = "decoder" or "encoder" */
 #define PY_ANY_MODULE 28       /* p = Dict* namespace, s = name */
+#define PY_ANY_SLICE 29        /* p = List* of 3 PyAny* start/stop/step */
 static PYAOT_UNUSED const char *const *py_any_class_names = NULL;
 static PYAOT_UNUSED const char *const *py_any_class_bases = NULL;
 static PYAOT_UNUSED const int *py_any_class_has_dict = NULL;
@@ -7011,6 +7041,14 @@ static PYAOT_UNUSED PyAny *py_any_bytesval(void *v, int mutable_) {
 static PYAOT_UNUSED PyAny *py_any_classval(void *v) {
     if (!v) return py_any_none();
     PyAny *a = py_any_new(PY_ANY_CLASS); a->p = v; return a;
+}
+static PYAOT_UNUSED PyAny *py_any_sliceval(PyAny *lo, PyAny *hi,
+                                           PyAny *step) {
+    List *parts = py_list_new();
+    py_list_append_p(parts, (void *)py_any_or_none(lo));
+    py_list_append_p(parts, (void *)py_any_or_none(hi));
+    py_list_append_p(parts, (void *)py_any_or_none(step));
+    PyAny *a = py_any_new(PY_ANY_SLICE); a->p = parts; return a;
 }
 static PYAOT_UNUSED char *py_dict_src_key_str(Dict *src,
                                               DictEntry *e) {
@@ -7205,6 +7243,7 @@ static PYAOT_UNUSED const char *py_any_type_name(PyAny *a) {
     case PY_ANY_EXC: return a->s ? a->s : "Exception";
     case PY_ANY_ELLIPSIS: return "ellipsis";
     case PY_ANY_NOTIMPL: return "NotImplementedType";
+    case PY_ANY_SLICE: return "slice";
     case PY_ANY_GEN:
         return a->i == 2 ? "async_generator" :
                a->i == 3 ? "coroutine" :
@@ -7425,6 +7464,33 @@ static PYAOT_UNUSED void py_any_to_slot_desc(PyAny *a, const char **desc,
             && !py_any_desc_is(d, "any")
             && py_any_foreign_to_slot_hook(a->p, desc, out))
         return;
+    if (a->tag == PY_ANY_CLASS && a->p && py_any_builtin_bases
+            && !py_any_desc_is(d, "any")
+            && strncmp(d, "class:", 6) != 0) {
+        /* Builtin-backed instance (TypedDict / class D(dict))
+           converting to a plain container/str/int slot: unwrap
+           _data and convert that.  Guarded by _data existing, so
+           enum members (no _data field) fall through unchanged. */
+        int tid = *(int *)a->p;
+        const char *base = (tid >= 0 && tid < py_any_class_count)
+            ? py_any_builtin_bases[tid] : NULL;
+        const char *want = NULL;
+        if (strncmp(d, "dict(", 5) == 0) want = "dict";
+        else if (strncmp(d, "list:", 5) == 0) want = "list";
+        else if (strncmp(d, "set:", 4) == 0) want = "set";
+        else if (strncmp(d, "tuple(", 6) == 0) want = "tuple";
+        else if (py_any_desc_is(d, "str")) want = "str";
+        else if (py_any_desc_is(d, "int")
+                 || py_any_desc_is(d, "float")) want = "int";
+        if (base && want && strcmp(base, want) == 0) {
+            int found = 0;
+            PyAny *data = py_any_getattr_opt(a, "_data", &found);
+            if (found && data) {
+                py_any_to_slot_desc(data, desc, out);
+                return;
+            }
+        }
+    }
     if (py_any_desc_is(d, "any")) out->p = a;
     else if (py_any_desc_is(d, "int")) {
         if (a->tag == PY_ANY_INT || a->tag == PY_ANY_BOOL) out->i = a->i;
@@ -7581,8 +7647,66 @@ static PYAOT_UNUSED void py_any_to_slot_desc(PyAny *a, const char **desc,
         }
     } else if (strncmp(d, "class:", 6) == 0) {
         if (a->tag == PY_ANY_NONE) { out->p = NULL; }
-        else if (a->tag != PY_ANY_CLASS) py_any_check_fail(a, "instance");
-        else {
+        else if (a->tag != PY_ANY_CLASS) {
+            /* class:tids:Name|kind|owntid -- builtin-backed class
+               (TypedDict / class D(dict)): a plain container wraps
+               into a fresh instance with _data set. */
+            const char *bar = strchr(d, '|');
+            int wrapped = 0;
+            if (bar && py_any_new_instance_hook) {
+                char kind[8];
+                size_t kn = 0;
+                const char *p = bar + 1;
+                while (*p && *p != '|' && *p != ';' && *p != ')'
+                       && kn < sizeof(kind) - 1)
+                    kind[kn++] = *p++;
+                kind[kn] = '\0';
+                long long own_tid = (*p == '|')
+                    ? strtoll(p + 1, NULL, 10) : 0;
+                int want_tag = -1;
+                const char *data_desc = NULL;
+                int data_tag = -1;
+                const char *data_sub = NULL;
+                if (strcmp(kind, "dict") == 0) {
+                    want_tag = PY_ANY_DICT;
+                    data_desc = "dict(any;any)";
+                    data_tag = PY_ANY_DICT; data_sub = "any;any";
+                } else if (strcmp(kind, "list") == 0) {
+                    want_tag = PY_ANY_LIST;
+                    data_desc = "list:any";
+                    data_tag = PY_ANY_LIST; data_sub = NULL;
+                } else if (strcmp(kind, "set") == 0) {
+                    want_tag = PY_ANY_SET;
+                    data_desc = "set:any";
+                    data_tag = PY_ANY_SET; data_sub = NULL;
+                } else if (strcmp(kind, "tuple") == 0) {
+                    want_tag = PY_ANY_TUPLE;
+                    data_desc = "list:any";
+                    data_tag = PY_ANY_TUPLE; data_sub = "any";
+                } else if (strcmp(kind, "str") == 0) {
+                    want_tag = PY_ANY_STR;
+                } else if (strcmp(kind, "int") == 0) {
+                    want_tag = PY_ANY_INT;
+                }
+                if (own_tid && a->tag == want_tag
+                        || (own_tid && want_tag == PY_ANY_INT
+                            && a->tag == PY_ANY_BOOL)) {
+                    PyAny *inst = py_any_new_instance_hook(own_tid);
+                    PyAny *data = a;
+                    if (data_desc) {
+                        ListEntry de;
+                        const char *dd = data_desc;
+                        py_any_to_slot_desc(a, &dd, &de);
+                        data = py_any_container(data_tag, de.p,
+                                                data_sub);
+                    }
+                    py_any_setattr(inst, "_data", data);
+                    out->p = inst->p;
+                    wrapped = 1;
+                }
+            }
+            if (!wrapped) py_any_check_fail(a, "instance");
+        } else {
             /* class:tid1,tid2,...:Name -- allowed tids (the class
                and its subclasses) are baked into the descriptor. */
             int tid = *(int *)a->p;
@@ -8080,6 +8204,15 @@ static PYAOT_UNUSED char *py_any_repr(PyAny *a) {
             a->s ? a->s : "?", "'>"));
     case PY_ANY_ELLIPSIS: return py_strdup("Ellipsis");
     case PY_ANY_NOTIMPL: return py_strdup("NotImplemented");
+    case PY_ANY_SLICE: {
+        char *out = py_str_concat("slice(",
+            py_any_repr(py_any_elem_at(a, 0)));
+        out = py_str_concat(out, ", ");
+        out = py_str_concat(out, py_any_repr(py_any_elem_at(a, 1)));
+        out = py_str_concat(out, ", ");
+        out = py_str_concat(out, py_any_repr(py_any_elem_at(a, 2)));
+        return py_str_concat(out, ")");
+    }
     case PY_ANY_GEN:
         return py_str_concat("<", py_str_concat(
             py_any_type_name(a), " object>"));
@@ -8812,6 +8945,12 @@ static PYAOT_UNUSED PyAny *py_any_slice(PyAny *a, PyAny *lo, PyAny *hi,
     a = py_any_or_none(a);
     if (a->tag == PY_ANY_FOREIGN && py_any_foreign_slice_hook)
         return py_any_foreign_slice_hook(a, lo, hi, step);
+    if (a->tag == PY_ANY_CLASS && py_any_class_getitem_hook) {
+        int handled = 0;
+        PyAny *r = py_any_class_getitem_hook(
+            a->p, py_any_sliceval(lo, hi, step), &handled);
+        if (handled) return py_any_or_none(r);
+    }
     long long n;
     if (a->tag == PY_ANY_STR) n = (long long)strlen(a->s);
     else if (a->tag == PY_ANY_BYTES || a->tag == PY_ANY_BYTEARRAY)
@@ -8983,6 +9122,13 @@ static PYAOT_UNUSED void py_any_slice_assign(
         int has_start, int has_stop, int has_step, PyAny *v) {
     a = py_any_or_none(a); v = py_any_or_none(v);
     if (!has_step) step = 1;
+    if (a->tag == PY_ANY_CLASS && py_any_class_setitem_hook &&
+            py_any_class_setitem_hook(a->p,
+                py_any_sliceval(
+                    has_start ? py_any_int(start) : NULL,
+                    has_stop ? py_any_int(stop) : NULL,
+                    has_step ? py_any_int(step) : NULL), v))
+        return;
     if (a->tag == PY_ANY_BYTEARRAY) {
         PyBytes *b = (PyBytes *)a->p;
         PyBytes *value;
@@ -9318,6 +9464,11 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
             return NULL;
         }
     }
+    if (a->tag == PY_ANY_SLICE) {
+        if (strcmp(name, "start") == 0) return py_any_elem_at(a, 0);
+        if (strcmp(name, "stop") == 0) return py_any_elem_at(a, 1);
+        if (strcmp(name, "step") == 0) return py_any_elem_at(a, 2);
+    }
     if (strcmp(name, "__class__") == 0) {
         PyAny *r = py_any_new(PY_ANY_TYPEOBJ);
         r->s = py_strdup(py_any_type_name(a));
@@ -9330,7 +9481,7 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
         "isalpha", "isalnum", "isspace", "islower", "isupper",
         "ljust", "rjust", "center", "zfill", "encode", "format",
         "removeprefix", "removesuffix", "partition", "rpartition",
-        "splitlines", "swapcase", NULL};
+        "splitlines", "swapcase", "expandtabs", NULL};
     static const char *const list_methods[] = {
         "append", "extend", "insert", "pop", "remove", "index",
         "count", "sort", "reverse", "clear", "copy", NULL};
@@ -10108,6 +10259,9 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_method(PyAny *recv,
             }
             return py_any_bytesval(py_str_encode_utf8(s), 0);
         }
+        if (strcmp(name, "expandtabs") == 0)
+            return py_any_strval(py_str_expandtabs(
+                s, py_any_arg_int(args, 0, 8)));
         if (strcmp(name, "removeprefix") == 0)
             return py_any_strval(py_str_removeprefix(
                 s, py_any_arg_str(args, 0, name)));
@@ -13244,6 +13398,13 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_fn(const char *name,
         for (long long i = lo; step > 0 ? i < hi : i > hi; i += step)
             py_list_append_p(items, py_any_int(i));
         return py_any_container(PY_ANY_LIST, items, NULL);
+    }
+    if (strcmp(name, "slice") == 0) {
+        if (nargs == 1)
+            return py_any_sliceval(NULL, a0, NULL);
+        return py_any_sliceval(a0,
+            nargs > 1 ? (PyAny *)args->data[1].p : NULL,
+            nargs > 2 ? (PyAny *)args->data[2].p : NULL);
     }
     if (strcmp(name, "round") == 0) {
         if (a0->tag == PY_ANY_INT || a0->tag == PY_ANY_BOOL) {
@@ -25705,9 +25866,9 @@ def _type_alias_type(node, owner, compiler, module, depth=0):
         return None
     if isinstance(rhs, ast.Name):
         if rhs.id in ("list", "List"):
-            return make_list("unknown")
+            return make_list("any")
         if rhs.id in ("dict", "Dict"):
-            return make_dict("unknown")
+            return make_dict("any", "any")
         if rhs.id in ANNOTATIONS:
             return ANNOTATIONS[rhs.id]
         key = compiler.resolve_class_name(rhs_module, rhs.id)
@@ -25720,11 +25881,11 @@ def _type_alias_type(node, owner, compiler, module, depth=0):
         head_name = head.id if isinstance(head, ast.Name) else \
             head.attr if isinstance(head, ast.Attribute) else None
         if head_name in ("List", "list", "Sequence", "Collection"):
-            return make_list("unknown")
+            return make_list("any")
         if head_name in ("Dict", "dict", "Mapping"):
-            return make_dict("unknown")
+            return make_dict("any", "any")
         if head_name in ("Set", "set", "FrozenSet", "frozenset"):
-            return make_set("unknown")
+            return make_set("any")
         if head_name in ("Optional", "Annotated"):
             inner = rhs.slice.elts[0] \
                 if isinstance(rhs.slice, ast.Tuple) else rhs.slice
@@ -25848,7 +26009,7 @@ def _annotation_type(node, owner, compiler=None, module=None):
                 return make_dict(vt or "unknown",
                                  kt if kt in DICT_KEY_TYPES
                                  or is_class(kt) else "str")
-            return make_dict("unknown")
+            return make_dict("any", "any")
         if head_name in ("Tuple", "tuple"):
             if isinstance(node.slice, ast.Tuple):
                 if len(node.slice.elts) == 2 and isinstance(
@@ -25948,9 +26109,9 @@ def _annotation_type(node, owner, compiler=None, module=None):
             if _dep is not None and _orig in _dep.foreign_classes:
                 return "foreign"
         if node.id == "dict":
-            return make_dict("unknown")
+            return make_dict("any", "any")
         if node.id == "list":
-            return make_list("unknown")
+            return make_list("any")
         if compiler is not None and module is not None:
             key = compiler.resolve_class_name(module, node.id)
             if key:
@@ -28689,7 +28850,12 @@ class Compiler:
                         target, ast.Attribute) else None
                 if dec_name is None or dec_name in (
                         "staticmethod", "classmethod", "property",
-                        "abstractmethod", "cached_property"):
+                        "abstractmethod", "cached_property",
+                        # typing/typing_extensions markers are
+                        # handled (ignored) in _make_function;
+                        # applying them as shim callables would
+                        # lose method binding.
+                        "overload", "final", "override"):
                     break
                 if apply_decorator(dec) and dec_name not in (
                         "cached_property",):
@@ -28940,12 +29106,35 @@ class Compiler:
                 stmt = wrapper_stmt
             return result
 
-        new_body = []
-        for stmt in module.tree.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) \
-                    and stmt.decorator_list:
-                new_body += transform(stmt, in_class=False)
-            elif isinstance(stmt, ast.ClassDef):
+        def process_body(body):
+            # Recurse into try/if bodies so decorated classes
+            # and functions under a conditional/optional-import
+            # guard get the same transform as top-level ones.
+            new_body = []
+            for stmt in body:
+                if isinstance(stmt, ast.Try):
+                    stmt.body = process_body(stmt.body)
+                    for handler in stmt.handlers:
+                        handler.body = process_body(handler.body)
+                    stmt.orelse = process_body(stmt.orelse)
+                    stmt.finalbody = process_body(stmt.finalbody)
+                    new_body.append(stmt)
+                elif isinstance(stmt, ast.If):
+                    stmt.body = process_body(stmt.body)
+                    stmt.orelse = process_body(stmt.orelse)
+                    new_body.append(stmt)
+                elif isinstance(stmt, (ast.FunctionDef,
+                                       ast.AsyncFunctionDef)) \
+                        and stmt.decorator_list:
+                    new_body += transform(stmt, in_class=False)
+                elif isinstance(stmt, ast.ClassDef):
+                    new_body.append(process_class(stmt))
+                else:
+                    new_body.append(stmt)
+            return new_body
+
+        def process_class(stmt):
+            if True:
                 if not self.ffi:
                     self._apply_total_ordering(module, stmt)
                 new_class_body = []
@@ -28974,10 +29163,9 @@ class Compiler:
                     else:
                         new_class_body.append(item)
                 stmt.body = new_class_body
-                new_body.append(stmt)
-            else:
-                new_body.append(stmt)
-        module.tree.body = new_body
+                return stmt
+
+        module.tree.body = process_body(module.tree.body)
         # Remove decorator definitions only used as decorators: their
         # bodies use fn-as-value, which the compiler cannot compile.
         used = getattr(self, "_used_decorators", set())
@@ -30732,6 +30920,17 @@ class Compiler:
         A module that is already loaded (including one still being
         discovered further up a circular import chain) is returned
         as-is, mirroring CPython's partially-initialized modules."""
+        if mod_name.split(".")[0] in self.exclude_modules:
+            # --exclude-module / --bundle-exclude: pretend the
+            # module is absent (even if a shim exists) so
+            # optional-import fallbacks run.  Under --ffi the
+            # runtime excluded-module finder raises ImportError.
+            if self.ffi:
+                self.foreign_modules.add(mod_name)
+                return "ffi:" + mod_name
+            raise CompileError(
+                f"cannot import {mod_name!r}: excluded by "
+                "--exclude-module/--bundle-exclude", node)
         if self.ffi and mod_name in (
                 "inspect", "functools", "contextlib", "platform",
                 "binascii", "secrets", "copy", "types", "mimetypes",
@@ -30829,13 +31028,245 @@ class Compiler:
                 "importlib.readers", "importlib.simple",
                 "importlib._bootstrap",
                 "importlib._bootstrap_external",
-                "importlib._abc",
+                "importlib._abc", "heapq",
+                "concurrent.interpreters",
                 "azure", "azure.core", "azure.core.credentials",
                 "azure.core.exceptions", "azure.core.pipeline",
                 "azure.core.pipeline.policies", "azure.identity",
                 "azure.ai", "azure.ai.documentintelligence",
                 "azure.ai.documentintelligence.models",
-                "azure.ai.contentunderstanding"):
+                "azure.ai.contentunderstanding",
+                "lxml", "lxml.etree", "lxml.html",
+                "cffi", "_cffi_backend", "multiprocessing",
+                "h2", "h2.connection", "h2.config", "h2.events",
+                "h2.exceptions", "h2.settings", "h2.stream",
+                "xml.sax", "xml.sax.handler",
+                "xml.sax._exceptions", "xml.sax.xmlreader",
+                "xml.sax.saxutils", "xml.dom",
+                "xml.dom.minidom", "xml.parsers",
+                "xml.parsers.expat",
+                "xml.etree.cElementTree", "et_xmlfile",
+                "et_xmlfile.xmlfile", "pip", "pip._internal",
+                "numpy", "numpy.random", "numpy.linalg",
+                "numpy.linalg._umath_linalg",
+                "numpy._core", "numpy.core",
+                "numpy._core.numeric", "numpy.core.numeric",
+                "numpy._core.multiarray",
+                "numpy.core.multiarray",
+                "numpy._core.umath", "numpy.core.umath",
+                "numpy._core._multiarray_umath",
+                "numpy._core.fromnumeric",
+                "numpy.core.fromnumeric",
+                "numpy._core.shape_base",
+                "numpy.core.shape_base",
+                "numpy._core.numerictypes",
+                "numpy.core.numerictypes",
+                "numpy._core.function_base",
+                "numpy.core.function_base",
+                "numpy._core.records", "numpy.core.records",
+                "numpy._core.memmap", "numpy.core.memmap",
+                "numpy._core.defchararray",
+                "numpy.core.defchararray",
+                "numpy._core.einsumfunc",
+                "numpy.core.einsumfunc",
+                "numpy._core.overrides",
+                "numpy.core.overrides",
+                "numpy._core.arrayprint",
+                "numpy.core.arrayprint",
+                "pandas", "pandas.core",
+                "pandas.core.frame", "pandas.core.series",
+                "pandas.core.indexes",
+                "pandas.core.indexes.base", "pandas.errors",
+                "pandas._libs",
+                "pandas._libs._ujson",
+                "pandas._libs.algos",
+                "pandas._libs.arrays",
+                "pandas._libs.groupby",
+                "pandas._libs.hashing",
+                "pandas._libs.hashtable",
+                "pandas._libs.index",
+                "pandas._libs.indexing",
+                "pandas._libs.internals",
+                "pandas._libs.interval",
+                "pandas._libs.join",
+                "pandas._libs.lib",
+                "pandas._libs.missing",
+                "pandas._libs.ops",
+                "pandas._libs.ops_dispatch",
+                "pandas._libs.pandas_datetime",
+                "pandas._libs.pandas_parser",
+                "pandas._libs.parsers",
+                "pandas._libs.properties",
+                "pandas._libs.reshape",
+                "pandas._libs.sparse",
+                "pandas._libs.testing",
+                "pandas._libs.tslibs",
+                "pandas._libs._cyutility",
+                "pandas._libs.byteswap",
+                "pandas._libs.sas", "pandas._libs.tslib",
+                "pandas._libs.tslibs.base",
+                "pandas._libs.tslibs.fields",
+                "pandas._libs.tslibs.ccalendar",
+                "pandas._libs.tslibs.conversion",
+                "pandas._libs.tslibs.dtypes",
+                "pandas._libs.tslibs.nattype",
+                "pandas._libs.tslibs.np_datetime",
+                "pandas._libs.tslibs.offsets",
+                "pandas._libs.tslibs.parsing",
+                "pandas._libs.tslibs.period",
+                "pandas._libs.tslibs.strptime",
+                "pandas._libs.tslibs.timedeltas",
+                "pandas._libs.tslibs.timestamps",
+                "pandas._libs.tslibs.timezones",
+                "pandas._libs.tslibs.tzconversion",
+                "pandas._libs.tslibs.vectorized",
+                "pandas._libs.window",
+                "pandas._libs.window.aggregations",
+                "pandas._libs.window.indexers",
+                "pandas._libs.writers",
+                "zoneinfo", "tarfile", "dis", "gc", "bz2", "_bz2",
+                "lzma", "_lzma",
+                "simplejson", "simplejson.decoder",
+                "simplejson.encoder", "simplejson.scanner",
+                "pydoc", "pyarrow", "pyarrow.compute", "pyarrow.parquet", "pyarrow.ipc", "pyarrow.fs", "pyarrow.dataset", "pyarrow.types", "pyarrow.lib", "pyarrow.csv", "pyarrow.json", "pyarrow.feather", "pyarrow.flight", "pyarrow.memory", "pyarrow.error",
+                "defusedxml", "defusedxml.common",
+                "defusedxml.ElementTree",
+                "defusedxml.cElementTree",
+                "defusedxml.minidom", "defusedxml.sax",
+                "defusedxml.lxml", "six", "six.moves",
+                "urllib3", "urllib3.exceptions",
+                "urllib3.util", "urllib3.util.retry",
+                "urllib3.util.url",
+                "urllib3.util.timeout", "urllib3.fields",
+                "urllib3.filepost", "urllib3.response",
+                "urllib3.poolmanager",
+                "urllib3.connectionpool", "anyio",
+                "anyio.abc", "anyio.to_thread",
+                "anyio.from_thread",
+                "anyio.lowlevel", "csv", "unittest",
+                "unittest.mock", "unittest.case",
+                "unittest.result", "unittest.suite",
+                "unittest.loader", "unittest.runner",
+                "unittest.main", "unittest.signals",
+                "unittest.util", "unittest.async_case",
+                "encodings", "encodings.aliases",
+                "encodings.utf_8", "encodings.utf_8_sig",
+                "encodings.ascii", "encodings.latin_1",
+                "encodings.utf_16", "encodings.utf_16_le",
+                "encodings.utf_16_be", "encodings.utf_32",
+                "encodings.utf_32_le", "encodings.utf_32_be",
+                "encodings.idna", "encodings.punycode",
+                "encodings.unicode_escape",
+                "encodings.raw_unicode_escape",
+                "encodings.cp1252", "encodings.iso8859_1",
+                "encodings.charmap",
+                "scipy",
+                "scipy.optimize",
+                "scipy.stats",
+                "scipy.sparse",
+                "scipy.sparse.linalg",
+                "scipy.sparse.csgraph",
+                "scipy.linalg",
+                "scipy.signal",
+                "scipy.special",
+                "scipy.integrate",
+                "scipy.interpolate",
+                "scipy.ndimage",
+                "scipy.io",
+                "scipy.fft",
+                "scipy.spatial",
+                "scipy.cluster",
+                "scipy.cluster.vq",
+                "scipy.cluster.hierarchy",
+                "scipy.constants",
+                "scipy.misc",
+                "scipy._lib",
+                "scipy.spatial.transform",
+                "scipy.spatial.distance",
+                "numexpr",
+                "onnxruntime",
+                "onnxruntime.capi",
+                "onnxruntime.capi.onnxruntime_pybind11_state",
+                "onnxruntime.backend",
+                "onnxruntime.quantization",
+                "onnxruntime.transformers",
+                "onnxruntime.tools",
+                "onnxruntime.datasets", "multidict",
+                "multidict._multidict", "numba", "numba.core",
+                "numba.core.errors", "numba.typed",
+                "numba.types", "numba.cuda",
+                "numba.extending", "numba.objmode",
+                "numba.core.datamodel", "numba.core.types", "numba.core.extending", "numba.core.intrinsics", "numba.core.ccallback", "numba.core.typed", "numba.core.runtime", "numba.np", "numba.np.ufunc", "numba.parfors", "numba.misc", "numba.misc.special", "numba.stencils", "numba.cpython", "numba.core.typing", "numba.core.target_extension",
+                "numba.core.imputils", "numba.core.cgutils", "numba.core.errors", "numba.core.unsafe", "numba.core.unsafe.tuple", "numba.core.unsafe.ndarray", "numba.core.unsafe.bytes", "numba.core.unsafe.reflection", "numba.core.base", "numba.core.callconv", "numba.core.builtins", "numba.core.compiler", "numba.core.compiler_machinery", "numba.core.config", "numba.core.cpu", "numba.core.dispatcher", "numba.core.entrypoints", "numba.core.environment", "numba.core.event", "numba.core.folding", "numba.core.funcdesc", "numba.core.generators", "numba.core.inline_closurecall", "numba.core.interpreter", "numba.core.ir", "numba.core.ir_utils", "numba.core.llvm_passes", "numba.core.lowering", "numba.core.mviewbuf", "numba.core.names", "numba.core.numba_cloudpickle", "numba.core.options", "numba.core.overload_glue", "numba.core.postproc", "numba.core.pythonapi", "numba.core.rewrites", "numba.core.serialize", "numba.core.ssa", "numba.core.typing.typeof", "numba.core.untyped_passes", "numba.core.utils", "numba.core.validators", "numba.core.withcontexts", "numba.cuda.cudadrv", "numba.cuda.cudadrv.driver", "numba.cuda.cudadrv.error", "numba.cuda.dispatcher", "numba.cuda.compiler", "numba.cuda.intrinsics", "numba.cuda.simulator", "numba.np.arrayobj", "numba.np.arraymath", "numba.np.numpy_support", "numba.np.random", "numba.np.unsafe", "numba.typed.dictobject", "numba.typed.listobject", "numba.typed.typedobjectutils", "numba.types.abstract", "numba.types.array_type", "numba.types.common", "numba.types.function_type", "numba.types.misc", "numba.types.npytypes", "numba.types.old_scalars", "numba.types.scalars", "numba.extending.intrinsic", "numba.extending.typeof", "numba.misc.cython_support", "numba.misc.firstvalue", "numba.misc.numba_gdb", "numba.misc.quicksort", "numba.stencils.stencil", "numba.stencils.stencilparfor", "numba.cpython.builtins", "numba.cpython.complex", "numba.cpython.hashing", "numba.cpython.listobj", "numba.cpython.mathimpl", "numba.cpython.numbers", "numba.cpython.printimpl", "numba.cpython.randomimpl", "numba.cpython.setobj", "numba.cpython.slicing", "numba.cpython.tupleobj", "numba.cpython.unicode",
+                "torch", "torch.nn", "torch.nn.functional",
+                "torch.nn.modules", "torch.optim",
+                "torch.utils", "torch.utils.data",
+                "torch.cuda", "torch.backends", "torch.jit",
+                "torch.autograd", "torch.distributed",
+                "torch.amp", "torch.onnx", "torch._C",
+                "torch.types",
+                "rich", "rich.console", "rich.text", "rich.table",
+                "rich.panel", "rich.rule", "rich.tree", "rich.progress",
+                "rich.progress_bar", "rich.syntax", "rich.markdown", "rich.json",
+                "rich.columns", "rich.align", "rich.padding", "rich.style",
+                "rich.theme", "rich.themes", "rich.color", "rich.segment",
+                "rich.box", "rich.emoji", "rich.traceback", "rich.logging",
+                "rich.pretty", "rich.inspect", "rich.repr", "rich.measure",
+                "rich.protocol", "rich.markup", "rich.highlighter", "rich.live",
+                "rich.status", "rich.spinner", "rich.layout", "rich.prompt",
+                "rich.bar", "rich.abc", "rich.ansi", "rich.cells",
+                "rich.constrain", "rich.containers", "rich.control", "rich.default_styles",
+                "rich.errors", "rich.filesize", "rich.pager", "rich.region",
+                "rich.scope", "rich.screen", "rich.styled", "rich.terminal_theme",
+                "IPython", "IPython.display", "IPython.core", "IPython.core.display",
+                "IPython.core.magic", "IPython.core.interactiveshell", "IPython.terminal", "IPython.terminal.interactiveshell",
+                "IPython.utils", "IPython.lib", "IPython.extensions", "IPython.core.getipython",
+                "IPython.core.error", "winreg", "_winreg",
+                "traitlets", "traitlets.traitlets",
+                "traitlets.config",
+                "traitlets.config.configurable",
+                "traitlets.config.application",
+                "traitlets.config.loader", "traitlets.utils",
+                "traitlets.utils.bunch",
+                "traitlets.utils.importstring", "traitlets.log",
+                "mmap", "openpyxl", "openpyxl.workbook",
+                "openpyxl.workbook.workbook",
+                "openpyxl.worksheet",
+                "openpyxl.worksheet.worksheet", "openpyxl.cell",
+                "openpyxl.cell.cell", "openpyxl.styles",
+                "openpyxl.utils", "openpyxl.utils.exceptions",
+                "openpyxl.reader.excel", "openpyxl.writer.excel",
+                "openpyxl.tests", "openpyxl.tests.conftest",
+                "openpyxl._constants", "openpyxl.cell._writer", "openpyxl.cell.read_only", "openpyxl.cell.rich_text", "openpyxl.cell.text", "openpyxl.chart._3d", "openpyxl.chart", "openpyxl.chart._chart", "openpyxl.chart.area_chart", "openpyxl.chart.axis", "openpyxl.chart.bar_chart", "openpyxl.chart.bubble_chart", "openpyxl.chart.chartspace", "openpyxl.chart.data_source", "openpyxl.chart.descriptors", "openpyxl.chart.error_bar", "openpyxl.chart.label", "openpyxl.chart.layout", "openpyxl.chart.legend", "openpyxl.chart.line_chart", "openpyxl.chart.marker", "openpyxl.chart.picture", "openpyxl.chart.pie_chart", "openpyxl.chart.pivot", "openpyxl.chart.plotarea", "openpyxl.chart.print_settings", "openpyxl.chart.radar_chart", "openpyxl.chart.reader", "openpyxl.chart.reference", "openpyxl.chart.scatter_chart", "openpyxl.chart.series", "openpyxl.chart.series_factory", "openpyxl.chart.shapes", "openpyxl.chart.stock_chart", "openpyxl.chart.surface_chart", "openpyxl.chart.text", "openpyxl.chart.title", "openpyxl.chart.trendline", "openpyxl.chart.updown_bars", "openpyxl.chartsheet", "openpyxl.chartsheet.chartsheet", "openpyxl.chartsheet.custom", "openpyxl.chartsheet.properties", "openpyxl.chartsheet.protection", "openpyxl.chartsheet.publish", "openpyxl.chartsheet.relation", "openpyxl.chartsheet.views", "openpyxl.comments", "openpyxl.comments.author", "openpyxl.comments.comment_sheet", "openpyxl.comments.comments", "openpyxl.comments.shape_writer", "openpyxl.compat", "openpyxl.compat.abc", "openpyxl.compat.numbers", "openpyxl.compat.product", "openpyxl.compat.singleton", "openpyxl.compat.strings", "openpyxl.descriptors", "openpyxl.descriptors.base", "openpyxl.descriptors.container", "openpyxl.descriptors.excel", "openpyxl.descriptors.namespace", "openpyxl.descriptors.nested", "openpyxl.descriptors.sequence", "openpyxl.descriptors.serialisable", "openpyxl.descriptors.slots", "openpyxl.drawing", "openpyxl.drawing.colors", "openpyxl.drawing.connector", "openpyxl.drawing.drawing", "openpyxl.drawing.effect", "openpyxl.drawing.fill", "openpyxl.drawing.geometry", "openpyxl.drawing.graphic", "openpyxl.drawing.image", "openpyxl.drawing.line", "openpyxl.drawing.picture", "openpyxl.drawing.properties", "openpyxl.drawing.relation", "openpyxl.drawing.spreadsheet_drawing", "openpyxl.drawing.text", "openpyxl.drawing.xdr", "openpyxl.formatting", "openpyxl.formatting.formatting", "openpyxl.formatting.rule", "openpyxl.formula", "openpyxl.formula.tokenizer", "openpyxl.formula.translate", "openpyxl.packaging", "openpyxl.packaging.core", "openpyxl.packaging.custom", "openpyxl.packaging.extended", "openpyxl.packaging.interface", "openpyxl.packaging.manifest", "openpyxl.packaging.relationship", "openpyxl.packaging.workbook", "openpyxl.pivot", "openpyxl.pivot.cache", "openpyxl.pivot.fields", "openpyxl.pivot.record", "openpyxl.pivot.table", "openpyxl.reader", "openpyxl.reader.drawings", "openpyxl.reader.strings", "openpyxl.reader.workbook", "openpyxl.styles.alignment", "openpyxl.styles.borders", "openpyxl.styles.builtins", "openpyxl.styles.cell_style", "openpyxl.styles.colors", "openpyxl.styles.differential", "openpyxl.styles.fills", "openpyxl.styles.fonts", "openpyxl.styles.named_styles", "openpyxl.styles.numbers", "openpyxl.styles.protection", "openpyxl.styles.proxy", "openpyxl.styles.styleable", "openpyxl.styles.stylesheet", "openpyxl.styles.table", "openpyxl.utils.bound_dictionary", "openpyxl.utils.cell", "openpyxl.utils.dataframe", "openpyxl.utils.datetime", "openpyxl.utils.escape", "openpyxl.utils.formulas", "openpyxl.utils.indexed_list", "openpyxl.utils.inference", "openpyxl.utils.protection", "openpyxl.utils.units", "openpyxl.workbook._writer", "openpyxl.workbook.child", "openpyxl.workbook.defined_name", "openpyxl.workbook.external_link", "openpyxl.workbook.external_link.external", "openpyxl.workbook.external_reference", "openpyxl.workbook.function_group", "openpyxl.workbook.properties", "openpyxl.workbook.protection", "openpyxl.workbook.smart_tags", "openpyxl.workbook.views", "openpyxl.workbook.web", "openpyxl.worksheet._read_only", "openpyxl.worksheet._reader", "openpyxl.worksheet._write_only", "openpyxl.worksheet._writer", "openpyxl.worksheet.cell_range", "openpyxl.worksheet.cell_watch", "openpyxl.worksheet.controls", "openpyxl.worksheet.copier", "openpyxl.worksheet.custom", "openpyxl.worksheet.datavalidation", "openpyxl.worksheet.dimensions", "openpyxl.worksheet.drawing", "openpyxl.worksheet.errors", "openpyxl.worksheet.filters", "openpyxl.worksheet.formula", "openpyxl.worksheet.header_footer", "openpyxl.worksheet.hyperlink", "openpyxl.worksheet.merge", "openpyxl.worksheet.ole", "openpyxl.worksheet.page", "openpyxl.worksheet.pagebreak", "openpyxl.worksheet.picture", "openpyxl.worksheet.print_settings", "openpyxl.worksheet.properties", "openpyxl.worksheet.protection", "openpyxl.worksheet.related", "openpyxl.worksheet.scenario", "openpyxl.worksheet.smart_tag", "openpyxl.worksheet.table", "openpyxl.worksheet.views", "openpyxl.writer", "openpyxl.writer.theme", "openpyxl.xml", "openpyxl.xml.constants", "openpyxl.xml.functions",
+                "IPython.core.formatters", "IPython.core.display_functions", "IPython.core.displaypub", "IPython.core.magic_arguments",
+                "IPython.core.magics", "IPython.core.magics.basic", "IPython.core.magics.code", "IPython.core.magics.display",
+                "IPython.core.magics.execution", "IPython.core.magics.extension", "IPython.core.magics.history", "IPython.core.magics.logging",
+                "IPython.core.magics.namespace", "IPython.core.magics.osm", "IPython.core.magics.packaging", "IPython.core.magics.pylab",
+                "IPython.core.magics.script", "IPython.core.magics.auto", "IPython.core.alias", "IPython.core.application",
+                "IPython.core.autocall", "IPython.core.builtin_trap", "IPython.core.compilerop", "IPython.core.completer",
+                "IPython.core.crashhandler", "IPython.core.debugger", "IPython.core.display_trap", "IPython.core.events",
+                "IPython.core.excolors", "IPython.core.extensions", "IPython.core.getipython", "IPython.core.history",
+                "IPython.core.hooks", "IPython.core.inputtransformer2", "IPython.core.interactiveshell", "IPython.core.latex_symbols",
+                "IPython.core.logger", "IPython.core.macro", "IPython.core.magic", "IPython.core.mimebundle",
+                "IPython.core.module_paths", "IPython.core.oinspect", "IPython.core.page", "IPython.core.payload",
+                "IPython.core.prefilter", "IPython.core.profiledir", "IPython.core.prompts", "IPython.core.pylabtools",
+                "IPython.core.release", "IPython.core.run", "IPython.core.shellapp", "IPython.core.splitinput",
+                "IPython.core.ultratb", "IPython.core.usage", "IPython.core.wildcard", "IPython.terminal.embed",
+                "IPython.terminal.ipapp", "IPython.terminal.pt_inputhooks", "IPython.terminal.shortcuts", "IPython.terminal.debugger",
+                "IPython.utils.coloransi", "IPython.utils.colorable", "IPython.utils.contexts", "IPython.utils.data",
+                "IPython.utils.decorators", "IPython.utils.dir2", "IPython.utils.encoding", "IPython.utils.frame",
+                "IPython.utils.generics", "IPython.utils.get_py3x", "IPython.utils.io", "IPython.utils.ipstruct",
+                "IPython.utils.jsonutil", "IPython.utils.module_paths", "IPython.utils.openpy", "IPython.utils.path",
+                "IPython.utils.pickleshare", "IPython.utils.process", "IPython.utils.py3compat", "IPython.utils.shimmodule",
+                "IPython.utils.strdispatch", "IPython.utils.sysinfo", "IPython.utils.tempdir", "IPython.utils.terminal",
+                "IPython.utils.text", "IPython.utils.timing", "IPython.utils.tokenutil", "IPython.utils.traitlets",
+                "IPython.utils.ulinecache", "IPython.utils.unsafe_getattr", "IPython.utils.wildcard", "IPython.lib.backgroundjobs",
+                "IPython.lib.clipboard", "IPython.lib.deepreload", "IPython.lib.demo", "IPython.lib.display",
+                "IPython.lib.editorhooks", "IPython.lib.guisupport", "IPython.lib.inputhook", "IPython.lib.irunner",
+                "IPython.lib.lexers", "IPython.lib.pretty", "IPython.lib.security", "IPython.extensions.autoreload",
+                "IPython.extensions.deduperreload", "IPython.extensions.storemagic", "IPython.testing", "IPython.testing.decorators",
+                "IPython.testing.globalipapp", "IPython.testing.iptestcontroller", "IPython.testing.tools", "IPython.external",
+                "IPython.sphinxext", "IPython.sphinxext.custom_doctypes"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -30936,6 +31367,9 @@ class Compiler:
                 names = [a.name for a in sub.names]
             elif not sub.level and sub.module:
                 names = [sub.module]
+            if any(n.split(".")[0] in self.exclude_modules
+                   for n in names):
+                return True
             return bool(names) and not all(
                 n in SHIM_MODULES or n in SHIM_SOURCES
                 or n in self.modules
@@ -31150,6 +31584,16 @@ class Compiler:
                             f"{target}.{alias.name} is not in the pyaot "
                             f"{target} shim (supported: "
                             f"{', '.join(sorted(supported))})", stmt)
+                elif any(isinstance(st, (ast.FunctionDef,
+                                         ast.AsyncFunctionDef,
+                                         ast.ClassDef))
+                         and st.name == alias.name
+                         for st in self.modules[target].tree.body):
+                    # A class/function defined in the target wins
+                    # over a same-name from-import there (e.g.
+                    # traitlets.Any the trait class vs the
+                    # typing.Any its shim imports for annotations).
+                    pass
                 elif alias.name in self.modules[target].from_imports:
                     # re-exported name: from pkg import name where
                     # pkg/__init__ did from .mod import name
@@ -33918,10 +34362,6 @@ class Compiler:
         if base in ("foreign", "any"):
             return  # dynamic __setitem__ at runtime
         if is_class(base):
-            if isinstance(target.slice, ast.Slice):
-                raise CompileError(
-                    "slice assignment on a class instance is not "
-                    "supported in pyaot (no slice type)", node)
             if self.dunder(base, "__setitem__")[1] is None:
                 raise CompileError(
                     f"cannot assign items on {base} (define __setitem__ "
@@ -34670,6 +35110,19 @@ class Compiler:
         return self._st(self._expr_type(node, scope))
 
     def _expr_type(self, node, scope):
+        if getattr(node, "_pyaot_kw_splat", False):
+            # Still walk the generated expression so names in
+            # it are typed; the bound value itself is Any
+            # (see map_call_args._splat).
+            if isinstance(node, ast.IfExp):
+                self.expr_type(node.test, scope)
+                self.expr_type(node.body, scope)
+                if not getattr(node, "_pyaot_splat_default", None):
+                    self.expr_type(node.orelse, scope)
+            elif isinstance(node, ast.Subscript):
+                self.expr_type(node.value, scope)
+                self.expr_type(node.slice, scope)
+            return "foreign" if self.ffi else "any"
         # Fast path for the most frequent nodes, which sit far down the
         # isinstance chain below.
         cls = node.__class__
@@ -35257,6 +35710,43 @@ class Compiler:
         is a **dict node or None.
         """
         params = fn.params[1:] if skip_self else list(fn.params)
+
+        def _splat(n, param):
+            # A parameter bound from a **mapping / *args splat:
+            # the mapping's value type is not the parameter's
+            # type (a dict[str, int] splatted into
+            # f(a: Any = None, b: int) must bind a=None, not
+            # the int 0 that promote(int, none) would produce).
+            # Mark the generated node so it is typed Any and
+            # converted to the parameter type at the call,
+            # and so inference does not widen the parameter
+            # from the mapping's value type.
+            n._pyaot_kw_splat = True
+            if isinstance(n, ast.IfExp) and param in fn.defaults \
+                    and ast.dump(n.orelse) == \
+                    ast.dump(fn.defaults[param]):
+                # The default was evaluated in the defining
+                # module; re-evaluating its expression in the
+                # caller resolves module globals (e.g.
+                # tarfile.DEFAULT_FORMAT) in the wrong module
+                # and re-creates mutable defaults.  Codegen
+                # reads the precomputed g_default_* instead.
+                n._pyaot_splat_default = (fn, param)
+            # Combined *args/**kwargs forwarding nests the
+            # kwargs/default fallback as the orelse IfExp;
+            # it needs the same Any typing (else an absent
+            # Any=None parameter again garbles to 0).
+            inner = n.orelse if isinstance(n, ast.IfExp) else None
+            while isinstance(inner, ast.IfExp):
+                inner._pyaot_kw_splat = True
+                if param in fn.defaults and \
+                        ast.dump(inner.orelse) == \
+                        ast.dump(fn.defaults[param]):
+                    inner._pyaot_splat_default = (fn, param)
+                    break
+                inner = inner.orelse
+            return n
+
         assigned = {}
         vararg_nodes = []
         vararg_starred = None
@@ -35394,7 +35884,7 @@ class Compiler:
                                 "starred", inner.id,
                                 len(required), len(remaining),
                                 fn.name)
-                        assigned[param] = sub
+                        assigned[param] = _splat(sub, param)
                     pos = len(params)
                 else:
                     raise CompileError(
@@ -35473,7 +35963,7 @@ class Compiler:
                                 sub._pyaot_forward_check = (
                                     "kwarg_required", src, param,
                                     fn.name)
-                            assigned[param] = sub
+                            assigned[param] = _splat(sub, param)
                         named = tuple(params + list(fn.kwonly))
                         # Iterate keys, not .items(): unpacking
                         # Any tuples in a comprehension target
@@ -35546,7 +36036,7 @@ class Compiler:
                             sub._pyaot_forward_check = (
                                 "kwarg_required", src, param,
                                 fn.name)
-                        assigned[param] = sub
+                        assigned[param] = _splat(sub, param)
                 elif isinstance(kw.value, ast.Name):
                     # Runtime forwarding: fn(**kwargs) where fn
                     # takes fixed parameters.  Unassigned
@@ -35585,7 +36075,7 @@ class Compiler:
                                 tuple(params + list(fn.kwonly)),
                                 fn.name, prev)
                             first = False
-                        assigned[param] = sub
+                        assigned[param] = _splat(sub, param)
                 else:
                     # **expr to fixed parameters, e.g.
                     # model_construct(**filter_none(tool_calls=...)
@@ -35612,7 +36102,7 @@ class Compiler:
                                 body=sub,
                                 orelse=_copy.deepcopy(
                                     fn.defaults[param])), node)
-                        assigned[param] = sub
+                        assigned[param] = _splat(sub, param)
             elif kw.arg in params or kw.arg in fn.kwonly:
                 if kw.arg in assigned:
                     pass
@@ -35638,6 +36128,23 @@ class Compiler:
         for param, arg in assigned.items():
             self._record_json_loads(arg, fn.param_types.get(param), scope)
             t = self.expr_type(arg, scope)
+            if getattr(arg, "_pyaot_kw_splat", False):
+                # Bound from a **mapping/*args splat: the
+                # parameter type comes from its annotation,
+                # default, body, or direct call sites, not
+                # from the mapping's value type.  An
+                # unannotated parameter with only a None (or
+                # no) default would otherwise stay typed
+                # none/unknown and reject the splatted
+                # value at the call; widen it to Any.
+                if param not in annotated and \
+                        fn.param_types.get(param) in \
+                        ("unknown", "none", None):
+                    self.set_type(
+                        fn.param_types, param,
+                        "foreign" if self.ffi else "any",
+                        node, what="parameter")
+                continue
             if param in annotated:
                 existing = fn.param_types.get(param)
                 if existing and "unknown" not in existing \
@@ -38459,7 +38966,7 @@ class Compiler:
             pass
         if name == "list":
             if len(args) == 0:
-                return make_list("unknown")
+                return make_list("any")
             if len(args) == 1:
                 if isinstance(args[0], ast.GeneratorExp):
                     self.infer_generators(args[0].generators, scope, node)
@@ -38490,7 +38997,7 @@ class Compiler:
             pass
         if name in ("set", "frozenset"):
             if len(args) == 0:
-                return make_set("unknown")
+                return make_set("any")
             if len(args) == 1:
                 t = self.expr_type(args[0], scope)
                 if t == "any":
@@ -38526,7 +39033,7 @@ class Compiler:
             pass
         if name == "dict":
             if len(args) == 0:
-                return make_dict("unknown")
+                return make_dict("any", "any")
             if len(args) == 1:
                 t = self.expr_type(args[0], scope)
                 if t == "foreign":
@@ -39003,8 +39510,15 @@ class CodeGenerator:
                     if self.c.is_subclass(info.key, key)]
             if not tids:
                 tids = [str(self.c.classes[key].tid)]
-            return (f"class:{','.join(tids)}:"
+            desc = (f"class:{','.join(tids)}:"
                     f"{self.c.classes[key].name}")
+            kind = self._builtin_base_kind(self.c.classes[key])
+            if kind is not None:
+                # Builtin-backed (TypedDict etc.): a plain container
+                # Any converting to this class wraps into an
+                # instance of own tid at runtime.
+                desc += f"|{kind}|{self.c.classes[key].tid}"
+            return desc
         return None
 
     def _gen_code(self, scope):
@@ -39016,6 +39530,40 @@ class CodeGenerator:
                 and scope.function.is_lazy:
             return "_pyaot_gen"
         return "NULL"
+
+    def _builtin_base_kind(self, info):
+        """'dict'/'list'/'str'/'set'/'int'/'tuple' if info is a
+        builtin-backed class (TypedDict, class D(dict), ...), whose
+        instances are {_tid, _data} wrappers; else None."""
+        if info is None or info.enum_kind:
+            return None
+        cache = getattr(self, "_builtin_base_kind_cache", None)
+        if cache is None:
+            cache = self._builtin_base_kind_cache = {}
+        if info.key in cache:
+            return cache[info.key]
+        result = None
+        for h in self.c.class_hierarchy(info.key):
+            if h.module.name == "_pyaot_builtin_bases" and h.name in (
+                    "_DictBase", "_ListBase", "_StrBase", "_SetBase",
+                    "_IntBase", "_TupleBase"):
+                result = h.name[1:-4].lower()
+                break
+        cache[info.key] = result
+        return result
+
+    def _wrap_builtin_base(self, code, from_t, info, kind):
+        """C code wrapping a plain container value in an instance
+        of builtin-backed class info (alloc + _data store)."""
+        field_t = self.c.all_fields(info.key).get("_data")
+        if field_t is None or "_data" not in self.field_slots:
+            return None
+        tmp = self.temp("wrap")
+        data = self.cast(code, from_t, field_t)
+        return (f"({{ struct {info.struct_name} *{tmp} = "
+                f"alloc_{info.module.prefix}_{info.name}(); "
+                f"{self.field_ref(tmp, '_data', field_t)} = {data}; "
+                f"{tmp}; }})")
 
     def cast(self, code, from_t, to_t):
         if not self.c.ffi:
@@ -39091,6 +39639,36 @@ class CodeGenerator:
             result = f"py_any_to_slot({code}, {c_escape(desc)}).{field}"
             if field == "p":
                 result = f"({c_type(to_t)}){result}"
+            if is_class(to_t):
+                # Any holding a plain container (e.g. a dict literal
+                # element of list[Point], or json.loads output
+                # assigned to a TypedDict slot) wraps into the
+                # builtin-backed instance instead of failing the
+                # instance check.
+                _info = self.c.classes.get(class_key(to_t))
+                _kind = self._builtin_base_kind(_info)
+                if _kind is not None:
+                    _tag = {"dict": "PY_ANY_DICT",
+                            "list": "PY_ANY_LIST",
+                            "set": "PY_ANY_SET",
+                            "tuple": "PY_ANY_TUPLE",
+                            "str": "PY_ANY_STR",
+                            "int": "PY_ANY_INT"}[_kind]
+                    _tmp = self.temp("anywrap")
+                    _field_t = self.c.all_fields(
+                        _info.key).get("_data")
+                    _wrapped = self._wrap_builtin_base(
+                        _tmp, "any", _info, _kind) \
+                        if _field_t is not None else None
+                    if _wrapped is not None:
+                        _cond = f"{_tmp}->tag == {_tag}"
+                        if _kind == "int":
+                            _cond += f" || {_tmp}->tag == PY_ANY_BOOL"
+                        return (f"({{ PyAny *{_tmp} = "
+                                f"py_any_or_none({code}); "
+                                f"({_cond}) ? {_wrapped} : "
+                                f"({c_type(to_t)})py_any_to_slot("
+                                f"{_tmp}, {c_escape(desc)}).p; }})")
             return result
         if from_t != to_t and to_t not in (None, "unknown") \
                 and from_t not in (None, "unknown", "none", "notimpl") \
@@ -39151,6 +39729,67 @@ class CodeGenerator:
             return "0"
         if from_t == to_t or to_t in (None, "unknown") or from_t == "unknown":
             return code
+        # Builtin-backed class (TypedDict / class D(dict) / ...):
+        # instances are {_tid, _data} wrappers, so a plain container
+        # assigned to a slot annotated with the class (the normal
+        # TypedDict literal form `p: Point = {"x": 1}`) must be
+        # wrapped, not stored raw -- the raw Dict* in a class slot
+        # segfaulted on first use.  Conversely a class instance
+        # assigned to a plain container slot unwraps to _data.
+        # The container is converted to the _data field type first
+        # (element-wise copy when layouts differ, like other
+        # container conversions; aliasing is not preserved then).
+        _base_kind = None
+        _base_info = None
+        for _t in (to_t, from_t):
+            if is_class(_t):
+                _info = self.c.classes.get(class_key(_t))
+                if _info is not None and not _info.enum_kind:
+                    for _h in self.c.class_hierarchy(_info.key):
+                        if _h.module.name == "_pyaot_builtin_bases" \
+                                and _h.name in ("_DictBase", "_ListBase",
+                                                "_StrBase", "_SetBase",
+                                                "_IntBase", "_TupleBase"):
+                            _base_kind = _h.name[1:-4].lower()
+                            _base_info = _info
+                            break
+                if _base_kind is not None:
+                    break
+        if _base_kind is not None and "_data" in self.field_slots:
+            _field_t = self.c.all_fields(_base_info.key).get("_data")
+            _matches = (
+                (_base_kind == "dict" and is_dict(from_t))
+                or (_base_kind == "list" and is_list(from_t))
+                or (_base_kind == "set" and is_set(from_t))
+                or (_base_kind == "tuple" and is_tuple(from_t))
+                or (_base_kind == "str" and from_t == "str")
+                or (_base_kind == "int" and from_t in ("int", "bool")))
+            if is_class(to_t) and not is_class(from_t) and _matches \
+                    and _field_t is not None:
+                _tmp = self.temp("wrap")
+                _data = self.cast(code, from_t, _field_t)
+                return (
+                    f"({{ struct {_base_info.struct_name} *{_tmp} = "
+                    f"alloc_{_base_info.module.prefix}_"
+                    f"{_base_info.name}(); "
+                    f"{self.field_ref(_tmp, '_data', _field_t)} = "
+                    f"{_data}; {_tmp}; }})")
+            _to_matches = (
+                (_base_kind == "dict" and is_dict(to_t))
+                or (_base_kind == "list" and is_list(to_t))
+                or (_base_kind == "set" and is_set(to_t))
+                or (_base_kind == "tuple" and is_tuple(to_t))
+                or (_base_kind == "str" and to_t == "str")
+                or (_base_kind == "int" and to_t in ("int", "bool",
+                                                     "float")))
+            if is_class(from_t) and not is_class(to_t) and _to_matches \
+                    and _field_t is not None:
+                _tmp = self.temp("unwrap")
+                _obj = (f"({{ {c_type(from_t)} {_tmp} = ({code}); "
+                        f"{_tmp} ? "
+                        f"{self.field_ref(_tmp, '_data', _field_t)} : "
+                        f"{c_zero(_field_t)}; }})")
+                return self.cast(_obj, _field_t, to_t)
         if is_class(to_t) and (is_class(from_t) or from_t == "void *"):
             return f"({c_type(to_t)})({code})"
         if (is_class(to_t) or is_list(to_t) or is_dict(to_t)
@@ -40817,9 +41456,36 @@ class CodeGenerator:
                         '"str;any"); '
                         + (_ann_items + "; " if _ann_items else "")
                         + 'return _d; }')
+                    _cls_doc = ast.get_docstring(info.node) \
+                        if info.node is not None else None
+                    _cls_mod = info.module.name \
+                        if info.module is not None else "__main__"
+                    for _meta_name, _meta_val in (
+                            ("__doc__", _cls_doc),
+                            ("__module__", _cls_mod),
+                            ("__qualname__", info.name)):
+                        _meta_code = (
+                            f"py_any_strval({c_escape(_meta_val)})"
+                            if _meta_val is not None
+                            else "py_any_none()")
+                        L.append(
+                            f'        if (strcmp(_name, '
+                            f'"{_meta_name}") == 0) '
+                            f'return {_meta_code};')
                     _dict_parts = [
                         'PyAny *_d = py_any_container(PY_ANY_DICT, '
-                        'py_dict_new_kind(2), "str;any")']
+                        'py_dict_new_kind(2), "str;any")',
+                        'py_any_setitem(_d, '
+                        'py_any_strval("__module__"), '
+                        f'py_any_strval({c_escape(_cls_mod)}))',
+                        'py_any_setitem(_d, '
+                        'py_any_strval("__qualname__"), '
+                        f'py_any_strval({c_escape(info.name)}))',
+                        'py_any_setitem(_d, '
+                        'py_any_strval("__doc__"), '
+                        + (f'py_any_strval({c_escape(_cls_doc)})'
+                           if _cls_doc is not None
+                           else 'py_any_none()') + ')']
                     if _ann_items:
                         _dict_parts.append(
                             '{ PyAny *_a = py_any_container('
@@ -40839,6 +41505,47 @@ class CodeGenerator:
                             f"py_any_setitem(_d, "
                             f"py_any_strval({c_escape(_vn)}), "
                             f"{_val})")
+                    # Own methods in class __dict__ (CPython
+                    # semantics: not inherited ones), so runtime
+                    # discovery (unittest loader, dir-like walks
+                    # over __mro__) can find them.  Plain methods
+                    # are the unbound function, staticmethods the
+                    # plain function, classmethods a bound method
+                    # on a dummy instance carrying the tid (as in
+                    # the class-object getattr below); properties
+                    # have no standalone descriptor object and are
+                    # omitted.
+                    for _mn, _m in info.methods.items():
+                        if _mn.startswith("__pyaot_") or \
+                                _m.is_property:
+                            continue
+                        if _m.is_static:
+                            _mv = self.function_any_code(
+                                _m, f"anytramp_method_{_m.c_name}",
+                                _mn)
+                        elif _m.is_classmethod:
+                            _mv = None
+                            _dict_parts.append(
+                                "{ struct "
+                                f"{info.struct_name} *_dummy = "
+                                f"(struct {info.struct_name} *)"
+                                "calloc(1, sizeof(struct "
+                                f"{info.struct_name})); "
+                                f"_dummy->_tid = {info.tid}; "
+                                "py_any_setitem(_d, "
+                                f"py_any_strval({c_escape(_mn)}), "
+                                "py_any_bound_method(_dummy, "
+                                f"{c_escape(_mn)})); }}")
+                            continue
+                        else:
+                            _mv = self.function_any_code(
+                                _m,
+                                f"anytramp_unbound_{_m.c_name}",
+                                _mn)
+                        _dict_parts.append(
+                            f"py_any_setitem(_d, "
+                            f"py_any_strval({c_escape(_mn)}), "
+                            f"{_mv})")
                     L.append(
                         '        if (strcmp(_name, "__dict__") '
                         '== 0) { ' + "; ".join(_dict_parts)
@@ -40891,25 +41598,27 @@ class CodeGenerator:
                             _defining, impl = c.find_method(
                                 info.key, mname)
                             if impl.is_static:
+                                _fv = self.function_any_code(
+                                    impl,
+                                    f"anytramp_method_{impl.c_name}",
+                                    mname)
                                 L.append(
                                     f"        if (strcmp(_name, "
                                     f"{c_escape(mname)}) == 0) "
-                                    f"return py_any_function("
-                                    f"(void *)anytramp_method_"
-                                    f"{impl.c_name}, "
-                                    f"{c_escape(mname)});")
+                                    f"return {_fv};")
                             elif not impl.is_classmethod:
                                 # Plain method on the class object:
                                 # the unbound function (CPython);
                                 # self is passed explicitly, e.g.
                                 # partialmethod(request, "GET").
+                                _fv = self.function_any_code(
+                                    impl,
+                                    f"anytramp_unbound_{impl.c_name}",
+                                    mname)
                                 L.append(
                                     f"        if (strcmp(_name, "
                                     f"{c_escape(mname)}) == 0) "
-                                    f"return py_any_function("
-                                    f"(void *)anytramp_unbound_"
-                                    f"{impl.c_name}, "
-                                    f"{c_escape(mname)});")
+                                    f"return {_fv};")
                             else:
                                 L.append(
                                     f"        if (strcmp(_name, "
@@ -46105,6 +46814,14 @@ class CodeGenerator:
                         f"{stop}, {step}, {has_start}, {has_stop}, "
                         f"{has_step}, {self.cast(code, t, 'any')});")
                     return
+                if is_class(bt):
+                    idx_c, idx_t = self.gen_expr(target.slice, scope)
+                    call = self.dunder_call_code(
+                        base, bt, "__setitem__", [idx_c, code],
+                        [idx_t, t], "void", None, node,
+                        what="item assignment")
+                    self.emit(indent, f"{call};")
+                    return
                 if not is_list(bt):
                     self.emit(indent, f"(void)({base}); (void)({code});")
                     return
@@ -46640,7 +47357,10 @@ class CodeGenerator:
             elem_t = list_elem_type(t) if is_list(t) else set_elem_type(t)
             if elem_t in ("int", "float", "bool", "str", "unknown"):
                 fn = "py_list_to_str" if is_list(t) else "py_set_to_str"
-                return f"{fn}({code}, {dict_kind(elem_t)})"
+                # unknown = bare list/set annotation: elements cross
+                # as Any, stored in p (kind 7).
+                kind = 7 if elem_t == "unknown" else dict_kind(elem_t)
+                return f"{fn}({code}, {kind})"
             tmp, idx, out = (self.temp("list"), self.temp("i"),
                              self.temp("out"))
             self.extra_decl(f"List *{tmp};")
@@ -46682,8 +47402,8 @@ class CodeGenerator:
             value_t = dict_value_type(t)
             if value_t in ("int", "float", "bool", "str", "unknown") \
                     and not is_class(dict_key_type(t)):
-                return (f"py_dict_to_str({code}, "
-                        f"{dict_kind(value_t)})")
+                kind = 7 if value_t == "unknown" else dict_kind(value_t)
+                return f"py_dict_to_str({code}, {kind})"
             tmp, idx, out = (self.temp("dict"), self.temp("i"),
                              self.temp("out"))
             self.extra_decl(f"Dict *{tmp};")
@@ -47842,6 +48562,28 @@ class CodeGenerator:
     def gen_expr(self, node, scope):
         """Return (C code, type)."""
         c = self.c
+        if getattr(node, "_pyaot_kw_splat", False) and \
+                not isinstance(node, ast.IfExp):
+            # Required parameter bound from a splat subscript:
+            # widen to Any so the call converts (and checks)
+            # it against the parameter type, instead of
+            # trusting the mapping's value type.
+            node._pyaot_kw_splat = False
+            try:
+                code, t = self.gen_expr(node, scope)
+            finally:
+                node._pyaot_kw_splat = True
+            result_t = "foreign" if c.ffi else "any"
+            return self.cast(code, t, result_t), result_t
+        if isinstance(node, ast.Slice):
+            def _bound(part):
+                if part is None:
+                    return "NULL"
+                pc, pt = self.gen_expr(part, scope)
+                return self.cast(pc, pt, "any")
+            return (f"py_any_sliceval({_bound(node.lower)}, "
+                    f"{_bound(node.upper)}, "
+                    f"{_bound(node.step)})"), "any"
         if isinstance(node, ast.Constant):
             v = node.value
             if isinstance(v, bool):
@@ -48762,8 +49504,19 @@ class CodeGenerator:
         if isinstance(node, ast.IfExp):
             tc, tt = self.gen_expr(node.test, scope)
             bc, bt = self.gen_expr(node.body, scope)
-            oc, ot = self.gen_expr(node.orelse, scope)
-            result_t = c.promote_type(bt, ot) or "any"
+            _sd = getattr(node, "_pyaot_splat_default", None)
+            if _sd is not None:
+                _fn, _param = _sd
+                oc = f"g_default_{_fn.c_name}_{_param}"
+                ot = _fn.param_types.get(_param, "any")
+                if ot == "unknown":
+                    ot = "any"
+            else:
+                oc, ot = self.gen_expr(node.orelse, scope)
+            if getattr(node, "_pyaot_kw_splat", False):
+                result_t = "foreign" if c.ffi else "any"
+            else:
+                result_t = c.promote_type(bt, ot) or "any"
             return (f"({self.truthy(tc, tt)} ? {self.cast(bc, bt, result_t)} "
                     f": {self.cast(oc, ot, result_t)})"), result_t
         if isinstance(node, ast.List):
@@ -48961,6 +49714,14 @@ class CodeGenerator:
                 return (f"py_any_getitem({base}, "
                         f"{self.cast(ic, it, 'any')})"), "any"
             if isinstance(node.slice, ast.Slice):
+                if is_class(bt) and c.find_method(
+                        class_key(bt), "__getitem__")[1] is not None:
+                    idx_c, idx_t = self.gen_expr(node.slice, scope)
+                    result_t = c.expr_type(node, scope)
+                    return (self.dunder_call_code(
+                        base, bt, "__getitem__", [idx_c], [idx_t],
+                        result_t, None, node, what="indexing"),
+                        result_t)
                 sl = node.slice
                 def bound(part):
                     if part is None:
@@ -49181,11 +49942,15 @@ class CodeGenerator:
     def gen_call_hash(self, code, t, node):
         if t == "foreign":
             return f"pyffi_hash({code})", "int"
-        if is_class(t) and self.c.find_method(
-                class_key(t), "__hash__")[1] is not None:
-            return (f"py_hash_int("
-                    f"{self.method_call_code(code, t, '__hash__', None)})",
-                    "int")
+        if is_class(t):
+            _defining, _m = self.c.find_method(
+                class_key(t), "__hash__")
+            if _m is not None:
+                _call = self.method_call_code(
+                    code, t, "__hash__", None)
+                return (f"py_hash_int("
+                        f"{self.cast(_call, _m.return_type, 'int')})",
+                        "int")
         if t in ("int", "bool"):
             return f"py_hash_int({code})", "int"
         if t == "float":
@@ -49262,7 +50027,14 @@ class CodeGenerator:
             module_name = "__main__"
         qualname = display_name
         if fn.owner_class:
-            qualname = fn.owner_class + "." + display_name
+            # owner_class is the class key "<module>.<qualname>";
+            # the module part may use the internal name ("main"
+            # for __main__), so strip by component count.
+            parts = fn.owner_class.split(".")
+            n_mod = len(module_name.split("."))
+            owner = ".".join(parts[n_mod:]) \
+                if len(parts) > n_mod else parts[-1]
+            qualname = owner + "." + display_name
         spec, markers = self._function_params_spec(fn)
         code = (f"py_any_function_meta((void *){tramp_name}, "
                 f"{c_escape(display_name)}, "
@@ -49274,6 +50046,12 @@ class CodeGenerator:
             code = (f"py_any_attrs_set({code}, "
                     f"{c_escape('__pyaot_marker:' + param)}, "
                     f"{expr_code})")
+        if fn.node is not None and getattr(fn.node, "returns",
+                                           None) is not None:
+            code = (f"py_any_attrs_set({code}, "
+                    f"{c_escape('__pyaot_return__')}, "
+                    f"py_any_strval("
+                    f"{c_escape(ast.unparse(fn.node.returns))}))")
         return code
 
     def _function_params_spec(self, fn):
@@ -50018,11 +50796,15 @@ class CodeGenerator:
             code, t = self.gen_expr(node.args[0], scope)
             if t == "any":
                 return f"py_any_hash({code})", "int"
-            if is_class(t) and c.find_method(
-                    class_key(t), "__hash__")[1] is not None:
-                return (f"py_hash_int("
-                        f"{self.method_call_code(code, t, '__hash__', None)})",
-                        "int")
+            if is_class(t):
+                _defining, _m = c.find_method(
+                    class_key(t), "__hash__")
+                if _m is not None:
+                    _call = self.method_call_code(
+                        code, t, "__hash__", None)
+                    return (f"py_hash_int("
+                            f"{self.cast(_call, _m.return_type, 'int')})",
+                            "int")
             if t in ("int", "bool"):
                 return f"py_hash_int({code})", "int"
             if t == "float":
@@ -55417,6 +56199,9 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         raise CompileError(
             "--prewarm-code needs --ffi/--bundle/--static-python "
             "(the snippet runs in the embedded CPython)")
+    exclude_modules = tuple(exclude_modules) + tuple(
+        m for m in bundle_exclude
+        if m not in exclude_modules)
     if ffi_only:
         c_source = ffi_only_c_source(
             source, filename=input_path,
