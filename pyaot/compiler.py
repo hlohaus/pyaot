@@ -7054,6 +7054,7 @@ struct PyAny {
 #define PY_ANY_MODULE 28       /* p = Dict* namespace, s = name */
 #define PY_ANY_SLICE 29        /* p = List* of 3 PyAny* start/stop/step */
 #define PY_ANY_UUID 30         /* s = canonical uuid string */
+#define PY_ANY_STATICMETHOD 31 /* p = wrapped callable PyAny* */
 static PYAOT_UNUSED const char *const *py_any_class_names = NULL;
 static PYAOT_UNUSED const char *const *py_any_class_bases = NULL;
 static PYAOT_UNUSED const int *py_any_class_has_dict = NULL;
@@ -7391,6 +7392,7 @@ static PYAOT_UNUSED const char *py_any_type_name(PyAny *a) {
                a->i == 3 ? "coroutine" :
                a->i == 1 ? "generator" : "list_iterator";
     case PY_ANY_FUNCTION: return "function";
+    case PY_ANY_STATICMETHOD: return "staticmethod";
     case PY_ANY_BOUND_BUILTIN: case PY_ANY_BOUND_METHOD:
         return "builtin_function_or_method";
     case PY_ANY_JSONCODEC:
@@ -8750,6 +8752,8 @@ static PYAOT_UNUSED int py_any_isinstance_builtin(PyAny *a,
         return a->tag == PY_ANY_TYPEOBJ || a->tag == PY_ANY_CLASSOBJ;
     if (strcmp(name, "NoneType") == 0) return a->tag == PY_ANY_NONE;
     if (strcmp(name, "slice") == 0) return a->tag == PY_ANY_SLICE;
+    if (strcmp(name, "staticmethod") == 0)
+        return a->tag == PY_ANY_STATICMETHOD;
     if (strcmp(name, "UUID") == 0) return a->tag == PY_ANY_UUID;
     if (strcmp(name, "struct_time") == 0)
         return (a->tag == PY_ANY_TUPLE || a->tag == PY_ANY_LIST)
@@ -10043,6 +10047,16 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
         }
         if (strcmp(name, "__self__") == 0)
             return py_any_or_none((PyAny *)a->p);
+        break;
+    }
+    case PY_ANY_STATICMETHOD: {
+        if (strcmp(name, "__func__") == 0 ||
+                strcmp(name, "__wrapped__") == 0)
+            return py_any_or_none((PyAny *)a->p);
+        int found6 = 0;
+        PyAny *r = py_any_getattr_opt((PyAny *)a->p, name,
+                                      &found6);
+        if (found6) return r;
         break;
     }
     case PY_ANY_FUNCTION:
@@ -11426,6 +11440,8 @@ static PYAOT_UNUSED PyAny *py_any_call(PyAny *fn, List *args, Dict *kwargs) {
                                                          kwargs));
         return py_any_or_none(tramp(args, kwargs));
     }
+    case PY_ANY_STATICMETHOD:
+        return py_any_call((PyAny *)fn->p, args, kwargs);
     case PY_ANY_BOUND_DYN: {
         List *a2 = py_list_new();
         py_list_append_p(a2, fn->p);
@@ -11474,6 +11490,7 @@ static PYAOT_UNUSED int py_any_callable(PyAny *a) {
     if (a->tag == PY_ANY_FUNCTION || a->tag == PY_ANY_CLASSOBJ ||
             a->tag == PY_ANY_TYPEOBJ || a->tag == PY_ANY_BOUND_BUILTIN ||
             a->tag == PY_ANY_BOUND_METHOD ||
+            a->tag == PY_ANY_STATICMETHOD ||
             a->tag == PY_ANY_BOUND_DYN)
         return 1;
     if (a->tag == PY_ANY_CLASS) {
@@ -11825,6 +11842,8 @@ static PYAOT_UNUSED PyAny *py_dynclass_bind(PyAny *value,
                                             PyAny *cls,
                                             const char *name) {
     value = py_any_or_none(value);
+    if (value->tag == PY_ANY_STATICMETHOD)
+        return py_any_or_none((PyAny *)value->p);
     if (value->tag == PY_ANY_FUNCTION ||
             (value->tag == PY_ANY_FOREIGN &&
              py_any_foreign_callable_hook &&
@@ -13343,6 +13362,8 @@ static PYAOT_UNUSED void py_thread_wait_nondaemon(void) {
 static PYAOT_UNUSED PyAny *py_any_maybe_descriptor_get(
         PyAny *val, void *obj, const char *type_name) {
     val = py_any_or_none(val);
+    if (val->tag == PY_ANY_STATICMETHOD)
+        return py_any_or_none((PyAny *)val->p);
     if (val->tag == PY_ANY_FUNCTION && obj)
         /* Plain function stored in a class variable (decorator-
            assigned method): descriptor protocol binds it. */
@@ -13769,12 +13790,15 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_fn(const char *name,
     if (strcmp(name, "staticmethod") == 0) {
         /* staticmethod(fn) as a value (e.g. assigned to a class
            attribute after the class body: Model.__all__ =
-           staticmethod(lambda: ...)): descriptor access via
-           class/instance returns fn itself, and CPython 3.10+
-           staticmethod objects are callable, so identity is
-           the correct Any value. */
+           staticmethod(lambda: ...)): wrap fn so descriptor
+           access via class/instance returns fn itself without
+           binding self (identity would bind, like a plain
+           function stored in the class dict).  CPython 3.10+
+           staticmethod objects are also callable directly. */
         if (!a0) py_die("TypeError: staticmethod expected 1 argument, got 0");
-        return a0;
+        PyAny *r = py_any_new(PY_ANY_STATICMETHOD);
+        r->p = a0;
+        return r;
     }
     if (strcmp(name, "len") == 0)
         return py_any_int(py_any_len(a0));
@@ -36171,6 +36195,15 @@ def __eq__(self, other):
                 visit(child)
         for stmt in module.tree.body:
             visit(stmt)
+        # A name that is both imported and assigned (try: import
+        # pytest / except ImportError: pytest = _Pytest()) can
+        # hold the module or the fallback value; type it Any so
+        # the import assignment does not cast the module value
+        # to the fallback's static type.
+        for _name in list(module.module_vars):
+            if _name in module.imports or \
+                    _name in module.from_imports:
+                module.module_vars[_name] = "any"
         for _info in module.classes.values():
             if _info.enum_kind and any(
                     self._enum_decorator_name(module, _dec)
@@ -53673,6 +53706,18 @@ class CodeGenerator:
                 f"py_any_call({ftmp}, {atmp}, {ktmp}))")
 
     def function_any_code(self, fn, tramp_name, display_name):
+        # Decorator transforms rename the original definition to
+        # _pyaot_undecorated_<name>_<n> (or __pyaot_undecorated_);
+        # its __name__/__qualname__ must still report <name>, or
+        # functools.wraps copies the internal name onto wrappers.
+        for _prefix in ("_pyaot_undecorated_",
+                        "__pyaot_undecorated_"):
+            if display_name.startswith(_prefix):
+                _rest = display_name[len(_prefix):]
+                _base, _sep, _num = _rest.rpartition("_")
+                if _sep and _base and _num.isdigit():
+                    display_name = _base
+                break
         doc = ast.get_docstring(fn.node) if fn.node is not None \
             else None
         module_name = fn.module.name if fn.module is not None \
@@ -60763,7 +60808,7 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
                      *permissive, *thread_flags,
                      "-ffunction-sections", "-fdata-sections",
                      *ffi_cflags],
-                    [*thread_flags, "-lm", *dl_flags, gc_flag,
+                    [*xflags, *thread_flags, "-lm", *dl_flags, gc_flag,
                      *ffi_ldflags, *extra_ldflags],
                     tu_jobs=tu_jobs)
                 if rc == 0:
