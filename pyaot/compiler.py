@@ -11207,6 +11207,17 @@ static PYAOT_UNUSED PyAny *py_any_call_typeobj(const char *name,
             if (kw) base = kw->i;
             return py_any_int(py_str_to_int(a0->s, base));
         }
+        if (a0->tag == PY_ANY_BYTES ||
+            a0->tag == PY_ANY_BYTEARRAY) {
+            long long base = py_any_arg_int(args, 1, 10);
+            PyAny *kw = py_any_kwarg(kwargs, "base");
+            if (kw) base = kw->i;
+            PyBytes *b = (PyBytes *)a0->p;
+            char *tmp = py_strndup(b ? b->data : "", b ? b->len : 0);
+            long long v = py_str_to_int(tmp, base);
+            free(tmp);
+            return py_any_int(v);
+        }
         if (a0->tag == PY_ANY_CLASS) {
             int handled = 0;
             if (py_any_class_getattr_hook) {
@@ -11225,6 +11236,14 @@ static PYAOT_UNUSED PyAny *py_any_call_typeobj(const char *name,
             return py_any_float(py_int_to_double(a0->i));
         if (a0->tag == PY_ANY_STR)
             return py_any_float(strtod(a0->s, NULL));
+        if (a0->tag == PY_ANY_BYTES ||
+            a0->tag == PY_ANY_BYTEARRAY) {
+            PyBytes *b = (PyBytes *)a0->p;
+            char *tmp = py_strndup(b ? b->data : "", b ? b->len : 0);
+            double v = strtod(tmp, NULL);
+            free(tmp);
+            return py_any_float(v);
+        }
         py_die("TypeError: float() argument must be a string or a number");
     }
     if (strcmp(name, "slice") == 0) {
@@ -13094,8 +13113,8 @@ static PYAOT_UNUSED void py_signal_set_ignore(long long sig) {
    exactly the CPython model: threads are real OS threads and
    interleave when one blocks in time.sleep(), a _thread lock
    acquire, join, or poll; CPU-bound code does not preempt
-   (no switch-interval checkpoint exists).  Blocking socket
-   recv/accept and subprocess waits still hold the GIL. */
+   (no switch-interval checkpoint exists).  Blocking socket accept/connect/send/recv
+   release the GIL; subprocess waits still hold it. */
 static pthread_mutex_t py_gil;
 static pthread_once_t py_gil_once = PTHREAD_ONCE_INIT;
 static _Thread_local int py_gil_depth = 0;
@@ -14805,9 +14824,13 @@ static PYAOT_UNUSED List *py_sock_accept(long long fd) {
     struct sockaddr_storage ss;
     socklen_t len = sizeof ss;
     int c;
+    int gil_depth = py_gil_release_all();
     do {
         c = accept((int)fd, (struct sockaddr *)&ss, &len);
     } while (c < 0 && errno == EINTR);
+    int saved_errno = errno;
+    py_gil_restore(gil_depth);
+    errno = saved_errno;
     if (c < 0) py_os_error2("");
     fcntl(c, F_SETFD, FD_CLOEXEC);
     char host[256];
@@ -14825,13 +14848,18 @@ static PYAOT_UNUSED void py_sock_connect(long long fd, long long family,
     struct sockaddr_storage ss;
     socklen_t len = py_sock_addr(family, host, port, &ss);
     int r;
+    int gil_depth = py_gil_release_all();
     do {
         r = connect((int)fd, (struct sockaddr *)&ss, len);
     } while (r != 0 && errno == EINTR);
+    int saved_errno = errno;
+    py_gil_restore(gil_depth);
+    errno = saved_errno;
     if (r != 0) py_os_error2(host);
 }
 static PYAOT_UNUSED long long py_sock_send(long long fd, PyBytes *data) {
     ssize_t r;
+    int gil_depth = py_gil_release_all();
     do {
 #ifdef MSG_NOSIGNAL
         r = send((int)fd, data->data, (size_t)data->len, MSG_NOSIGNAL);
@@ -14839,6 +14867,9 @@ static PYAOT_UNUSED long long py_sock_send(long long fd, PyBytes *data) {
         r = send((int)fd, data->data, (size_t)data->len, 0);
 #endif
     } while (r < 0 && errno == EINTR);
+    int saved_errno = errno;
+    py_gil_restore(gil_depth);
+    errno = saved_errno;
     if (r < 0) py_os_error2("");
     return (long long)r;
 }
@@ -14847,9 +14878,13 @@ static PYAOT_UNUSED PyBytes *py_sock_recv(long long fd, long long n) {
     unsigned char *buf = (unsigned char *)malloc(n > 0 ? (size_t)n : 1);
     if (!buf) py_die("MemoryError");
     ssize_t r;
+    int gil_depth = py_gil_release_all();
     do {
         r = recv((int)fd, buf, (size_t)n, 0);
     } while (r < 0 && errno == EINTR);
+    int saved_errno = errno;
+    py_gil_restore(gil_depth);
+    errno = saved_errno;
     if (r < 0) { free(buf); py_os_error2(""); }
     PyBytes *out = py_bytes_new(buf, (long long)r, 0);
     free(buf);
@@ -46584,7 +46619,14 @@ class CodeGenerator:
                 if rest and "." not in rest and \
                         rest not in module.module_vars and \
                         rest not in module.classes and \
-                        rest not in module.functions:
+                        rest not in module.functions and \
+                        rest not in module.from_imports:
+                    # An explicit from-import binding wins over
+                    # the implicit submodule attribute: package
+                    # __init__ doing `from .HailuoAI import
+                    # HailuoAI` binds the class, not the module
+                    # (CPython sets pkg.child on load, then the
+                    # from-import rebinds it).
                     subs.setdefault(rest, other.name)
             for bind, full in sorted(subs.items()):
                 lines.append(
