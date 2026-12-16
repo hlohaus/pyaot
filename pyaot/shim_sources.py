@@ -9734,6 +9734,23 @@ class HTTPConnection:
         self._response: Any = None
         self._method: Any = None
         self._url: Any = None
+        self._tunnel_host: Any = None
+        self._tunnel_port: Any = None
+        self._tunnel_headers: Any = None
+        self._proxy_host: Any = None
+        self._proxy_port: Any = None
+
+    def set_tunnel(self, host: str, port: Any = None,
+                   headers: Any = None) -> None:
+        # CPython semantics: self.host/self.port name the proxy;
+        # the tunnel target is the origin.  _proxy_host/_proxy_port
+        # remember the proxy so callers may swap host/port to the
+        # origin for SNI/Host (httpcore does).
+        self._proxy_host = self.host
+        self._proxy_port = self.port
+        self._tunnel_host = host
+        self._tunnel_port = int(port) if port is not None else 443
+        self._tunnel_headers = headers
 
     def set_debuglevel(self, level: int) -> None:
         self.debuglevel = level
@@ -9741,15 +9758,49 @@ class HTTPConnection:
     def connect(self) -> None:
         if self.sock is not None:
             return
-        family = socket.AF_INET6 if ":" in self.host \
+        connect_host = self.host
+        connect_port = self.port
+        if self._tunnel_host is not None and \
+                getattr(self, "_proxy_host", None) is not None:
+            connect_host = self._proxy_host
+            connect_port = self._proxy_port
+        family = socket.AF_INET6 if ":" in connect_host \
             else socket.AF_INET
         sock: Any = socket.socket(family, socket.SOCK_STREAM)
         if self.timeout is not None:
             sock.settimeout(self.timeout)
         if self.source_address is not None:
             sock.bind(self.source_address)
-        sock.connect((self.host, self.port))
+        sock.connect((connect_host, connect_port))
         self.sock = sock
+        if self._tunnel_host is not None:
+            target = str(self._tunnel_host) + ":" + \
+                str(self._tunnel_port)
+            lines = ["CONNECT " + target + " HTTP/1.1",
+                     "Host: " + target]
+            if self._tunnel_headers:
+                for key in self._tunnel_headers:
+                    lines.append(str(key) + ": " +
+                                 str(self._tunnel_headers[key]))
+            lines.append("")
+            lines.append("")
+            sock.sendall("\r\n".join(lines).encode("iso-8859-1"))
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            status_line = buf.split(b"\r\n", 1)[0].decode(
+                "iso-8859-1", "replace")
+            parts = status_line.split(" ")
+            code = int(parts[1]) if len(parts) > 1 and \
+                parts[1].isdigit() else 0
+            if code != 200:
+                sock.close()
+                self.sock = None
+                raise OSError(
+                    "Tunnel connection failed: " + status_line)
 
     def close(self) -> None:
         if self.sock is not None:
@@ -21159,6 +21210,7 @@ def fetch(method: str, url: str, headers: Any = None,
         connect_host = str(host)
         connect_port = int(port)
         request_target = path
+        tunnel_headers: Any = None
         if proxy:
             proxy_text = str(proxy)
             if proxy_text.startswith("https://"):
@@ -21166,11 +21218,6 @@ def fetch(method: str, url: str, headers: Any = None,
                     "pyaot: https proxies (CONNECT over TLS) "
                     "are not supported standalone: " +
                     proxy_text)
-            if use_tls:
-                raise TlsError(
-                    "pyaot: https through an http proxy needs "
-                    "CONNECT (not supported standalone): " +
-                    current_url)
             pparsed = urllib.parse.urlparse(
                 proxy_text if "://" in proxy_text
                 else "http://" + proxy_text)
@@ -21179,7 +21226,8 @@ def fetch(method: str, url: str, headers: Any = None,
                 connect_port = int(pparsed.port) \
                     if pparsed.port is not None and \
                     int(pparsed.port) >= 0 else 80
-                request_target = current_url
+                if not use_tls:
+                    request_target = current_url
                 if pparsed.username:
                     puser = urllib.parse.unquote(
                         str(pparsed.username))
@@ -21189,8 +21237,27 @@ def fetch(method: str, url: str, headers: Any = None,
                             str(pparsed.password))
                     ptoken = base64.b64encode(
                         (puser + ":" + ppass).encode()).decode()
-                    hdrs["Proxy-Authorization"] = "Basic " + ptoken
-        if use_tls:
+                    if use_tls:
+                        tunnel_headers = {
+                            "Proxy-Authorization":
+                                "Basic " + ptoken}
+                    else:
+                        hdrs["Proxy-Authorization"] = \
+                            "Basic " + ptoken
+        if use_tls and proxy:
+            conn = http.client.HTTPSConnection(
+                connect_host, connect_port, timeout=timeout,
+                context=_context_for(verify, ssl_context))
+            # Tunnel to the real origin; SNI/Host must name it,
+            # not the proxy.  HTTPSConnection.connect wraps with
+            # server_hostname=self.host after CONNECT, and
+            # putrequest uses self.host for Host, so swap host
+            # to the origin once the tunnel target is recorded.
+            conn.set_tunnel(str(host), int(port),
+                            tunnel_headers)
+            conn.host = str(host)
+            conn.port = int(port)
+        elif use_tls:
             conn = http.client.HTTPSConnection(
                 connect_host, connect_port, timeout=timeout,
                 context=_context_for(verify, ssl_context))
@@ -22402,9 +22469,35 @@ class Session:
                 else timeout[0]
         proxies = kwargs.get("proxies", self.proxies)
         proxy = None
+        scheme = full_url.split("://")[0]
         if proxies and hasattr(proxies, "get"):
-            scheme = full_url.split("://")[0]
             proxy = proxies.get(scheme) or proxies.get("http")
+        if proxy is None and self.trust_env and \
+                "proxies" not in kwargs:
+            import os as _os
+            _host = full_url.split("://", 1)[1] \
+                .split("/")[0].split(":")[0].lower()
+            _no_proxy = _os.environ.get("no_proxy") or \
+                _os.environ.get("NO_PROXY") or ""
+            _bypass = False
+            for _entry in _no_proxy.split(","):
+                _entry = _entry.strip().lower()
+                if _entry and (_host == _entry or
+                               _host.endswith("." + _entry) or
+                               _entry == "*"):
+                    _bypass = True
+            if not _bypass:
+                # Explicit names: os.environ iteration is not
+                # supported by the standalone runtime.
+                if scheme == "https":
+                    proxy = _os.environ.get("https_proxy") or \
+                        _os.environ.get("HTTPS_PROXY")
+                elif scheme == "http":
+                    proxy = _os.environ.get("http_proxy") or \
+                        _os.environ.get("HTTP_PROXY")
+                if not proxy:
+                    proxy = _os.environ.get("all_proxy") or \
+                        _os.environ.get("ALL_PROXY")
         allow_redirects = kwargs.get("allow_redirects", True)
         verify = kwargs.get("verify", self.verify)
         cert = kwargs.get("cert", self.cert)
@@ -30205,12 +30298,12 @@ class Flask:
             except Exception:
                 pass
         if isinstance(exc, HTTPException):
-            return exc.get_response()
+            return _to_response(exc.get_response())
         if self.config.get("PROPAGATE_EXCEPTIONS") or self.testing and \
                 self.config.get("PROPAGATE_EXCEPTIONS"):
             raise exc
         sys.stderr.write("flask shim: unhandled " + repr(exc) + "\n")
-        return _wz_exceptions[500]().get_response()
+        return _to_response(_wz_exceptions[500]().get_response())
 
     def dispatch_request(self, req: Any) -> Any:
         allowed = []
@@ -30332,11 +30425,11 @@ class Flask:
             for f in self.after_request_funcs:
                 rv = f(resp)
                 if rv is not None:
-                    resp = rv
+                    resp = _to_response(rv)
             for f in self._after_this:
                 rv = f(resp)
                 if rv is not None:
-                    resp = rv
+                    resp = _to_response(rv)
         except Exception as e:
             resp = self._handle_exception(e)
         if sess.modified or (len(sess) > 0 and sess.new):
