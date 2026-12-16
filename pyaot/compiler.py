@@ -54,7 +54,7 @@ BUILTINS = {"print", "len", "int", "float", "str", "bool", "abs", "min",
             "hasattr", "setattr", "delattr", "vars", "eval", "exec",
             "compile", "id", "hash", "iter", "next", "callable",
             "globals", "locals",
-            "bytes", "bytearray", "complex", "divmod", "pow", "format"}
+            "bytes", "bytearray", "complex", "divmod", "pow", "format", "slice"}
 DICT_VALUES = {"int", "float", "bool", "str", "unknown"}
 EXCEPTIONS = {"Exception", "BaseException", "ValueError", "TypeError",
               "KeyError", "IndexError", "ZeroDivisionError", "RuntimeError",
@@ -164,7 +164,7 @@ CMATH_CONSTS = {
 # helpers (see C_RUNTIME). Anything not listed here is a compile error.
 SHIM_MODULES = {"math", "cmath", "typing", "__future__", "dataclasses",
                 "json", "json.decoder", "json.encoder",
-                "os", "os.path", "time", "random", "uuid", "sys",
+                "os", "os.path", "time", "_pyaot_random", "uuid", "sys",
                 "base64", "re", "hashlib", "warnings", "_pyaot_io",
                 "_pyaot_import", "_pyaot_zlib", "_pyaot_ssl",
                 "_pyaot_crypto",
@@ -174,20 +174,24 @@ SHIM_FUNCS = {
     "dataclasses": {"field", "is_dataclass", "asdict", "astuple",
                     "fields", "replace"},
     "typing": {"NewType", "TypeVar", "cast", "get_origin",
-               "get_args", "get_type_hints"},
+               "get_args", "get_type_hints", "dataclass_transform",
+               "ForwardRef"},
     "json": {"dumps", "loads", "dump", "load", "JSONDecoder",
              "JSONEncoder"},
     "json.decoder": {"JSONDecoder"},
     "json.encoder": {"JSONEncoder"},
     "os": {"getenv", "getcwd", "listdir", "makedirs", "mkdir", "remove",
            "unlink", "rmdir", "rename", "replace", "chdir",
-           "cpu_count", "readlink", "symlink", "access", "chmod",
-           "utime", "getpid", "stat", "lstat", "urandom", "uname",
+           "cpu_count", "process_cpu_count", "sched_getaffinity", "fsencode", "fsdecode", "fspath",
+           "readlink", "symlink",
+           "access", "chmod",
+           "utime", "getpid", "stat", "lstat", "fstat", "fdopen", "lseek", "urandom", "uname",
            "pipe", "fork", "execv", "execve", "_exit", "waitpid",
-           "kill", "dup", "dup2", "close", "read", "write", "open", "setsid",
+           "kill", "dup", "dup2", "close", "read", "write", "open", "setsid", "system", "startfile",
            "getppid", "getuid", "geteuid", "getgid", "getegid", "isatty",
            "walk", "killpg", "getpgid", "getpgrp", "set_blocking", "get_blocking",
-           "set_inheritable", "get_inheritable", "umask", "strerror"},
+           "set_inheritable", "get_inheritable", "umask", "strerror",
+           "register_at_fork"},
     # Private native fd/socket primitives for the embedded
     # subprocess/socket/http shims (not a public stdlib module).
     "_pyaot_io": {"sock_create", "sock_bind", "sock_listen",
@@ -256,11 +260,15 @@ SHIM_FUNCS = {
                 "samefile", "samestat"},
     "time": {"time", "monotonic", "perf_counter", "sleep", "time_ns",
              "monotonic_ns", "perf_counter_ns", "localtime", "gmtime",
-             "strftime", "strptime", "mktime", "ctime", "asctime"},
+             "strftime", "strptime", "mktime", "ctime", "asctime",
+             "struct_time"},
     "random": {"seed", "random", "randint", "uniform", "choice",
                "randrange", "shuffle", "getrandbits", "choices", "sample"},
-    "uuid": {"uuid4"},
-    "sys": {"exit", "exc_info", "getrecursionlimit",
+    "_pyaot_random": {"seed", "random", "randint", "uniform",
+                      "choice", "randrange", "shuffle",
+                      "getrandbits", "choices", "sample"},
+    "uuid": {"uuid4", "UUID", "getnode"},
+    "sys": {"exit", "exc_info", "_getframe", "getrecursionlimit",
             "setrecursionlimit", "getsizeof", "__excepthook__",
             "excepthook", "getprofile", "setprofile",
             "gettrace", "settrace", "getswitchinterval",
@@ -274,7 +282,7 @@ SHIM_FUNCS = {
            "finditer", "sub", "subn", "split", "escape"},
     "hashlib": {"md5", "sha1", "sha224", "sha256", "sha384", "sha512",
                 "sha3_224", "sha3_256", "sha3_384", "sha3_512",
-                "new"},
+                "new", "scrypt", "pbkdf2_hmac"},
     "warnings": {"warn", "filterwarnings", "simplefilter",
                  "catch_warnings"},
 }
@@ -442,6 +450,9 @@ def json_dumps_options(node):
     opts = {"indent": None, "separators": None,
             "ensure_ascii": True, "sort_keys": False, "default": None}
     for kw in node.keywords:
+        if kw.arg is None:
+            opts["_star_kwargs"] = kw.value
+            continue
         if kw.arg not in opts:
             raise CompileError(
                 f"json.dumps() keyword {kw.arg!r} is not supported "
@@ -523,7 +534,8 @@ def make_dict(value_type, key_type="str"):
     return f"dict({key_type};{value_type})"
 
 
-DICT_KEY_TYPES = {"int", "float", "bool", "str", "complex", "any"}
+DICT_KEY_TYPES = {"int", "float", "bool", "str", "complex",
+                  "bytes", "any"}
 
 
 def dict_key_kind(key_type):
@@ -1006,10 +1018,50 @@ def outline_switch_cases(lines, min_func_bytes=32768, min_case_bytes=512):
         call_args = ", ".join(args)
         is_void = ret == "void"
         dispatch = []
+        # Small cases are chunked into outlined functions of
+        # ~16 KB: thousands of stub classes otherwise leave one
+        # giant dispatch function that cc compiles superlinearly
+        # (pandas._libs graph: 8k-line hooks, >180 s at -O2).
+        chunk = []
+        chunk_bytes = 0
+        chunk_no = 0
+
+        def flush_chunk():
+            nonlocal chunk, chunk_bytes, chunk_no
+            if not chunk:
+                return
+            fname = f"{name}__chunk{chunk_no}"
+            chunk_no += 1
+            out.append(f"static PYAOT_UNUSED {ret} {fname}({params}) {{")
+            out.append(switch)
+            for _tid, _block in chunk:
+                out.extend(_block)
+            out.append("    default: break;")
+            out.append("    }")
+            out.extend(tail)
+            out.append("}")
+            for _tid, _block in chunk:
+                if is_void:
+                    dispatch.append(
+                        f"    case {_tid}: {fname}({call_args}); return;")
+                else:
+                    dispatch.append(
+                        f"    case {_tid}: return {fname}({call_args});")
+            chunk = []
+            chunk_bytes = 0
+
         for tid, block in cases:
-            if tid is None or sum(len(l) for l in block) < min_case_bytes:
+            if tid is None:
+                flush_chunk()
                 dispatch.extend(block)
                 continue
+            if sum(len(l) for l in block) < min_case_bytes:
+                chunk.append((tid, block))
+                chunk_bytes += sum(len(l) for l in block)
+                if chunk_bytes >= 16384:
+                    flush_chunk()
+                continue
+            flush_chunk()
             fname = f"{name}__case{tid}"
             out.append(f"static PYAOT_UNUSED {ret} {fname}({params}) {{")
             out.append(switch)
@@ -1022,6 +1074,7 @@ def outline_switch_cases(lines, min_func_bytes=32768, min_case_bytes=512):
                 dispatch.append(f"    case {tid}: {fname}({call_args}); return;")
             else:
                 dispatch.append(f"    case {tid}: return {fname}({call_args});")
+        flush_chunk()
         out.append(line)
         out.extend(pre)
         out.append(switch)
@@ -1154,8 +1207,11 @@ def _split_enumerate_zip_targets(tree):
                 and isinstance(it, ast.Call) and isinstance(it.func, ast.Name)
                 and it.func.id == "enumerate" and it.args
                 and isinstance(it.args[0], ast.Call)
-                and isinstance(it.args[0].func, ast.Name)
-                and it.args[0].func.id == "zip"):
+                and ((isinstance(it.args[0].func, ast.Name)
+                      and it.args[0].func.id == "zip")
+                     or (isinstance(it.args[0].func, ast.Attribute)
+                         and it.args[0].func.attr in
+                         ("items", "keys", "values")))):
             continue
         counter += 1
         name = f"_pyaot_pair{counter}"
@@ -1396,6 +1452,7 @@ class ClassInfo:
     is_exception: bool = False
     exc_base: str | None = None  # builtin exception base name
     is_dataclass: bool = False
+    is_namedtuple: bool = False
     dataclass_init: bool = True
     dataclass_defaults: dict = field(default_factory=dict)
     slots: object = None        # set[str] if __slots__ defined
@@ -1451,6 +1508,7 @@ class Module:
     # later `class Sub(Public)` resolve to the effective definition
     # even though the public name itself is an Any alias at runtime.
     is_namespace: bool = False  # PEP 420 namespace package (no __init__.py)
+    assign_index: object = None  # (id(tree), id(body), len, {name: [values]})
 
     @property
     def prefix(self):
@@ -1529,6 +1587,7 @@ C_RUNTIME = r"""
 #include <poll.h>
 #if defined(__linux__)
 #include <sys/epoll.h>
+#include <sys/syscall.h>
 #endif
 #include <dlfcn.h>
 #endif
@@ -3309,11 +3368,12 @@ struct List {
     ListEntry *data;
     long long len;
     long long cap;
+    int is_struct_time;  /* time.struct_time 9-tuple (isinstance) */
 };
 static PYAOT_UNUSED List *py_list_new(void) {
     List *l = (List *)malloc(sizeof(List));
     if (!l) py_die("MemoryError");
-    l->data = NULL; l->len = 0; l->cap = 0;
+    l->data = NULL; l->len = 0; l->cap = 0; l->is_struct_time = 0;
     return l;
 }
 static PYAOT_UNUSED ListEntry *py_list_slot(List *l) {
@@ -4838,6 +4898,39 @@ static PYAOT_UNUSED char *py_bytes_decode_ascii(PyBytes *b,
     out[o] = '\0';
     return out;
 }
+static PYAOT_UNUSED PyBytes *py_str_encode_latin1(const char *s,
+                                                  const char *errors) {
+    /* s is UTF-8; decode code points, keep <= 0xFF. */
+    long long cap = (long long)strlen(s) + 1;
+    PyBytes *b = py_bytes_alloc(cap, 0);
+    long long n = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        unsigned long cp;
+        if (*p < 0x80) { cp = *p++; }
+        else if ((*p & 0xE0) == 0xC0) {
+            cp = (*p++ & 0x1F) << 6; cp |= (*p++ & 0x3F);
+        } else if ((*p & 0xF0) == 0xE0) {
+            cp = (*p++ & 0x0F) << 12;
+            cp |= (*p++ & 0x3F) << 6; cp |= (*p++ & 0x3F);
+        } else {
+            cp = (*p++ & 0x07) << 18;
+            cp |= (*p++ & 0x3F) << 12;
+            cp |= (*p++ & 0x3F) << 6; cp |= (*p++ & 0x3F);
+        }
+        if (cp > 0xFF) {
+            if (errors && strcmp(errors, "ignore") == 0) continue;
+            if (errors && strcmp(errors, "replace") == 0) {
+                b->data[n++] = '?'; continue;
+            }
+            py_die("UnicodeEncodeError: 'latin-1' codec can't "
+                   "encode character");
+        }
+        b->data[n++] = (char)cp;
+    }
+    b->len = n;
+    return b;
+}
 static PYAOT_UNUSED PyBytes *py_str_encode_ascii(const char *s,
                                                  const char *errors) {
     PyBytes *b = py_bytes_alloc((long long)strlen(s) + 1, 0);
@@ -4861,6 +4954,29 @@ static PYAOT_UNUSED PyBytes *py_str_encode_ascii(const char *s,
     }
     b->len = o;
     return b;
+}
+
+static PYAOT_UNUSED PyBytes *py_str_encode_named(const char *s,
+                                                 const char *enc,
+                                                 const char *errors) {
+    char buf[64];
+    long long i = 0;
+    for (; enc && enc[i] && i < 63; i++) {
+        char ch = enc[i];
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        if (ch == '_') ch = '-';
+        buf[i] = ch;
+    }
+    buf[i] = 0;
+    if (strcmp(buf, "ascii") == 0 || strcmp(buf, "us-ascii") == 0)
+        return py_str_encode_ascii(s, errors);
+    if (strcmp(buf, "latin-1") == 0 || strcmp(buf, "iso-8859-1") == 0
+            || strcmp(buf, "iso8859-1") == 0)
+        return py_str_encode_latin1(s, errors);
+    if (strcmp(buf, "utf-8") == 0 || strcmp(buf, "utf8") == 0)
+        return py_str_encode_utf8(s);
+    py_die("LookupError: unknown encoding");
+    return NULL;
 }
 static PYAOT_UNUSED char *py_bytes_hex_sep(PyBytes *b, PyBytes *sep,
                                            long long bytes_per_sep) {
@@ -5173,6 +5289,29 @@ static PYAOT_UNUSED void py_bytes_assign_slice(PyBytes *b, long long start,
     memmove(b->data + a + value->len, b->data + z, (size_t)(n - z));
     memcpy(b->data + a, value->data, (size_t)value->len);
     b->len = new_len;
+}
+static PYAOT_UNUSED void py_bytes_assign_slice_step(
+        PyBytes *b, long long start, long long stop, long long step,
+        int has_start, int has_stop, PyBytes *value) {
+    if (step == 0) py_die("ValueError: slice step cannot be zero");
+    long long n = b->len;
+    long long a, z;
+    if (step > 0) {
+        a = has_start ? py_slice_bound(start, n, 0, n) : 0;
+        z = has_stop ? py_slice_bound(stop, n, 0, n) : n;
+    } else {
+        a = has_start ? py_slice_bound(start, n, -1, n - 1) : n - 1;
+        z = has_stop ? py_slice_bound(stop, n, -1, n - 1) : -1;
+    }
+    long long count = 0;
+    for (long long i = a; step > 0 ? i < z : i > z; i += step)
+        count++;
+    if (count != value->len)
+        py_die("ValueError: attempt to assign sequence of "
+               "different size to extended slice");
+    long long j = 0;
+    for (long long i = a; step > 0 ? i < z : i > z; i += step)
+        b->data[i] = value->data[j++];
 }
 static PYAOT_UNUSED PyBytes *py_int_to_bytes(long long v, long long length,
                                              int big_endian, int signed_) {
@@ -6914,6 +7053,7 @@ struct PyAny {
 #define PY_ANY_JSONCODEC 27    /* s = "decoder" or "encoder" */
 #define PY_ANY_MODULE 28       /* p = Dict* namespace, s = name */
 #define PY_ANY_SLICE 29        /* p = List* of 3 PyAny* start/stop/step */
+#define PY_ANY_UUID 30         /* s = canonical uuid string */
 static PYAOT_UNUSED const char *const *py_any_class_names = NULL;
 static PYAOT_UNUSED const char *const *py_any_class_bases = NULL;
 static PYAOT_UNUSED const int *py_any_class_has_dict = NULL;
@@ -6930,6 +7070,7 @@ static PYAOT_UNUSED int (*py_any_class_truthy_hook)(void *, int *) = NULL;
 static PYAOT_UNUSED long long (*py_any_class_len_hook)(void *, int *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_class_call_hook)(void *, List *, Dict *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_class_getattr_hook)(void *, const char *, int *) = NULL;
+static PYAOT_UNUSED PyAny *py_pyaot_module_snapshot(char *_name, int _init);
 static PYAOT_UNUSED int (*py_any_class_setattr_hook)(void *, const char *, PyAny *) = NULL;
 static PYAOT_UNUSED int (*py_any_class_delattr_hook)(void *, const char *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_class_binop_hook)(void *, int, PyAny *, int, int *) = NULL;
@@ -7244,6 +7385,7 @@ static PYAOT_UNUSED const char *py_any_type_name(PyAny *a) {
     case PY_ANY_ELLIPSIS: return "ellipsis";
     case PY_ANY_NOTIMPL: return "NotImplementedType";
     case PY_ANY_SLICE: return "slice";
+    case PY_ANY_UUID: return "UUID";
     case PY_ANY_GEN:
         return a->i == 2 ? "async_generator" :
                a->i == 3 ? "coroutine" :
@@ -8144,6 +8286,9 @@ static PYAOT_UNUSED char *py_any_repr(PyAny *a) {
     case PY_ANY_INT: return py_int_to_str(a->i);
     case PY_ANY_FLOAT: return py_float_to_str(a->f);
     case PY_ANY_STR: return py_str_repr(a->s);
+    case PY_ANY_UUID:
+        return py_str_concat("UUID('",
+            py_str_concat(a->s ? a->s : "", "')"));
     case PY_ANY_BYTES: return py_bytes_repr((PyBytes *)a->p);
     case PY_ANY_BYTEARRAY: {
         char *inner = py_bytes_repr((PyBytes *)a->p);
@@ -8153,6 +8298,20 @@ static PYAOT_UNUSED char *py_any_repr(PyAny *a) {
     case PY_ANY_COMPLEX: return py_complex_to_str((PyAotComplex *)a->p);
     case PY_ANY_LIST: case PY_ANY_SET: case PY_ANY_TUPLE: {
         long long n = py_any_container_len(a);
+        if (a->p && ((List *)a->p)->is_struct_time && n == 9) {
+            static const char *const tm_fields[] = {
+                "tm_year", "tm_mon", "tm_mday", "tm_hour", "tm_min",
+                "tm_sec", "tm_wday", "tm_yday", "tm_isdst"};
+            char *out = py_strdup("time.struct_time(");
+            for (int i = 0; i < 9; i++) {
+                if (i) out = py_str_concat(out, ", ");
+                out = py_str_concat(out, tm_fields[i]);
+                out = py_str_concat(out, "=");
+                out = py_str_concat(
+                    out, py_any_repr(py_any_elem_at(a, i)));
+            }
+            return py_str_concat(out, ")");
+        }
         if (a->tag == PY_ANY_SET && n == 0) return py_strdup("set()");
         List *pieces = py_list_new();
         py_list_append_s(pieces, py_strdup(
@@ -8229,7 +8388,7 @@ static PYAOT_UNUSED char *py_any_repr(PyAny *a) {
                     dc->module, py_str_concat(".",
                     py_str_concat(a->s, "'>"))));
         }
-        if (a->s && (strchr(a->s, '[') ||
+        if (a->s && (strchr(a->s, '[') || strstr(a->s, " | ") ||
                      strncmp(a->s, "typing.", 7) == 0 ||
                      strncmp(a->s, "typing_extensions.", 18) == 0))
             return py_strdup(a->s);
@@ -8252,7 +8411,8 @@ static PYAOT_UNUSED char *py_any_repr(PyAny *a) {
 }
 static PYAOT_UNUSED char *py_any_str(PyAny *a) {
     a = py_any_or_none(a);
-    if (a->tag == PY_ANY_STR) return a->s ? a->s : (char *)"";
+    if (a->tag == PY_ANY_STR || a->tag == PY_ANY_UUID)
+            return a->s ? a->s : (char *)"";
     if (a->tag == PY_ANY_EXC)
         return a->p ? (char *)a->p : (char *)"";
     if (a->tag == PY_ANY_CLASS && py_any_class_str_hook) {
@@ -8330,7 +8490,8 @@ static PYAOT_UNUSED int py_any_eq(PyAny *a, PyAny *b) {
     }
     switch (a->tag) {
     case PY_ANY_NONE: return 1;
-    case PY_ANY_STR: return py_str_eq_nullable(a->s, b->s);
+    case PY_ANY_STR: case PY_ANY_UUID:
+        return py_str_eq_nullable(a->s, b->s);
     case PY_ANY_BYTES: case PY_ANY_BYTEARRAY:
         return py_bytes_eq((PyBytes *)a->p, (PyBytes *)b->p);
     case PY_ANY_LIST: case PY_ANY_TUPLE: {
@@ -8523,6 +8684,40 @@ static PYAOT_UNUSED long long py_any_hash(PyAny *a) {
 static PYAOT_UNUSED int py_any_isinstance_builtin(PyAny *a,
                                                   const char *name) {
     a = py_any_or_none(a);
+    {
+        const char *bar = strstr(name, " | ");
+        if (bar) {
+            char *left = py_strndup(name, (size_t)(bar - name));
+            return py_any_isinstance_builtin(a, left)
+                || py_any_isinstance_builtin(a, bar + 3);
+        }
+        if (strncmp(name, "typing.Union[", 13) == 0
+                || strncmp(name, "Union[", 6) == 0) {
+            const char *inner = strchr(name, '[') + 1;
+            const char *end = name + strlen(name);
+            if (end > inner && end[-1] == ']') end--;
+            const char *p = inner;
+            while (p < end) {
+                const char *comma = p;
+                int depth = 0;
+                while (comma < end
+                        && !(depth == 0 && *comma == ',')) {
+                    if (*comma == '[') depth++;
+                    else if (*comma == ']') depth--;
+                    comma++;
+                }
+                const char *s0 = p;
+                while (s0 < comma && *s0 == ' ') s0++;
+                const char *s1 = comma;
+                while (s1 > s0 && s1[-1] == ' ') s1--;
+                char *member = py_strndup(s0, (size_t)(s1 - s0));
+                if (py_any_isinstance_builtin(a, member))
+                    return 1;
+                p = comma + 1;
+            }
+            return 0;
+        }
+    }
     if (strcmp(name, "object") == 0) return 1;
     if (a->tag == PY_ANY_FOREIGN && py_any_foreign_type_hook) {
         const char *tn = py_any_foreign_type_hook(a);
@@ -8554,6 +8749,11 @@ static PYAOT_UNUSED int py_any_isinstance_builtin(PyAny *a,
     if (strcmp(name, "type") == 0)
         return a->tag == PY_ANY_TYPEOBJ || a->tag == PY_ANY_CLASSOBJ;
     if (strcmp(name, "NoneType") == 0) return a->tag == PY_ANY_NONE;
+    if (strcmp(name, "slice") == 0) return a->tag == PY_ANY_SLICE;
+    if (strcmp(name, "UUID") == 0) return a->tag == PY_ANY_UUID;
+    if (strcmp(name, "struct_time") == 0)
+        return (a->tag == PY_ANY_TUPLE || a->tag == PY_ANY_LIST)
+            && a->p && ((List *)a->p)->is_struct_time;
     if (a->tag == PY_ANY_CLASS && a->p && py_any_builtin_bases) {
         int tid = *(int *)a->p;
         if (tid > 0 && tid < py_any_class_count &&
@@ -8581,6 +8781,21 @@ static const char *py_any_op_names[] = {
 static PYAOT_UNUSED char *py_any_percent_single(const char *fmt, PyAny *a);
 static PYAOT_UNUSED PyAny *py_any_binop(PyAny *a, PyAny *b, int op) {
     a = py_any_or_none(a); b = py_any_or_none(b);
+    if (op == 8 && (a->tag == PY_ANY_TYPEOBJ
+                    || a->tag == PY_ANY_CLASSOBJ
+                    || a->tag == PY_ANY_NONE)
+            && (b->tag == PY_ANY_TYPEOBJ
+                || b->tag == PY_ANY_CLASSOBJ
+                || b->tag == PY_ANY_NONE)) {
+        /* X | Y type union (types.UnionType placeholder name). */
+        const char *an = a->tag == PY_ANY_NONE ? "NoneType"
+            : (a->s ? a->s : "object");
+        const char *bn = b->tag == PY_ANY_NONE ? "NoneType"
+            : (b->s ? b->s : "object");
+        char *out = py_str_concat(an, " | ");
+        out = py_str_concat(out, bn);
+        return py_any_typeobjval(out);
+    }
     if (op == 5 && a->tag == PY_ANY_STR)
         return py_any_strval(py_any_percent_single(a->s, b));
     if (a->tag == PY_ANY_CLASS && py_any_class_binop_hook) {
@@ -8847,6 +9062,21 @@ static PYAOT_UNUSED PyAny *py_any_inplace(PyAny *a, PyAny *b, int op) {
         }
         return a;
     }
+    if (a->tag == PY_ANY_CLASS && py_any_method_call_hook) {
+        static const char *const inplace_names[] = {
+            "__iadd__", "__isub__", "__imul__", "__itruediv__",
+            "__ifloordiv__", "__imod__", "__ipow__", "__iand__",
+            "__ior__", "__ixor__", "__ilshift__", "__irshift__",
+            "__imatmul__"};
+        if (op >= 0 && op <= 12) {
+            int handled = 0;
+            List *args = py_list_new();
+            py_list_append_p(args, b);
+            PyAny *r = py_any_method_call_hook(
+                a->p, inplace_names[op], args, NULL, &handled);
+            if (handled) return py_any_or_none(r);
+        }
+    }
     return py_any_binop(a, b, op);
 }
 /* ---- indexing / containment / iteration ---- */
@@ -8875,8 +9105,17 @@ static PYAOT_UNUSED char *py_any_alias_arg(PyAny *a) {
         return py_strdup(py_any_class_name_of(a->p));
     return py_any_repr(a);
 }
+static PYAOT_UNUSED PyAny *py_any_slice(PyAny *a, PyAny *lo, PyAny *hi,
+                                        PyAny *step);
 static PYAOT_UNUSED PyAny *py_any_getitem(PyAny *a, PyAny *key) {
     a = py_any_or_none(a); key = py_any_or_none(key);
+    if (key->tag == PY_ANY_SLICE && (a->tag == PY_ANY_LIST
+            || a->tag == PY_ANY_TUPLE || a->tag == PY_ANY_STR
+            || a->tag == PY_ANY_BYTES || a->tag == PY_ANY_BYTEARRAY
+            || a->tag == PY_ANY_CLASS || a->tag == PY_ANY_FOREIGN))
+        return py_any_slice(a, py_any_elem_at(key, 0),
+                            py_any_elem_at(key, 1),
+                            py_any_elem_at(key, 2));
     switch (a->tag) {
     case PY_ANY_LIST: case PY_ANY_TUPLE: {
         long long i = py_any_index_int(key, py_any_container_len(a),
@@ -9464,10 +9703,107 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
             return NULL;
         }
     }
+    if ((a->tag == PY_ANY_TUPLE || a->tag == PY_ANY_LIST) && a->p
+            && ((List *)a->p)->is_struct_time) {
+        static const char *const tm_fields[] = {
+            "tm_year", "tm_mon", "tm_mday", "tm_hour", "tm_min",
+            "tm_sec", "tm_wday", "tm_yday", "tm_isdst", NULL};
+        for (int i = 0; tm_fields[i]; i++)
+            if (strcmp(name, tm_fields[i]) == 0)
+                return py_any_elem_at(a, i);
+        if (strcmp(name, "tm_zone") == 0
+                || strcmp(name, "tm_gmtoff") == 0) {
+            *found = 0;
+            return NULL;
+        }
+    }
     if (a->tag == PY_ANY_SLICE) {
         if (strcmp(name, "start") == 0) return py_any_elem_at(a, 0);
         if (strcmp(name, "stop") == 0) return py_any_elem_at(a, 1);
         if (strcmp(name, "step") == 0) return py_any_elem_at(a, 2);
+    }
+    if (a->tag == PY_ANY_UUID) {
+        const char *u = a->s ? a->s : "";
+        if (strcmp(name, "hex") == 0) {
+            char *out = (char *)malloc(33);
+            if (!out) py_die("MemoryError");
+            int j = 0;
+            for (int i = 0; u[i] && j < 32; i++)
+                if (u[i] != '-') out[j++] = u[i];
+            out[j] = '\0';
+            return py_any_strval(out);
+        }
+        if (strcmp(name, "urn") == 0)
+            return py_any_strval(py_str_concat("urn:uuid:", u));
+        if (strcmp(name, "version") == 0) {
+            /* canonical form: version digit at index 14, only
+               meaningful for the RFC 4122 variant (index 19) */
+            char var = strlen(u) > 19 ? u[19] : '0';
+            if ((var == '8' || var == '9' || var == 'a'
+                    || var == 'b')
+                    && strlen(u) > 14 && u[14] >= '1'
+                    && u[14] <= '8')
+                return py_any_int(u[14] - '0');
+            return py_any_none();
+        }
+        if (strcmp(name, "variant") == 0) {
+            char c = strlen(u) > 19 ? u[19] : '0';
+            if (c == '8' || c == '9' || c == 'a' || c == 'b')
+                return py_any_strval(py_strdup("specified in RFC 4122"));
+            if (c >= '0' && c <= '7')
+                return py_any_strval(py_strdup("reserved for NCS compatibility"));
+            if (c == 'c' || c == 'd')
+                return py_any_strval(py_strdup("reserved for Microsoft compatibility"));
+            return py_any_strval(py_strdup("reserved for future definition"));
+        }
+        if (strcmp(name, "bytes") == 0 || strcmp(name, "bytes_le") == 0) {
+            unsigned char raw[16];
+            int j = 0;
+            for (int i = 0; u[i] && j < 16; ) {
+                if (u[i] == '-') { i++; continue; }
+                unsigned int v = 0;
+                for (int k = 0; k < 2; k++) {
+                    char c = u[i++];
+                    v = (v << 4) | (c >= '0' && c <= '9' ? c - '0' :
+                        c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+                        c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0);
+                }
+                raw[j++] = (unsigned char)v;
+            }
+            if (strcmp(name, "bytes_le") == 0) {
+                unsigned char tmp[16];
+                memcpy(tmp, raw, 16);
+                raw[0]=tmp[3]; raw[1]=tmp[2]; raw[2]=tmp[1]; raw[3]=tmp[0];
+                raw[4]=tmp[5]; raw[5]=tmp[4]; raw[6]=tmp[7]; raw[7]=tmp[6];
+            }
+            return py_any_bytesval(py_bytes_new(raw, 16, 0), 0);
+        }
+        if (strcmp(name, "int") == 0) {
+            /* 128-bit value does not fit long long; return hex
+               string form via bigint conversion is not modelled,
+               so raise honestly. */
+            py_die("NotImplementedError: UUID.int is not supported standalone; use --ffi");
+        }
+        if (strcmp(name, "fields") == 0) {
+            List *parts = py_list_new();
+            /* time_low, time_mid, time_hi_version, clock_seq_hi,
+               clock_seq_low, node */
+            static const int spans[6][2] = {{0,8},{9,4},{14,4},{19,2},{21,2},{24,12}};
+            for (int f = 0; f < 6; f++) {
+                unsigned long long v = 0;
+                for (int i = 0; i < spans[f][1]; i++) {
+                    char c = u[spans[f][0] + i];
+                    v = (v << 4) | (unsigned long long)(
+                        c >= '0' && c <= '9' ? c - '0' :
+                        c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+                        c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0);
+                }
+                py_list_append_p(parts, py_any_int((long long)v));
+            }
+            return py_any_container(PY_ANY_TUPLE, parts, "any");
+        }
+        *found = 0;
+        return NULL;
     }
     if (strcmp(name, "__class__") == 0) {
         PyAny *r = py_any_new(PY_ANY_TYPEOBJ);
@@ -9539,8 +9875,18 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
     case PY_ANY_FILE:
         if (strcmp(name, "write") == 0 || strcmp(name, "read") == 0 ||
                 strcmp(name, "flush") == 0 ||
+                strcmp(name, "seek") == 0 ||
+                strcmp(name, "tell") == 0 ||
+                strcmp(name, "readline") == 0 ||
+                strcmp(name, "readlines") == 0 ||
+                strcmp(name, "writelines") == 0 ||
+                strcmp(name, "truncate") == 0 ||
+                strcmp(name, "fileno") == 0 ||
+                strcmp(name, "isatty") == 0 ||
                 strcmp(name, "close") == 0)
             return py_any_bound_builtin(a, name);
+        if (strcmp(name, "closed") == 0)
+            return py_any_bool(a->p == NULL);
         break;
     case PY_ANY_JSONCODEC:
         if (strcmp(name, "decode") == 0 ||
@@ -10130,6 +10476,81 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_method(PyAny *recv,
                 fclose(file);
             return py_any_none();
         }
+        if (strcmp(name, "seek") == 0) {
+            long long offset = py_any_arg_int(args, 0, 0);
+            long long whence = py_any_arg_int(args, 1, 0);
+            int w = whence == 1 ? SEEK_CUR
+                : whence == 2 ? SEEK_END : SEEK_SET;
+            if (fseek(file, (long)offset, w) != 0)
+                py_die("OSError: seek failed");
+            return py_any_int((long long)ftell(file));
+        }
+        if (strcmp(name, "tell") == 0)
+            return py_any_int((long long)ftell(file));
+        if (strcmp(name, "readline") == 0) {
+            long long size = py_any_arg_int(args, 0, -1);
+            (void)size;
+            char *line = NULL;
+            size_t cap = 0;
+            ssize_t n = getline(&line, &cap, file);
+            if (n < 0) {
+                free(line);
+                return recv->i
+                    ? py_any_bytesval(py_bytes_new(NULL, 0, 0), 0)
+                    : py_any_strval(py_strdup(""));
+            }
+            if (recv->i) {
+                PyBytes *b = py_bytes_new(
+                    (unsigned char *)line, n, 0);
+                free(line);
+                return py_any_bytesval(b, 0);
+            }
+            return py_any_strval(line);
+        }
+        if (strcmp(name, "readlines") == 0) {
+            List *out = py_list_new();
+            for (;;) {
+                char *line = NULL;
+                size_t cap = 0;
+                ssize_t n = getline(&line, &cap, file);
+                if (n < 0) { free(line); break; }
+                if (recv->i) {
+                    py_list_append_p(out, py_any_bytesval(
+                        py_bytes_new((unsigned char *)line, n, 0),
+                        0));
+                    free(line);
+                } else {
+                    py_list_append_p(out, py_any_strval(line));
+                }
+            }
+            return py_any_container(PY_ANY_LIST, out, "any");
+        }
+        if (strcmp(name, "writelines") == 0) {
+            List *items = py_any_iter_list(py_any_arg(args, 0));
+            for (long long i = 0; i < items->len; i++) {
+                PyAny *x = (PyAny *)items->data[i].p;
+                if (recv->i) {
+                    PyBytes *b = (PyBytes *)x->p;
+                    fwrite(b->data, 1, (size_t)b->len, file);
+                } else {
+                    fwrite(x->s, 1, strlen(x->s), file);
+                }
+            }
+            return py_any_none();
+        }
+        if (strcmp(name, "truncate") == 0) {
+            long long size = nargs
+                ? py_any_arg_int(args, 0, -1)
+                : (long long)ftell(file);
+            fflush(file);
+            if (ftruncate(fileno(file), (off_t)size) != 0)
+                py_die("OSError: truncate failed");
+            return py_any_int(size);
+        }
+        if (strcmp(name, "fileno") == 0)
+            return py_any_int(fileno(file));
+        if (strcmp(name, "isatty") == 0)
+            return py_any_bool(isatty(fileno(file)));
     }
     if (recv->tag == PY_ANY_STR) {
         const char *s = recv->s;
@@ -10706,6 +11127,28 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_method(PyAny *recv,
         if (strcmp(name, "clear") == 0 && mutable_) {
             b->len = 0; return py_any_none();
         }
+        if (strcmp(name, "reverse") == 0 && mutable_) {
+            for (long long i = 0, j = b->len - 1; i < j; i++, j--) {
+                unsigned char tmp_ = b->data[i];
+                b->data[i] = b->data[j]; b->data[j] = tmp_;
+            }
+            return py_any_none();
+        }
+        if (strcmp(name, "insert") == 0 && mutable_) {
+            py_bytes_insert(b, py_any_arg_int(args, 0, 0),
+                            py_any_arg_int(args, 1, 0));
+            return py_any_none();
+        }
+        if (strcmp(name, "remove") == 0 && mutable_) {
+            unsigned char ch = (unsigned char)py_any_arg_int(args, 0, 0);
+            PyBytes *sub = py_bytes_new(&ch, 1, 0);
+            long long idx = py_bytes_find_from(b, sub, 0, b->len);
+            if (idx < 0)
+                py_die("ValueError: bytearray.remove(x): x not in "
+                       "bytearray");
+            py_bytes_pop(b, idx);
+            return py_any_none();
+        }
         if (strcmp(name, "copy") == 0)
             return py_any_bytesval(py_bytes_copy(b, mutable_), mutable_);
     }
@@ -10770,6 +11213,12 @@ static PYAOT_UNUSED PyAny *py_any_call_typeobj(const char *name,
             return py_any_float(strtod(a0->s, NULL));
         py_die("TypeError: float() argument must be a string or a number");
     }
+    if (strcmp(name, "slice") == 0) {
+        if (nargs == 1) return py_any_sliceval(NULL, a0, NULL);
+        return py_any_sliceval(a0,
+            nargs > 1 ? py_any_arg(args, 1) : NULL,
+            nargs > 2 ? py_any_arg(args, 2) : NULL);
+    }
     if (strcmp(name, "str") == 0)
         return py_any_strval(a0 ? py_any_str(a0) : py_strdup(""));
     if (strcmp(name, "bool") == 0)
@@ -10833,16 +11282,33 @@ static PYAOT_UNUSED PyAny *py_any_call_typeobj(const char *name,
         int mutable_ = strcmp(name, "bytearray") == 0;
         if (!a0) return py_any_bytesval(py_bytes_alloc(0, mutable_),
                                          mutable_);
-        if (a0->tag == PY_ANY_INT || a0->tag == PY_ANY_BOOL)
+        if (a0->tag == PY_ANY_INT || a0->tag == PY_ANY_BOOL) {
+            if (nargs > 1 || (kwargs && py_any_kwarg(kwargs,
+                                                     "encoding")))
+                py_die("TypeError: encoding without a string "
+                       "argument");
             return py_any_bytesval(py_bytes_zeros(a0->i, mutable_),
                                    mutable_);
+        }
         if (a0->tag == PY_ANY_STR) {
             const char *enc = nargs > 1
-                ? py_any_arg_str(args, 1, name) : "utf-8";
-            if (strcmp(enc, "ascii") == 0)
-                return py_any_bytesval(
-                    py_str_encode_ascii(a0->s, "strict"), mutable_);
-            PyBytes *b = py_str_encode_utf8(a0->s);
+                ? py_any_arg_str(args, 1, name) : NULL;
+            const char *errs = nargs > 2
+                ? py_any_arg_str(args, 2, name) : "strict";
+            if (!enc && kwargs) {
+                PyAny *e = py_any_kwarg(kwargs, "encoding");
+                if (e && e->tag == PY_ANY_STR) enc = e->s;
+                PyAny *r = py_any_kwarg(kwargs, "errors");
+                if (r && r->tag == PY_ANY_STR) errs = r->s;
+            }
+            if (!enc) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "TypeError: string argument without an "
+                         "encoding");
+                py_die(msg);
+            }
+            PyBytes *b = py_str_encode_named(a0->s, enc, errs);
             return py_any_bytesval(
                 mutable_ ? py_bytes_copy(b, 1) : b, mutable_);
         }
@@ -12877,6 +13343,11 @@ static PYAOT_UNUSED void py_thread_wait_nondaemon(void) {
 static PYAOT_UNUSED PyAny *py_any_maybe_descriptor_get(
         PyAny *val, void *obj, const char *type_name) {
     val = py_any_or_none(val);
+    if (val->tag == PY_ANY_FUNCTION && obj)
+        /* Plain function stored in a class variable (decorator-
+           assigned method): descriptor protocol binds it. */
+        return py_any_bound_dyn(py_any_classval(obj),
+                                val->s ? val->s : type_name, val);
     if (val->tag != PY_ANY_CLASS || !py_any_class_getattr_hook)
         return val;
     int handled = 0;
@@ -13200,6 +13671,69 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_fn(const char *name,
             return py_any_bool(isinf(x));
         if (strcmp(fn, "isnan") == 0)
             return py_any_bool(isnan(x));
+        if (strcmp(fn, "isfinite") == 0)
+            return py_any_bool(isfinite(x));
+        if (strcmp(fn, "gcd") == 0 || strcmp(fn, "lcm") == 0) {
+            long long r = strcmp(fn, "gcd") == 0 ? 0 : 1;
+            for (long long i = 0; i < nargs; i++) {
+                PyAny *v = py_any_or_none((PyAny *)args->data[i].p);
+                long long iv = py_any_to_slot(v, "int").i;
+                r = strcmp(fn, "gcd") == 0 ? py_math_gcd(r, iv)
+                                           : py_math_lcm(r, iv);
+            }
+            return py_any_int(r);
+        }
+        if (strcmp(fn, "isqrt") == 0)
+            return py_any_int(py_math_isqrt(
+                py_any_to_slot(a0, "int").i));
+        if (strcmp(fn, "factorial") == 0)
+            return py_any_int(py_math_factorial(
+                py_any_to_slot(a0, "int").i));
+        if (strcmp(fn, "comb") == 0 || strcmp(fn, "perm") == 0) {
+            long long nn = py_any_to_slot(a0, "int").i;
+            long long kk = nargs > 1
+                ? py_any_to_slot((PyAny *)args->data[1].p, "int").i
+                : nn;
+            return py_any_int(strcmp(fn, "comb") == 0
+                ? py_math_comb(nn, kk) : py_math_perm(nn, kk));
+        }
+        if (strcmp(fn, "frexp") == 0) {
+            List *pair = py_math_frexp(x);
+            List *out = py_list_new();
+            py_list_append_p(out, py_any_float(pair->data[0].f));
+            py_list_append_p(out, py_any_int(pair->data[1].i));
+            return py_any_container(PY_ANY_TUPLE, out, NULL);
+        }
+        if (nargs > 1) {
+            PyAny *b0 = py_any_or_none((PyAny *)args->data[1].p);
+            double y = b0->tag == PY_ANY_FLOAT ? b0->f
+                : (double)py_any_to_slot(b0, "int").i;
+            if (strcmp(fn, "pow") == 0)
+                return py_any_float(pow(x, y));
+            if (strcmp(fn, "atan2") == 0)
+                return py_any_float(atan2(x, y));
+            if (strcmp(fn, "hypot") == 0) {
+                double r = hypot(x, y);
+                for (long long i = 2; i < nargs; i++) {
+                    PyAny *v = py_any_or_none(
+                        (PyAny *)args->data[i].p);
+                    double z = v->tag == PY_ANY_FLOAT ? v->f
+                        : (double)py_any_to_slot(v, "int").i;
+                    r = hypot(r, z);
+                }
+                return py_any_float(r);
+            }
+            if (strcmp(fn, "copysign") == 0)
+                return py_any_float(copysign(x, y));
+            if (strcmp(fn, "fmod") == 0)
+                return py_any_float(fmod(x, y));
+            if (strcmp(fn, "remainder") == 0)
+                return py_any_float(remainder(x, y));
+            if (strcmp(fn, "ldexp") == 0)
+                return py_any_float(ldexp(x, (int)y));
+            if (strcmp(fn, "log") == 0)
+                return py_any_float(log(x) / log(y));
+        }
         double r;
         if (strcmp(fn, "sqrt") == 0) r = sqrt(x);
         else if (strcmp(fn, "sin") == 0) r = sin(x);
@@ -13212,6 +13746,15 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_fn(const char *name,
         else if (strcmp(fn, "log") == 0) r = log(x);
         else if (strcmp(fn, "log10") == 0) r = log10(x);
         else if (strcmp(fn, "fabs") == 0) r = fabs(x);
+        else if (strcmp(fn, "expm1") == 0) r = expm1(x);
+        else if (strcmp(fn, "log1p") == 0) r = log1p(x);
+        else if (strcmp(fn, "log2") == 0) r = log2(x);
+        else if (strcmp(fn, "sinh") == 0) r = sinh(x);
+        else if (strcmp(fn, "cosh") == 0) r = cosh(x);
+        else if (strcmp(fn, "tanh") == 0) r = tanh(x);
+        else if (strcmp(fn, "asinh") == 0) r = asinh(x);
+        else if (strcmp(fn, "acosh") == 0) r = acosh(x);
+        else if (strcmp(fn, "atanh") == 0) r = atanh(x);
         else py_die("TypeError: math function value not supported "
                     "in pyaot Any");
         return py_any_float(r);
@@ -13718,6 +14261,33 @@ static PYAOT_UNUSED long long py_cpu_count(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (long long)n : 1;
 }
+static PYAOT_UNUSED List *py_sched_getaffinity(long long pid) {
+    /* os.sched_getaffinity(pid) -> set of CPU ids (List-backed
+       set representation).  Real affinity mask on Linux. */
+    List *out = py_list_new();
+#if defined(__linux__) && defined(SYS_sched_getaffinity)
+    {
+        unsigned long mask[16];
+        long r = syscall(SYS_sched_getaffinity, (pid_t)pid,
+                         sizeof(mask), mask);
+        if (r >= 0) {
+            long long i;
+            for (i = 0; i < (long long)(sizeof(mask) * 8); i++) {
+                if (mask[i / (8 * sizeof(unsigned long))] >>
+                        (i % (8 * sizeof(unsigned long))) & 1UL)
+                    py_list_append_i(out, i);
+            }
+            return out;
+        }
+    }
+#endif
+    {
+        long long i, n = py_cpu_count();
+        for (i = 0; i < n; i++) py_list_append_i(out, i);
+    }
+    (void)pid;
+    return out;
+}
 static PYAOT_UNUSED char *py_os_uname_field(long long idx) {
 #ifndef _WIN32
     struct utsname u;
@@ -13836,6 +14406,28 @@ static PYAOT_UNUSED void py_chdir_path(const char *path) {
    st_dev, st_nlink, st_uid, st_gid, st_size, st_atime, st_mtime,
    st_ctime); CPython returns a stat_result with attributes and
    float times -- documented deviation. */
+static PYAOT_UNUSED List *py_os_fstat(long long fd) {
+    struct stat st;
+    if (fstat((int)fd, &st) != 0) py_os_error("fstat");
+    List *out = py_list_new();
+    py_list_append_i(out, (long long)st.st_mode);
+    py_list_append_i(out, (long long)st.st_ino);
+    py_list_append_i(out, (long long)st.st_dev);
+    py_list_append_i(out, (long long)st.st_nlink);
+    py_list_append_i(out, (long long)st.st_uid);
+    py_list_append_i(out, (long long)st.st_gid);
+    py_list_append_i(out, (long long)st.st_size);
+    py_list_append_i(out, (long long)st.st_atime);
+    py_list_append_i(out, (long long)st.st_mtime);
+    py_list_append_i(out, (long long)st.st_ctime);
+    return out;
+}
+static PYAOT_UNUSED FILE *py_os_fdopen(long long fd,
+                                       const char *mode) {
+    FILE *f = fdopen((int)fd, mode);
+    if (!f) py_os_error("fdopen");
+    return f;
+}
 static PYAOT_UNUSED List *py_os_stat(const char *path, int follow) {
     struct stat st;
     int rc = follow ? stat(path, &st) : lstat(path, &st);
@@ -13913,11 +14505,39 @@ static PYAOT_UNUSED List *py_os_pipe(void) {
     py_list_append_i(out, fds[1]);
     return out;
 }
+static List *py_atfork_before = NULL;
+static List *py_atfork_child = NULL;
+static List *py_atfork_parent = NULL;
+static PYAOT_UNUSED void py_os_register_at_fork(PyAny *before,
+        PyAny *after_child, PyAny *after_parent) {
+    if (!py_atfork_before) {
+        py_atfork_before = py_list_new();
+        py_atfork_child = py_list_new();
+        py_atfork_parent = py_list_new();
+    }
+    if (before && before->tag != PY_ANY_NONE)
+        py_list_append_p(py_atfork_before, before);
+    if (after_child && after_child->tag != PY_ANY_NONE)
+        py_list_append_p(py_atfork_child, after_child);
+    if (after_parent && after_parent->tag != PY_ANY_NONE)
+        py_list_append_p(py_atfork_parent, after_parent);
+}
+static PYAOT_UNUSED void py_atfork_run(List *hooks, int reverse) {
+    if (!hooks) return;
+    long long n = hooks->len;
+    for (long long i = 0; i < n; i++) {
+        PyAny *fn = (PyAny *)hooks->data[reverse ? n - 1 - i : i].p;
+        py_any_call(fn, py_list_new(), NULL);
+    }
+}
 static PYAOT_UNUSED long long py_os_fork(void) {
     fflush(stdout);
     fflush(stderr);
+    py_atfork_run(py_atfork_before, 1);
     pid_t pid = fork();
     if (pid < 0) py_os_error2("");
+    if (pid == 0) py_atfork_run(py_atfork_child, 0);
+    else py_atfork_run(py_atfork_parent, 0);
     return (long long)pid;
 }
 static PYAOT_UNUSED long long py_os_setsid(void) {
@@ -16742,6 +17362,8 @@ static PYAOT_UNUSED List *py_os_pipe(void) {
 static PYAOT_UNUSED long long py_os_fork(void) {
     py_posix_unsupported(); return -1;
 }
+static PYAOT_UNUSED void py_os_register_at_fork(PyAny *b, PyAny *c,
+        PyAny *p) { (void)b; (void)c; (void)p; }
 static PYAOT_UNUSED long long py_os_setsid(void) {
     py_posix_unsupported(); return -1;
 }
@@ -17445,7 +18067,31 @@ static PYAOT_UNUSED List *py_time_tuple(double secs, int utc, int has_secs) {
     py_list_append_i(out, (tmv.tm_wday + 6) % 7);
     py_list_append_i(out, tmv.tm_yday + 1);
     py_list_append_i(out, tmv.tm_isdst);
+    out->is_struct_time = 1;
     return out;
+}
+static PYAOT_UNUSED List *py_struct_time_new(List *seq) {
+    if (!seq || seq->len != 9)
+        py_die("TypeError: time.struct_time() takes a sequence "
+               "of length 9");
+    List *out = py_list_new();
+    for (int i = 0; i < 9; i++)
+        py_list_append_i(out, seq->data[i].i);
+    out->is_struct_time = 1;
+    return out;
+}
+static PYAOT_UNUSED char *py_struct_time_repr(List *l) {
+    static const char *const tm_fields[] = {
+        "tm_year", "tm_mon", "tm_mday", "tm_hour", "tm_min",
+        "tm_sec", "tm_wday", "tm_yday", "tm_isdst"};
+    char *out = py_strdup("time.struct_time(");
+    for (int i = 0; i < 9; i++) {
+        if (i) out = py_str_concat(out, ", ");
+        out = py_str_concat(out, tm_fields[i]);
+        out = py_str_concat(out, "=");
+        out = py_str_concat(out, py_int_to_str(l->data[i].i));
+    }
+    return py_str_concat(out, ")");
 }
 static PYAOT_UNUSED void py_tm_from_list(List *l, struct tm *tmv) {
     memset(tmv, 0, sizeof(*tmv));
@@ -17486,6 +18132,7 @@ static PYAOT_UNUSED List *py_time_strptime(const char *s, const char *fmt) {
     py_list_append_i(out, (tmv.tm_wday + 6) % 7);
     py_list_append_i(out, tmv.tm_yday + 1);
     py_list_append_i(out, tmv.tm_isdst);
+    out->is_struct_time = 1;
     return out;
 }
 static PYAOT_UNUSED double py_time_mktime(List *l) {
@@ -17687,6 +18334,7 @@ static PYAOT_UNUSED long long py_random_getrandbits_ll(long long k) {
     return py_big_canon(r);
 }
 /* uuid */
+static PYAOT_UNUSED PyAny *py_uuid_from_hex(const char *hex32);
 static PYAOT_UNUSED char *py_uuid4_str(void) {
     unsigned char b[16];
     if (!py_read_urandom(b, sizeof b)) {
@@ -17707,6 +18355,126 @@ static PYAOT_UNUSED char *py_uuid4_str(void) {
              b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
              b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
     return out;
+}
+static PYAOT_UNUSED long long py_uuid_getnode(void) {
+    /* MAC address from /sys/class/net, else a random 48-bit
+       value with the multicast bit set (CPython fallback). */
+    DIR *dir = opendir("/sys/class/net");
+    if (dir) {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+            if (strcmp(entry->d_name, "lo") == 0
+                    || entry->d_name[0] == '.')
+                continue;
+            char path[512];
+            snprintf(path, sizeof path,
+                     "/sys/class/net/%s/address", entry->d_name);
+            FILE *f = fopen(path, "r");
+            if (!f) continue;
+            char buf[64];
+            char *got = fgets(buf, sizeof buf, f);
+            fclose(f);
+            if (!got) continue;
+            unsigned int parts[6];
+            if (sscanf(buf, "%x:%x:%x:%x:%x:%x", &parts[0],
+                       &parts[1], &parts[2], &parts[3],
+                       &parts[4], &parts[5]) == 6) {
+                long long node = 0;
+                for (int i = 0; i < 6; i++)
+                    node = (node << 8) | parts[i];
+                if (node) { closedir(dir); return node; }
+            }
+        }
+        closedir(dir);
+    }
+    unsigned char b[6];
+    if (!py_read_urandom(b, sizeof b)) {
+        unsigned long long v =
+            (unsigned long long)py_clock_ns(0)
+            ^ ((unsigned long long)(unsigned int)getpid() << 32);
+        for (int i = 0; i < 6; i++) {
+            v = v * 6364136223846793005ULL
+                + 1442695040888963407ULL;
+            b[i] = (unsigned char)(v >> 56);
+        }
+    }
+    long long node = 0;
+    for (int i = 0; i < 6; i++) node = (node << 8) | b[i];
+    return node | (1LL << 40);
+}
+static PYAOT_UNUSED PyAny *py_uuid_from_hex(const char *hex32) {
+    char *out = (char *)malloc(37);
+    if (!out) py_die("MemoryError");
+    snprintf(out, 37, "%.8s-%.4s-%.4s-%.4s-%.12s",
+             hex32, hex32 + 8, hex32 + 12, hex32 + 16, hex32 + 20);
+    PyAny *a = py_any_new(PY_ANY_UUID); a->s = out; return a;
+}
+static PYAOT_UNUSED PyAny *py_uuid_new(PyAny *v) {
+    v = py_any_or_none(v);
+    if (v->tag == PY_ANY_UUID) return v;
+    char hex[33]; int j = 0;
+    if (v->tag == PY_ANY_STR) {
+        const char *u = v->s ? v->s : "";
+        if (strncmp(u, "urn:uuid:", 9) == 0) u += 9;
+        if (u[0] == '{') u++;
+        for (int i = 0; u[i] && u[i] != '}' && j < 32; i++) {
+            char c = u[i];
+            if (c == '-') continue;
+            if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                py_die("ValueError: badly formed hexadecimal UUID string");
+            hex[j++] = c;
+        }
+        if (j != 32)
+            py_die("ValueError: badly formed hexadecimal UUID string");
+        hex[32] = '\0';
+        return py_uuid_from_hex(hex);
+    }
+    if (v->tag == PY_ANY_BYTES || v->tag == PY_ANY_BYTEARRAY) {
+        PyBytes *b = (PyBytes *)v->p;
+        if (!b || b->len != 16)
+            py_die("ValueError: bytes is not a 16-char string");
+        static const char *hd = "0123456789abcdef";
+        for (int i = 0; i < 16; i++) {
+            hex[2*i] = hd[(b->data[i] >> 4) & 15];
+            hex[2*i+1] = hd[b->data[i] & 15];
+        }
+        hex[32] = '\0';
+        return py_uuid_from_hex(hex);
+    }
+    if (v->tag == PY_ANY_INT) {
+        if (v->i < 0) py_die("ValueError: UUID int is out of range");
+        snprintf(hex, sizeof hex, "%032llx", (unsigned long long)v->i);
+        return py_uuid_from_hex(hex);
+    }
+    if (v->tag == PY_ANY_NONE) {
+        char *u = py_uuid4_str();
+        PyAny *a = py_any_new(PY_ANY_UUID); a->s = u; return a;
+    }
+    py_die("TypeError: one of the hex, bytes, bytes_le, fields, or int arguments must be given");
+    return NULL;
+}
+static PYAOT_UNUSED PyAny *py_uuid_new_kw(const char *kw, PyAny *v) {
+    if (strcmp(kw, "hex") == 0 || strcmp(kw, "bytes") == 0
+            || strcmp(kw, "int") == 0)
+        return py_uuid_new(v);
+    if (strcmp(kw, "bytes_le") == 0) {
+        PyAny *u = py_uuid_new(v);
+        /* byte-swap first three fields back */
+        char hex[33]; int j = 0;
+        for (int i = 0; u->s[i] && j < 32; i++)
+            if (u->s[i] != '-') hex[j++] = u->s[i];
+        hex[32] = '\0';
+        char out[33];
+        memcpy(out, hex, 33);
+        out[0]=hex[6]; out[1]=hex[7]; out[2]=hex[4]; out[3]=hex[5];
+        out[4]=hex[2]; out[5]=hex[3]; out[6]=hex[0]; out[7]=hex[1];
+        out[8]=hex[10]; out[9]=hex[11]; out[10]=hex[8]; out[11]=hex[9];
+        out[12]=hex[14]; out[13]=hex[15]; out[14]=hex[12]; out[15]=hex[13];
+        return py_uuid_from_hex(out);
+    }
+    py_die("TypeError: UUID() got an unexpected keyword argument");
+    return NULL;
 }
 /* base64: bytes in/out (b64decode also accepts str) */
 static PYAOT_UNUSED char *py_b64encode_str(const char *s, int urlsafe) {
@@ -18274,6 +19042,12 @@ static PYAOT_UNUSED void py_set_update_from(List *dst, List *src,
     for (long long i = 0; i < src->len; i++)
         py_list_add_unique(dst, kind, src->data[i].i, src->data[i].f,
                            src->data[i].s, src->data[i].p);
+}
+static PYAOT_UNUSED List *py_bytes_to_list(PyBytes *b) {
+    List *out = py_list_new();
+    if (b) for (long long i = 0; i < b->len; i++)
+        py_list_append_i(out, b->data[i]);
+    return out;
 }
 static PYAOT_UNUSED List *py_str_to_list(const char *s) {
     List *out = py_list_new();
@@ -21752,6 +22526,184 @@ static PYAOT_UNUSED char *py_hash_repr(PyHash *hs) {
     snprintf(buf, sizeof buf, "<%s _hashlib.HASH object @ %p>",
              py_hash_name(hs->algo), (void *)hs);
     return py_strdup(buf);
+}
+/* ---- hashlib KDFs: PBKDF2-HMAC + scrypt (RFC 7914) ---- */
+static PYAOT_UNUSED void py_hmac_digest(int algo, const unsigned char *key,
+        long long key_len, const unsigned char *msg, long long msg_len,
+        unsigned char *out) {
+    int bs = py_hash_blocksize(algo);
+    int ds = py_hash_digestsize(algo);
+    unsigned char k0[256];
+    memset(k0, 0, sizeof k0);
+    if (key_len > bs) {
+        PyBytes view; view.len = key_len; view.cap = key_len;
+        view.data = (unsigned char *)key; view.mutable_ = 0;
+        PyHash *h = py_hash_new(algo, &view);
+        py_hash_final(h, k0); free(h);
+    } else if (key_len > 0) memcpy(k0, key, (size_t)key_len);
+    unsigned char pad[256];
+    for (int i = 0; i < bs; i++) pad[i] = (unsigned char)(k0[i] ^ 0x36);
+    PyBytes pv; pv.len = bs; pv.cap = bs; pv.data = pad; pv.mutable_ = 0;
+    PyHash *inner = py_hash_new(algo, &pv);
+    PyBytes mv; mv.len = msg_len; mv.cap = msg_len;
+    mv.data = (unsigned char *)msg; mv.mutable_ = 0;
+    if (msg_len > 0) py_hash_update(inner, &mv);
+    unsigned char inner_digest[64];
+    py_hash_final(inner, inner_digest); free(inner);
+    for (int i = 0; i < bs; i++) pad[i] = (unsigned char)(k0[i] ^ 0x5c);
+    PyHash *outer = py_hash_new(algo, &pv);
+    PyBytes dv; dv.len = ds; dv.cap = ds; dv.data = inner_digest;
+    dv.mutable_ = 0;
+    py_hash_update(outer, &dv);
+    py_hash_final(outer, out); free(outer);
+}
+static PYAOT_UNUSED PyBytes *py_pbkdf2_hmac(int algo, PyBytes *password,
+        PyBytes *salt, long long iterations, long long dklen) {
+    int ds = py_hash_digestsize(algo);
+    if (dklen <= 0) dklen = ds;
+    unsigned char *out = (unsigned char *)malloc((size_t)dklen);
+    if (!out) py_die("MemoryError");
+    long long done = 0;
+    unsigned int block_index = 1;
+    while (done < dklen) {
+        unsigned char *msg = (unsigned char *)malloc(
+            (size_t)(salt->len + 4));
+        if (!msg) py_die("MemoryError");
+        memcpy(msg, salt->data, (size_t)salt->len);
+        msg[salt->len] = (unsigned char)(block_index >> 24);
+        msg[salt->len+1] = (unsigned char)(block_index >> 16);
+        msg[salt->len+2] = (unsigned char)(block_index >> 8);
+        msg[salt->len+3] = (unsigned char)block_index;
+        unsigned char u[64], t[64];
+        py_hmac_digest(algo, password->data, password->len,
+                       msg, salt->len + 4, u);
+        free(msg);
+        memcpy(t, u, (size_t)ds);
+        for (long long i = 1; i < iterations; i++) {
+            py_hmac_digest(algo, password->data, password->len,
+                           u, ds, u);
+            for (int j = 0; j < ds; j++) t[j] ^= u[j];
+        }
+        long long take = dklen - done < ds ? dklen - done : ds;
+        memcpy(out + done, t, (size_t)take);
+        done += take;
+        block_index++;
+    }
+    PyBytes *r = py_bytes_new(out, dklen, 0);
+    free(out);
+    return r;
+}
+static PYAOT_UNUSED PyBytes *py_pbkdf2_named(const char *name,
+        PyBytes *password, PyBytes *salt, long long iterations,
+        long long dklen) {
+    static const char *names[] = {"md5", "sha1", "sha224", "sha256",
+                                  "sha384", "sha512", "sha3_224",
+                                  "sha3_256", "sha3_384", "sha3_512"};
+    for (int i = 0; i < 10; i++)
+        if (strcmp(name, names[i]) == 0)
+            return py_pbkdf2_hmac(i, password, salt, iterations,
+                                  dklen);
+    py_die("ValueError: unsupported hash type in pyaot hashlib shim");
+    return NULL;
+}
+static PYAOT_UNUSED unsigned int py_scrypt_rotl(unsigned int v, int n) {
+    return (v << n) | (v >> (32 - n));
+}
+static PYAOT_UNUSED void py_salsa20_8(unsigned char block[64]) {
+    unsigned int x[16], orig[16];
+    for (int i = 0; i < 16; i++)
+        x[i] = orig[i] = (unsigned int)block[4*i]
+            | ((unsigned int)block[4*i+1] << 8)
+            | ((unsigned int)block[4*i+2] << 16)
+            | ((unsigned int)block[4*i+3] << 24);
+    for (int round = 0; round < 8; round += 2) {
+        x[4] ^= py_scrypt_rotl(x[0] + x[12], 7);
+        x[8] ^= py_scrypt_rotl(x[4] + x[0], 9);
+        x[12] ^= py_scrypt_rotl(x[8] + x[4], 13);
+        x[0] ^= py_scrypt_rotl(x[12] + x[8], 18);
+        x[9] ^= py_scrypt_rotl(x[5] + x[1], 7);
+        x[13] ^= py_scrypt_rotl(x[9] + x[5], 9);
+        x[1] ^= py_scrypt_rotl(x[13] + x[9], 13);
+        x[5] ^= py_scrypt_rotl(x[1] + x[13], 18);
+        x[14] ^= py_scrypt_rotl(x[10] + x[6], 7);
+        x[2] ^= py_scrypt_rotl(x[14] + x[10], 9);
+        x[6] ^= py_scrypt_rotl(x[2] + x[14], 13);
+        x[10] ^= py_scrypt_rotl(x[6] + x[2], 18);
+        x[3] ^= py_scrypt_rotl(x[15] + x[11], 7);
+        x[7] ^= py_scrypt_rotl(x[3] + x[15], 9);
+        x[11] ^= py_scrypt_rotl(x[7] + x[3], 13);
+        x[15] ^= py_scrypt_rotl(x[11] + x[7], 18);
+        x[1] ^= py_scrypt_rotl(x[0] + x[3], 7);
+        x[2] ^= py_scrypt_rotl(x[1] + x[0], 9);
+        x[3] ^= py_scrypt_rotl(x[2] + x[1], 13);
+        x[0] ^= py_scrypt_rotl(x[3] + x[2], 18);
+        x[6] ^= py_scrypt_rotl(x[5] + x[4], 7);
+        x[7] ^= py_scrypt_rotl(x[6] + x[5], 9);
+        x[4] ^= py_scrypt_rotl(x[7] + x[6], 13);
+        x[5] ^= py_scrypt_rotl(x[4] + x[7], 18);
+        x[11] ^= py_scrypt_rotl(x[10] + x[9], 7);
+        x[8] ^= py_scrypt_rotl(x[11] + x[10], 9);
+        x[9] ^= py_scrypt_rotl(x[8] + x[11], 13);
+        x[10] ^= py_scrypt_rotl(x[9] + x[8], 18);
+        x[12] ^= py_scrypt_rotl(x[15] + x[14], 7);
+        x[13] ^= py_scrypt_rotl(x[12] + x[15], 9);
+        x[14] ^= py_scrypt_rotl(x[13] + x[12], 13);
+        x[15] ^= py_scrypt_rotl(x[14] + x[13], 18);
+    }
+    for (int i = 0; i < 16; i++) {
+        unsigned int v = x[i] + orig[i];
+        block[4*i] = (unsigned char)v;
+        block[4*i+1] = (unsigned char)(v >> 8);
+        block[4*i+2] = (unsigned char)(v >> 16);
+        block[4*i+3] = (unsigned char)(v >> 24);
+    }
+}
+static PYAOT_UNUSED void py_scrypt_blockmix(const unsigned char *in,
+        unsigned char *out, long long r) {
+    unsigned char x[64];
+    memcpy(x, in + (2*r - 1) * 64, 64);
+    for (long long i = 0; i < 2*r; i++) {
+        for (int j = 0; j < 64; j++) x[j] ^= in[i*64 + j];
+        py_salsa20_8(x);
+        long long dest = (i % 2 == 0) ? i/2 : r + i/2;
+        memcpy(out + dest*64, x, 64);
+    }
+}
+static PYAOT_UNUSED PyBytes *py_scrypt(PyBytes *password, PyBytes *salt,
+        long long n, long long r, long long p, long long dklen) {
+    if (n <= 1 || (n & (n - 1)) != 0)
+        py_die("ValueError: scrypt n must be a power of 2 greater than 1");
+    if (dklen <= 0) dklen = 64;
+    long long block_size = 128 * r;
+    PyBytes *b = py_pbkdf2_hmac(3, password, salt, 1, p * block_size);
+    unsigned char *v = (unsigned char *)malloc(
+        (size_t)(n * block_size));
+    unsigned char *x = (unsigned char *)malloc((size_t)block_size);
+    unsigned char *y = (unsigned char *)malloc((size_t)block_size);
+    if (!v || !x || !y) py_die("MemoryError");
+    for (long long i = 0; i < p; i++) {
+        memcpy(x, b->data + i * block_size, (size_t)block_size);
+        for (long long j = 0; j < n; j++) {
+            memcpy(v + j * block_size, x, (size_t)block_size);
+            py_scrypt_blockmix(x, y, r);
+            memcpy(x, y, (size_t)block_size);
+        }
+        for (long long j = 0; j < n; j++) {
+            unsigned long long idx = 0;
+            const unsigned char *last = x + (2*r - 1) * 64;
+            for (int k = 7; k >= 0; k--)
+                idx = (idx << 8) | last[k];
+            idx &= (unsigned long long)(n - 1);
+            for (long long k = 0; k < block_size; k++)
+                x[k] ^= v[idx * (unsigned long long)block_size + k];
+            py_scrypt_blockmix(x, y, r);
+            memcpy(x, y, (size_t)block_size);
+        }
+        memcpy(b->data + i * block_size, x, (size_t)block_size);
+    }
+    free(v); free(x); free(y);
+    PyBytes *out = py_pbkdf2_hmac(3, password, b, 1, dklen);
+    return out;
 }
 /* ---- warnings shim (warn prints to stderr; filters are no-ops) ---- */
 static PYAOT_UNUSED void py_warn(const char *msg, const char *category) {
@@ -26133,9 +27085,9 @@ def _annotation_type(node, owner, compiler=None, module=None):
             kt = annotation_type(node.slice.elts[0], owner, compiler, module)
             vt = annotation_type(node.slice.elts[1], owner, compiler, module)
             if kt not in DICT_KEY_TYPES and not is_class(kt):
-                raise CompileError(
-                    "dict keys must be int, float, bool, str, or a "
-                    "class in pyaot", node)
+                # Union/tuple/alias keys (aiohttp AppKey,
+                # PIL tuple keys): represented as Any keys.
+                kt = "any"
             return make_dict(vt, kt)
         if node.value.id == "tuple":
             if isinstance(node.slice, ast.Tuple):
@@ -26720,6 +27672,63 @@ class _ClosureLowerer:
             elif isinstance(cur, (ast.FunctionDef,
                                   ast.AsyncFunctionDef, ast.ClassDef)):
                 self.module_names.add(cur.name)
+            elif isinstance(cur, (ast.Import, ast.ImportFrom)):
+                for alias in cur.names:
+                    self.module_names.add(
+                        (alias.asname or alias.name).split(".")[0])
+            elif isinstance(cur, (ast.Assign, ast.AnnAssign,
+                                  ast.AugAssign)):
+                targets = cur.targets if isinstance(
+                    cur, ast.Assign) else [cur.target]
+                for target in targets:
+                    self.module_names |= _target_name_set(target)
+
+    def _inline_lambda_ids(self, stmts, shadowed):
+        """Ids of lambdas that stay inline: key= of the builtin
+        sorted/min/max, and map/filter's function.  (list.sort
+        key= is not inline: the receiver may be a user object
+        whose sort() takes a Callable parameter.)
+        A key=lambda passed to any other callable (a user function
+        taking a Callable parameter, a shim, an Any) must become a
+        closure value like any other call-argument lambda; leaving
+        it inline made inference reject it.  Lambdas with defaults
+        or *args/**kwargs also become closures (the inline key
+        machinery only applies a plain one-parameter lambda)."""
+        ids = set()
+
+        def plain(lam):
+            return not (lam.args.defaults or lam.args.vararg
+                        or lam.args.kwarg or lam.args.kwonlyargs
+                        or any(d is not None
+                               for d in lam.args.kw_defaults))
+
+        def visit(n):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                              ast.Lambda, ast.ClassDef)):
+                return
+            if isinstance(n, ast.GeneratorExp):
+                visit(n.generators[0].iter)
+                return
+            if isinstance(n, ast.Call):
+                func = n.func
+                if isinstance(func, ast.Name) and \
+                        func.id not in shadowed:
+                    if func.id in ("sorted", "min", "max"):
+                        for kw in n.keywords:
+                            if kw.arg == "key" and isinstance(
+                                    kw.value, ast.Lambda) and \
+                                    plain(kw.value):
+                                ids.add(id(kw.value))
+                    elif func.id in ("map", "filter") and n.args \
+                            and isinstance(n.args[0], ast.Lambda) \
+                            and plain(n.args[0]):
+                        ids.add(id(n.args[0]))
+            for child in _ast_iter_child_nodes(n):
+                visit(child)
+
+        for stmt in stmts:
+            visit(stmt)
+        return ids
 
     def lower(self):
         for stmt in self.tree.body:
@@ -26856,16 +27865,8 @@ class _ClosureLowerer:
     def process_module_stmt(self, stmt):
         # Lambdas at module level become closure instances (captures
         # of module variables are globals, read at call time).
-        key_lambdas = set()
-        for sub in _ast_walk(stmt):
-            if isinstance(sub, ast.Call):
-                for kw in sub.keywords:
-                    if kw.arg == "key" and isinstance(kw.value, ast.Lambda):
-                        key_lambdas.add(id(kw.value))
-                if isinstance(sub.func, ast.Name) and sub.func.id in (
-                        "map", "filter") and sub.args \
-                        and isinstance(sub.args[0], ast.Lambda):
-                    key_lambdas.add(id(sub.args[0]))
+        key_lambdas = self._inline_lambda_ids(
+            [stmt], self.module_names)
 
         def visit(n, in_loop=False):
             if id(n) in key_lambdas:
@@ -26967,40 +27968,13 @@ class _ClosureLowerer:
         for stmt in body:
             collect(stmt)
 
-        # Key lambdas (sorted/map/filter/list.sort key=) stay inline;
+        # Key lambdas (sorted/min/max key=, map/filter) stay inline;
         # they execute in this scope, so captures read the cell.
-        key_lambdas = set()
-
-        def find_keys(n):
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
-                              ast.Lambda, ast.ClassDef)):
-                return
-            if isinstance(n, ast.GeneratorExp):
-                find_keys(n.generators[0].iter)
-                return
-            if isinstance(n, ast.Call):
-                for kw in n.keywords:
-                    if kw.arg == "key" and isinstance(kw.value, ast.Lambda):
-                        key_lambdas.add(id(kw.value))
-                if isinstance(n.func, ast.Name) and n.func.id in (
-                        "map", "filter") and n.args \
-                        and isinstance(n.args[0], ast.Lambda):
-                    key_lambdas.add(id(n.args[0]))
-            for child in _ast_iter_child_nodes(n):
-                find_keys(child)
-
-        for stmt in body:
-            find_keys(stmt)
+        key_lambdas = self._inline_lambda_ids(
+            body, self.module_names | locals_
+            | set(capture_fields))
         for kid in key_lambdas:
-            lam = lambda_map.pop(kid, (None, None))[0]
-            if lam is not None and (lam.args.defaults
-                                    or any(d is not None for d in
-                                           lam.args.kw_defaults)
-                                    or lam.args.vararg or lam.args.kwarg
-                                    or lam.args.kwonlyargs):
-                raise CompileError(
-                    "key lambda with defaults/*args/**kwargs is not "
-                    "supported; assign the lambda to a name first", lam)
+            lambda_map.pop(kid, None)
 
         captured_locals = set()
         replacements = {}  # id(node) -> replacement node/expr
@@ -27012,29 +27986,10 @@ class _ClosureLowerer:
             replacements[id(node)] = ast.Assign(
                 targets=[ast.Name(id=node.name, ctx=ast.Store())],
                 value=inst)
-        for node, comp_targets in lambda_map.values():
-            free = _free_vars(node)
-            bad = free & set(comp_targets)
-            if bad:
-                raise CompileError(
-                    f"lambda capturing comprehension variable "
-                    f"{sorted(bad)[0]!r} is not supported; bind it with "
-                    "a default argument (lambda x=x: ...)", node)
-            inst, caps = self.make_closure(node, locals_, capture_fields,
-                                           fn)
-            captured_locals |= caps
-            replacements[id(node)] = inst
         comp_renames = {}  # (id(comp), old name) -> unique name
         comp_capture_names = set()
-        for node, comp_targets in genexp_map.values():
-            if any(g.is_async for g in node.generators) and not \
-                    isinstance(fn, ast.AsyncFunctionDef):
-                raise CompileError(
-                    "async generator expression outside async "
-                    "function", node)
-            synthetic, outer_iter = self._genexp_synthetic(node)
-            free = _free_vars(synthetic)
-            enclosing = set(locals_) | comp_capture_names
+
+        def rename_comp_captures(free, comp_targets):
             for name in sorted(free & set(comp_targets)):
                 comp = comp_targets[name]
                 key = (id(comp), name)
@@ -27044,9 +27999,27 @@ class _ClosureLowerer:
                     comp_renames[key] = unique
                     comp_capture_names.add(unique)
                     self._rename_comp_var(comp, name, unique)
+
+        for node, comp_targets in lambda_map.values():
+            rename_comp_captures(_free_vars(node), comp_targets)
+            inst, caps = self.make_closure(
+                node, set(locals_) | comp_capture_names,
+                capture_fields, fn)
+            captured_locals |= caps
+            replacements[id(node)] = inst
+        for node, comp_targets in genexp_map.values():
+            if any(g.is_async for g in node.generators) and not \
+                    isinstance(fn, ast.AsyncFunctionDef):
+                raise CompileError(
+                    "async generator expression outside async "
+                    "function", node)
+            synthetic, outer_iter = self._genexp_synthetic(node)
+            if _free_vars(synthetic) & set(comp_targets):
+                rename_comp_captures(_free_vars(synthetic),
+                                     comp_targets)
                 # synthetic was built from the (now renamed) elt/ifs
                 synthetic, outer_iter = self._genexp_synthetic(node)
-                enclosing = set(locals_) | comp_capture_names
+            enclosing = set(locals_) | comp_capture_names
             inst, caps = self.make_closure(synthetic, enclosing,
                                            capture_fields, fn)
             captured_locals |= caps
@@ -27693,6 +28666,234 @@ def _hoist_kwarg_splats(tree):
 
 
 
+def _rename_shadowing_function_imports(tree):
+    """Function-level import whose bind shadows a module-level
+    definition (pystray: nested `from . import _gtk as backend`
+    inside backend()): in CPython the import is local to the
+    function; pyaot binds function imports module-wide, so rename
+    the bind (and its uses in that function) to a synthetic name.
+    """
+    declared = set()
+    top_import_binds = set()
+
+    def collect_declared(stmts, conditional=False):
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef,
+                                 ast.AsyncFunctionDef, ast.ClassDef)):
+                declared.add(stmt.name)
+            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                for alias in stmt.names:
+                    bind = (alias.asname or alias.name).split(".")[0]
+                    declared.add(bind)
+                    if not conditional:
+                        top_import_binds.add(bind)
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    for node in _ast_walk(target):
+                        if isinstance(node, ast.Name):
+                            declared.add(node.id)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(
+                    stmt.target, ast.Name):
+                declared.add(stmt.target.id)
+            elif isinstance(stmt, (ast.If, ast.Try, ast.For,
+                                   ast.While, ast.With)):
+                for part in (stmt.body, getattr(stmt, "orelse", []),
+                             getattr(stmt, "finalbody", [])):
+                    collect_declared(part, True)
+                for handler in getattr(stmt, "handlers", []):
+                    collect_declared(handler.body, True)
+
+    collect_declared(tree.body)
+    counter = [0]
+
+    def rename_in_function(fn):
+        # Direct imports in this function (not nested scopes).
+        imports = []
+
+        def find(stmts):
+            for stmt in stmts:
+                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    imports.append(stmt)
+                elif isinstance(stmt, (ast.If, ast.Try, ast.For,
+                                       ast.AsyncFor, ast.While,
+                                       ast.With, ast.AsyncWith)):
+                    for part in (stmt.body,
+                                 getattr(stmt, "orelse", []),
+                                 getattr(stmt, "finalbody", [])):
+                        find(part)
+                    for handler in getattr(stmt, "handlers", []):
+                        find(handler.body)
+
+        find(fn.body)
+        for stmt in imports:
+            for alias in stmt.names:
+                bind = (alias.asname or alias.name).split(".")[0]
+                if bind not in declared or \
+                        bind in top_import_binds:
+                    continue
+                counter[0] += 1
+                new_name = (f"_pyaot_local_import_{bind}_"
+                            f"{counter[0]}")
+                if isinstance(stmt, ast.Import) and \
+                        alias.asname is None and "." in alias.name:
+                    continue
+                alias.asname = new_name
+
+                def rename(node):
+                    if isinstance(node, (ast.FunctionDef,
+                                         ast.AsyncFunctionDef)):
+                        if node is not fn:
+                            params = [a.arg for a in
+                                      node.args.posonlyargs] + \
+                                [a.arg for a in node.args.args] + \
+                                [a.arg for a in node.args.kwonlyargs]
+                            if bind in params or node.name == bind:
+                                return
+                    if isinstance(node, ast.ClassDef) and \
+                            node.name == bind:
+                        return
+                    if isinstance(node, ast.Name) and \
+                            node.id == bind:
+                        node.id = new_name
+                    for child in _ast_iter_child_nodes(node):
+                        rename(child)
+
+                for stmt2 in fn.body:
+                    rename(stmt2)
+
+    def walk(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            rename_in_function(node)
+        for child in _ast_iter_child_nodes(node):
+            walk(child)
+
+    walk(tree)
+    return tree
+
+
+def _lift_lambda_defaults(tree):
+    """def f(cb=lambda r, b: "utf-8") -> synthetic top-level
+    function (aiohttp ClientSession fallback_charset_resolver).
+    Only when the lambda captures nothing beyond its params and
+    module-level names."""
+    counter = [0]
+    helpers = []
+    module_names = set()
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef)):
+            module_names.add(stmt.name)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                module_names.add(
+                    (alias.asname or alias.name).split(".")[0])
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                for node in _ast_walk(target):
+                    if isinstance(node, ast.Name):
+                        module_names.add(node.id)
+
+    def lift(node):
+        if not isinstance(node, ast.Lambda):
+            return node
+        params = [a.arg for a in node.args.posonlyargs] + \
+            [a.arg for a in node.args.args] + \
+            [a.arg for a in node.args.kwonlyargs]
+        if node.args.vararg:
+            params.append(node.args.vararg.arg)
+        if node.args.kwarg:
+            params.append(node.args.kwarg.arg)
+        loads = {n.id for n in _ast_walk(node.body)
+                 if isinstance(n, ast.Name) and
+                 isinstance(n.ctx, ast.Load)}
+        if not loads <= set(params) | module_names | set(BUILTINS):
+            return node
+        for _default in list(node.args.defaults) + [
+                d for d in node.args.kw_defaults if d is not None]:
+            _dloads = {n.id for n in _ast_walk(_default)
+                       if isinstance(n, ast.Name) and
+                       isinstance(n.ctx, ast.Load)}
+            if not _dloads <= module_names | set(BUILTINS):
+                return node
+        counter[0] += 1
+        name = f"_pyaot_lambda_default_{counter[0]}"
+        fn = ast.FunctionDef(
+            name=name, args=node.args,
+            body=[ast.Return(value=node.body)],
+            decorator_list=[], returns=None)
+        ast.copy_location(fn, node)
+        for sub in _ast_walk(fn):
+            if not hasattr(sub, "lineno"):
+                ast.copy_location(sub, node)
+        helpers.append(fn)
+        return ast.copy_location(
+            ast.Name(id=name, ctx=ast.Load()), node)
+
+    for node in _ast_walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            node.args.defaults = [lift(d)
+                                  for d in node.args.defaults]
+            node.args.kw_defaults = [
+                lift(d) if d is not None else None
+                for d in node.args.kw_defaults]
+
+    # NOTE: lambdas passed as call arguments are deliberately NOT
+    # lifted to functools.partial(synthetic_fn, captures...):
+    # partial binds captures by value (breaking late-binding
+    # closure semantics, e.g. lambdas created in a loop), defaults
+    # referencing an enclosing name shadowed by a parameter
+    # (lambda i=i) become self-assignments, and builtins that
+    # special-case lambda/function arguments (multi-iterable map,
+    # re.sub callable) cannot lower an Any partial.  Native
+    # closure lowering handles call-argument lambdas directly.
+    if helpers:
+        imp = ast.ImportFrom(
+            module="functools",
+            names=[ast.alias(name="partial",
+                             asname="_pyaot_partial")],
+            level=0)
+        ast.copy_location(imp, tree.body[0] if tree.body else imp)
+        helpers = [imp] + helpers
+    tree.body = helpers + tree.body
+    return tree
+
+
+def _split_chained_unpack(tree):
+    """left, top = right, bottom = border -> temp + two unpacks."""
+    counter = [0]
+
+    def process(stmts):
+        out = []
+        for stmt in stmts:
+            for field in ("body", "orelse", "finalbody"):
+                part = getattr(stmt, field, None)
+                if isinstance(part, list) and part and isinstance(
+                        part[0], ast.stmt):
+                    setattr(stmt, field, process(part))
+            for handler in getattr(stmt, "handlers", []):
+                handler.body = process(handler.body)
+            if isinstance(stmt, ast.Assign) and len(
+                    stmt.targets) > 1 and any(
+                    isinstance(t, (ast.Tuple, ast.List))
+                    for t in stmt.targets):
+                counter[0] += 1
+                tmp = f"_pyaot_chain_{counter[0]}"
+                out.append(ast.copy_location(ast.Assign(
+                    targets=[ast.Name(id=tmp, ctx=ast.Store())],
+                    value=stmt.value), stmt))
+                for target in stmt.targets:
+                    out.append(ast.copy_location(ast.Assign(
+                        targets=[target],
+                        value=ast.Name(id=tmp, ctx=ast.Load())),
+                        stmt))
+                continue
+            out.append(stmt)
+        return out
+
+    tree.body = process(tree.body)
+    return tree
+
+
 def _strip_type_checking(tree):
     """`if TYPE_CHECKING:` blocks never execute at runtime
     (typing.TYPE_CHECKING is False): drop them, keep the else
@@ -27905,7 +29106,10 @@ class Compiler:
         # decorators are inlined (lowering would destroy their shape).
         module = Module(name=name, path=path, tree=_hoist_kwarg_splats(_rename_except_vars(
             _lower_match(_strip_type_checking(
-                self._parse(source, path or name))))))
+                _split_chained_unpack(
+                    _lift_lambda_defaults(
+                        _rename_shadowing_function_imports(
+                        self._parse(source, path or name)))))))))
         module.declared_names = self._declared_names(module.tree)
         module.is_namespace = namespace
         if namespace:
@@ -27998,6 +29202,23 @@ class Compiler:
             if cond:
                 conditional.add(stmt.name)
         duplicates = {n for n, c in counts.items() if c > 1}
+        # Conditional def/class competing with a module-level
+        # assignment of the same name (try: c_ubyte = c_ulong /
+        # except ImportError: def c_ubyte(...), the
+        # Crypto.Util._raw_api pattern): the public name must be
+        # the runtime-selected Any alias, not both a function and
+        # a module variable (duplicate definition).
+        _assigned = set()
+        for _stmt, _cond in self._module_level_stmts(module.tree.body):
+            if not _cond:
+                continue
+            if isinstance(_stmt, (ast.Assign, ast.AnnAssign)):
+                _targets = _stmt.targets if isinstance(
+                    _stmt, ast.Assign) else [_stmt.target]
+                for _t in _targets:
+                    if isinstance(_t, ast.Name):
+                        _assigned.add(_t.id)
+        duplicates |= {n for n in conditional if n in _assigned}
         # Optional-import fallback: an import binding competing
         # with a conditional def/class (try: from json import
         # dumps / except ImportError: def dumps(...)) is a
@@ -28304,11 +29525,44 @@ class Compiler:
         modelled (methods never capture outer scope in CPython)."""
         lifted = []
 
+        def mark_dynamic_bases(stmt, bound):
+            # Bases bound in the enclosing function/class scope
+            # (oldcls = request.files.__class__; class
+            # newcls(oldcls)) are dynamic class values: after
+            # lifting, the name is not a module variable, so
+            # record it for _resolve_bases' stub-base handling.
+            roots = set()
+            for base in stmt.bases:
+                root = base.value if isinstance(
+                    base, ast.Subscript) else base
+                while isinstance(root, ast.Attribute):
+                    root = root.value
+                if isinstance(root, ast.Name) and root.id in bound:
+                    roots.add(root.id)
+            if roots:
+                stmt._pyaot_dynamic_bases = roots
+
         def process_class(stmt):
             body = []
+            class_scope = set()
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef,
+                                     ast.AsyncFunctionDef,
+                                     ast.ClassDef)):
+                    class_scope.add(item.name)
+                elif isinstance(item, (ast.Assign, ast.AnnAssign)):
+                    targets = item.targets if isinstance(
+                        item, ast.Assign) else [item.target]
+                    for target in targets:
+                        class_scope |= _target_name_set(target)
+                elif isinstance(item, (ast.Import, ast.ImportFrom)):
+                    for alias in item.names:
+                        class_scope.add(
+                            (alias.asname or alias.name).split(".")[0])
             for item in stmt.body:
                 if isinstance(item, ast.ClassDef):
                     public = item.name
+                    mark_dynamic_bases(item, class_scope)
                     process_class(item)
                     item.name = self._synthetic_name(module, public)
                     item._pyaot_module_def = True
@@ -28323,11 +29577,12 @@ class Compiler:
                     body.append(item)
             stmt.body = body
 
-        def visit_fn(stmts):
+        def visit_fn(stmts, bound=frozenset()):
             out=[]
             for stmt in stmts:
                 if isinstance(stmt, ast.ClassDef):
                     public=stmt.name
+                    mark_dynamic_bases(stmt, bound)
                     process_class(stmt)
                     stmt.name=self._synthetic_name(module, public)
                     stmt._pyaot_module_def=True
@@ -28337,12 +29592,16 @@ class Compiler:
                         self._helper_call(module, "any_value",
                             [self._ast_name(stmt.name, stmt)], stmt), stmt))
                 else:
+                    inner = bound
+                    if isinstance(stmt, (ast.FunctionDef,
+                                         ast.AsyncFunctionDef)):
+                        inner = bound | _fn_locals(stmt)[0]
                     for attr in ("body","orelse","finalbody"):
                         sub=getattr(stmt,attr,None)
                         if isinstance(sub,list) and sub and isinstance(sub[0],ast.stmt):
-                            setattr(stmt,attr,visit_fn(sub))
+                            setattr(stmt,attr,visit_fn(sub, inner))
                     for h in getattr(stmt,"handlers",[]):
-                        h.body=visit_fn(h.body)
+                        h.body=visit_fn(h.body, bound)
                     out.append(stmt)
             return out
 
@@ -28352,9 +29611,11 @@ class Compiler:
                     process_class(stmt)
                     for item in stmt.body:
                         if isinstance(item,(ast.FunctionDef,ast.AsyncFunctionDef)):
-                            item.body=visit_fn(item.body)
+                            item.body=visit_fn(
+                                item.body, _fn_locals(item)[0])
                 elif isinstance(stmt,(ast.FunctionDef,ast.AsyncFunctionDef)):
-                    stmt.body=visit_fn(stmt.body)
+                    stmt.body=visit_fn(
+                        stmt.body, _fn_locals(stmt)[0])
                 elif isinstance(stmt, (ast.If, ast.Try, ast.For,
                                        ast.While, ast.With)):
                     visit(stmt.body)
@@ -28474,11 +29735,11 @@ class Compiler:
                     # nested functions/classes do not (foreign imports
                     # under --ffi excepted).
                     allowed = set()
-                    stack = [(stmt, False)]
+                    stack = [(stmt, False, None)]
                     while stack:
-                        cur, in_fn = stack.pop()
+                        cur, in_fn, parent = stack.pop()
                         if isinstance(cur, (ast.Import, ast.ImportFrom)) \
-                                and in_fn:
+                                and (in_fn or parent is stmt):
                             allowed.add(id(cur))
                             continue
                         child_in_fn = in_fn or isinstance(
@@ -28486,7 +29747,7 @@ class Compiler:
                         if isinstance(cur, ast.ClassDef) and cur is not stmt:
                             child_in_fn = False
                         for child in _ast_iter_child_nodes(cur):
-                            stack.append((child, child_in_fn))
+                            stack.append((child, child_in_fn, cur))
                     for sub in _ast_walk(stmt):
                         if isinstance(sub, (ast.Import, ast.ImportFrom)) \
                                 and id(sub) not in allowed \
@@ -28522,9 +29783,25 @@ class Compiler:
                         scope_stack.extend(handler.body)
             _loads_by_stmt = {}
             _stores_by_stmt = {}
+            def _walk_runtime(_node):
+                # Annotation subtrees are not runtime uses (with
+                # `from __future__ import annotations` they never
+                # evaluate; pyaot treats annotations statically
+                # either way): PIL.Image uses ImageFile only in
+                # annotations outside the methods that import it.
+                yield _node
+                for _field, _value in ast.iter_fields(_node):
+                    if _field in ("annotation", "returns"):
+                        continue
+                    if isinstance(_value, list):
+                        for _item in _value:
+                            if isinstance(_item, ast.AST):
+                                yield from _walk_runtime(_item)
+                    elif isinstance(_value, ast.AST):
+                        yield from _walk_runtime(_value)
             for _stmt in module.tree.body:
                 _loads, _stores = set(), set()
-                for _sub in _ast_walk(_stmt):
+                for _sub in _walk_runtime(_stmt):
                     if isinstance(_sub, ast.Name):
                         if isinstance(_sub.ctx, ast.Load):
                             _loads.add(_sub.id)
@@ -28608,12 +29885,22 @@ class Compiler:
         for module in list(self.module_order) if not self.ffi else []:
             for stmt in _ast_walk(module.tree):
                 if isinstance(stmt, ast.ClassDef) and any(
-                        (isinstance(b, ast.Name) and b.id in
+                        (isinstance(
+                            b.value if isinstance(b, ast.Subscript)
+                            else b, ast.Name)
+                         and (b.value if isinstance(
+                             b, ast.Subscript) else b).id in
                          ("dict", "list", "str", "set", "int",
                           "tuple")
-                         and b.id not in module.classes
-                         and b.id not in module.from_imports
-                         and b.id not in module.imports)
+                         and (b.value if isinstance(
+                             b, ast.Subscript) else b).id
+                         not in module.classes
+                         and (b.value if isinstance(
+                             b, ast.Subscript) else b).id
+                         not in module.from_imports
+                         and (b.value if isinstance(
+                             b, ast.Subscript) else b).id
+                         not in module.imports)
                         or (isinstance(
                             b.value if isinstance(b, ast.Subscript)
                             else b, ast.Name)
@@ -28645,6 +29932,11 @@ class Compiler:
             self._collect_class_shells(module)
         for module in self.module_order:
             self._resolve_bases(module)
+        for _info in self.classes.values():
+            if "total" in getattr(_info, "class_keywords", []) and \
+                    self._is_typeddict_derived(_info):
+                _info.class_keywords = [
+                    k for k in _info.class_keywords if k != "total"]
         self._compute_mros()
         for module in self.module_order:
             self._collect_class_bodies(module)
@@ -28679,6 +29971,16 @@ class Compiler:
                                          ast.AsyncFunctionDef)) \
                             and stmt.name == orig:
                         return stmt, dep
+        for _stmt, target in module.pending_from_imports:
+            for alias in _stmt.names:
+                if (alias.asname or alias.name) == name:
+                    dep = self.modules.get(target)
+                    if dep is not None:
+                        for stmt in dep.tree.body:
+                            if isinstance(stmt, (ast.FunctionDef,
+                                                 ast.AsyncFunctionDef)) \
+                                    and stmt.name == alias.name:
+                                return stmt, dep
         return None, None
 
     @staticmethod
@@ -28694,16 +29996,25 @@ class Compiler:
                 if not (isinstance(s, ast.Expr)
                         and isinstance(s.value, ast.Constant)
                         and isinstance(s.value.value, str))]
+        prelude = []
+        while len(body) > 2 and isinstance(body[0], ast.Assign):
+            prelude.append(body.pop(0))
         if len(body) != 2:
             return None
         inner, ret = body
         if not isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return None
+        if isinstance(ret, ast.Return) and isinstance(
+                ret.value, ast.Call) and ret.value.args and \
+                isinstance(ret.value.args[0], ast.Name) and \
+                ret.value.args[0].id == inner.name:
+            # return update_wrapper(wrapper, f) (werkzeug)
+            return params[0], inner, prelude
         if not (isinstance(ret, ast.Return)
                 and isinstance(ret.value, ast.Name)
                 and ret.value.id == inner.name):
             return None
-        return params[0], inner
+        return params[0], inner, prelude
 
     def _apply_total_ordering(self, module, stmt):
         """@functools.total_ordering (standalone shim): inject the
@@ -28827,6 +30138,13 @@ class Compiler:
                        item.name == target.id
                        for item in module.tree.body):
                     return True
+                if any(isinstance(item, ast.Assign) and
+                       any(isinstance(t2, ast.Name) and
+                           t2.id == target.id
+                           for t2 in item.targets)
+                       for item in module.tree.body):
+                    # pass_script_info = make_pass_decorator(...)
+                    return True
                 if target.id in module.from_imports:
                     mod, orig = module.from_imports[target.id]
                     dep = self.modules.get(mod)
@@ -28842,6 +30160,34 @@ class Compiler:
             result = [stmt]
             original_name = stmt.name
             assign_stmt = None
+
+            def wrap_remaining(value):
+                # Decorators above the one just applied as a plain
+                # callable must wrap the assignment value, not stay
+                # on the renamed original (that reverses the order:
+                # @lru_cache @shout def f became shout(lru_cache(f))
+                # and f.cache_info vanished).  Descriptors/markers
+                # stay on the original definition.
+                keep = []
+                for _rd in reversed(stmt.decorator_list):
+                    _rt = _rd.func if isinstance(
+                        _rd, ast.Call) else _rd
+                    _rn = _rt.id if isinstance(
+                        _rt, ast.Name) else _rt.attr if isinstance(
+                            _rt, ast.Attribute) else None
+                    if _rn in ("staticmethod", "classmethod",
+                               "property", "abstractmethod",
+                               "cached_property", "overload",
+                               "final", "override"):
+                        keep.append(_rd)
+                    else:
+                        value = ast.copy_location(
+                            ast.Call(
+                                func=_copy.deepcopy(_rd),
+                                args=[value], keywords=[]), _rd)
+                stmt.decorator_list = list(reversed(keep))
+                return value
+
             while stmt.decorator_list:
                 dec = stmt.decorator_list[-1]
                 target = dec.func if isinstance(dec, ast.Call) else dec
@@ -28886,12 +30232,12 @@ class Compiler:
                                 targets=[ast.Name(
                                     id=original_name,
                                     ctx=ast.Store())],
-                                value=ast.Call(
+                                value=wrap_remaining(ast.Call(
                                     func=dec_expr,
                                     args=[ast.Name(
                                         id=orig_name,
                                         ctx=ast.Load())],
-                                    keywords=[])), dec)
+                                    keywords=[]))), dec)
                         result = prior + [stmt, assign_stmt]
                     continue
                 if dec_name in ("lru_cache", "cache"):
@@ -28958,14 +30304,76 @@ class Compiler:
                             "function", dec)
                     found = inner_found
                 wrapper_info = self._wrapper_of(found)
+                if wrapper_info is not None and any(
+                        isinstance(n, (ast.FunctionDef,
+                                       ast.AsyncFunctionDef,
+                                       ast.ClassDef, ast.Lambda))
+                        for stmt2 in wrapper_info[1].body
+                        for n in _ast_walk(stmt2)):
+                    # Nested closure in wrapper (pystray mainloop
+                    # callback): inlining breaks capture; apply
+                    # as a plain callable instead.
+                    wrapper_info = None
                 if wrapper_info is None:
-                    raise CompileError(
-                        f"decorator {dec_name!r} is not supported: "
-                        "pyaot inlines decorators of the shape "
-                        "def dec(fn): def wrapper(...): ...; "
-                        "return wrapper (optionally via a factory "
-                        "with constant arguments)", dec)
-                fn_param, wrapper = wrapper_info
+                    # Identity decorator: every return yields the
+                    # decorated function itself (registration
+                    # pattern, e.g. PIL TiffImagePlugin
+                    # _register_loader).  Strip it and emit the
+                    # application as a statement after the def
+                    # (inside the class body for methods, where
+                    # the method name resolves to its value).
+                    _fparams = [a.arg for a in
+                                found.args.posonlyargs] + \
+                        [a.arg for a in found.args.args]
+                    _returns = [n for n in _ast_walk(found)
+                                if isinstance(n, ast.Return)]
+                    if _fparams and _returns and all(
+                            isinstance(r.value, ast.Name) and
+                            r.value.id == _fparams[0]
+                            for r in _returns):
+                        stmt.decorator_list.pop()
+                        _reg = ast.copy_location(ast.Expr(
+                            value=ast.Call(
+                                func=_copy.deepcopy(dec),
+                                args=[ast.Name(id=original_name,
+                                               ctx=ast.Load())],
+                                keywords=[])), dec)
+                        result.append(_reg)
+                        continue
+                    # Unsupported wrapper shape (pystray
+                    # mainloop): apply the decorator as a plain
+                    # callable, like shim decorators.  The
+                    # decorated name becomes a class variable /
+                    # module variable holding the result.
+                    stmt.decorator_list.pop()
+                    dec_expr = _copy.deepcopy(dec)
+                    if assign_stmt is not None:
+                        assign_stmt.value = ast.copy_location(
+                            ast.Call(func=dec_expr,
+                                     args=[assign_stmt.value],
+                                     keywords=[]), dec)
+                    else:
+                        self._decorator_counter = getattr(
+                            self, "_decorator_counter", 0) + 1
+                        orig_name = (
+                            f"_pyaot_undecorated_{original_name}_"
+                            f"{self._decorator_counter}")
+                        stmt.name = orig_name
+                        prior = [r for r in result if r is not stmt]
+                        assign_stmt = ast.copy_location(
+                            ast.Assign(
+                                targets=[ast.Name(
+                                    id=original_name,
+                                    ctx=ast.Store())],
+                                value=wrap_remaining(ast.Call(
+                                    func=dec_expr,
+                                    args=[ast.Name(
+                                        id=orig_name,
+                                        ctx=ast.Load())],
+                                    keywords=[]))), dec)
+                        result = prior + [stmt, assign_stmt]
+                    continue
+                fn_param, wrapper, _prelude = wrapper_info
                 stmt.decorator_list.pop()
                 self._decorator_counter = getattr(
                     self, "_decorator_counter", 0) + 1
@@ -28977,6 +30385,49 @@ class Compiler:
                     [a.arg for a in wargs.args]
                 forwarding = wargs.vararg is not None
                 body = _copy.deepcopy(wrapper.body)
+                if _prelude:
+                    _prelude_subst = {}
+                    for _assign in _prelude:
+                        if len(_assign.targets) != 1 or not \
+                                isinstance(_assign.targets[0],
+                                           ast.Name):
+                            raise CompileError(
+                                "decorator prelude must assign "
+                                "simple names", _assign)
+                        _value = _assign.value
+                        if isinstance(_value, ast.Attribute) and \
+                                isinstance(_value.value, ast.Name) \
+                                and _value.value.id == fn_param and \
+                                _value.attr in ("__name__",
+                                                "__qualname__"):
+                            _prelude_subst[
+                                _assign.targets[0].id] = \
+                                ast.Constant(value=stmt.name)
+                        elif isinstance(_value, ast.Constant):
+                            _prelude_subst[
+                                _assign.targets[0].id] = _value
+                        else:
+                            raise CompileError(
+                                "decorator prelude assignment is "
+                                "not supported in pyaot", _assign)
+
+                    class PreludeSubst(ast.NodeTransformer):
+                        def visit_Name(self, n):
+                            if isinstance(n.ctx, ast.Load) and \
+                                    n.id in _prelude_subst:
+                                return _copy.deepcopy(
+                                    _prelude_subst[n.id])
+                            return n
+
+                        def visit_Attribute(self, n):
+                            if isinstance(n.value, ast.Name) and \
+                                    n.value.id == fn_param and \
+                                    n.attr in ("__name__",
+                                               "__qualname__"):
+                                return ast.Constant(
+                                    value=stmt.name)
+                            return self.generic_visit(n)
+                    body = [PreludeSubst().visit(s2) for s2 in body]
                 # Substitute factory constants.
                 if subst:
                     class Subst(ast.NodeTransformer):
@@ -28992,6 +30443,22 @@ class Compiler:
                 kwonly = [a.arg for a in stmt.args.kwonlyargs]
 
                 def orig_call(call):
+                    if forwarding and in_class:
+                        # Wrapper signature is the method's own;
+                        # forward every parameter by name.
+                        return ast.Call(
+                            func=ast.Attribute(
+                                value=ast.Name(
+                                    id=target_params[0],
+                                    ctx=ast.Load()),
+                                attr=orig_name, ctx=ast.Load()),
+                            args=[ast.Name(id=q, ctx=ast.Load())
+                                  for q in target_params[1:]],
+                            keywords=[ast.keyword(
+                                arg=q,
+                                value=ast.Name(id=q,
+                                               ctx=ast.Load()))
+                                for q in kwonly])
                     args = []
                     for a in call.args:
                         if isinstance(a, ast.Starred):
@@ -29053,19 +30520,23 @@ class Compiler:
                     def visit_Name(self, n):
                         if isinstance(n.ctx, ast.Load) and \
                                 n.id == fn_param:
-                            raise CompileError(
-                                "decorated function used as a value "
-                                "in the wrapper is not supported; "
-                                "call it directly", n)
+                            # fn used as a value (ensure_sync(f),
+                            # ctx.invoke(f, ...)): substitute the
+                            # original function/method value.
+                            if in_class and target_params:
+                                return ast.copy_location(
+                                    ast.Attribute(
+                                        value=ast.Name(
+                                            id=target_params[0],
+                                            ctx=ast.Load()),
+                                        attr=orig_name,
+                                        ctx=ast.Load()), n)
+                            return ast.copy_location(
+                                ast.Name(id=orig_name,
+                                         ctx=ast.Load()), n)
                         return n
                 body = [ReplaceFn().visit(s) for s in body]
                 if forwarding:
-                    if in_class:
-                        raise CompileError(
-                            "*args/**kwargs decorator wrappers on "
-                            "methods are not supported; give the "
-                            "wrapper the method's explicit signature",
-                            dec)
                     new_args = _copy.deepcopy(stmt.args)
                 else:
                     if wparams != target_params:
@@ -29124,19 +30595,447 @@ class Compiler:
                     stmt.orelse = process_body(stmt.orelse)
                     new_body.append(stmt)
                 elif isinstance(stmt, (ast.FunctionDef,
-                                       ast.AsyncFunctionDef)) \
-                        and stmt.decorator_list:
-                    new_body += transform(stmt, in_class=False)
+                                       ast.AsyncFunctionDef)):
+                    # Recurse into the body first: nested classes /
+                    # functions (Crypto make_block_tests returning a
+                    # class with @pytest.mark.parametrize methods)
+                    # need the same transform as top-level ones.
+                    stmt.body = process_body(stmt.body)
+                    if stmt.decorator_list:
+                        new_body += transform(stmt, in_class=False)
+                    else:
+                        new_body.append(stmt)
                 elif isinstance(stmt, ast.ClassDef):
-                    new_body.append(process_class(stmt))
+                    _cls = process_class(stmt)
+                    new_body.extend(
+                        getattr(_cls, "_pyaot_helpers", []))
+                    new_body.append(_cls)
+                    _keep = []
+                    for _dec in _cls.decorator_list:
+                        if self.ffi:
+                            # Leave for _apply_foreign_transforms:
+                            # a foreign subclass gets the decorator
+                            # applied and assigned; a native class
+                            # with a foreign decorator is a clear
+                            # compile error there.  Applying it here
+                            # as a discarded Expr would silently
+                            # drop e.g. @functools.lru_cache.
+                            _keep.append(_dec)
+                            continue
+                        if self._enum_decorator_name(
+                                module, _dec) == "global_enum":
+                            # Codegen binds the members into the
+                            # module globals; the shim callable
+                            # cannot.
+                            _keep.append(_dec)
+                            continue
+                        _t = _dec.func if isinstance(
+                            _dec, ast.Call) else _dec
+                        _dn = _t.id if isinstance(
+                            _t, ast.Name) else _t.attr if isinstance(
+                                _t, ast.Attribute) else None
+                        if _dn in ("dataclass", "s", "define",
+                                   "frozen", "mutable", "attrs",
+                                   "final", "runtime_checkable",
+                                   "total_ordering"):
+                            _keep.append(_dec)
+                        else:
+                            # Registration-style class decorator
+                            # (aiohttp payload_type): apply it to
+                            # the class value after definition;
+                            # the class itself is unchanged.
+                            new_body.append(ast.copy_location(
+                                ast.Expr(value=ast.Call(
+                                    func=_copy.deepcopy(_dec),
+                                    args=[ast.Name(
+                                        id=_cls.name,
+                                        ctx=ast.Load())],
+                                    keywords=[])), _dec))
+                    _cls.decorator_list = _keep
                 else:
                     new_body.append(stmt)
             return new_body
+
+        def _class_if_test(test, earlier):
+            if isinstance(test, ast.Constant):
+                return bool(test.value)
+            if isinstance(test, ast.Name) and \
+                    test.id == "TYPE_CHECKING":
+                return False
+            if isinstance(test, ast.UnaryOp) and isinstance(
+                    test.op, ast.Not):
+                _v = _class_if_test(test.operand, earlier)
+                return None if _v is None else not _v
+            if isinstance(test, ast.BoolOp):
+                _vals = [_class_if_test(v, earlier)
+                         for v in test.values]
+                if isinstance(test.op, ast.And):
+                    if False in _vals:
+                        return False
+                    return True if all(v is True for v in _vals) \
+                        else None
+                if True in _vals:
+                    return True
+                return False if all(v is False for v in _vals) \
+                    else None
+            if isinstance(test, ast.Compare) and len(
+                    test.ops) == 1 and isinstance(
+                    test.left, ast.Attribute) and \
+                    test.left.attr == "version_info" and isinstance(
+                    test.comparators[0], ast.Tuple) and all(
+                    isinstance(e, ast.Constant) and
+                    isinstance(e.value, int)
+                    for e in test.comparators[0].elts):
+                _want = tuple(e.value
+                              for e in test.comparators[0].elts)
+                _have = (3, 12)
+                _op = test.ops[0]
+                if isinstance(_op, ast.GtE):
+                    return _have >= _want
+                if isinstance(_op, ast.Gt):
+                    return _have > _want
+                if isinstance(_op, ast.LtE):
+                    return _have <= _want
+                if isinstance(_op, ast.Lt):
+                    return _have < _want
+                if isinstance(_op, ast.Eq):
+                    return _have == _want
+                if isinstance(_op, ast.NotEq):
+                    return _have != _want
+                return None
+            if isinstance(test, ast.Call) and isinstance(
+                    test.func, ast.Attribute) and \
+                    test.func.attr == "get" and isinstance(
+                    test.func.value, ast.Call) and isinstance(
+                    test.func.value.func, ast.Name) and \
+                    test.func.value.func.id == "locals" and \
+                    len(test.args) == 1 and isinstance(
+                    test.args[0], ast.Constant) and isinstance(
+                    test.args[0].value, str):
+                return test.args[0].value in earlier
+            return None
+
+        def _flatten_class_ifs(body):
+            out = []
+            earlier = set()
+            for item in body:
+                if isinstance(item, ast.If):
+                    _v = _class_if_test(item.test, earlier)
+                    if _v is None and not item.orelse and all(
+                            isinstance(x, (ast.FunctionDef,
+                                           ast.AsyncFunctionDef))
+                            for x in item.body):
+                        # Runtime-flag conditional method (aiohttp
+                        # `if DEBUG: def __setattr__`): include
+                        # the method; only its warning side
+                        # effect differs when the flag is off.
+                        _v = True
+                    if _v is not None:
+                        chosen = item.body if _v else item.orelse
+                        for _sub in _flatten_class_ifs(chosen):
+                            # locals().get("X") -> X in class body
+                            for _n in _ast_walk(_sub):
+                                pass
+                            out.append(_sub)
+                            if isinstance(_sub, (ast.FunctionDef,
+                                                 ast.AsyncFunctionDef,
+                                                 ast.ClassDef)):
+                                earlier.add(_sub.name)
+                            elif isinstance(_sub, ast.Assign):
+                                for _t in _sub.targets:
+                                    if isinstance(_t, ast.Name):
+                                        earlier.add(_t.id)
+                        continue
+                out.append(item)
+                if isinstance(item, (ast.FunctionDef,
+                                     ast.AsyncFunctionDef,
+                                     ast.ClassDef)):
+                    earlier.add(item.name)
+                elif isinstance(item, ast.Assign):
+                    for _t in item.targets:
+                        if isinstance(_t, ast.Name):
+                            earlier.add(_t.id)
+            # Rewrite locals().get("X") to X throughout.
+            class _LocalsGet(ast.NodeTransformer):
+                def visit_Call(self, n):
+                    self.generic_visit(n)
+                    if isinstance(n.func, ast.Attribute) and \
+                            n.func.attr == "get" and isinstance(
+                            n.func.value, ast.Call) and isinstance(
+                            n.func.value.func, ast.Name) and \
+                            n.func.value.func.id == "locals" and \
+                            len(n.args) == 1 and isinstance(
+                            n.args[0], ast.Constant) and isinstance(
+                            n.args[0].value, str):
+                        return ast.copy_location(ast.Name(
+                            id=n.args[0].value, ctx=ast.Load()), n)
+                    return n
+            return [_LocalsGet().visit(x) for x in out]
 
         def process_class(stmt):
             if True:
                 if not self.ffi:
                     self._apply_total_ordering(module, stmt)
+                stmt.body = _flatten_class_ifs(stmt.body)
+                # Class-body dunder descriptor assignment
+                # (__setitem__ = _ProxyLookup(operator.setitem),
+                # werkzeug LocalProxy): delegating method that
+                # invokes the descriptor's __get__ result.
+                _dunder_body = []
+                for _item in stmt.body:
+                    if isinstance(_item, ast.Assign) and len(
+                            _item.targets) == 1 and isinstance(
+                            _item.targets[0], ast.Name) and \
+                            _item.targets[0].id.startswith("__") and \
+                            _item.targets[0].id.endswith("__") and \
+                            _item.targets[0].id not in (
+                                "__slots__", "__all__", "__version__",
+                                "__doc__", "__module__",
+                                "__qualname__") and isinstance(
+                            _item.value, ast.Call):
+                        _mname = _item.targets[0].id
+                        _desc = _copy.deepcopy(_item.value)
+                        _call = ast.Call(
+                            func=ast.Call(
+                                func=ast.Attribute(
+                                    value=_desc, attr="__get__",
+                                    ctx=ast.Load()),
+                                args=[ast.Name(id="self",
+                                               ctx=ast.Load()),
+                                      ast.Call(
+                                          func=ast.Name(
+                                              id="type",
+                                              ctx=ast.Load()),
+                                          args=[ast.Name(
+                                              id="self",
+                                              ctx=ast.Load())],
+                                          keywords=[])],
+                                keywords=[]),
+                            args=[ast.Starred(
+                                value=ast.Name(id="args",
+                                               ctx=ast.Load()),
+                                ctx=ast.Load())],
+                            keywords=[ast.keyword(
+                                arg=None,
+                                value=ast.Name(id="kwargs",
+                                               ctx=ast.Load()))])
+                        _fn = ast.FunctionDef(
+                            name=_mname,
+                            args=ast.arguments(
+                                posonlyargs=[],
+                                args=[ast.arg(arg="self",
+                                              annotation=None)],
+                                vararg=ast.arg(arg="args",
+                                               annotation=None),
+                                kwonlyargs=[], kw_defaults=[],
+                                kwarg=ast.arg(arg="kwargs",
+                                              annotation=None),
+                                defaults=[]),
+                            body=[ast.Return(value=_call)],
+                            decorator_list=[], returns=None)
+                        ast.copy_location(_fn, _item)
+                        for _sub in _ast_walk(_fn):
+                            if not hasattr(_sub, "lineno"):
+                                ast.copy_location(_sub, _item)
+                        _dunder_body.append(_fn)
+                    else:
+                        _dunder_body.append(_item)
+                stmt.body = _dunder_body
+                # Class-body `for k, v in DICT.items(): vars()[k] = v`
+                # (PIL BmpImagePlugin): expand literal entries.
+                _expanded = []
+                _dict_literals = {}
+                for _item in stmt.body:
+                    if isinstance(_item, ast.Assign) and len(
+                            _item.targets) == 1 and isinstance(
+                            _item.targets[0], ast.Name) and \
+                            isinstance(_item.value, ast.Dict):
+                        _dict_literals[_item.targets[0].id] = \
+                            _item.value
+                    if isinstance(_item, ast.For) and isinstance(
+                            _item.iter, ast.Call) and isinstance(
+                            _item.iter.func, ast.Attribute) and \
+                            _item.iter.func.attr == "items" and \
+                            isinstance(_item.iter.func.value,
+                                       ast.Name) and \
+                            _item.iter.func.value.id in \
+                            _dict_literals and len(_item.body) == 1 \
+                            and isinstance(_item.body[0], ast.Assign) \
+                            and isinstance(
+                                _item.body[0].targets[0],
+                                ast.Subscript):
+                        _d = _dict_literals[
+                            _item.iter.func.value.id]
+                        for _k, _v in zip(_d.keys, _d.values):
+                            if isinstance(_k, ast.Constant) and \
+                                    isinstance(_k.value, str):
+                                _expanded.append(ast.copy_location(
+                                    ast.Assign(
+                                        targets=[ast.Name(
+                                            id=_k.value,
+                                            ctx=ast.Store())],
+                                        value=_copy.deepcopy(_v)),
+                                    _item))
+                        continue
+                    _expanded.append(_item)
+                stmt.body = _expanded
+                # Class-body try/except assigning one class var
+                # (aiohttp cookiejar MAX_TIME): extract to a
+                # helper function taking earlier class vars.
+                _helpers = []
+                _earlier = []
+                _new_body = []
+                for _item in stmt.body:
+                    if isinstance(_item, ast.Try) and _item.handlers \
+                            and all(
+                                len(h.body) == 1 and isinstance(
+                                    h.body[0], ast.Assign) and len(
+                                    h.body[0].targets) == 1 and
+                                isinstance(h.body[0].targets[0],
+                                           ast.Name)
+                                for h in _item.handlers) and len({
+                                h.body[0].targets[0].id
+                                for h in _item.handlers}) == 1:
+                        _target = _item.handlers[0].body[0].targets[
+                            0].id
+                        _loads = {n.id for n in _ast_walk(_item)
+                                  if isinstance(n, ast.Name) and
+                                  isinstance(n.ctx, ast.Load)}
+                        _params = [n for n in _earlier
+                                   if n in _loads]
+                        if _target not in _params and \
+                                _target in _earlier:
+                            _params.append(_target)
+                        self._decorator_counter = getattr(
+                            self, "_decorator_counter", 0) + 1
+                        _hname = (f"_pyaot_class_try_"
+                                  f"{self._decorator_counter}")
+                        _handlers = []
+                        for _h in _item.handlers:
+                            _handlers.append(ast.ExceptHandler(
+                                type=_copy.deepcopy(_h.type),
+                                name=_h.name,
+                                body=[ast.Return(
+                                    value=_copy.deepcopy(
+                                        _h.body[0].value))]))
+                        _helper = ast.FunctionDef(
+                            name=_hname,
+                            args=ast.arguments(
+                                posonlyargs=[],
+                                args=[ast.arg(arg=q, annotation=None)
+                                      for q in _params],
+                                vararg=None, kwonlyargs=[],
+                                kw_defaults=[], kwarg=None,
+                                defaults=[]),
+                            body=[ast.Try(
+                                body=_copy.deepcopy(_item.body),
+                                handlers=_handlers,
+                                orelse=_copy.deepcopy(_item.orelse),
+                                finalbody=_copy.deepcopy(
+                                    _item.finalbody)),
+                                ast.Return(value=ast.Name(
+                                    id=_target, ctx=ast.Load()))],
+                            decorator_list=[], returns=None)
+                        ast.copy_location(_helper, _item)
+                        for _sub in _ast_walk(_helper):
+                            if not hasattr(_sub, "lineno"):
+                                ast.copy_location(_sub, _item)
+                        _helpers.append(_helper)
+                        _new_body.append(ast.copy_location(
+                            ast.Assign(
+                                targets=[ast.Name(
+                                    id=_target, ctx=ast.Store())],
+                                value=ast.Call(
+                                    func=ast.Name(
+                                        id=_hname, ctx=ast.Load()),
+                                    args=[ast.Name(
+                                        id=q, ctx=ast.Load())
+                                        for q in _params],
+                                    keywords=[])), _item))
+                        continue
+                    _new_body.append(_item)
+                    if isinstance(_item, ast.Assign):
+                        for _t in _item.targets:
+                            if isinstance(_t, ast.Name) and \
+                                    _t.id not in _earlier:
+                                _earlier.append(_t.id)
+                    elif isinstance(_item, (ast.FunctionDef,
+                                            ast.AsyncFunctionDef,
+                                            ast.ClassDef)):
+                        if _item.name not in _earlier:
+                            _earlier.append(_item.name)
+                stmt.body = _new_body
+                stmt._pyaot_helpers = _helpers
+                _expanded2 = []
+                for _item in stmt.body:
+                    if isinstance(_item, ast.Assign) and len(
+                            _item.targets) == 1 and isinstance(
+                            _item.targets[0], (ast.Tuple, ast.List)) \
+                            and all(isinstance(e, ast.Name)
+                                    for e in _item.targets[0].elts) \
+                            and isinstance(_item.value, ast.Call):
+                        for _i, _elt in enumerate(
+                                _item.targets[0].elts):
+                            _fn = ast.FunctionDef(
+                                name=_elt.id,
+                                args=ast.arguments(
+                                    posonlyargs=[],
+                                    args=[ast.arg(
+                                        arg="self",
+                                        annotation=None)],
+                                    vararg=ast.arg(
+                                        arg="args",
+                                        annotation=None),
+                                    kwonlyargs=[], kw_defaults=[],
+                                    kwarg=ast.arg(
+                                        arg="kwargs",
+                                        annotation=None),
+                                    defaults=[]),
+                                body=[ast.Return(value=ast.Call(
+                                    func=ast.Subscript(
+                                        value=_copy.deepcopy(
+                                            _item.value),
+                                        slice=ast.Constant(
+                                            value=_i),
+                                        ctx=ast.Load()),
+                                    args=[ast.Name(
+                                        id="self", ctx=ast.Load()),
+                                        ast.Starred(
+                                            value=ast.Name(
+                                                id="args",
+                                                ctx=ast.Load()),
+                                            ctx=ast.Load())],
+                                    keywords=[ast.keyword(
+                                        arg=None,
+                                        value=ast.Name(
+                                            id="kwargs",
+                                            ctx=ast.Load()))]))],
+                                decorator_list=[], returns=None)
+                            ast.copy_location(_fn, _item)
+                            for _sub in _ast_walk(_fn):
+                                if not hasattr(_sub, "lineno"):
+                                    ast.copy_location(_sub, _item)
+                            _expanded2.append(_fn)
+                        continue
+                    _expanded2.append(_item)
+                stmt.body = _expanded2
+                _expanded3 = []
+                for _item in stmt.body:
+                    if isinstance(_item, ast.Assign) and len(
+                            _item.targets) == 1 and isinstance(
+                            _item.targets[0], ast.Subscript):
+                        _t = _item.targets[0]
+                        _expanded3.append(ast.copy_location(
+                            ast.Expr(value=ast.Call(
+                                func=ast.Attribute(
+                                    value=_t.value,
+                                    attr="__setitem__",
+                                    ctx=ast.Load()),
+                                args=[_t.slice, _item.value],
+                                keywords=[])), _item))
+                        continue
+                    _expanded3.append(_item)
+                stmt.body = _expanded3
                 new_class_body = []
                 for item in stmt.body:
                     if isinstance(item, (ast.FunctionDef,
@@ -30931,6 +32830,70 @@ class Compiler:
             raise CompileError(
                 f"cannot import {mod_name!r}: excluded by "
                 "--exclude-module/--bundle-exclude", node)
+        # Local package precedence: a module inside a package
+        # importing its own package (Crypto.Cipher.AES importing
+        # Crypto.Cipher) compiles against the real sibling files,
+        # not the embedded shim for that package name.  The shim
+        # is for importers outside the package (g4f importing
+        # Crypto.Cipher); without this, compiling the package's
+        # own files fails on names only the real __init__ defines
+        # (e.g. Crypto.Cipher._create_cipher).  Only when a local
+        # file actually exists: native-only submodules
+        # (websockets.speedups, curl_cffi._wrapper) fall through
+        # to their stub shims below.
+        if (importer.package and importer.path
+                and not importer.path.startswith("<pyaot-shim:")
+                and importer.package.split(".")[0]
+                == mod_name.split(".")[0]):
+            _existing = self.modules.get(mod_name)
+            if _existing is not None and not (
+                    _existing.path or "").startswith(
+                        "<pyaot-shim:"):
+                return mod_name
+            _candidate = self._find_module_file(mod_name, importer)
+            if _candidate and os.path.isdir(_candidate) and not \
+                    os.path.isfile(os.path.join(
+                        _candidate, "__init__.py")) and \
+                    mod_name in SHIM_SOURCES:
+                # Namespace directory holding only .pyi stubs for
+                # a native module (cryptography.hazmat.bindings.
+                # _rust): the stub shim is the real standalone
+                # implementation, not the empty namespace.
+                _candidate = None
+            if _candidate:
+                if _existing is not None:
+                    # The shim was loaded first (entry outside the
+                    # package imported Crypto.Cipher, then a real
+                    # submodule needs the real package): evict the
+                    # same-top-level shim modules so the real files
+                    # replace them under the same names.  Bindings
+                    # are name-based and from-imports resolve after
+                    # discovery, so consumers see the real module.
+                    # Never evict a module still being loaded.
+                    _top = mod_name.split(".")[0]
+                    if any(n in self.modules and
+                           (self.modules[n].path or "").startswith(
+                               "<pyaot-shim:")
+                           for n in self._loading):
+                        return mod_name
+                    for _n in [n for n, m in self.modules.items()
+                               if n.split(".")[0] == _top
+                               and (m.path or "").startswith(
+                                   "<pyaot-shim:")]:
+                        del self.modules[_n]
+                    self.module_order = [
+                        m for m in self.module_order
+                        if not (m.name.split(".")[0] == _top
+                                and (m.path or "").startswith(
+                                    "<pyaot-shim:"))]
+                if os.path.isdir(_candidate):
+                    self._load_module(mod_name, "", _candidate,
+                                      namespace=True)
+                    return mod_name
+                with open(_candidate, "r", encoding="utf-8") as _f:
+                    _source = _f.read()
+                self._load_module(mod_name, _source, _candidate)
+                return mod_name
         if self.ffi and mod_name in (
                 "inspect", "functools", "contextlib", "platform",
                 "binascii", "secrets", "copy", "types", "mimetypes",
@@ -31020,6 +32983,83 @@ class Compiler:
                 "errno", "glob", "_thread", "threading",
                 "stat", "queue", "configparser",
                 "asyncio.events",
+                "netrc", "certifi", "attr", "attrs", "aiosignal",
+                "annotated_doc", "primp", "gi", "gi.repository",
+                "websockets", "websockets.speedups",
+                "curl_cffi", "curl_cffi._wrapper",
+                "cryptography.hazmat.bindings",
+                "cryptography.hazmat.bindings._rust",
+                "python_socks", "python_socks.async_",
+                "python_socks.async_.asyncio",
+                "python_socks.async_.asyncio.v2",
+                "python_socks.async_.trio", "python_socks.sync",
+                "selectors", "asyncio.base_events",
+                "asyncio.streams", "asyncio.transports",
+                "asyncio.protocols", "asyncio.tasks",
+                "asyncio.locks", "asyncio.queues",
+                "asyncio.futures", "pkgutil",
+                "multiprocessing.context", "dotenv",
+                "PIL", "PIL._imaging", "PIL._imagingcms",
+                "PIL._imagingft", "PIL._imagingmath",
+                "PIL._imagingmorph", "PIL._imagingtk",
+                "PIL._avif", "PIL._webp",
+                "propcache", "propcache.api", "idna",
+                "socketserver",
+                "aiohttp._http_parser",
+                "aiohttp._http_writer",
+                "aiohttp._websocket.mask",
+                "aiohttp._websocket.reader_c",
+                "markupsafe", "async_timeout",
+                "aiohappyeyeballs", "code",
+                "gunicorn.config",
+                "gunicorn.workers.base",
+                "watchdog.events", "watchdog.observers",
+                "eventlet.tpool", "AppKit", "Foundation",
+                "objc", "PyObjCTools.MachSignals",
+                "opentelemetry", "opentelemetry.trace",
+                "logging.config", "click", "click.core",
+                "click.testing",
+                "opentelemetry.propagators",
+                "opentelemetry.propagators.textmap",
+                "typing_inspection",
+                "typing_inspection.typing_objects",
+                "typing_inspection.introspection",
+                "starlette.concurrency", "starlette._utils",
+                "starlette._exception_handler",
+                "starlette.middleware.errors",
+                "starlette.middleware.exceptions",
+                "starlette.middleware.gzip",
+                "starlette.middleware.httpsredirect",
+                "starlette.middleware.trustedhost",
+                "starlette.middleware.wsgi",
+                "starlette.middleware.body_limit",
+                "starlette.templating", "starlette.testclient",
+                "pydantic.v1",
+                "pydantic._internal", "pydantic_extra_types",
+                "pydantic", "pydantic.main", "pydantic.fields",
+                "pydantic.networks", "pydantic.types",
+                "pydantic.json_schema", "pydantic.warnings",
+                "pydantic.version", "pydantic.color",
+                "pydantic._internal._typing_extra",
+                "pydantic._internal._schema_generation_shared",
+                "pydantic_core", "pydantic_core.core_schema",
+                "pydantic_extra_types.color",
+                "itsdangerous",
+                "jinja2", "jinja2.loaders",
+                "watchdog", "eventlet", "PyObjCTools",
+                "gunicorn", "gunicorn.workers",
+                "opentelemetry.context", "blinker",
+                "frozenlist", "importlib_metadata",
+                "gevent", "Xlib", "Xlib.display",
+                "Xlib.X", "Xlib.protocol",
+                "Xlib.protocol.event", "Xlib.ext",
+                "Xlib.ext.xinput",
+                "opentelemetry.metrics",
+                "opentelemetry.propagate",
+                "Xlib.threaded",
+                "opentelemetry._logs", "uvloop",
+                "Xlib.XK", "opentelemetry.logs",
+                "ctypes.wintypes",
                 "unicodedata", "pty",
                 "annotationlib", "trio", "trio.abc",
                 "trio.lowlevel", "trio.from_thread",
@@ -31266,7 +33306,85 @@ class Compiler:
                 "IPython.lib.lexers", "IPython.lib.pretty", "IPython.lib.security", "IPython.extensions.autoreload",
                 "IPython.extensions.deduperreload", "IPython.extensions.storemagic", "IPython.testing", "IPython.testing.decorators",
                 "IPython.testing.globalipapp", "IPython.testing.iptestcontroller", "IPython.testing.tools", "IPython.external",
-                "IPython.sphinxext", "IPython.sphinxext.custom_doctypes"):
+                "IPython.sphinxext", "IPython.sphinxext.custom_doctypes",
+                "getpass", "python_calamine",
+                "onnx", "onnx.helper", "onnx.numpy_helper",
+                "onnx.mapping", "onnx.checker",
+                "onnx.shape_inference",
+                "onnx.version_converter", "onnx.compose",
+                "onnx.parser", "onnx.printer",
+                "onnx.external_data_helper",
+                "onnx.onnx_ml_pb2", "onnx.onnx_pb",
+                "pydantic_core",
+                "pydantic_core._pydantic_core",
+                "pydantic_core.core_schema",
+                "odf",
+                "odf.opendocument",
+                "odf.element",
+                "odf.namespaces",
+                "odf.text",
+                "odf.table",
+                "odf.style",
+                "odf.office",
+                "odf.config",
+                "odf.dc",
+                "odf.meta",
+                "odf.draw",
+                "odf.presentation",
+                "odf.number",
+                "odf.manifest",
+                "odf.form",
+                "odf.chart",
+                "odf.anim",
+                "odf.svg",
+                "odf.dr3d",
+                "odf.math",
+                "odf.script",
+                "odf.xforms",
+                "js",
+                "pyxlsb",
+                "pyxlsb.workbook",
+                "pyxlsb.worksheet",
+                "pyxlsb.xlsbpackage",
+                "pyxlsb.record",
+                "pyxlsb.records",
+                "html5lib",
+                "html5lib.constants",
+                "html5lib.treebuilders",
+                "html5lib.treebuilders.base",
+                "html5lib.treewalkers",
+                "watchfiles",
+                "pyodide",
+                "pyodide.ffi",
+                "pyodide.code",
+                "pyodide.http",
+                "pyodide.webloop",
+                "pyodide.console", "tomllib", "tomli",
+                "tomli_w", "tables",
+                "tables.file",
+                "tables.filters",
+                "tables.group",
+                "tables.table",
+                "tables.array",
+                "tables.earray",
+                "tables.carray",
+                "tables.vlarray",
+                "tables.node",
+                "tables.leaf",
+                "tables.description",
+                "tables.atom",
+                "tables.exceptions",
+                "tables.registry",
+                "tables.index",
+                "tables.expression",
+                "tables.misc",
+                "tables.misc.enum",
+                "tables.parameters",
+                "tables.path",
+                "tables.utils",
+                "tables.tests",
+                "tables.link",
+                "tables.unimplemented"):
             # Real stdlib via embedded CPython under --ffi; the
             # embedded-Python shims below are for standalone.
             self.foreign_modules.add(mod_name)
@@ -31489,6 +33607,40 @@ class Compiler:
                         arg.value not in self.modules:
                     self._import_module(arg.value, node, module)
 
+    def _follow_reexport(self, module, target, alias, bind, stmt):
+        """Scan target's tree for `from .sub import name [as name]`
+        re-exports whose binding was lost (shim eviction/reload
+        cycles, werkzeug.routing.BuildError). Bind directly to
+        the defining submodule."""
+        dep = self.modules.get(target)
+        if dep is None:
+            return False
+        for top in dep.tree.body:
+            if not isinstance(top, ast.ImportFrom):
+                continue
+            for a2 in top.names:
+                if (a2.asname or a2.name) != alias.name:
+                    continue
+                if top.level:
+                    parts = (dep.package or "").split(".")
+                    if top.level - 1 >= len(parts):
+                        continue
+                    base = ".".join(
+                        parts[:len(parts) - (top.level - 1)])
+                    sub = f"{base}.{top.module}" if top.module \
+                        else base
+                else:
+                    sub = top.module
+                if not sub or sub == target:
+                    continue
+                try:
+                    resolved = self._import_module(sub, stmt, module)
+                except CompileError:
+                    continue
+                module.from_imports[bind] = (resolved, a2.name)
+                return True
+        return False
+
     def _resolve_from_imports(self, module, final):
         """Bind from-import names. Returns True if anything resolved.
 
@@ -31497,6 +33649,17 @@ class Compiler:
         remaining = []
         progressed = False
         for stmt, target in module.pending_from_imports:
+            if target not in self.modules and \
+                    not is_foreign_module(target) and \
+                    target not in SHIM_MODULES:
+                # Target was evicted when a real local package
+                # replaced its shim (or vice versa); reload it
+                # in this importer's context.
+                try:
+                    target = self._import_module(target, stmt,
+                                                 module)
+                except CompileError:
+                    pass
             deferred = False
             for alias in stmt.names:
                 if alias.name == "*":
@@ -31674,6 +33837,10 @@ class Compiler:
                 elif self.modules[target].pending_from_imports and not final:
                     deferred = True
                     continue
+                elif self._follow_reexport(module, target, alias,
+                                           bind, stmt):
+                    progressed = True
+                    continue
                 else:
                     raise CompileError(
                         f"cannot import {alias.name!r} from {target!r}: "
@@ -31717,6 +33884,58 @@ class Compiler:
                 seen.add((target, orig))
                 return self.resolve_class_name(
                     self.modules[target], orig, seen)
+        # Module-level class alias: IterableBase = Iterable (the
+        # aiohttp.abc pattern, possibly conditional).  Resolve
+        # only when every assignment to the name resolves to the
+        # same class.
+        seen = _seen or set()
+        marker = (module.name, name)
+        if marker not in seen and module.tree is not None:
+            seen = set(seen)
+            seen.add(marker)
+            found = set()
+            # Index module-level assignments once per module: the
+            # fallback used to rescan the whole module body for
+            # every unresolved name (quadratic on large graphs,
+            # e.g. real Crypto/aiohttp loaded by local precedence).
+            _body = module.tree.body
+            _cache = module.assign_index
+            if _cache is None or _cache[0] != id(module.tree) \
+                    or _cache[1] != id(_body) \
+                    or _cache[2] != len(_body):
+                _index = {}
+                for stmt, _cond in self._module_level_stmts(_body):
+                    if isinstance(stmt, ast.Assign):
+                        for t in stmt.targets:
+                            if isinstance(t, ast.Name):
+                                _index.setdefault(t.id, []).append(
+                                    stmt.value)
+                    elif isinstance(stmt, ast.AnnAssign) \
+                            and isinstance(stmt.target, ast.Name) \
+                            and stmt.value is not None:
+                        _index.setdefault(stmt.target.id, []).append(
+                            stmt.value)
+                _cache = (id(module.tree), id(_body), len(_body),
+                          _index)
+                module.assign_index = _cache
+            for value in _cache[3].get(name, ()):
+                inner = value.value if isinstance(
+                    value, ast.Subscript) else value
+                key = None
+                if isinstance(inner, ast.Name):
+                    key = self.resolve_class_name(
+                        module, inner.id, seen)
+                elif isinstance(inner, ast.Attribute):
+                    chain = resolve_module_attr(
+                        inner, module, self.modules)
+                    if chain is not None:
+                        mod_name, base_attr = chain
+                        if base_attr in self.modules[mod_name].classes:
+                            key = (f"{self.modules[mod_name].prefix}"
+                                   f".{base_attr}")
+                found.add(key)
+            if len(found) == 1:
+                return found.pop()
         return None
 
     def is_foreign_name(self, module, name):
@@ -31726,6 +33945,35 @@ class Compiler:
             return is_foreign_module(module.imports[name])
         if name in module.from_imports:
             return is_foreign_module(module.from_imports[name][0])
+        return False
+
+    def _is_attr_decorator(self, module, dec):
+        """True for @attr.s/@attrs.define/... and from-imported
+        @s/@define/... from attr/attrs (attrs classes synthesize
+        like dataclasses)."""
+        func = dec.func if isinstance(dec, ast.Call) else dec
+        if isinstance(func, ast.Attribute) and isinstance(
+                func.value, ast.Name):
+            return module.imports.get(func.value.id) in (
+                "attr", "attrs")
+        if isinstance(func, ast.Name):
+            origin = module.from_imports.get(func.id)
+            return bool(origin) and origin[0] in ("attr", "attrs")
+        return False
+
+    def _is_attr_field_call(self, module, value):
+        """True for attr.ib(...)/attrs.field(...)/ib(...)/field(...)
+        from attr/attrs in a class body."""
+        if not isinstance(value, ast.Call):
+            return False
+        func = value.func
+        if isinstance(func, ast.Attribute) and func.attr in (
+                "ib", "field") and isinstance(func.value, ast.Name):
+            return module.imports.get(func.value.id) in (
+                "attr", "attrs")
+        if isinstance(func, ast.Name) and func.id in ("ib", "field"):
+            origin = module.from_imports.get(func.id)
+            return bool(origin) and origin[0] in ("attr", "attrs")
         return False
 
     def _collect_class_shells(self, module):
@@ -31751,7 +33999,21 @@ class Compiler:
                     dec.func.attr if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) else None
                 if self._enum_decorator_name(module, dec) is not None:
                     pass
-                elif dec_name == "dataclass":
+                elif dec_name == "final" and (
+                        module.from_imports.get("final")
+                        in (("typing", "final"),
+                            ("typing_extensions", "final"))):
+                    pass
+                elif dec_name == "runtime_checkable" and (
+                        module.from_imports.get("runtime_checkable")
+                        in (("typing", "runtime_checkable"),
+                            ("typing_extensions",
+                             "runtime_checkable"))):
+                    pass
+                elif dec_name == "dataclass" or (
+                        dec_name in ("s", "define", "frozen", "mutable",
+                                     "attrs")
+                        and self._is_attr_decorator(module, dec)):
                     is_dataclass = True
                     if isinstance(dec, ast.Call):
                         for kw in dec.keywords:
@@ -31771,6 +34033,13 @@ class Compiler:
                         or (isinstance(kw.value, ast.Attribute) and
                             kw.value.attr in ("EnumMeta", "EnumType"))):
                     pass  # enum metaclass: native enum support
+                elif kw.arg == "metaclass" and (
+                        (isinstance(kw.value, ast.Name)
+                         and module.from_imports.get(kw.value.id)
+                         == ("abc", "ABCMeta"))
+                        or (isinstance(kw.value, ast.Attribute)
+                            and kw.value.attr == "ABCMeta")):
+                    pass  # abc.ABCMeta: no-op metaclass
                 elif kw.arg == "metaclass" and isinstance(
                         kw.value, ast.Name):
                     metaclass_name = kw.value.id
@@ -31780,11 +34049,120 @@ class Compiler:
                         "program", stmt)
                 # other keywords go to __init_subclass__ (checked
                 # when bases are resolved)
+            # class P(NamedTuple): dataclass-like synthesis plus
+            # tuple protocol (see _synthesize_dataclass).
+            is_namedtuple = False
+            if not self.ffi:
+                for _base in stmt.bases:
+                    _bnode = _base.value if isinstance(
+                        _base, ast.Subscript) else _base
+                    if isinstance(_bnode, ast.Name) and \
+                            module.from_imports.get(_bnode.id) in (
+                                ("typing", "NamedTuple"),
+                                ("typing_extensions", "NamedTuple")):
+                        is_namedtuple = True
+                    elif isinstance(_bnode, ast.Attribute) and \
+                            _bnode.attr == "NamedTuple" and \
+                            isinstance(_bnode.value, ast.Name) and \
+                            module.imports.get(
+                                _bnode.value.id) in (
+                                    "typing", "typing_extensions"):
+                        is_namedtuple = True
+            _nt_call_fields = None
+            if not self.ffi:
+                for _base in stmt.bases:
+                    if isinstance(_base, ast.Call) and \
+                            isinstance(_base.func, ast.Name) and \
+                            module.from_imports.get(
+                                _base.func.id) in (
+                                ("collections", "namedtuple"),
+                                ("typing", "NamedTuple")) and \
+                            len(_base.args) >= 2:
+                        _fields_node = _base.args[1]
+                        if isinstance(_fields_node,
+                                      (ast.List, ast.Tuple)) and all(
+                                isinstance(_e, ast.Constant)
+                                and isinstance(_e.value, str)
+                                for _e in _fields_node.elts):
+                            _nt_call_fields = [
+                                _e.value for _e in _fields_node.elts]
+                        elif isinstance(_fields_node, ast.Constant) \
+                                and isinstance(
+                                    _fields_node.value, str):
+                            _nt_call_fields = (
+                                _fields_node.value.replace(
+                                    ",", " ").split())
+                        if _nt_call_fields is not None:
+                            is_namedtuple = True
+            if is_namedtuple:
+                is_dataclass = True
+                if _nt_call_fields is not None:
+                    _existing = {
+                        item.target.id for item in stmt.body
+                        if isinstance(item, ast.AnnAssign)
+                        and isinstance(item.target, ast.Name)}
+                    _inject = []
+                    for _fname in _nt_call_fields:
+                        if _fname not in _existing:
+                            _ann = ast.AnnAssign(
+                                target=ast.Name(
+                                    id=_fname, ctx=ast.Store()),
+                                annotation=ast.Name(
+                                    id="object", ctx=ast.Load()),
+                                value=None, simple=1)
+                            ast.copy_location(_ann, stmt)
+                            _inject.append(_ann)
+                    stmt.body = _inject + stmt.body
+                _fnames = [item.target.id for item in stmt.body
+                           if isinstance(item, ast.AnnAssign)
+                           and isinstance(item.target, ast.Name)
+                           and not (isinstance(item.annotation,
+                                               ast.Subscript)
+                                    and isinstance(
+                                        item.annotation.value,
+                                        ast.Name)
+                                    and item.annotation.value.id
+                                    == "ClassVar")]
+                if "_fields" not in {
+                        t.id for item in stmt.body
+                        if isinstance(item, ast.Assign)
+                        for t in item.targets
+                        if isinstance(t, ast.Name)}:
+                    import copy as _copy
+                    _defaults = {
+                        item.target.id: _copy.deepcopy(item.value)
+                        for item in stmt.body
+                        if isinstance(item, ast.AnnAssign)
+                        and isinstance(item.target, ast.Name)
+                        and item.value is not None
+                        and item.target.id in _fnames}
+                    stmt.body = stmt.body + [
+                        ast.Assign(
+                            targets=[ast.Name(id="_fields",
+                                              ctx=ast.Store())],
+                            value=ast.Tuple(
+                                elts=[ast.Constant(value=n)
+                                      for n in _fnames],
+                                ctx=ast.Load())),
+                        ast.Assign(
+                            targets=[ast.Name(
+                                id="_field_defaults",
+                                ctx=ast.Store())],
+                            value=ast.Dict(
+                                keys=[ast.Constant(value=k)
+                                      for k in _defaults],
+                                values=list(_defaults.values()))),
+                    ]
+                    for _item in stmt.body[-2:]:
+                        for _sub in _ast_walk(_item):
+                            if not hasattr(_sub, "lineno"):
+                                ast.copy_location(_sub, stmt)
             key = f"{module.prefix}.{stmt.name}"
             info = ClassInfo(key=key, module=module, name=stmt.name, node=stmt)
             info.conditional = _cond
             info.metaclass_name = metaclass_name
             info.is_dataclass = is_dataclass
+            info.is_namedtuple = is_namedtuple
             info.dataclass_init = dataclass_init
             info.tid = self._next_tid
             self._next_tid += 1
@@ -31817,10 +34195,48 @@ class Compiler:
                     info.enum_kind = _kinds[info.name]
                     info.enum_mixin = {1: 1, 2: 2, 4: 1}.get(
                         info.enum_kind, 0)
-            for base in stmt.bases:
+            _bases = []
+            for _base in stmt.bases:
+                if isinstance(_base, ast.Starred) and isinstance(
+                        _base.value, ast.Name):
+                    # class X(*ssl_error_bases): expand the first
+                    # tuple assignment to the name (the branch
+                    # that runs when the optional import succeeded,
+                    # which is the standalone case for ssl).
+                    _expanded = None
+                    for _stmt, _cond in self._module_level_stmts(
+                            module.tree.body):
+                        if isinstance(_stmt, ast.Assign) and any(
+                                isinstance(_t, ast.Name)
+                                and _t.id == _base.value.id
+                                for _t in _stmt.targets) and \
+                                isinstance(_stmt.value,
+                                           (ast.Tuple, ast.List)):
+                            _expanded = list(_stmt.value.elts)
+                            break
+                    if _expanded:
+                        _bases.extend(_expanded)
+                        continue
+                _bases.append(_base)
+            for base in _bases:
                 base_key = None
+                if isinstance(base, ast.Subscript):
+                    # Generic-alias base: class H(MutableMapping[str, str])
+                    _inner = base.value
+                    if isinstance(_inner, ast.Name) and \
+                            _inner.id not in ("object", "type"):
+                        base_key = self.resolve_class_name(
+                            module, _inner.id)
+                    elif isinstance(_inner, ast.Attribute):
+                        chain = resolve_module_attr(
+                            _inner, module, self.modules)
+                        if chain is not None:
+                            mod_name, base_attr = chain
+                            if base_attr in self.modules[mod_name].classes:
+                                base_key = (f"{self.modules[mod_name].prefix}"
+                                            f".{base_attr}")
                 if isinstance(base, ast.Name):
-                    if base.id in ("object", "type"):
+                    if base.id in ("object", "type", "property"):
                         # type as base only makes sense for metaclass
                         # classes; treated like object (hooks only)
                         continue
@@ -31831,19 +34247,45 @@ class Compiler:
                         mod_name, base_attr = chain
                         if base_attr in self.modules[mod_name].classes:
                             base_key = f"{self.modules[mod_name].prefix}.{base_attr}"
-                if base_key is None and isinstance(base, ast.Name) \
-                        and base.id in ("dict", "list", "str", "set",
-                                        "int", "tuple") \
+                if base_key is None and isinstance(base, ast.Name):
+                    # Alias base: BaseDict = dict[str, str] / dict
+                    _alias_values = []
+                    for _stmt, _cond in self._module_level_stmts(
+                            module.tree.body):
+                        if isinstance(_stmt, ast.Assign) and any(
+                                isinstance(_t, ast.Name) and
+                                _t.id == base.id
+                                for _t in _stmt.targets):
+                            _alias_values.append(_stmt.value)
+                    for _av in _alias_values:
+                        _av_node = _av.value if isinstance(
+                            _av, ast.Subscript) else _av
+                        if isinstance(_av_node, ast.Name) and \
+                                _av_node.id in (
+                                    "dict", "list", "str", "set",
+                                    "int", "tuple"):
+                            base = _av_node
+                            break
+                if base_key is None and isinstance(
+                        base, (ast.Name, ast.Subscript)) \
+                        and (base.id if isinstance(base, ast.Name)
+                             else base.value.id
+                             if isinstance(base.value, ast.Name)
+                             else None) in (
+                            "dict", "list", "str", "set",
+                            "int", "tuple") \
                         and not self.ffi \
                         and "_pyaot_builtin_bases" in self.modules:
                     dep = self.modules["_pyaot_builtin_bases"]
+                    _bid = base.id if isinstance(base, ast.Name) \
+                        else base.value.id
                     base_key = (f"{dep.prefix}."
-                                f"_{base.id.capitalize()}Base")
-                    if base.id == "int":
+                                f"_{_bid.capitalize()}Base")
+                    if _bid == "int":
                         info.enum_mixin = 1
-                    elif base.id == "str":
+                    elif _bid == "str":
                         info.enum_mixin = 2
-                    elif base.id == "tuple":
+                    elif _bid == "tuple":
                         info.enum_mixin = 3
                 if not self.ffi:
                     # typing.TypedDict / typing_extensions.TypedDict
@@ -31884,11 +34326,46 @@ class Compiler:
                         dep = self.modules["_pyaot_builtin_bases"]
                         base_key = f"{dep.prefix}.{_builtin_base}"
                     elif base_key is None and \
-                            isinstance(base, ast.Name) and \
-                            module.from_imports.get(base.id) in (
+                            isinstance(_base_node, ast.Attribute) and \
+                            _base_node.attr in (
+                                "Generic", "Protocol", "TypedDict",
+                                "NamedTuple"):
+                        continue
+                    elif base_key is None and \
+                            isinstance(_base_node, ast.Name) and \
+                            module.from_imports.get(
+                                _base_node.id) in (
                                 ("typing", "Protocol"),
                                 ("typing", "Generic"),
-                                ("typing_extensions", "Protocol")):
+                                ("typing", "NamedTuple"),
+                                ("typing_extensions", "NamedTuple"),
+                                ("typing_extensions", "Protocol"),
+                                ("typing", "ContextManager"),
+                                ("typing", "AsyncContextManager"),
+                                ("typing", "Iterable"),
+                                ("typing", "Iterator"),
+                                ("typing", "AsyncIterable"),
+                                ("typing", "AsyncIterator"),
+                                ("typing", "Mapping"),
+                                ("typing", "MutableMapping"),
+                                ("typing", "Sequence"),
+                                ("typing", "MutableSequence"),
+                                ("typing", "Callable"),
+                                ("typing", "Awaitable"),
+                                ("typing", "Coroutine"),
+                                ("typing", "Generator"),
+                                ("typing", "AsyncGenerator"),
+                                ("typing", "Hashable"),
+                                ("typing", "Sized"),
+                                ("typing", "Container"),
+                                ("typing", "Collection")):
+                        continue
+                    if base_key is None and info.is_namedtuple and \
+                            isinstance(base, ast.Attribute) and \
+                            base.attr == "NamedTuple":
+                        continue
+                    if base_key is None and info.is_namedtuple and \
+                            isinstance(base, ast.Call):
                         continue
                 if base_key is None and not self.ffi and (
                         (isinstance(base, ast.Name) and
@@ -31914,6 +34391,79 @@ class Compiler:
                     info.is_exception = True
                     if info.exc_base is None:
                         info.exc_base = base.id
+                    continue
+                if base_key is None and isinstance(
+                        base, ast.Attribute) and (
+                        base.attr in EXCEPTIONS
+                        or base.attr in ("SSLError",
+                                         "CertificateError",
+                                         "JSONDecodeError")):
+                    info.is_exception = True
+                    if info.exc_base is None:
+                        info.exc_base = {
+                            "SSLError": "OSError",
+                            "CertificateError": "ValueError",
+                            "JSONDecodeError": "ValueError",
+                        }.get(base.attr, base.attr)
+                    continue
+                if base_key is None and not self.ffi and \
+                        isinstance(base, ast.Attribute):
+                    _root = base
+                    while isinstance(_root, ast.Attribute):
+                        _root = _root.value
+                    _stub_mods = (
+                        "AppKit", "Foundation", "objc",
+                        "PyObjCTools.MachSignals", "gi.repository",
+                        "Xlib", "Xlib.display", "Xlib.X",
+                        "ctypes.wintypes")
+                    _imported = None
+                    if isinstance(_root, ast.Name):
+                        _imported = module.imports.get(_root.id) or \
+                            (module.from_imports.get(_root.id)
+                             or (None,))[0]
+                    if _imported in _stub_mods:
+                        # Native namespace stub base (pystray
+                        # darwin IconDelegate(Foundation.NSObject)):
+                        # compile as object subclass; constructing
+                        # it raises ImportError standalone.
+                        info.stub_base = _imported
+                        continue
+                if base_key is None and not self.ffi and \
+                        isinstance(base, ast.Attribute):
+                    _root = base
+                    while isinstance(_root, ast.Attribute):
+                        _root = _root.value
+                    if isinstance(_root, ast.Name) and (
+                            _root.id in getattr(
+                                stmt, "_pyaot_dynamic_bases", ())
+                            or _root.id in module.imports
+                            or _root.id in module.from_imports):
+                        # Dynamic/imported class value used as a
+                        # base (obj.Cls, mod.Cls where the shim or
+                        # local module has no such static class).
+                        info.stub_base = (
+                            "dynamic base class " + _root.id)
+                        continue
+                if base_key is None and not self.ffi and \
+                        isinstance(base, ast.Name) and (
+                            base.id in getattr(
+                                stmt, "_pyaot_dynamic_bases", ())
+                            or base.id in ("bytearray", "frozenset",
+                                           "complex")
+                            or base.id in module.from_imports
+                            or (base.id not in module.imports and
+                                base.id not in module.from_imports and
+                                base.id not in module.classes and
+                                (base.id in module.module_vars or
+                                 base.id in module.declared_names))):
+                    # Dynamic class value (module variable, local
+                    # of the enclosing function for a lifted
+                    # nested class, imported alias to a class the
+                    # program has no static definition for) or a
+                    # builtin type with no synthetic base shim.
+                    # An unbound name is not stubbed: conditional
+                    # classes keep the NameError path below.
+                    info.stub_base = "dynamic base class " + base.id
                     continue
                 if base_key is None:
                     if self._is_foreign_base(module, base):
@@ -31973,6 +34523,10 @@ class Compiler:
                         base)
                 info.base_keys.append(base_key)
                 _base_info = self.classes.get(base_key)
+                if _base_info is not None and \
+                        _base_info.is_namedtuple and not self.ffi:
+                    info.is_namedtuple = True
+                    info.is_dataclass = True
                 if _base_info is not None and _base_info.enum_kind:
                     if not info.enum_kind:
                         info.enum_kind = _base_info.enum_kind
@@ -31981,9 +34535,12 @@ class Compiler:
                     if not info.enum_boundary:
                         info.enum_boundary = _base_info.enum_boundary
             if info.enum_mixin in (4, 5) and not info.enum_kind:
-                raise CompileError(
-                    "base class must be a class defined in this "
-                    "program or a builtin exception", stmt)
+                # class C(float)/class C(bytes) without Enum:
+                # no synthetic base shim, compile as a stub base
+                # like bytearray above.
+                info.stub_base = "dynamic base class " + (
+                    "float" if info.enum_mixin == 4 else "bytes")
+                info.enum_mixin = 0
             if info.metaclass_name is not None:
                 mk = self.resolve_class_name(module, info.metaclass_name)
                 if mk is None:
@@ -32004,12 +34561,15 @@ class Compiler:
                             "STRICT": 1, "CONFORM": 2,
                             "EJECT": 3, "KEEP": 4}.get(_bname, 0)
                 extra_kw = [k for k in extra_kw if k != "boundary"]
-            # TypedDict total= is annotation metadata.
+            # TypedDict total= is annotation metadata (also on a
+            # subclass of a TypedDict, whose base chain reaches
+            # the dict-backed _DictBase).
             if any(isinstance(b, ast.Name) and
                    module.from_imports.get(b.id) in (
                        ("typing", "TypedDict"),
                        ("typing_extensions", "TypedDict"))
-                   for b in stmt.bases):
+                   for b in stmt.bases) or self._is_typeddict_derived(
+                       info):
                 extra_kw = [k for k in extra_kw if k != "total"]
             if extra_kw:
                 has_hook = False
@@ -32022,6 +34582,20 @@ class Compiler:
                 info.class_keywords = extra_kw
             else:
                 info.class_keywords = []
+    def _is_typeddict_derived(self, info, _seen=None):
+        seen = _seen or set()
+        for bk in info.base_keys:
+            if bk.endswith("._DictBase"):
+                return True
+            if bk in seen:
+                continue
+            seen.add(bk)
+            base_info = self.classes.get(bk)
+            if base_info is not None and \
+                    self._is_typeddict_derived(base_info, seen):
+                return True
+        return False
+
     def _enum_value_kind(self, module, value):
         """'member'/'nonmember'/None for member()/nonmember()
         wrapper calls from the enum module."""
@@ -32073,6 +34647,30 @@ class Compiler:
         # Class variables and methods (bases/MRO already resolved).
         for info in list(module.classes.values()):
             stmt = info.node
+            # Expand literal tuple-unpack class assignments
+            # (CONT, TEXT, BINARY = 0x00, 0x01, 0x02 in an Enum)
+            # into individual assignments so collect/infer/gen
+            # all see plain name targets.
+            _expanded = []
+            for _item in stmt.body:
+                if isinstance(_item, ast.Assign) and \
+                        len(_item.targets) == 1 and \
+                        isinstance(_item.targets[0],
+                                   (ast.Tuple, ast.List)) and \
+                        isinstance(_item.value,
+                                   (ast.Tuple, ast.List)) and \
+                        len(_item.targets[0].elts) == \
+                        len(_item.value.elts) and all(
+                            isinstance(_t, ast.Name)
+                            for _t in _item.targets[0].elts):
+                    for _t, _v in zip(_item.targets[0].elts,
+                                      _item.value.elts):
+                        _new = ast.Assign(targets=[_t], value=_v)
+                        ast.copy_location(_new, _item)
+                        _expanded.append(_new)
+                else:
+                    _expanded.append(_item)
+            stmt.body = _expanded
             _enum_user = bool(info.enum_kind) and not (
                 module.name == "enum" and str(
                     module.path or "").startswith("<pyaot-shim:"))
@@ -32180,15 +34778,32 @@ class Compiler:
                         if not isinstance(t, ast.Name):
                             raise CompileError(
                                 "class variable target must be a name", item)
-                        if info.is_dataclass and isinstance(item, ast.AnnAssign):
+                        if info.is_dataclass and isinstance(
+                                item, ast.Assign) and len(targets) == 1 \
+                                and isinstance(targets[0], ast.Name) \
+                                and self._is_attr_field_call(
+                                    module, item.value):
+                            _t = targets[0]
+                            _ann = None
+                            for _kw in item.value.keywords:
+                                if _kw.arg == "type":
+                                    _ann = annotation_type(
+                                        _kw.value, _t.id, self, module)
+                            info.fields[_t.id] = _ann or "unknown"
+                            info.dataclass_defaults[_t.id] = item.value
+                            continue
+                        if info.is_dataclass and isinstance(item, ast.AnnAssign) and not (
+                                info.is_namedtuple and any(
+                                    self.classes[b].is_namedtuple
+                                    for b in info.base_keys
+                                    if b in self.classes)):
                             ann = annotation_type(item.annotation, t.id, self, module)
                             info.fields[t.id] = ann or "unknown"
                             if item.value is not None:
                                 info.dataclass_defaults[t.id] = item.value
                             continue
                         if t.id == "__slots__":
-                            if not isinstance(item, ast.Assign) or \
-                                    item.value is None:
+                            if item.value is None:
                                 raise CompileError(
                                     "__slots__ must be assigned a string "
                                     "or tuple/list of strings", item)
@@ -32205,11 +34820,8 @@ class Compiler:
                                 raise CompileError(
                                     "__slots__ must be a string or "
                                     "tuple/list of string literals", item)
-                            if "__dict__" in names or "__weakref__" in names:
-                                raise CompileError(
-                                    "__slots__ containing __dict__/"
-                                    "__weakref__ is not supported in "
-                                    "pyaot (fields are static)", item)
+                            names = [n for n in names if n not in
+                                     ("__dict__", "__weakref__")]
                             info.slots = set(names)
                             for slot in names:
                                 info.fields.setdefault(slot, "unknown")
@@ -32221,15 +34833,22 @@ class Compiler:
                                 info.class_vars[t.id] = ann
                 elif isinstance(item, ast.Pass):
                     pass
-                elif isinstance(item, (ast.Import, ast.ImportFrom)) and \
-                        self._is_foreign_import_stmt(module, item):
-                    # Foreign import in class body: binds module-wide
-                    # (not as a class attribute); executed at class
-                    # definition time in gen_stmt.
-                    pass
-                elif isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) \
-                        and isinstance(item.value.value, str):
-                    pass  # docstring
+                elif isinstance(item, (ast.Import, ast.ImportFrom)):
+                    # Import in class body (werkzeug.test pattern):
+                    # binds through the module namespace and as a
+                    # class variable until deleted.
+                    for _alias in item.names:
+                        _bind = (_alias.asname or _alias.name).split(
+                            ".")[0]
+                        info.class_vars.setdefault(_bind, "any")
+                elif isinstance(item, ast.Delete):
+                    for _target in item.targets:
+                        if isinstance(_target, ast.Name):
+                            info.class_vars.pop(_target.id, None)
+                            info.fields.pop(_target.id, None)
+                            info.methods.pop(_target.id, None)
+                elif isinstance(item, ast.Expr):
+                    pass  # docstring / registration statement
                 else:
                     raise CompileError(
                         f"unsupported construct in class body: "
@@ -32237,6 +34856,142 @@ class Compiler:
                         "class variables are supported)", item)
             self._synthesize_dataclass(info, module)
             self._synthesize_exception(info, module)
+            if getattr(info, "stub_base", None) and \
+                    "__init__" not in info.methods:
+                _node = ast.FunctionDef(
+                    name="__init__",
+                    args=ast.arguments(
+                        posonlyargs=[],
+                        args=[ast.arg(arg="self", annotation=None)],
+                        vararg=ast.arg(arg="args", annotation=None),
+                        kwonlyargs=[], kw_defaults=[],
+                        kwarg=ast.arg(arg="kwargs", annotation=None),
+                        defaults=[]),
+                    body=[ast.Raise(exc=ast.Call(
+                        func=ast.Name(id="ImportError",
+                                      ctx=ast.Load()),
+                        args=[ast.Constant(value=(
+                            info.stub_base + " is not available "
+                            "in the standalone build; use --ffi"))],
+                        keywords=[]), cause=None)],
+                    decorator_list=[], returns=None)
+                ast.copy_location(_node, info.node)
+                for _stmt in _ast_walk(_node):
+                    if not hasattr(_stmt, "lineno"):
+                        ast.copy_location(_stmt, info.node)
+                info.methods["__init__"] = self._make_function(
+                    _node, module, owner_class=info.key)
+            # ABCMeta.register exists only on ABC-like classes
+            # (abc.ABC/ABCMeta, collections.abc, typing.Protocol);
+            # synthesizing it on every class leaks into dir()/
+            # pydoc output for plain classes.
+            def _abc_like_class(_ci):
+                # One class in the MRO that makes register()
+                # exist: an abc/collections.abc class itself, a
+                # subclass of ABC/Protocol, or a class whose
+                # metaclass is ABCMeta (metaclass=abc.ABCMeta is
+                # a keyword, not a base -- cryptography's
+                # HashContext pattern, whose subclasses inherit
+                # the metaclass and register() with it).
+                if _ci.module.name in ("abc", "collections.abc"):
+                    return True
+                if _ci.metaclass_key:
+                    _minfo = self.classes.get(_ci.metaclass_key)
+                    if _minfo is not None and any(
+                            self.classes[_mk].module.name in (
+                                "abc", "collections.abc")
+                            for _mk in (_minfo.mro or [])
+                            if _mk in self.classes):
+                        return True
+                for _kw in _ci.node.keywords:
+                    if _kw.arg != "metaclass":
+                        continue
+                    _v = _kw.value
+                    if isinstance(_v, ast.Name) and \
+                            _ci.module.from_imports.get(_v.id) in (
+                                ("abc", "ABCMeta"),
+                                ("collections.abc", "ABCMeta")):
+                        return True
+                    if isinstance(_v, ast.Attribute) and \
+                            _v.attr == "ABCMeta":
+                        return True
+                for _base in _ci.node.bases:
+                    _bnode = _base.value if isinstance(
+                        _base, ast.Subscript) else _base
+                    if isinstance(_bnode, ast.Name) and \
+                            _ci.module.from_imports.get(
+                                _bnode.id) in (
+                                ("abc", "ABC"), ("abc", "ABCMeta"),
+                                ("typing", "Protocol"),
+                                ("typing_extensions", "Protocol")):
+                        return True
+                    if isinstance(_bnode, ast.Attribute) and \
+                            _bnode.attr in ("ABC", "ABCMeta",
+                                            "Protocol"):
+                        return True
+                return False
+
+            _abc_like = any(
+                _abc_like_class(self.classes[_bk])
+                for _bk in (info.mro or [info.key])
+                if _bk in self.classes)
+            if _abc_like and "register" not in info.methods and \
+                    self.find_method(info.key, "register")[1] is None:
+                _node = ast.FunctionDef(
+                    name="register",
+                    args=ast.arguments(
+                        posonlyargs=[],
+                        args=[ast.arg(arg="cls", annotation=None),
+                              ast.arg(arg="subclass",
+                                      annotation=None)],
+                        vararg=None, kwonlyargs=[], kw_defaults=[],
+                        kwarg=None, defaults=[]),
+                    body=[ast.Return(value=ast.Name(
+                        id="subclass", ctx=ast.Load()))],
+                    decorator_list=[ast.Name(
+                        id="classmethod", ctx=ast.Load())],
+                    returns=None)
+                ast.copy_location(_node, info.node)
+                for _stmt in _ast_walk(_node):
+                    if not hasattr(_stmt, "lineno"):
+                        ast.copy_location(_stmt, info.node)
+                info.methods["register"] = self._make_function(
+                    _node, module, owner_class=info.key)
+            if getattr(info, "stub_base", None):
+                for _mname, _is_cls in (("alloc", True),
+                                       ("init", False)):
+                    if _mname in info.methods:
+                        continue
+                    _node = ast.FunctionDef(
+                        name=_mname,
+                        args=ast.arguments(
+                            posonlyargs=[],
+                            args=[ast.arg(
+                                arg="cls" if _is_cls else "self",
+                                annotation=None)],
+                            vararg=ast.arg(arg="args",
+                                           annotation=None),
+                            kwonlyargs=[], kw_defaults=[],
+                            kwarg=ast.arg(arg="kwargs",
+                                          annotation=None),
+                            defaults=[]),
+                        body=[ast.Raise(exc=ast.Call(
+                            func=ast.Name(id="ImportError",
+                                          ctx=ast.Load()),
+                            args=[ast.Constant(value=(
+                                info.stub_base + " is not "
+                                "available in the standalone "
+                                "build; use --ffi"))],
+                            keywords=[]), cause=None)],
+                        decorator_list=[ast.Name(
+                            id="classmethod", ctx=ast.Load())]
+                        if _is_cls else [], returns=None)
+                    ast.copy_location(_node, info.node)
+                    for _stmt in _ast_walk(_node):
+                        if not hasattr(_stmt, "lineno"):
+                            ast.copy_location(_stmt, info.node)
+                    info.methods[_mname] = self._make_function(
+                        _node, module, owner_class=info.key)
             for attr in list(info.class_vars):
                 desc = self.descriptor_for(info.key, attr)
                 if desc is not None and "__set_name__" in desc[2]:
@@ -32334,11 +35089,89 @@ class Compiler:
             fn = self._make_function(node, module, owner_class=info.key)
             fn.param_types["message"] = "str"
             info.methods["__init__"] = fn
+        for _rname, _rargs in (("__reduce__", []),
+                               ("__reduce_ex__", ["protocol"])):
+            if _rname not in info.methods and self.find_method(
+                    info.key, _rname)[1] is None:
+                _rnode = ast.FunctionDef(
+                    name=_rname,
+                    args=ast.arguments(
+                        posonlyargs=[],
+                        args=[ast.arg(arg="self", annotation=None)] + [
+                            ast.arg(arg=_a, annotation=None)
+                            for _a in _rargs],
+                        vararg=None, kwonlyargs=[], kw_defaults=[],
+                        kwarg=None,
+                        defaults=[ast.Constant(value=0)]
+                        if _rargs else []),
+                    body=[ast.Return(value=ast.Tuple(
+                        elts=[
+                            ast.Call(
+                                func=ast.Name(id="type",
+                                              ctx=ast.Load()),
+                                args=[ast.Name(id="self",
+                                               ctx=ast.Load())],
+                                keywords=[]),
+                            ast.Call(
+                                func=ast.Name(id="tuple",
+                                              ctx=ast.Load()),
+                                args=[ast.Attribute(
+                                    value=ast.Name(id="self",
+                                                   ctx=ast.Load()),
+                                    attr="args", ctx=ast.Load())],
+                                keywords=[])],
+                        ctx=ast.Load()))],
+                    decorator_list=[], returns=None)
+                ast.copy_location(_rnode, info.node)
+                for _stmt in _ast_walk(_rnode):
+                    if not hasattr(_stmt, "lineno"):
+                        ast.copy_location(_stmt, info.node)
+                info.methods[_rname] = self._make_function(
+                    _rnode, module, owner_class=info.key)
 
     def _synthesize_dataclass(self, info, module):
         if not info.is_dataclass:
             return
         fields = list(info.fields.items())
+        if info.is_namedtuple:
+            # Inherited fields first (class Q(P): extra: int).
+            _seen = {n for n, _t in fields}
+            _inherited = []
+            for _cand in reversed(self.class_hierarchy(info.key)[1:]):
+                for _n, _t in _cand.fields.items():
+                    if _n not in _seen:
+                        _inherited.append((_n, _t))
+                        _seen.add(_n)
+                for _n, _d in _cand.dataclass_defaults.items():
+                    info.dataclass_defaults.setdefault(_n, _d)
+            # Subclassing a NamedTuple does not add fields in
+            # CPython (new annotations are class variables).
+            fields = _inherited if _inherited else fields
+            # _fields/_field_defaults injected at shell time only
+            # knew own fields; widen to the full field list.
+            for _item in info.node.body:
+                if isinstance(_item, ast.Assign) and any(
+                        isinstance(t, ast.Name) and t.id == "_fields"
+                        for t in _item.targets):
+                    _item.value = ast.Tuple(
+                        elts=[ast.Constant(value=n)
+                              for n, _t in fields], ctx=ast.Load())
+                    ast.copy_location(_item.value, info.node)
+                if isinstance(_item, ast.Assign) and any(
+                        isinstance(t, ast.Name)
+                        and t.id == "_field_defaults"
+                        for t in _item.targets):
+                    import copy as _copy
+                    _defs = {n: info.dataclass_defaults[n]
+                             for n, _t in fields
+                             if n in info.dataclass_defaults}
+                    _item.value = ast.Dict(
+                        keys=[ast.Constant(value=k) for k in _defs],
+                        values=[_copy.deepcopy(v)
+                                for v in _defs.values()])
+                    for _sub in _ast_walk(_item.value):
+                        if not hasattr(_sub, "lineno"):
+                            ast.copy_location(_sub, info.node)
         if "__init__" not in info.methods and info.dataclass_init:
             params = [ast.arg(arg="self", annotation=None)]
             defaults = []
@@ -32347,18 +35180,35 @@ class Compiler:
             for fname, _ftype in fields:
                 default = info.dataclass_defaults.get(fname)
                 factory = None
+                converter = None
                 init_field = True
                 if isinstance(default, ast.Call) and (
                         (isinstance(default.func, ast.Name)
-                         and default.func.id == "field")
+                         and default.func.id in ("field", "ib"))
                         or (isinstance(default.func, ast.Attribute)
-                            and default.func.attr == "field")):
+                            and default.func.attr in ("field", "ib"))):
+                    _call = default
                     default = None
-                    for kw in info.dataclass_defaults[fname].keywords:
+                    if _call.args:
+                        # attr.ib(default, ...) positional default
+                        default = _call.args[0]
+                    for kw in _call.keywords:
                         if kw.arg == "default":
                             default = kw.value
-                        elif kw.arg == "default_factory":
+                        elif kw.arg in ("default_factory", "factory"):
                             factory = kw.value
+                            if isinstance(factory, ast.Call) and (
+                                    (isinstance(factory.func, ast.Name)
+                                     and factory.func.id == "Factory")
+                                    or (isinstance(factory.func,
+                                                   ast.Attribute)
+                                        and factory.func.attr
+                                        == "Factory")):
+                                # attr.Factory(list) wraps the factory
+                                factory = (factory.args[0]
+                                           if factory.args else factory)
+                        elif kw.arg == "converter":
+                            converter = kw.value
                         elif kw.arg == "init" and isinstance(
                                 kw.value, ast.Constant):
                             init_field = bool(kw.value.value)
@@ -32370,6 +35220,9 @@ class Compiler:
                         value = default
                     else:
                         continue
+                    if converter is not None:
+                        value = ast.Call(func=converter, args=[value],
+                                         keywords=[])
                     body.append(ast.Assign(
                         targets=[ast.Attribute(
                             value=ast.Name(id="self", ctx=ast.Load()),
@@ -32399,6 +35252,9 @@ class Compiler:
                     value = ast.Name(id=fname, ctx=ast.Load())
                 else:
                     value = ast.Name(id=fname, ctx=ast.Load())
+                if converter is not None:
+                    value = ast.Call(func=converter, args=[value],
+                                     keywords=[])
                 body.append(ast.Assign(
                     targets=[ast.Attribute(
                         value=ast.Name(id="self", ctx=ast.Load()),
@@ -32460,6 +35316,123 @@ class Compiler:
             info.methods["__repr__"] = fn
             if "__str__" not in info.methods:
                 info.methods["__str__"] = fn
+        if info.is_namedtuple:
+            _fnames = [n for n, _t in fields]
+            _vals = "[" + ", ".join(f"self.{n}" for n in _fnames) + "]"
+            _src = f'''
+def __getitem__(self, index: object):
+    _vals = {_vals}
+    if isinstance(index, int):
+        return _vals[index]
+    _n = len(_vals)
+    _step = index.step if index.step is not None else 1
+    if _step == 0:
+        raise ValueError("slice step cannot be zero")
+    if _step > 0:
+        _start = 0 if index.start is None else index.start
+        if _start < 0:
+            _start = max(_start + _n, 0)
+        else:
+            _start = min(_start, _n)
+        _stop = _n if index.stop is None else index.stop
+        if _stop < 0:
+            _stop = max(_stop + _n, 0)
+        else:
+            _stop = min(_stop, _n)
+    else:
+        if index.start is None:
+            _start = _n - 1
+        elif index.start < 0:
+            _start = max(index.start + _n, -1)
+        else:
+            _start = min(index.start, _n - 1)
+        if index.stop is None:
+            _stop = -1
+        elif index.stop < 0:
+            _stop = max(index.stop + _n, -1)
+        else:
+            _stop = min(index.stop, _n - 1)
+    _out = []
+    for _i in range(_start, _stop, _step):
+        _out.append(_vals[_i])
+    return tuple(_out)
+def __len__(self):
+    return {len(_fnames)}
+def __iter__(self):
+    return iter({_vals})
+def __contains__(self, item: object):
+    for _v in {_vals}:
+        if _v == item:
+            return True
+    return False
+def _asdict(self):
+    return {{{", ".join(f"{n!r}: self.{n}" for n in _fnames)}}}
+def count(self, item: object):
+    _c = 0
+    for _v in {_vals}:
+        if _v == item:
+            _c += 1
+    return _c
+def index(self, item: object):
+    _i = 0
+    for _v in {_vals}:
+        if _v == item:
+            return _i
+        _i += 1
+    raise ValueError("tuple.index(x): x not in tuple")
+'''
+            for _node in ast.parse(_src).body:
+                if _node.name in info.methods:
+                    continue
+                ast.copy_location(_node, info.node)
+                for _sub in _ast_walk(_node):
+                    if not hasattr(_sub, "lineno"):
+                        ast.copy_location(_sub, info.node)
+                _fn = self._make_function(
+                    _node, module, owner_class=info.key)
+                if _node.name == "__len__":
+                    _fn.return_type = "int"
+                for _pn in ("index", "item"):
+                    if _pn in _fn.param_types or _node.name in (
+                            "__getitem__", "__contains__",
+                            "count", "index"):
+                        _fn.param_types[_pn] = "any"
+                info.methods[_node.name] = _fn
+            if "_replace" not in info.methods:
+                _lines = ["def _replace(self, **kwargs):"]
+                for _n in _fnames:
+                    _lines.append(
+                        f"    _{_n} = kwargs[{_n!r}] "
+                        f"if {_n!r} in kwargs else self.{_n}")
+                _lines.append(
+                    f"    return {info.name}("
+                    + ", ".join(f"_{_n}" for _n in _fnames) + ")")
+                _node = ast.parse("\n".join(_lines)).body[0]
+                ast.copy_location(_node, info.node)
+                for _sub in _ast_walk(_node):
+                    if not hasattr(_sub, "lineno"):
+                        ast.copy_location(_sub, info.node)
+                info.methods["_replace"] = self._make_function(
+                    _node, module, owner_class=info.key)
+            if "__eq__" not in info.methods:
+                _eq_src = f'''
+def __eq__(self, other):
+    if isinstance(other, {info.name}):
+        return {_vals} == [{", ".join(f"other.{n}" for n in _fnames)}]
+    if isinstance(other, tuple):
+        return tuple({_vals}) == other
+    return NotImplemented
+'''
+                _node = ast.parse(_eq_src).body[0]
+                ast.copy_location(_node, info.node)
+                for _sub in _ast_walk(_node):
+                    if not hasattr(_sub, "lineno"):
+                        ast.copy_location(_sub, info.node)
+                _fn = self._make_function(
+                    _node, module, owner_class=info.key)
+                _fn.param_types["other"] = "any"
+                _fn.return_type = "bool"
+                info.methods["__eq__"] = _fn
         if "__eq__" not in info.methods and fields:
             checks = []
             for fname, _ftype in fields:
@@ -32516,8 +35489,21 @@ class Compiler:
         """True when no other class in the program has key in its MRO:
         a cooperative mixin's super() calls then have nothing to reach
         (e.g. a module compiled without the classes that use it)."""
-        return not any(info.key != key and key in (info.mro or ())
-                       for info in self.classes.values())
+        return not self._subclass_map().get(key)
+
+    def _subclass_map(self):
+        """super key -> [subclass ClassInfos] (strict), built once
+        per class-count; MROs are fixed after _compute_mros and
+        synthetic classes only ever add to the count."""
+        cache = getattr(self, "_subclass_cache", None)
+        if cache is None or cache[0] != len(self.classes):
+            subs = {}
+            for info in self.classes.values():
+                for anc in (info.mro or ())[1:]:
+                    subs.setdefault(anc, []).append(info)
+            cache = (len(self.classes), subs)
+            self._subclass_cache = cache
+        return cache[1]
 
     def is_subclass(self, sub_key, super_key):
         # Hot (millions of calls on large programs): test the MRO keys
@@ -32606,8 +35592,7 @@ class Compiler:
         return None
 
     def has_subclasses(self, key):
-        return any(info.key != key and self.is_subclass(info.key, key)
-                   for info in self.classes.values())
+        return bool(self._subclass_map().get(key))
 
     def cls_owner_key(self, scope, name):
         """Owner class key if name is the cls param of a classmethod."""
@@ -32643,8 +35628,8 @@ class Compiler:
         if attr in fields:
             return fields[attr]
         result = None
-        for info in self.classes.values():
-            if info.key != key and self.is_subclass(info.key, key):
+        for info in self._subclass_map().get(key, ()):
+            if True:
                 sub_fields = self.all_fields(info.key)
                 if attr in sub_fields:
                     if result is None:
@@ -32720,6 +35705,11 @@ class Compiler:
                 cls_key = self.cls_owner_key(scope, arg.id)
                 if cls_key:
                     return after_key, cls_key, arg, True
+            if arg_t in ("any", "unknown", "foreign"):
+                # Captured self in a nested function
+                # (flask AppGroup.command decorator):
+                # static type is the after class.
+                return after_key, after_key, arg, False
             raise CompileError(
                 "super() second argument must be an instance or class",
                 arg)
@@ -32876,7 +35866,10 @@ class Compiler:
         return fn
 
     def _make_function(self, node, module, owner_class=None):
-        if owner_class is None and node.name in BUILTINS and not (
+        if owner_class is None and node.name in BUILTINS and \
+                node.name not in ("open", "input", "format", "id",
+                                  "hash", "type", "vars", "dir",
+                                  "compile", "eval", "exec") and not (
                 module.path or "").startswith("<pyaot-shim:"):
             raise CompileError(f"redefining builtin {node.name!r} is not supported", node)
         is_static = is_property = is_classmethod = is_abstract = False
@@ -33590,6 +36583,19 @@ class Compiler:
             # visible. Track renames sequentially.
             renames = {}
             for item in node.body:
+                if isinstance(item, ast.Expr):
+                    if not (isinstance(item.value, ast.Constant)
+                            and isinstance(item.value.value, str)):
+                        self.expr_type(item.value, Scope(
+                            scope.module,
+                            renames={**scope.renames, **renames}))
+                    continue
+                if isinstance(item, ast.Delete):
+                    for _target in item.targets:
+                        if isinstance(_target, ast.Name):
+                            info.class_vars.pop(_target.id, None)
+                            renames.pop(_target.id, None)
+                    continue
                 if isinstance(item, (ast.FunctionDef,
                                      ast.AsyncFunctionDef)):
                     # Sibling method name in the class body is the
@@ -33601,7 +36607,9 @@ class Compiler:
                         f"{c_escape(item.name)})", "any")
                     continue
                 if isinstance(item, (ast.Assign, ast.AnnAssign)):
-                    if info.is_dataclass and isinstance(item, ast.AnnAssign):
+                    if info.is_dataclass and isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.target.id in info.fields:
+                        continue
+                    if info.is_dataclass and isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name) and item.targets[0].id in info.fields:
                         continue
                     value = item.value
                     if value is not None and \
@@ -33853,7 +36861,7 @@ class Compiler:
                             f"cannot del items of {base} (define "
                             "__delitem__ on the class)", node)
                     self.dunder_return(base, "__delitem__", [idx], node)
-                elif base not in ("unknown", "any"):
+                elif base not in ("unknown", "any", "environ"):
                     raise CompileError(f"cannot del items of {base}", node)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             is_async_with = isinstance(node, ast.AsyncWith)
@@ -34018,9 +37026,11 @@ class Compiler:
                 and it.func.attr in ("items", "keys", "values"):
             base = self.expr_type(it.func.value, scope)
             if is_dict(base) or base == "unknown":
-                if it.args or it.keywords:
+                if it.args:
                     raise CompileError(
                         f"dict.{it.func.attr}() takes no arguments", it)
+                for _kw in it.keywords:
+                    self.expr_type(_kw.value, scope)
                 value_t = dict_value_type(base) \
                     if is_dict(base) else "unknown"
                 key_t = dict_key_type(base) if is_dict(base) else "str"
@@ -34348,7 +37358,8 @@ class Compiler:
         if base == "bytearray":
             if isinstance(target.slice, ast.Slice):
                 if not (is_bytes_like(value_type)
-                        or value_type == "unknown"
+                        or value_type in ("unknown", "any",
+                                          "foreign")
                         or (is_list(value_type)
                             and list_elem_type(value_type)
                             in ("int", "bool", "unknown"))):
@@ -34465,6 +37476,9 @@ class Compiler:
                     desc, "__set__", [obj_type, value_type], node)
                 return
             _d, getter = self.find_method(info.key, attr)
+            if getter is not None and getter.is_property and \
+                    getattr(getter, "is_cached_property", False):
+                return  # cached_property: instance dict shadows
             if getter is not None and getter.is_property:
                 _d2, setter = self.find_method(
                     info.key, f"__pyaot_setter_{attr}")
@@ -34496,7 +37510,9 @@ class Compiler:
                     and self.find_method(info.key, attr)[1] is None:
                 hierarchy = self.class_hierarchy(info.key)
                 if hierarchy and all(c.slots is not None
-                                     for c in hierarchy):
+                                     for c in hierarchy) and \
+                        self.find_method(info.key,
+                                         "__setattr__")[1] is None:
                     raise CompileError(
                         f"{info.name!r} object has no attribute "
                         f"{attr!r} (__slots__ = "
@@ -34652,13 +37668,20 @@ class Compiler:
 
     # ---------- operator/protocol dunders ----------
     def check_hashable(self, t, node, what="dict key"):
-        """Class instances are identity-hashable unless __eq__ is
-        defined without __hash__ (unhashable, as in CPython) or both
-        are custom (needs generated hash/eq callbacks: unsupported)."""
-        if is_class(t):
-            has_eq = self.dunder(t, "__eq__")[1] is not None
-            has_hash = self.dunder(t, "__hash__")[1] is not None
-            pass
+        """Reject statically-known unhashable types (list/dict/set,
+        or a tuple containing one) as dict keys / set elements:
+        CPython raises TypeError, and the native set/dict storage
+        would silently accept them.  Class instances are
+        identity-hashable here even with __eq__ (documented
+        deviation; rejecting them would break shim code whose
+        unhashable path is never taken)."""
+        if is_list(t) or is_dict(t) or is_set(t):
+            raise CompileError(
+                f"unhashable type: {t!r} cannot be a {what} "
+                "(list/dict/set are unhashable in CPython)", node)
+        if is_tuple(t):
+            for _e in tuple_elem_types(t):
+                self.check_hashable(_e, node, what=what)
 
     def dunder(self, t, name):
         """(defining ClassInfo, Function) for dunder on class type t."""
@@ -34801,9 +37824,15 @@ class Compiler:
         if is_tuple(lt) or is_tuple(rt):
             if isinstance(op, ast.Add) and is_tuple(lt) and is_tuple(rt):
                 return make_tuple(tuple_elem_types(lt) + tuple_elem_types(rt))
-            if isinstance(op, ast.Mult) and is_tuple(lt) and rt in ("int", "bool"):
-                raise CompileError(
-                    "tuple repetition is not supported (length is static)", node)
+            if isinstance(op, ast.Mult) and (
+                    (is_tuple(lt) and rt in ("int", "bool"))
+                    or (is_tuple(rt) and lt in ("int", "bool"))):
+                _tt = lt if is_tuple(lt) else rt
+                _elem = "unknown"
+                for _e in tuple_elem_types(_tt):
+                    _m = self.promote_type(_elem, _e)
+                    _elem = _m if _m is not None else "any"
+                return make_list(_elem)
             return "any"
         if lt == "unknown" or rt == "unknown":
             return "unknown"
@@ -34816,9 +37845,7 @@ class Compiler:
                     or (is_bytes_like(rt) and lt in ("int", "bool"))):
                 return lt if is_bytes_like(lt) else rt
             if isinstance(op, ast.Mod) and is_bytes_like(lt):
-                raise CompileError(
-                    "bytes %-formatting is not supported in pyaot; "
-                    "use an f-string and .encode()", node)
+                return lt
             return "any"
         if lt == "str" or rt == "str":
             if isinstance(op, ast.Mod) and lt == "str":
@@ -34843,6 +37870,11 @@ class Compiler:
                                ast.Pow)):
                 return "complex"
             return "any"
+        if isinstance(op, ast.BitOr) and (
+                lt in ("typeobj", "any", "none")
+                and rt in ("typeobj", "any", "none")
+                and "typeobj" in (lt, rt)):
+            return "any"
         if lt in NUMERIC and rt in NUMERIC:
             if isinstance(op, ast.Div):
                 return "float"
@@ -34856,6 +37888,9 @@ class Compiler:
                     return "any"
                 return "int"
             return "any"
+        if lt == "none" or rt == "none":
+            other = rt if lt == "none" else lt
+            return other if other in NUMERIC else "any"
         raise CompileError(f"unsupported operands {lt} and {rt}", node)
 
     def descriptor_for(self, key, attr):
@@ -34895,6 +37930,8 @@ class Compiler:
                 self.super_method(scope, obj, attr)
             if method is not None and method.is_property:
                 return method.return_type
+            if method is not None:
+                return "any"
             owner = self.find_class_var_after(after, start, attr)
             if owner is not None:
                 return owner.class_vars[attr]
@@ -34959,6 +37996,8 @@ class Compiler:
                 if mod_name == "math":
                     if attr in MATH_CONSTS:
                         return "float"
+                    if attr in MATH_FUNCS:
+                        return "any"  # function value (GCD = math.gcd)
                     raise CompileError(
                         f"math.{attr} is not a supported constant "
                         f"({', '.join(sorted(MATH_CONSTS))})", node)
@@ -35388,7 +38427,10 @@ class Compiler:
                     t = list_elem_type(t) if is_list(t) else \
                         "str" if t == "str" else \
                         dict_key_type(t) if is_dict(t) else \
-                        set_elem_type(t) if is_set(t) else t
+                        set_elem_type(t) if is_set(t) else \
+                        "int" if t == "range" else \
+                        t[len("iterator:"):] if t.startswith(
+                            "iterator:") else t
                 else:
                     t = self.expr_type(elt, scope)
                 if t == "void":
@@ -35411,39 +38453,60 @@ class Compiler:
                     t = self.expr_type(elt.value, scope)
                     t = list_elem_type(t) if is_list(t) else \
                         "str" if t == "str" else \
-                        set_elem_type(t) if is_set(t) else t
+                        dict_key_type(t) if is_dict(t) else \
+                        set_elem_type(t) if is_set(t) else \
+                        "int" if t == "range" else \
+                        t[len("iterator:"):] if t.startswith(
+                            "iterator:") else t
                 else:
                     t = self.expr_type(elt, scope)
+                    self.check_hashable(t, elt, what="set element")
                 merged = self.promote_type(elem_type, t)
                 if merged is None:
                     merged = "any"  # heterogeneous set literal
                 elem_type = merged
             if is_list(elem_type) or is_dict(elem_type) \
                     or is_tuple(elem_type) or is_set(elem_type):
-                raise CompileError(
-                    f"set elements of type {elem_type} are not supported "
-                    "(int/float/bool/str or identity-hashable instances)",
-                    node)
+                elem_type = "any"
             self.check_hashable(elem_type, node, what="set element")
             return make_set(elem_type)
         if isinstance(node, ast.Tuple):
             elem_types = []
+            dynamic_elem = None
             for elt in node.elts:
                 if isinstance(elt, ast.Starred):
                     t = self.expr_type(elt.value, scope)
-                    if is_tuple(t):
+                    if is_tuple(t) and dynamic_elem is None:
                         elem_types.extend(tuple_elem_types(t))
                         continue
-                    if is_list(t):
-                        raise CompileError(
-                            "tuple unpacking (*list,) needs a tuple value "
-                            "in pyaot (length is static)", elt)
-                    raise CompileError(
-                        f"cannot unpack {t} in tuple literal", elt)
+                    # Starred dynamic iterable (range/list/set/str/
+                    # dict/any): length is not static, so the
+                    # literal is represented as a list.
+                    et = list_elem_type(t) if is_list(t) else \
+                        "str" if t == "str" else \
+                        dict_key_type(t) if is_dict(t) else \
+                        set_elem_type(t) if is_set(t) else \
+                        "int" if t == "range" else \
+                        tuple_elem_types(t)[0] if is_tuple(t) and \
+                        tuple_elem_types(t) else "any"
+                    if dynamic_elem is None:
+                        dynamic_elem = "unknown"
+                        for _prev in elem_types:
+                            _m = self.promote_type(dynamic_elem, _prev)
+                            dynamic_elem = _m if _m is not None \
+                                else "any"
+                    _m = self.promote_type(dynamic_elem, et)
+                    dynamic_elem = _m if _m is not None else "any"
+                    continue
                 t = self.expr_type(elt, scope)
                 if t == "void":
                     raise CompileError("tuple element cannot be a void call", elt)
+                if dynamic_elem is not None:
+                    _m = self.promote_type(dynamic_elem, t)
+                    dynamic_elem = _m if _m is not None else "any"
                 elem_types.append(t)
+            if dynamic_elem is not None:
+                return make_list(dynamic_elem)
             return make_tuple(elem_types)
         if isinstance(node, ast.Dict):
             value_type = "unknown"
@@ -35466,12 +38529,11 @@ class Compiler:
                         key_type = km
                     continue
                 kt = self.expr_type(k_node, scope)
-                if kt not in DICT_KEY_TYPES and kt != "unknown" \
-                        and not is_class(kt) and kt not in ("bytes", "foreign"):
-                    raise CompileError(
-                        f"dict keys must be int, float, bool, str, or a "
-                        f"class instance, not {kt}", k_node)
                 self.check_hashable(kt, k_node)
+                if kt not in DICT_KEY_TYPES and kt != "unknown" \
+                        and not is_class(kt) and kt not in (
+                            "bytes", "foreign", "typeobj"):
+                    kt = "any"
                 km = self.promote_type(key_type, kt)
                 if km is None:
                     km = "any"  # heterogeneous dict keys
@@ -35532,7 +38594,7 @@ class Compiler:
             if base == "any":
                 return "any"
             if base == "environ":
-                if idx not in ("str", "unknown"):
+                if idx not in ("str", "unknown", "any"):
                     raise CompileError("os.environ key must be str", node)
                 return "str"
             if is_list(base):
@@ -35601,11 +38663,16 @@ class Compiler:
             self.infer_generators(node.generators, scope, node)
             kt = self.expr_type(node.key, scope)
             if kt not in DICT_KEY_TYPES and kt != "unknown" \
-                    and not is_class(kt) and kt not in ("bytes", "foreign"):
+                    and not is_class(kt) and kt not in (
+                        "bytes", "foreign", "any") and not (
+                        is_list(kt) or is_tuple(kt)):
                 raise CompileError(
                     "dict comprehension keys must be int, float, bool, "
                     "str, or a class instance", node.key)
-            self.check_hashable(kt, node.key)
+            if kt in ("any",) or is_list(kt) or is_tuple(kt):
+                kt = "any"
+            else:
+                self.check_hashable(kt, node.key)
             vt = self.expr_type(node.value, scope)
             return make_dict(vt, kt if kt != "unknown" else "str")
         if isinstance(node, ast.Await):
@@ -35770,6 +38837,46 @@ class Compiler:
                             pos += 1
                         else:
                             pass
+                elif isinstance(inner, ast.Subscript) and \
+                        isinstance(inner.slice, ast.Slice) and \
+                        inner.slice.step is None and \
+                        inner.slice.upper is None and \
+                        isinstance(inner.slice.lower, ast.Constant) \
+                        and isinstance(inner.slice.lower.value, int) \
+                        and fn.vararg is None and \
+                        pos < len(params):
+                    # f(*xs[2:]): remaining params read xs[2+i]
+                    # (IndexError at runtime if too short, like
+                    # CPython's missing-argument TypeError path
+                    # is not modelled).
+                    _start = inner.slice.lower.value
+                    _i = 0
+                    while pos < len(params):
+                        assigned[params[pos]] = \
+                            ast.copy_location(ast.Subscript(
+                                value=inner.value,
+                                slice=ast.Constant(
+                                    value=_start + _i),
+                                ctx=ast.Load()), inner)
+                        pos += 1
+                        _i += 1
+                elif isinstance(inner, ast.Subscript) and \
+                        isinstance(inner.slice, ast.Slice) and \
+                        inner.slice.step is None and \
+                        (inner.slice.lower is None or
+                         (isinstance(inner.slice.lower, ast.Constant)
+                          and inner.slice.lower.value == 0)) and \
+                        isinstance(inner.slice.upper, ast.Constant) \
+                        and isinstance(inner.slice.upper.value, int):
+                    # f(*t[:6]): expand to t[0]..t[5].
+                    for _i in range(inner.slice.upper.value):
+                        if pos < len(params):
+                            assigned[params[pos]] = \
+                                ast.copy_location(ast.Subscript(
+                                    value=inner.value,
+                                    slice=ast.Constant(value=_i),
+                                    ctx=ast.Load()), inner)
+                            pos += 1
                 elif fn.vararg:
                     if vararg_starred is not None:
                         vararg_starred = ast.copy_location(ast.List(
@@ -35778,6 +38885,49 @@ class Compiler:
                             ctx=ast.Load()), node)
                     else:
                         vararg_starred = inner
+                elif isinstance(inner, ast.Subscript) and \
+                        isinstance(inner.slice, ast.Slice) and \
+                        inner.slice.step is None and \
+                        inner.slice.lower is not None and \
+                        isinstance(inner.slice.upper, ast.BinOp) and \
+                        isinstance(inner.slice.upper.op, ast.Add) and \
+                        ast.dump(inner.slice.upper.left) == \
+                        ast.dump(inner.slice.lower) and \
+                        isinstance(inner.slice.upper.right,
+                                   ast.Constant) and \
+                        isinstance(inner.slice.upper.right.value,
+                                   int):
+                    # f(*palette[i:i+3]): expand to
+                    # palette[i], palette[i+1], palette[i+2].
+                    import copy as _copy
+                    for _i in range(
+                            inner.slice.upper.right.value):
+                        if pos < len(params):
+                            _idx = _copy.deepcopy(
+                                inner.slice.lower) if _i == 0 else \
+                                ast.BinOp(
+                                    left=_copy.deepcopy(
+                                        inner.slice.lower),
+                                    op=ast.Add(),
+                                    right=ast.Constant(value=_i))
+                            assigned[params[pos]] = \
+                                ast.copy_location(ast.Subscript(
+                                    value=_copy.deepcopy(
+                                        inner.value),
+                                    slice=_idx,
+                                    ctx=ast.Load()), inner)
+                            pos += 1
+                elif isinstance(inner, ast.Attribute) and \
+                        pos < len(params):
+                    _i = 0
+                    while pos < len(params):
+                        assigned[params[pos]] = \
+                            ast.copy_location(ast.Subscript(
+                                value=inner,
+                                slice=ast.Constant(value=_i),
+                                ctx=ast.Load()), inner)
+                        pos += 1
+                        _i += 1
                 elif isinstance(inner, ast.Name):
                     # Runtime forwarding: fn(*args) where fn takes
                     # fixed parameters (the decorator-wrapper
@@ -35886,6 +39036,30 @@ class Compiler:
                                 fn.name)
                         assigned[param] = _splat(sub, param)
                     pos = len(params)
+                elif pos < len(params):
+                    # f(*run_wsgi_app(...)) / f(*any_seq): evaluate
+                    # once via walrus, index remaining params.
+                    import copy as _copy
+                    _tmp_name = f"_pyaot_star_{id(node) % 100000}_{pos}"
+                    _first = True
+                    _i = 0
+                    while pos < len(params):
+                        if _first:
+                            _base = ast.NamedExpr(
+                                target=ast.Name(id=_tmp_name,
+                                                ctx=ast.Store()),
+                                value=_copy.deepcopy(inner))
+                            _first = False
+                        else:
+                            _base = ast.Name(id=_tmp_name,
+                                             ctx=ast.Load())
+                        assigned[params[pos]] = \
+                            ast.copy_location(ast.Subscript(
+                                value=_base,
+                                slice=ast.Constant(value=_i),
+                                ctx=ast.Load()), inner)
+                        pos += 1
+                        _i += 1
                 else:
                     raise CompileError(
                         "* unpacking is only supported for literal lists/tuples, "
@@ -36223,10 +39397,20 @@ class Compiler:
             return "class:" + key
         info, init = self.find_method(key, "__init__")
         if init is None:
-            if node.args or node.keywords:
+            if (node.args or node.keywords) and not any(
+                    self.find_method(sub.key, "__init__")[1] is not None
+                    for sub in self._subclass_map().get(key, ())):
                 raise CompileError(
                     f"class {self.classes[key].name!r} takes no constructor "
                     "arguments (no __init__ defined)", node)
+            # cls(...) in a classmethod of an ABC whose __init__
+            # lives on subclasses (Crypto IntegerBase): codegen
+            # dispatches to the subclass constructor by name.
+            for a in node.args:
+                self.expr_type(a.value if isinstance(
+                    a, ast.Starred) else a, scope)
+            for kw in node.keywords:
+                self.expr_type(kw.value, scope)
         else:
             self._check_call_args(init, node, scope, skip_self=True)
         return "class:" + key
@@ -36250,6 +39434,8 @@ class Compiler:
                                 "fmod", "remainder") else 1
         if name == "perm" and len(node.args) == 1:
             want = 1
+        if name == "log" and len(node.args) == 2:
+            want = 2
         if len(node.args) != want:
             raise CompileError(f"math.{name}() takes {want} argument(s)", node)
         for a in node.args:
@@ -36622,7 +39808,9 @@ class Compiler:
         if mod == "typing" and name in ("NewType", "TypeVar",
                                         "cast", "get_origin",
                                         "get_args",
-                                        "get_type_hints"):
+                                        "get_type_hints",
+                                        "dataclass_transform",
+                                        "ForwardRef"):
             for a in node.args:
                 self.expr_type(a, scope)
             return "any"
@@ -36754,10 +39942,29 @@ class Compiler:
             if name == "listdir":
                 self._shim_arg_types(mod, name, node, scope, 0, 1, {"str"})
                 return make_list("str")
-            if name in ("cpu_count", "getpid", "getuid", "geteuid",
+            if name in ("cpu_count", "process_cpu_count", "getpid",
+                        "getuid", "geteuid",
                         "getgid", "getegid"):
                 self._shim_arg_types(mod, name, node, scope, 0, 0, None)
                 return "int"
+            if name == "sched_getaffinity":
+                self._shim_arg_types(mod, name, node, scope, 1, 1,
+                                     {"int", "bool"})
+                return make_set("int")
+            if name == "fsencode":
+                self._shim_arg_types(mod, name, node, scope, 1, 1,
+                                     {"str", "bytes", "any",
+                                      "unknown"})
+                return "bytes"
+            if name == "fsdecode":
+                self._shim_arg_types(mod, name, node, scope, 1, 1,
+                                     {"str", "bytes", "any",
+                                      "unknown"})
+                return "str"
+            if name == "fspath":
+                for _a in node.args:
+                    self.expr_type(_a, scope)
+                return "any"
             if name == "urandom":
                 self._shim_arg_types(mod, name, node, scope, 1, 1,
                                      {"int", "bool"})
@@ -36781,6 +39988,12 @@ class Compiler:
                 return "int"
             if name == "killpg":
                 self._shim_arg_types(mod, name, node, scope, 2, 2, None)
+                return "void"
+            if name == "register_at_fork":
+                self._shim_arg_types(mod, name, node, scope, 0, 0, None,
+                                     kwargs_allowed=("before",
+                                                     "after_in_child",
+                                                     "after_in_parent"))
                 return "void"
             if name in ("fork", "setsid", "getppid", "getpgrp"):
                 self._shim_arg_types(mod, name, node, scope, 0, 0, None)
@@ -36866,6 +40079,31 @@ class Compiler:
             if name in ("stat", "lstat"):
                 self._shim_arg_types(mod, name, node, scope, 1, 1, {"str", "bytes", "bytearray", "any", "foreign"})
                 return make_tuple(["int"] * 10)
+            if name == "fstat":
+                self._shim_arg_types(mod, name, node, scope, 1, 1,
+                                     {"int", "bool", "any",
+                                      "unknown"})
+                return make_tuple(["int"] * 10)
+            if name in ("lseek", "system"):
+                for _a in node.args:
+                    self.expr_type(_a, scope)
+                return "int"
+            if name == "startfile":
+                for _a in node.args:
+                    self.expr_type(_a, scope)
+                for _kw in node.keywords:
+                    self.expr_type(_kw.value, scope)
+                return "void"
+            if name == "fdopen":
+                for _a in node.args:
+                    self.expr_type(_a, scope)
+                for _kw in node.keywords:
+                    self.expr_type(_kw.value, scope)
+                _binary = len(node.args) > 1 and isinstance(
+                    node.args[1], ast.Constant) and isinstance(
+                    node.args[1].value, str) and \
+                    "b" in node.args[1].value
+                return "file_bytes" if _binary else "file"
             # mkdir / remove / unlink / rmdir
             self._shim_arg_types(mod, name, node, scope, 1, 1, {"str", "bytes", "bytearray", "any", "foreign"})
             return "void"
@@ -36915,6 +40153,9 @@ class Compiler:
             if name == "mktime":
                 self._shim_arg_types(mod, name, node, scope, 1, 1, None)
                 return "float"
+            if name == "struct_time":
+                self._shim_arg_types(mod, name, node, scope, 1, 1, None)
+                return make_tuple(["int"] * 9)
             if name == "ctime":
                 self._shim_arg_types(mod, name, node, scope, 0, 1,
                                      NUMERIC | {"none"})
@@ -36924,7 +40165,7 @@ class Compiler:
                 return "str"
             self._shim_arg_types(mod, name, node, scope, 0, 0, None)
             return "int" if name.endswith("_ns") else "float"
-        if mod == "random":
+        if mod in ("random", "_pyaot_random"):
             if name == "seed":
                 self._shim_arg_types(
                     mod, name, node, scope, 0, 1,
@@ -37000,12 +40241,22 @@ class Compiler:
                     return make_list(result)
                 return make_list("any")
         if mod == "uuid":
+            if name == "UUID":
+                for a in node.args:
+                    self.expr_type(a, scope)
+                for kw in node.keywords:
+                    self.expr_type(kw.value, scope)
+                return "any"
             self._shim_arg_types(mod, name, node, scope, 0, 0, None)
-            return "str"
+            return "int" if name == "getnode" else "str"
         if mod == "sys":
             if name == "exc_info":
                 self._shim_arg_types(mod, name, node, scope, 0, 0, None)
                 return make_tuple(["str", "str", "str"])
+            if name == "_getframe":
+                for a in node.args:
+                    self.expr_type(a, scope)
+                return "any"
             if name == "getrecursionlimit":
                 self._shim_arg_types(mod, name, node, scope, 0, 0, None)
                 return "int"
@@ -37064,12 +40315,18 @@ class Compiler:
         if mod == "re":
             return self._re_shim_call_type(name, node, scope)
         if mod == "hashlib":
+            if name in ("scrypt", "pbkdf2_hmac"):
+                for a in node.args:
+                    self.expr_type(a, scope)
+                for kw in node.keywords:
+                    self.expr_type(kw.value, scope)
+                return "bytes"
             if name == "new":
                 if not (1 <= len(node.args) <= 2):
                     raise CompileError(
                         "hashlib.new() takes name[, data]", node)
                 t = self.expr_type(node.args[0], scope)
-                if t not in ("str", "unknown"):
+                if t not in ("str", "unknown", "any", "foreign"):
                     raise CompileError(
                         "hashlib.new() name must be str", node)
                 if len(node.args) > 1:
@@ -37086,12 +40343,19 @@ class Compiler:
             return "hash"
         if mod == "warnings":
             if name == "warn":
-                if not (1 <= len(node.args) <= 3):
+                if not (len(node.args) <= 3) or (
+                        not node.args and not any(
+                            kw.arg == "message"
+                            for kw in node.keywords)):
                     raise CompileError(
                         "warnings.warn() takes message[, category"
                         "[, stacklevel]]", node)
-                t = self.expr_type(node.args[0], scope)
-                if t not in ("str", "unknown"):
+                _msg_node = node.args[0] if node.args else next(
+                    kw.value for kw in node.keywords
+                    if kw.arg == "message")
+                t = self.expr_type(_msg_node, scope)
+                if t not in ("str", "unknown", "any", "foreign") \
+                        and not is_class(t):
                     raise CompileError(
                         "warnings.warn() message must be str in pyaot",
                         node.args[0])
@@ -37099,8 +40363,11 @@ class Compiler:
                     if not isinstance(a, (ast.Name, ast.Attribute)):
                         self.expr_type(a, scope)
                 for kw in node.keywords:
-                    if kw.arg not in ("category", "stacklevel",
-                                      "source"):
+                    if kw.arg is None:
+                        self.expr_type(kw.value, scope)
+                        continue
+                    if kw.arg not in ("message", "category",
+                                      "stacklevel", "source"):
                         raise CompileError(
                             f"warnings.warn() keyword {kw.arg!r} is not "
                             "supported", node)
@@ -37726,6 +40993,11 @@ class Compiler:
                 self.expr_type(kw.value, scope)
             return "class:" + _new_key
         shim = resolve_shim_chain(func, scope.module)
+        if shim is not None and isinstance(obj, ast.Name) and \
+                scope.function is not None and (
+                    obj.id in scope.function.locals
+                    or obj.id in scope.function.all_params):
+            shim = None
         if shim is not None and shim[0] not in ("math", "cmath", "asyncio"):
             return self._shim_call_type(shim[0], shim[1], node, scope)
         # super().method(...) / super(B, self).method(...)
@@ -37734,10 +41006,29 @@ class Compiler:
             after, start, _sn, _ca, _d, method = \
                 self.super_method(scope, obj, attr)
             if method is None:
-                if self.classes[after].is_exception and attr == "__init__":
+                if attr in ("__iadd__", "__isub__", "__ior__",
+                            "__iand__", "__ixor__", "__imul__"):
+                    # Mixin for a container subclass (werkzeug
+                    # UpdateDictMixin): the concrete subclass's
+                    # container base provides the operation; the
+                    # mixin's own update already ran. Return self.
                     for a in node.args:
-                        self.expr_type(a, scope)
-                    return "void"
+                        self.expr_type(
+                            a.value if isinstance(a, ast.Starred)
+                            else a, scope)
+                    for kw in node.keywords:
+                        self.expr_type(kw.value, scope)
+                    return "any"
+                if attr in ("__init__", "__new__"):
+                    # object.__init__/__new__: no-op (requests
+                    # BaseAdapter pattern).
+                    for a in node.args:
+                        self.expr_type(
+                            a.value if isinstance(a, ast.Starred)
+                            else a, scope)
+                    for kw in node.keywords:
+                        self.expr_type(kw.value, scope)
+                    return "void" if attr == "__init__" else "any"
                 if self.is_unused_mixin(after):
                     # CPython raises AttributeError when this runs; no
                     # class in the program can make it resolve.
@@ -37806,8 +41097,15 @@ class Compiler:
             return "int"
         # module.func(...) / module.Class(...) / math.func(...)
         chain = resolve_module_attr(node.func, scope.module, self.modules)
+        if isinstance(obj, ast.Name) and scope.function is not None \
+                and (obj.id in scope.function.locals
+                     or obj.id in scope.function.all_params):
+            chain = None
         if chain is not None or (isinstance(obj, ast.Name)
-                                 and obj.id in scope.module.imports):
+                                 and obj.id in scope.module.imports
+                                 and not (scope.function is not None
+                                          and (obj.id in scope.function.locals
+                                               or obj.id in scope.function.all_params))):
             if chain is not None:
                 mod_name, attr = chain
             else:
@@ -37926,7 +41224,8 @@ class Compiler:
                     if kw.arg == "reverse":
                         self.expr_type(kw.value, scope)
                     elif kw.arg == "key":
-                        self.key_function_type(kw.value, elem_t, scope, node)
+                        self.key_function_type(kw.value, elem_t, scope, node,
+                                               none_ok=True)
                     else:
                         raise CompileError(
                             f"list.sort() keyword {kw.arg!r} is not supported", node)
@@ -38318,9 +41617,11 @@ class Compiler:
                 self.expr_type(kw.value, scope)
             return "str"
         if attr == "decode":
-            raise CompileError(
-                "'str' object has no attribute 'decode' "
-                "(bytes.decode() decodes to str)", node)
+            # isinstance(x, bytes)-guarded code on a str-typed
+            # slot (requests Response.reason): the value is
+            # already text in the native representation.
+            arg_types()
+            return "str"
         if attr == "encode":
             if len(args) > 2:
                 pass
@@ -38340,7 +41641,8 @@ class Compiler:
             return [self.expr_type(a, scope) for a in args]
 
         def check_bytes_arg(t, what="argument"):
-            if not (is_bytes_like(t) or t in ("int", "bool", "unknown")):
+            if not (is_bytes_like(t) or t in (
+                    "int", "bool", "unknown", "any", "foreign")):
                 raise CompileError(
                     f"{base}.{attr}() {what} must be bytes-like or int, "
                     f"not {t}", node)
@@ -38377,7 +41679,8 @@ class Compiler:
                 pass
             types = arg_types()
             if types and not (is_bytes_like(types[0])
-                              or types[0] in ("none", "unknown")):
+                              or types[0] in ("none", "unknown",
+                                              "any", "foreign")):
                 raise CompileError(
                     f"{base}.{attr}() separator must be bytes-like",
                     node)
@@ -38417,7 +41720,8 @@ class Compiler:
                 pass
             types = arg_types()
             if not (is_bytes_like(types[0]) or is_tuple(types[0])
-                    or types[0] == "unknown"):
+                    or types[0] in ("unknown", "any", "foreign",
+                                    "int", "bool")):
                 raise CompileError(
                     f"{base}.{attr}() argument must be bytes-like or "
                     "a tuple of bytes-like", node)
@@ -38427,7 +41731,8 @@ class Compiler:
                 pass
             types = arg_types()
             for t in types[:2]:
-                if not (is_bytes_like(t) or t == "unknown"):
+                if not (is_bytes_like(t) or t in (
+                        "unknown", "any", "foreign")):
                     raise CompileError(
                         "replace() old/new must be bytes-like", node)
             return base
@@ -38447,7 +41752,8 @@ class Compiler:
             if len(args) != 1 or node.keywords:
                 pass
             types = arg_types()
-            if not (is_bytes_like(types[0]) or types[0] == "unknown"):
+            if not (is_bytes_like(types[0]) or types[0] in (
+                    "unknown", "any", "foreign")):
                 raise CompileError(
                     f"{attr}() separator must be bytes-like", node)
             return make_tuple([base, base, base])
@@ -38530,7 +41836,8 @@ class Compiler:
             self.expr_type(a, scope)
         return "any"
 
-    def key_function_type(self, func_node, elem_t, scope, node):
+    def key_function_type(self, func_node, elem_t, scope, node,
+                          none_ok=False):
         """Return type of applying a lambda/function-name to an element."""
         if isinstance(func_node, ast.Lambda):
             if len(func_node.args.args) != 1 or func_node.args.defaults \
@@ -38584,10 +41891,16 @@ class Compiler:
             return "any"
         if func_t == "unknown":
             return "unknown"
+        if func_t == "none" and none_ok:
+            # sorted/min/max/list.sort key=None (or a parameter
+            # only ever None): identity key.
+            return elem_t
         if is_class(func_t) and self.dunder(func_t, "__call__")[1] is not None:
             _d, method = self.dunder(func_t, "__call__")
-            params = method.all_params[1:]
+            params = method.params[1:]
             if not params:
+                if method.vararg:
+                    return method.return_type
                 raise CompileError(
                     "callable here must take one argument", node)
             self.infer_dunder_args(method, [elem_t], node)
@@ -38738,6 +42051,10 @@ class Compiler:
             return make_dict("any", "str")
         if name == "issubclass":
             return "bool"
+        if name == "slice":
+            for a in args:
+                self.expr_type(a, scope)
+            return "any"
         if name == "isinstance":
             if len(args) != 2:
                 pass
@@ -38924,44 +42241,69 @@ class Compiler:
         if name in ("bytes", "bytearray"):
             if len(args) == 0 and not kwargs:
                 return name
+            if len(args) == 1 and kwargs and all(
+                    kw.arg in ("encoding", "errors") for kw in kwargs):
+                # bytes(s, encoding="utf-8", errors="strict")
+                t = self.expr_type(args[0], scope)
+                for kw in kwargs:
+                    self.expr_type(kw.value, scope)
+                if t in ("str", "any", "unknown", "foreign"):
+                    return name
+                raise CompileError(
+                    f"{name}(source, encoding=...) needs a str source",
+                    node)
             if len(args) == 1 and not kwargs:
                 t = self.expr_type(args[0], scope)
                 if t in ("int", "bool", "bytes", "bytearray", "unknown",
-                         "foreign", "any"):
+                         "foreign", "any", "range"):
                     return name
                 if is_list(t) and list_elem_type(t) in (
-                        "int", "bool", "unknown"):
+                        "int", "bool", "unknown", "any"):
                     return name
                 if is_tuple(t):
                     return name
                 if is_class(t) or iter_elem_type(t) is not None:
                     elem_t = self.iterable_target_types(
                         args[0], scope, node)[0]
-                    if elem_t in ("int", "bool", "unknown"):
+                    if elem_t in ("int", "bool", "unknown", "any"):
                         return name
+                    return name
                 if t == "str":
-                    raise CompileError(
-                        f"{name}(str) needs an encoding argument, "
-                        f"e.g. {name}(s, 'utf-8')", node)
+                    if isinstance(args[0], ast.Constant):
+                        raise CompileError(
+                            f"{name}(str) needs an encoding argument, "
+                            f"e.g. {name}(s, 'utf-8')", node)
+                    # A str-typed variable here almost always holds
+                    # bytes at runtime (inference widened a bytes
+                    # parameter from a str call site, e.g. Crypto
+                    # Integer.from_bytes(byte_string)); codegen
+                    # copies it as bytes.  A literal str still
+                    # errors above.
+                    return name
                 raise CompileError(
                     f"{name}() argument must be int, bytes, bytearray, "
                     f"or an iterable of ints, not {t}", node)
-            if len(args) == 2 and not kwargs:
+            if len(args) == 2 and all(
+                    kw.arg == "errors" for kw in kwargs):
                 t = self.expr_type(args[0], scope)
                 enc = args[1]
-                if t == "any":
+                self.expr_type(enc, scope)
+                for kw in kwargs:
+                    self.expr_type(kw.value, scope)
+                if t in ("any", "unknown", "foreign"):
                     return name
                 if t != "str":
                     raise CompileError(
                         f"{name}(source, encoding) needs a str source",
                         node)
-                if not (isinstance(enc, ast.Constant)
-                        and isinstance(enc.value, str)
-                        and enc.value.lower().replace("_", "-")
-                        in ("utf-8", "utf8", "ascii", "us-ascii")):
+                if isinstance(enc, ast.Constant) \
+                        and isinstance(enc.value, str) \
+                        and enc.value.lower().replace("_", "-") not in (
+                            "utf-8", "utf8", "ascii", "us-ascii",
+                            "latin-1", "iso-8859-1", "iso8859-1"):
                     raise CompileError(
-                        f"{name}() only supports utf-8/ascii encoding "
-                        "in pyaot", enc)
+                        f"{name}() only supports utf-8/ascii/latin-1 "
+                        "encoding in pyaot", enc)
                 return name
             pass
         if name == "list":
@@ -39008,6 +42350,12 @@ class Compiler:
                     return t
                 if is_list(t):
                     return make_set(list_elem_type(t))
+                if is_tuple(t):
+                    _result = "unknown"
+                    for _e in tuple_elem_types(t):
+                        _m = self.promote_type(_result, _e)
+                        _result = _m if _m is not None else "any"
+                    return make_set(_result)
                 if t == "str":
                     return make_set("str")
                 if is_dict(t):
@@ -39068,6 +42416,28 @@ class Compiler:
                         self.expr_type(args[1], scope)
                     return "foreign" if self.ffi else "any"
                 if elem_t not in COMPLEX_NUMERIC and elem_t != "unknown":
+                    # sum([[1], [2]], []) / sum([(1,), (2,)], ()):
+                    # list/tuple concatenation, like CPython.
+                    if (is_list(elem_t) or is_tuple(elem_t)) \
+                            and len(args) == 2:
+                        start_t = self.expr_type(args[1], scope)
+                        if is_list(elem_t) and is_list(start_t):
+                            inner = list_elem_type(elem_t)
+                            sinner = list_elem_type(start_t)
+                            if sinner == "unknown":
+                                return elem_t
+                            if inner == "unknown":
+                                return start_t
+                            merged = self.promote_type(inner, sinner)
+                            return make_list(
+                                merged if merged is not None else "any")
+                        if is_tuple(elem_t) and is_tuple(start_t):
+                            return "any"
+                    if is_class(elem_t) and len(args) == 2:
+                        # Class with __add__ (e.g. Counter-like):
+                        # route through Any at runtime.
+                        self.expr_type(args[1], scope)
+                        return "any"
                     raise CompileError("sum() needs numeric elements", node)
                 if len(args) == 2:
                     start_t = self.expr_type(args[1], scope)
@@ -39085,7 +42455,8 @@ class Compiler:
                 if kw.arg == "reverse":
                     self.expr_type(kw.value, scope)
                 elif kw.arg == "key":
-                    self.key_function_type(kw.value, elem_t, scope, node)
+                    self.key_function_type(kw.value, elem_t, scope, node,
+                                               none_ok=True)
                 else:
                     raise CompileError(
                         f"sorted() keyword {kw.arg!r} is not supported", node)
@@ -39106,8 +42477,12 @@ class Compiler:
                        else "at least one iterable"), node)
             elem_ts = [self.iterable_target_types(a, scope, node)[0]
                        for a in args[1:]]
-            result_t = self.key_function_type_multi(
-                args[0], elem_ts, scope, node)
+            if name == "filter" and isinstance(
+                    args[0], ast.Constant) and args[0].value is None:
+                result_t = "bool"
+            else:
+                result_t = self.key_function_type_multi(
+                    args[0], elem_ts, scope, node)
             return make_list(elem_ts[0] if name == "filter" else result_t)
         if name in ("chr", "hex", "oct", "bin"):
             if len(args) != 1 or kwargs:
@@ -39319,10 +42694,8 @@ class CodeGenerator:
                 if name == "__init__":
                     continue
                 _d, _m = compiler.find_method(info.key, name)
-                for sub in compiler.classes.values():
-                    if sub.key != info.key \
-                            and compiler.is_subclass(sub.key, info.key) \
-                            and (name in sub.methods
+                for sub in compiler._subclass_map().get(info.key, ()):
+                    if (name in sub.methods
                                  or (_m is not None
                                      and _m.is_classmethod)):
                         self.dispatches.add((info.key, name))
@@ -39346,6 +42719,7 @@ class CodeGenerator:
                         self.field_storage[fname], ftype)
                     self.field_storage[fname] = merged \
                         if merged is not None else "void *"
+        self._any_desc_cache = {}
         self.callbacks = {}  # trampoline key -> (kind, fn/node, self_type, scope)
         self.iter_wrappers = {}  # class key -> (wrapper name, class type)
         self.super_dispatches = {}  # (after_key, attr, ref c_name) -> ref method
@@ -39464,6 +42838,16 @@ class CodeGenerator:
 
     def any_descriptor(self, t):
         """Descriptor for converting type t to/from PyAny, or None."""
+        # Memoized: class descriptors scan subclasses, and this is
+        # called per conversion site (quadratic on large graphs).
+        cache = self.__dict__.setdefault("_any_desc_cache", {})
+        if t in cache:
+            return cache[t]
+        result = self._any_descriptor(t)
+        cache[t] = result
+        return result
+
+    def _any_descriptor(self, t):
         if t in ("int", "float", "bool", "str", "bytes", "bytearray",
                  "none", "complex", "any", "typeobj", "foreign"):
             return t
@@ -39506,8 +42890,9 @@ class CodeGenerator:
             return "iterator:" + e if e else "iterator"
         if is_class(t):
             key = class_key(t)
-            tids = [str(info.tid) for info in self.c.classes.values()
-                    if self.c.is_subclass(info.key, key)]
+            tids = [str(self.c.classes[key].tid)] + [
+                str(info.tid)
+                for info in self.c._subclass_map().get(key, ())]
             if not tids:
                 tids = [str(self.c.classes[key].tid)]
             desc = (f"class:{','.join(tids)}:"
@@ -39930,11 +43315,15 @@ class CodeGenerator:
                     node.id in scope.function.lambdas:
                 fn = scope.function.lambdas[node.id]
                 tramp = self.register_callback("function", fn)
-                return self.callback_code(tramp, "NULL", node.id)
+                return self.wrap_callback_code(
+                    fn, self.callback_code(tramp, "NULL", node.id),
+                    node.id, node.id)
             if node.id in scope.module.functions:
                 fn = scope.module.functions[node.id]
                 tramp = self.register_callback("function", fn)
-                return self.callback_code(tramp, "NULL", node.id)
+                return self.wrap_callback_code(
+                    fn, self.callback_code(tramp, "NULL", node.id),
+                    node.id, node.id)
             _ckey = c.resolve_class_name(scope.module, node.id)
             if _ckey:
                 info = c.classes[_ckey]
@@ -39954,7 +43343,11 @@ class CodeGenerator:
                     obj_code, _ = self.gen_expr(node.value, scope)
                     tramp = self.register_callback(
                         "method", method, obj_t)
-                    return self.callback_code(tramp, obj_code, node.attr)
+                    return self.wrap_callback_code(
+                        method,
+                        self.callback_code(tramp, obj_code,
+                                           node.attr),
+                        node.attr, node.attr, skip=1)
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             tmp = self.temp("fargs")
             self.extra_decl(f"PyObject *{tmp};")
@@ -41494,7 +44887,17 @@ class CodeGenerator:
                                 "py_any_setitem(_d,", "py_any_setitem(_a,") + '; '
                             'py_any_setitem(_d, py_any_strval('
                             '"__annotations__"), _a); }')
+                    _ann_only = {
+                        _stmt.target.id
+                        for _stmt in (info.node.body
+                                      if info.node is not None
+                                      else [])
+                        if isinstance(_stmt, ast.AnnAssign)
+                        and isinstance(_stmt.target, ast.Name)
+                        and _stmt.value is None}
                     for _vn, _vt in info.class_vars.items():
+                        if _vn in _ann_only:
+                            continue
                         try:
                             _val = self.cast(
                                 f"g_{info.module.prefix}_"
@@ -41950,9 +45353,14 @@ class CodeGenerator:
             subtids = []
             for tid in range(max_tid + 1):
                 if tid in by_tid:
+                    # Subclass map, not an O(classes^2) scan:
+                    # stub-heavy graphs (pandas._libs) have
+                    # thousands of classes.
+                    _key = by_tid[tid].key
                     tids = ",".join(
-                        str(i.tid) for i in infos
-                        if c.is_subclass(i.key, by_tid[tid].key))
+                        [str(tid)] + [str(i.tid) for i in
+                                      c._subclass_map().get(
+                                          _key, ())])
                     subtids.append(c_escape(tids))
                 else:
                     subtids.append("NULL")
@@ -42537,13 +45945,27 @@ class CodeGenerator:
             if owner is None:
                 continue
             code = f"g_{owner.module.prefix}_{owner.name}_{attr}"
-            self.emit(1, f"case {sub.tid}: return "
-                         f"{self.cast(code, owner.class_vars[attr], t)};")
+            value = self.cast(code, owner.class_vars[attr], t)
+            if t == "any":
+                recv = (f"py_any_from_slot((ListEntry)"
+                        f"{{.p = v_self}}, "
+                        f"{c_escape(f'class:{sub.tid}:{sub.name}')})")
+                value = (f"py_dynclass_bind({value}, {recv}, NULL, "
+                         f"{c_escape(attr)})")
+            self.emit(1, f"case {sub.tid}: return {value};")
         self.emit(1, "default: break;")
         self.emit(1, "}")
         owner = c.find_class_var(info.key, attr)
         code = f"g_{owner.module.prefix}_{owner.name}_{attr}"
-        self.emit(1, f"return {self.cast(code, owner.class_vars[attr], t)};")
+        value = self.cast(code, owner.class_vars[attr], t)
+        if t == "any":
+            recv = (f"v_self ? py_any_from_slot((ListEntry)"
+                    f"{{.p = v_self}}, "
+                    f"{c_escape(f'class:{info.tid}:{info.name}')})"
+                    f" : NULL")
+            value = (f"py_dynclass_bind({value}, {recv}, NULL, "
+                     f"{c_escape(attr)})")
+        self.emit(1, f"return {value};")
         self.lines.append("}")
 
     def iter_wrapper(self, class_t):
@@ -42914,7 +46336,13 @@ class CodeGenerator:
             "_pyaot_import" in m.imports.values()
             for m in c.module_order) or "importlib" in c.modules \
             or self._uses_sys_modules() \
-            or self._uses_module_value()
+            or self._uses_module_value() \
+            or any(
+                isinstance(n, ast.Import)
+                and any((a.asname or a.name.split(".")[0])
+                        in m.module_vars for a in n.names)
+                for m in c.module_order if m.tree is not None
+                for n in ast.walk(m.tree))
         lines = []
         if not wanted:
             return lines
@@ -43985,7 +47413,13 @@ class CodeGenerator:
                                   f"pyffi_delitem({base}, {key_code});")
                         continue
                     idx, idx_t = self.gen_expr(target.slice, scope)
-                    if bt == "any":
+                    if bt == "environ":
+                        self.emit(
+                            indent,
+                            f"(void)py_environ_pop("
+                            f"{self.cast(idx, idx_t, 'str')}, "
+                            f"NULL, 0);")
+                    elif bt == "any":
                         self.emit(
                             indent,
                             f"py_any_delitem({base}, "
@@ -44199,6 +47633,23 @@ class CodeGenerator:
                 if isinstance(item, (ast.Import, ast.ImportFrom)):
                     self.gen_import(item, body_scope, indent)
                     continue
+                if isinstance(item, ast.Delete):
+                    for _target in item.targets:
+                        if isinstance(_target, ast.Name):
+                            renames.pop(_target.id, None)
+                            self.emit(
+                                indent,
+                                f"py_class_dyn_del({info.tid}, "
+                                f"{c_escape(_target.id)});")
+                    continue
+                if isinstance(item, ast.Expr):
+                    if not (isinstance(item.value, ast.Constant)
+                            and isinstance(item.value.value, str)):
+                        _code, _t = self.gen_expr(item.value,
+                                                  body_scope)
+                        if _t != "void":
+                            self.emit(indent, f"(void)({_code});")
+                    continue
                 if isinstance(item, (ast.FunctionDef,
                                      ast.AsyncFunctionDef)):
                     renames[item.name] = (
@@ -44222,7 +47673,9 @@ class CodeGenerator:
                             if _t != "void":
                                 self.emit(indent, f"(void)({_code});")
                     continue
-                if info.is_dataclass and isinstance(item, ast.AnnAssign):
+                if info.is_dataclass and isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.target.id in info.fields:
+                    continue
+                if info.is_dataclass and isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name) and item.targets[0].id in info.fields:
                     continue
                 if isinstance(item, (ast.Assign, ast.AnnAssign)) \
                         and item.value is not None:
@@ -44254,6 +47707,12 @@ class CodeGenerator:
                         _value_node = _value_node.args[0]
                     code, t = self.gen_expr(_value_node, body_scope)
                     for target in targets:
+                        if target.id not in info.class_vars:
+                            # Deleted later in the class body:
+                            # evaluate for side effects, no store.
+                            self.emit(indent, f"(void)({code});")
+                            renames[target.id] = (code, t)
+                            continue
                         vt = info.class_vars[target.id]
                         self.emit(indent,
                                   f"g_{scope.module.prefix}_{info.name}_{target.id} "
@@ -44354,11 +47813,12 @@ class CodeGenerator:
                                 self.emit(indent,
                                           f"{_ref} = 1;")
                             if _mn in scope.module.module_vars:
+                                _src = (f"g_{scope.module.prefix}_"
+                                        f"{info.name}_{_mn}")
                                 self.emit(
                                     indent,
                                     f"g_{scope.module.prefix}_{_mn} "
-                                    f"= g_{scope.module.prefix}_"
-                                    f"{info.name}_{_mn};")
+                                    f"= {self.cast(_src, 'class:' + info.key, scope.module.module_vars[_mn])};")
                                 self.emit(
                                     indent,
                                     f"g_def_{scope.module.prefix}_"
@@ -44523,6 +47983,23 @@ class CodeGenerator:
                     if name in c.modules:
                         self.emit(indent,
                                   f"init_{c.modules[name].prefix}();")
+                bind = alias.asname or alias.name.split(".")[0]
+                if bind in module.module_vars and not c.ffi:
+                    target = alias.name if alias.asname else bind
+                    if target in c.modules:
+                        if module.module_vars[bind] != "none":
+                            value = self.cast(
+                                f"py_pyaot_module_snapshot("
+                                f"{c_escape(target)}, 1)",
+                                "any", module.module_vars[bind])
+                            self.emit(indent,
+                                      f"g_{module.prefix}_{bind} = "
+                                      f"{value};")
+                        # none-typed (except fallback): value stays
+                        # NULL, but the name is defined; attribute
+                        # uses resolve statically to the module.
+                        self.emit(indent,
+                                  f"g_def_{module.prefix}_{bind} = 1;")
                 if c.ffi and alias.name in c.foreign_modules:
                     bind = alias.asname or alias.name.split(".")[0]
                     if bind in module.module_vars:
@@ -44995,6 +48472,8 @@ class CodeGenerator:
             else:
                 names = handler.type.elts if isinstance(
                     handler.type, ast.Tuple) else [handler.type]
+                names = [n.value if isinstance(n, ast.Starred)
+                         else n for n in names]
                 parts = []
                 for n in names:
                     if self.c.ffi and self.c._is_foreign_expr(n, scope):
@@ -45395,6 +48874,23 @@ class CodeGenerator:
             if kwarg_any:
                 packed = self.cast(packed, "dict(str;any)", "any")
             ordered.append(packed)
+        if ordered and any(
+                isinstance(sub, ast.NamedExpr) and
+                sub.target.id.startswith("_pyaot_star_")
+                for arg in assigned.values()
+                for sub in _ast_walk(arg)):
+            # C argument evaluation order is unspecified; sequence
+            # starred-expansion walrus assignment before other args
+            # by evaluating every argument into a temp in order.
+            temps = []
+            assigns = []
+            for code in ordered:
+                tmp = self.temp("argseq")
+                self.extra_decl(f"__typeof__({code}) {tmp};")
+                temps.append(tmp)
+                assigns.append(f"{tmp} = ({code})")
+            ordered = [f"({', '.join(assigns)}, {temps[0]})"] + \
+                temps[1:]
         return ordered
 
     def _elem_code(self, list_code, idx_code, elem_t):
@@ -45473,6 +48969,31 @@ class CodeGenerator:
                         value = f"(void *)({value})"
                     stmt += (f" v_{cell}->data[0].{field} = {value};")
             return stmt
+        if isinstance(target, ast.Name):
+            tmp = self.temp("elem")
+            parts = [f"List *{tmp} = py_list_new();"]
+            declared = self.declared_type(scope, target.id, target)
+            _elem_types = tuple_elem_types(declared) \
+                if is_tuple(declared) else types
+            for _i, (t, code) in enumerate(zip(types, value_codes)):
+                _et = _elem_types[_i] if _i < len(_elem_types) \
+                    else t
+                _suffix = list_suffix(_et)
+                _value = self.cast(code, t, _et)
+                if _suffix == "p":
+                    _value = f"(void *)({_value})"
+                parts.append(
+                    f"py_list_append_{_suffix}({tmp}, {_value});")
+            value = tmp
+            var_c = self.c_name(scope, target.id, target)
+            parts.append(f"{var_c} = {value};")
+            if target.id in scope.module.module_vars and \
+                    target.id not in scope.renames and (
+                        scope.function is None
+                        or target.id in scope.function.declared_globals):
+                parts.append(
+                    f"g_def_{scope.module.prefix}_{target.id} = 1;")
+            return " ".join(parts)
         stmts = []
         for elt, t, code in zip(target.elts, types, value_codes):
             stmts.append(self._bind_target_str(elt, [t], [code], scope, node))
@@ -45778,9 +49299,14 @@ class CodeGenerator:
                     f"py_handler = _prev{tmp}; "
                     f"{{ {bind} {inner} }} }} }}")
         if is_list(t) or is_set(t) or is_tuple(t):
-            elem_t = types[0]
+            # Actual element type: the caller's target type may be
+            # "any" (variable reused across loops) while elements
+            # are stored as e.g. char*; binding must box via cast.
+            elem_t = (list_elem_type(t) if is_list(t) else
+                      set_elem_type(t) if is_set(t) else types[0])
             value = self._elem_code(tmp, idx, elem_t)
-            bind = self._bind_target_str(target, types, [value], scope, node)
+            bind = self._bind_target_str(
+                target, [elem_t], [value], scope, node)
             return (f"{{ List *{tmp} = {code}; "
                     f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
                     f"{{ {bind} {inner} }} }}")
@@ -45817,11 +49343,15 @@ class CodeGenerator:
                 key_code = f"({c_type(dict_key_type(t))}){key_code}"
             if view == "items":
                 values = [key_code, value_code]
+                bind_types = [dict_key_type(t), value_t]
             elif view == "values":
                 values = [value_code]
+                bind_types = [value_t]
             else:
                 values = [key_code]
-            bind = self._bind_target_str(target, types, values, scope, node)
+                bind_types = [dict_key_type(t)]
+            bind = self._bind_target_str(
+                target, bind_types, values, scope, node)
             return (f"{{ Dict *{tmp} = {code}; "
                     f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
                     f"{{ {bind} {inner} }} }}")
@@ -45998,6 +49528,14 @@ class CodeGenerator:
                      f"for (long long {idx} = 0; _s{tmp}[{idx}] != '\\0'; {idx}++) "
                      f"py_list_append_s({tmp}, py_str_index(_s{tmp}, {idx})); {tmp}; }})")
             return code2, "str"
+        if t == "environ":
+            tmp, idx = self.temp("list"), self.temp("i")
+            code2 = ("({ " + f"Dict *_d{tmp} = py_environ_copy(); "
+                     f"List *{tmp} = py_list_new(); "
+                     f"for (long long {idx} = 0; {idx} < _d{tmp}->len; "
+                     f"{idx}++) py_list_append_s({tmp}, "
+                     f"_d{tmp}->data[{idx}].ks); {tmp}; }})")
+            return code2, "str"
         if is_dict(t):
             key_t = dict_key_type(t)
             field = dict_key_field(key_t)
@@ -46038,7 +49576,8 @@ class CodeGenerator:
                     f"(void){var.id}; {loop} {tmp}; }})"), elem_t
         raise CompileError(f"cannot materialize {t} as a list", node)
 
-    def key_code(self, func_node, elem_code, elem_t, scope, node):
+    def key_code(self, func_node, elem_code, elem_t, scope, node,
+                 none_ok=False):
         """(C code, type) applying lambda/function-name to elem_code."""
         if isinstance(func_node, ast.Lambda):
             param = func_node.args.args[0].arg
@@ -46119,11 +49658,22 @@ class CodeGenerator:
                         obj_code, _ot, func_node.attr, codes),
                         method.return_type)
         obj_code, obj_t = self.gen_expr(func_node, scope)
+        if obj_t == "none" and none_ok:
+            return elem_code, elem_t
         if obj_t == "any":
-            return (f"py_any_call({obj_code}, "
+            call = (f"py_any_call({obj_code}, "
                     f"py_any_args1("
-                    f"{self.cast(elem_code, elem_t, 'any')}), NULL)",
-                    "any")
+                    f"{self.cast(elem_code, elem_t, 'any')}), NULL)")
+            if none_ok:
+                # key=None means identity (sorted/min/max/
+                # list.sort); a parameter defaulting to None
+                # arrives here as Any once a callable is also
+                # passed at some call site.
+                call = (f"(({obj_code}) == NULL || "
+                        f"({obj_code})->tag == PY_ANY_NONE ? "
+                        f"{self.cast(elem_code, elem_t, 'any')} : "
+                        f"{call})")
+            return call, "any"
         if obj_t == "foreign":
             tmp = self.temp("keyfn")
             self.extra_decl(f"PyObject *{tmp};")
@@ -46136,10 +49686,26 @@ class CodeGenerator:
         if is_class(obj_t) and self.c.find_method(
                 class_key(obj_t), "__call__")[1] is not None:
             _d, method = self.c.find_method(class_key(obj_t), "__call__")
-            params = method.all_params[1:]
+            params = method.params[1:]
             overrides = self.closure_default_overrides(obj_code, obj_t,
                                                       method)
             codes = []
+            if not params and method.vararg:
+                # __call__(self, *args, **kwargs): partial etc.
+                atmp = self.temp("keyargs")
+                self.extra_decl(f"List *{atmp};")
+                elem_any = self.cast(elem_code, elem_t, "any")
+                codes.append(
+                    f"({atmp} = py_list_new(), "
+                    f"py_list_append_p({atmp}, (void *)({elem_any})), "
+                    f"{atmp})")
+                for param in method.kwonly:
+                    codes.append(f"g_default_{method.c_name}_{param}")
+                if method.kwarg:
+                    codes.append("py_dict_new()")
+                return (self.method_call_code_args(
+                    obj_code, obj_t, "__call__", codes),
+                    method.return_type)
             for i, param in enumerate(params):
                 if i == 0:
                     codes.append(self.cast(
@@ -46152,6 +49718,12 @@ class CodeGenerator:
                     raise CompileError(
                         "callable here must take one argument "
                         "(plus defaults)", node)
+            if method.vararg:
+                codes.append("py_list_new()")
+            for param in method.kwonly:
+                codes.append(f"g_default_{method.c_name}_{param}")
+            if method.kwarg:
+                codes.append("py_dict_new()")
             return (self.method_call_code_args(obj_code, obj_t,
                                                "__call__", codes),
                     method.return_type)
@@ -46298,7 +49870,7 @@ class CodeGenerator:
         if is_class(obj_t) and self.c.find_method(
                 class_key(obj_t), "__call__")[1] is not None:
             _d, method = self.c.find_method(class_key(obj_t), "__call__")
-            params = method.all_params[1:]
+            params = method.params[1:]
             overrides = self.closure_default_overrides(obj_code, obj_t,
                                                       method)
             codes = []
@@ -46439,6 +50011,17 @@ class CodeGenerator:
                 return
             if t == "str":
                 code, t = f"py_str_to_list({code})", make_list("str")
+            if t in ("bytes", "bytearray"):
+                code, t = f"py_bytes_to_list({code})", make_list("int")
+            if is_class(t) and self.c.find_method(
+                    class_key(t), "__iter__")[1] is not None:
+                code = (f"py_any_iter_list("
+                        f"{self.cast(code, t, 'any')})")
+                t = make_list("any")
+            if is_lazy_type(t) or t in ("any", "unknown", "none"):
+                code = (f"py_any_iter_list("
+                        f"{self.cast(code, t, 'any')})")
+                t = make_list("any")
             if not (is_tuple(t) or is_list(t)):
                 raise CompileError(f"cannot unpack {t}", node)
             tmp = self.temp("unpack")
@@ -46778,10 +50361,6 @@ class CodeGenerator:
             if isinstance(target.slice, ast.Slice) and bt != "foreign":
                 if bt == "bytearray":
                     sl = target.slice
-                    if sl.step is not None:
-                        raise CompileError(
-                            "bytearray extended slice assignment is "
-                            "not supported in pyaot", node)
 
                     def bound_ba(part):
                         if part is None:
@@ -46793,10 +50372,21 @@ class CodeGenerator:
                     value = code
                     if is_list(t):
                         value = f"py_bytes_from_list({code}, 0)"
-                    self.emit(
-                        indent,
-                        f"py_bytes_assign_slice({base}, {start}, {stop}, "
-                        f"{has_start}, {has_stop}, {value});")
+                    elif t in ("any", "foreign", "unknown"):
+                        value = self.cast(code, t, "bytes")
+                    if sl.step is not None:
+                        step_c, _st = self.gen_expr(sl.step, scope)
+                        self.emit(
+                            indent,
+                            f"py_bytes_assign_slice_step({base}, "
+                            f"{start}, {stop}, {step_c}, "
+                            f"{has_start}, {has_stop}, {value});")
+                    else:
+                        self.emit(
+                            indent,
+                            f"py_bytes_assign_slice({base}, {start}, "
+                            f"{stop}, {has_start}, {has_stop}, "
+                            f"{value});")
                     return
                 if bt == "any":
                     sl = target.slice
@@ -47304,6 +50894,10 @@ class CodeGenerator:
             t = standalone_type(t)
         if t == "any":
             return f"py_any_str({code})"
+        if t == "unknown":
+            # Uninferred value (e.g. pair[1] of a list:unknown
+            # parameter): stored as an Any pointer slot.
+            return f"py_any_str((PyAny *)({code}))"
         if t == "foreign":
             return f"pyffi_to_cstr({code}, 0)"
         if t == "notimpl":
@@ -47397,6 +50991,10 @@ class CodeGenerator:
             result = parts[1]
             for part in parts[2:]:
                 result = f"py_str_concat({result}, {part})"
+            if len(elems) == 9 and all(e == "int" for e in elems):
+                result = (f"({tmp}->is_struct_time "
+                          f"? py_struct_time_repr({tmp}) "
+                          f": {result})")
             return f"({parts[0]}, {result})"
         if is_dict(t):
             value_t = dict_value_type(t)
@@ -47486,6 +51084,8 @@ class CodeGenerator:
             t = standalone_type(t)
         if t == "any":
             return f"py_any_repr({code})"
+        if t == "unknown":
+            return f"py_any_repr((PyAny *)({code}))"
         if t == "foreign":
             return f"pyffi_to_cstr({code}, 1)"
         if is_bytes_like(t):
@@ -47608,7 +51208,9 @@ class CodeGenerator:
         if not self.c.ffi:
             lt, rt = standalone_type(lt), standalone_type(rt)
         result = self.c.binop_type(lt, op, rt, node)
-        if (lt == "any" or rt == "any") and result == "any":
+        if ((lt == "any" or rt == "any")
+                or (isinstance(op, ast.BitOr)
+                    and "typeobj" in (lt, rt))) and result == "any":
             idx = {ast.Add: 0, ast.Sub: 1, ast.Mult: 2, ast.Div: 3,
                    ast.FloorDiv: 4, ast.Mod: 5, ast.Pow: 6,
                    ast.BitAnd: 7, ast.BitOr: 8, ast.BitXor: 9,
@@ -47700,8 +51302,11 @@ class CodeGenerator:
             return f"py_list_concat({lc}, {rc})"
         if is_list(lt) and is_list(rt):
             return f"py_list_concat({lc}, {rc})"
-        if isinstance(op, ast.Mult) and (is_list(lt) or is_list(rt)):
-            list_code, n_code = (lc, rc) if is_list(lt) else (rc, lc)
+        if isinstance(op, ast.Mult) and (is_list(lt) or is_list(rt)
+                                         or is_tuple(lt)
+                                         or is_tuple(rt)):
+            list_code, n_code = (lc, rc) if (
+                is_list(lt) or is_tuple(lt)) else (rc, lc)
             return f"py_list_repeat({list_code}, {n_code})"
         if isinstance(op, ast.Div):
             return (f"py_div_d({self.cast(lc, lt, 'float')}, "
@@ -48354,8 +51959,17 @@ class CodeGenerator:
                 except CompileError:
                     dyn_expr = None
                 if dyn_expr is not None:
-                    direct2 = direct.replace(obj_code, tmp, 1) \
-                        if obj_code in direct else direct
+                    # Replace only the receiver occurrence, not a
+                    # substring of the callee name (v_writer inside
+                    # fn_csv_writer_writerow corrupted the symbol).
+                    if f"({obj_code})" in direct:
+                        direct2 = direct.replace(
+                            f"({obj_code})", f"({tmp})", 1)
+                    elif f"({obj_code}," in direct:
+                        direct2 = direct.replace(
+                            f"({obj_code},", f"({tmp},", 1)
+                    else:
+                        direct2 = direct
                     return (f"({{ {tmp} = (void *)({obj_code}); "
                             f"py_dynclass_has_own({tmp}, "
                             f"{c_escape(attr)}) ? {dyn_expr} "
@@ -48761,6 +52375,9 @@ class CodeGenerator:
                             f"{c_escape(target + '.' + orig)})"), "any"
                 if target == "math" and orig in MATH_CONSTS:
                     return MATH_CONSTS[orig], "float"
+                if target == "math" and orig in MATH_FUNCS:
+                    return (f"py_any_builtin_fn("
+                            f"{c_escape('__pyaot_math_' + orig)})"), "any"
                 if target == "cmath" and orig in CMATH_CONSTS:
                     t, code = CMATH_CONSTS[orig]
                     return code, t
@@ -48780,7 +52397,7 @@ class CodeGenerator:
             if not shadowed and (node.id in (
                     "int", "float", "str", "bool", "list", "dict",
                     "set", "frozenset", "tuple", "bytes", "bytearray",
-                    "object", "complex", "type") or
+                    "object", "complex", "type", "slice") or
                     node.id in EXCEPTIONS) \
                     and node.id not in module.module_vars \
                     and node.id not in module.from_imports:
@@ -48886,6 +52503,14 @@ class CodeGenerator:
                 name = self.super_dispatch_name(after, node.attr, method)
                 return (f"{name}((void *)({self_code}), {cls_code})",
                         method.return_type)
+            if method is not None:
+                # super().method as a value (flask
+                # super_convert = super().convert): bound
+                # method on self; dispatch is by name, so a
+                # subclass override would be picked up --
+                # documented approximation.
+                return (f"py_any_bound_method((void *)({self_code}), "
+                        f"{c_escape(node.attr)})", "any")
             owner = c.find_class_var_after(after, start, node.attr)
             if owner is not None:
                 info = c.classes[after]
@@ -48923,6 +52548,9 @@ class CodeGenerator:
                     and scope.module.imports.get(node.value.id) == "math":
                 if node.attr in MATH_CONSTS:
                     return MATH_CONSTS[node.attr], "float"
+                if node.attr in MATH_FUNCS:
+                    return (f"py_any_builtin_fn("
+                            f"{c_escape('__pyaot_math_' + node.attr)})"), "any"
                 raise CompileError(f"math.{node.attr} is not a supported constant", node)
             if isinstance(node.value, ast.Name) \
                     and scope.module.imports.get(node.value.id) == "cmath":
@@ -48946,6 +52574,10 @@ class CodeGenerator:
                 if c.ffi:
                     return (f"pyffi_import_attr({c_escape(mod)}, "
                             f"{c_escape(name)})"), "foreign"
+                if mod == "json" and name in ("dumps", "loads"):
+                    return (f"py_any_builtin_fn("
+                            f"{c_escape('__pyaot_json_' + name)})"
+                            ), "any"
                 if name in SHIM_FUNCS.get(mod, set()):
                     return (f"py_any_function((void *)"
                             f"py_any_identity_tramp, "
@@ -48965,6 +52597,14 @@ class CodeGenerator:
                 obj_code, _ = self.gen_expr(node.value, scope)
                 return (f"py_any_getattr({obj_code}, "
                         f"{c_escape(node.attr)})", "any")
+            _tm_fields = ("tm_year", "tm_mon", "tm_mday", "tm_hour",
+                          "tm_min", "tm_sec", "tm_wday", "tm_yday",
+                          "tm_isdst")
+            if node.attr in _tm_fields and obj_t0 is not None and \
+                    (is_tuple(obj_t0) or is_list(obj_t0)):
+                obj_code, _ = self.gen_expr(node.value, scope)
+                return (f"py_list_get_i({obj_code}, "
+                        f"{_tm_fields.index(node.attr)})"), "int"
             _chain = resolve_module_attr(node, scope.module, c.modules)
             if _chain is not None:
                 _dep = c.modules[_chain[0]]
@@ -49199,6 +52839,13 @@ class CodeGenerator:
             if obj_t0 in ("re_pattern", "re_match", "re_pattern_bytes",
                           "re_match_bytes", "hash", "typeobj"):
                 obj_code, _ = self.gen_expr(node.value, scope)
+                if obj_t0 in ("re_pattern", "re_pattern_bytes") \
+                        and node.attr not in (
+                            "pattern", "flags", "groups",
+                            "groupindex"):
+                    return (f"py_any_bound_builtin("
+                            f"{self.cast(obj_code, obj_t0, 'any')}, "
+                            f"{c_escape(node.attr)})"), "any"
                 if obj_t0 in ("re_pattern", "re_pattern_bytes"):
                     kind = re_kind_of_type(obj_t0)
                     code = {"pattern":
@@ -49271,6 +52918,13 @@ class CodeGenerator:
                     return (f"py_any_getattr("
                             f"py_any_classobj_by_name({obj_code}), "
                             f"{c_escape(node.attr)})"), "any"
+                if obj_t0 in ("re_match", "re_match_bytes") \
+                        and node.attr not in (
+                            "re", "string", "pos", "endpos",
+                            "lastindex", "lastgroup"):
+                    return (f"py_any_bound_builtin("
+                            f"{self.cast(obj_code, obj_t0, 'any')}, "
+                            f"{c_escape(node.attr)})"), "any"
                 if obj_t0 in ("re_match", "re_match_bytes"):
                     kind = re_kind_of_type(obj_t0)
                     code = {"re": f"({obj_code})->pat",
@@ -49289,6 +52943,11 @@ class CodeGenerator:
                          "lastindex": "int",
                          "lastgroup": "str"}[node.attr]
                     return code, t
+                if node.attr not in ("name", "digest_size",
+                                     "block_size"):
+                    return (f"py_any_bound_builtin("
+                            f"{self.cast(obj_code, obj_t0, 'any')}, "
+                            f"{c_escape(node.attr)})"), "any"
                 code = {"name": f"py_strdup(py_hash_name(({obj_code})->algo))",
                         "digest_size":
                             f"((long long)py_hash_digestsize(({obj_code})->algo))",
@@ -49406,10 +53065,17 @@ class CodeGenerator:
                     f"AttributeError: partially initialized module "
                     f"{dep.name!r} has no attribute {node.attr!r} "
                     f"(most likely due to a circular import)")
-                lvalue = f"({check}, {lvalue})"
+                lvalue = (f"(init_{dep.prefix}(), {check}, "
+                          f"{lvalue})")
             return lvalue, t
         if isinstance(node, ast.BinOp):
             lc, lt = self.gen_expr(node.left, scope)
+            if is_bytes_like(lt) and isinstance(node.op, ast.Mod):
+                _fmt = f"py_bytes_decode_utf8({lc}, \"strict\")"
+                _code = self.percent_code(_fmt, node, scope)
+                _mutable = 1 if lt == "bytearray" else 0
+                return (f"py_bytes_copy(py_str_encode_utf8({_code}), "
+                        f"{_mutable})"), lt
             if lt == "str" and isinstance(node.op, ast.Mod):
                 # percent formatting; foreign right operand goes
                 # through pyffi_binop instead (str % foreign)
@@ -49528,30 +53194,11 @@ class CodeGenerator:
             self.extra_decl(f"List *{tmp};")
             for elt in node.elts:
                 if isinstance(elt, ast.Starred):
-                    code, t = self.gen_expr(elt.value, scope)
-                    if is_list(t) or is_tuple(t) or is_set(t):
-                        parts.append(f"py_list_extend({tmp}, {code})")
-                    elif t == "str":
-                        stmp, idx = self.temp("str"), self.temp("i")
-                        self.extra_decl(f"char *{stmp};")
-                        self.extra_decl(f"long long {idx};")
-                        parts.append(
-                            f"({stmp} = {code}, "
-                            f"py_list_extend({tmp}, py_str_to_list({stmp})))")
-                    elif is_dict(t):
-                        parts.append(
-                            f"py_list_extend({tmp}, py_dict_keys_list({code}))")
-                    elif t == "foreign":
-                        parts.append(
-                            f"py_list_extend({tmp}, (List *)"
-                            f"pyffi_to_slot({code}, \"list:foreign\").p)")
-                    elif t == "any":
-                        parts.append(
-                            f"py_list_extend({tmp}, "
-                            f"py_any_iter_list({code}))")
-                    else:
-                        raise CompileError(
-                            f"cannot unpack {t} in list literal", elt)
+                    _src, _src_elem = self.materialize_list(
+                        elt.value, scope)
+                    _src = self.cast(_src, make_list(_src_elem),
+                                     result_t)
+                    parts.append(f"py_list_extend({tmp}, {_src})")
                     continue
                 code, t = self.gen_expr(elt, scope)
                 value = self.cast(code, t, elem_t)
@@ -49569,18 +53216,14 @@ class CodeGenerator:
             parts = [f"({tmp} = py_list_new())"]
             for elt in node.elts:
                 if isinstance(elt, ast.Starred):
-                    code, t = self.gen_expr(elt.value, scope)
-                    src = code
-                    if t == "foreign":
-                        src = (f"(List *)pyffi_to_slot({code}, "
-                               f"\"list:foreign\").p")
-                    if t == "str":
-                        src = f"py_str_to_list({code})"
-                    stmp, idx = self.temp("src"), self.temp("i")
+                    _src, _src_elem = self.materialize_list(
+                        elt.value, scope)
+                    _src = self.cast(_src, make_list(_src_elem),
+                                     make_list(elem_t))
+                    stmp = self.temp("src")
                     self.extra_decl(f"List *{stmp};")
-                    self.extra_decl(f"long long {idx};")
                     parts.append(
-                        f"({stmp} = {src}, "
+                        f"({stmp} = {_src}, "
                         f"py_set_update_from({tmp}, {stmp}, {kind}))")
                     continue
                 code, t = self.gen_expr(elt, scope)
@@ -49595,6 +53238,10 @@ class CodeGenerator:
             return "(" + ", ".join(parts) + ")", result_t
         if isinstance(node, ast.Tuple):
             result_t = c.expr_type(node, scope)
+            if is_list(result_t):
+                _list_node = ast.List(elts=node.elts, ctx=ast.Load())
+                ast.copy_location(_list_node, node)
+                return self.gen_expr(_list_node, scope)
             tmp = self.temp("tuple")
             self.extra_decl(f"List *{tmp};")
             parts = [f"({tmp} = py_list_new())"]
@@ -49752,6 +53399,13 @@ class CodeGenerator:
                 return (f"py_list_slice({base}, {start}, {stop}, {step}, "
                         f"{has_start}, {has_stop})"), result_t
             idx, _it = self.gen_expr(node.slice, scope)
+            if _it == "any" and (is_list(bt) or is_tuple(bt)
+                                  or bt in ("str", "bytes",
+                                            "bytearray")):
+                # Any index may hold a slice value: dispatch
+                # dynamically instead of casting to int.
+                return (f"py_any_getitem("
+                        f"{self.cast(base, bt, 'any')}, {idx})"), "any"
             if is_dict(bt) and _it != "unknown":
                 idx = self.cast(idx, _it, dict_key_type(bt))
             elif _it == "any" and bt != "environ":
@@ -50482,6 +54136,46 @@ class CodeGenerator:
             checks = []
             tmp = None
             for cls_node in cls_nodes:
+                _is_struct_time = (
+                    isinstance(cls_node, ast.Name)
+                    and module.from_imports.get(cls_node.id)
+                    == ("time", "struct_time")) or (
+                    isinstance(cls_node, ast.Attribute)
+                    and cls_node.attr == "struct_time"
+                    and isinstance(cls_node.value, ast.Name)
+                    and module.imports.get(cls_node.value.id)
+                    == "time")
+                _is_uuid = (
+                    isinstance(cls_node, ast.Name)
+                    and module.from_imports.get(cls_node.id)
+                    == ("uuid", "UUID")) or (
+                    isinstance(cls_node, ast.Attribute)
+                    and cls_node.attr == "UUID"
+                    and isinstance(cls_node.value, ast.Name)
+                    and module.imports.get(cls_node.value.id)
+                    == "uuid")
+                if _is_uuid:
+                    if obj_t == "any":
+                        checks.append(
+                            f"py_any_isinstance_builtin({obj_code}, "
+                            f"{c_escape('UUID')})")
+                    else:
+                        checks.append("0")
+                    continue
+                if _is_struct_time:
+                    if obj_t == "any":
+                        checks.append(
+                            f"py_any_isinstance_builtin({obj_code}, "
+                            f"{c_escape('struct_time')})")
+                    elif is_tuple(obj_t) or is_list(obj_t):
+                        if tmp is None:
+                            tmp = self.temp("obj")
+                            self.extra_decl(f"{c_type(obj_t)} {tmp};")
+                        checks.append(
+                            f"({tmp} && {tmp}->is_struct_time)")
+                    else:
+                        checks.append("0")
+                    continue
                 _cls_t = None
                 _is_named_class = isinstance(cls_node, ast.Name) and (
                     cls_node.id in (
@@ -50506,7 +54200,7 @@ class CodeGenerator:
                         and cls_node.id in (
                         "int", "float", "bool", "str", "list", "dict",
                         "set", "frozenset", "tuple", "object", "bytes",
-                        "bytearray", "complex", "type"):
+                        "bytearray", "complex", "type", "slice"):
                     checks.append(
                         f"py_any_isinstance_builtin({obj_code}, "
                         f"{c_escape(cls_node.id)})")
@@ -51082,9 +54776,7 @@ class CodeGenerator:
         cls_key = c.cls_owner_key(scope, name)
         if cls_key:
             code, t = self.constructor_call(cls_key, node, scope)
-            for info in c.classes.values():
-                if info.key != cls_key and \
-                        c.is_subclass(info.key, cls_key):
+            for info in c._subclass_map().get(cls_key, ()):
                     sub_code, _st = self.constructor_call(
                         info.key, node, scope)
                     owner = c.classes[cls_key]
@@ -51205,8 +54897,24 @@ class CodeGenerator:
                 parts.append(
                     f"py_list_append_p({atmp}, "
                     f"(void *)({self.cast(code, t, 'any')}))")
+            kwargs_code = "NULL"
+            if node.keywords:
+                ktmp = self.temp("anykwargs")
+                self.extra_decl(f"Dict *{ktmp};")
+                parts.append(f"({ktmp} = py_dict_new_kind(2))")
+                for kw in node.keywords:
+                    kc, kt = self.gen_expr(kw.value, scope)
+                    if kw.arg is None:
+                        parts.append(
+                            f"py_any_kwargs_update({ktmp}, "
+                            f"{self.cast(kc, kt, 'any')})")
+                    else:
+                        parts.append(
+                            f"py_dict_set_sp({ktmp}, {c_escape(kw.arg)}, "
+                            f"(void *)({self.cast(kc, kt, 'any')}))")
+                kwargs_code = ktmp
             call = (f"py_any_call_builtin_fn({c_escape(name)}, "
-                    f"({', '.join(parts + [atmp])}), NULL)")
+                    f"({', '.join(parts + [atmp])}), {kwargs_code})")
             result_t = c.builtin_type(name, node, scope)
             if result_t == "any":
                 return call, "any"
@@ -51247,15 +54955,59 @@ class CodeGenerator:
             mutable = 1 if name == "bytearray" else 0
             if not codes:
                 return f"py_bytes_alloc(0, {mutable})", name
-            if len(codes) == 2:
-                enc = node.args[1].value.lower().replace("_", "-") \
-                    if isinstance(node.args[1], ast.Constant) else "utf-8"
-                if enc in ("ascii", "us-ascii"):
-                    code = (f"py_bytes_copy(py_str_encode_ascii("
-                            f"{codes[0]}, \"strict\"), {mutable})")
-                else:
-                    code = (f"py_bytes_copy(py_str_encode_utf8("
-                            f"{codes[0]}), {mutable})")
+            _enc_node = node.args[1] if len(codes) == 2 else None
+            _err_node = None
+            for _kw in node.keywords:
+                if _kw.arg == "encoding":
+                    _enc_node = _kw.value
+                elif _kw.arg == "errors":
+                    _err_node = _kw.value
+            if _enc_node is not None:
+                if types[0] in ("any", "unknown", "foreign"):
+                    _atmp = self.temp("anyargs")
+                    self.extra_decl(f"List *{_atmp};")
+                    _parts = [f"({_atmp} = py_list_new())",
+                              f"py_list_append_p({_atmp}, (void *)"
+                              f"({self.cast(codes[0], types[0], 'any')}))"]
+                    _ec, _et = self.gen_expr(_enc_node, scope)
+                    _parts.append(
+                        f"py_list_append_p({_atmp}, (void *)"
+                        f"({self.cast(_ec, _et, 'any')}))")
+                    if _err_node is not None:
+                        _rc, _rt = self.gen_expr(_err_node, scope)
+                        _parts.append(
+                            f"py_list_append_p({_atmp}, (void *)"
+                            f"({self.cast(_rc, _rt, 'any')}))")
+                    return (f"(PyBytes *)py_any_to_slot("
+                            f"py_any_call_builtin_fn({c_escape(name)}, "
+                            f"({', '.join(_parts + [_atmp])}), NULL), "
+                            f"{c_escape(name)}).p"), name
+                _err = "strict"
+                if _err_node is not None and isinstance(
+                        _err_node, ast.Constant) and isinstance(
+                        _err_node.value, str):
+                    _err = _err_node.value
+                if isinstance(_enc_node, ast.Constant) and isinstance(
+                        _enc_node.value, str):
+                    enc = _enc_node.value.lower().replace("_", "-")
+                    if enc in ("ascii", "us-ascii"):
+                        code = (f"py_bytes_copy(py_str_encode_ascii("
+                                f"{codes[0]}, {c_escape(_err)}), "
+                                f"{mutable})")
+                    elif enc in ("latin-1", "iso-8859-1", "iso8859-1"):
+                        code = (f"py_bytes_copy(py_str_encode_latin1("
+                                f"{codes[0]}, {c_escape(_err)}), "
+                                f"{mutable})")
+                    else:
+                        code = (f"py_bytes_copy(py_str_encode_utf8("
+                                f"{codes[0]}), {mutable})")
+                    return code, name
+                # Non-literal encoding: choose at runtime.
+                _ec, _et = self.gen_expr(_enc_node, scope)
+                _enc_code = self.cast(_ec, _et, "str")
+                code = (f"py_bytes_copy(py_str_encode_named("
+                        f"{codes[0]}, {_enc_code}, {c_escape(_err)}), "
+                        f"{mutable})")
                 return code, name
             t = types[0]
             if t in ("int", "bool"):
@@ -51264,7 +55016,15 @@ class CodeGenerator:
                 return f"py_bytes_copy({codes[0]}, {mutable})", name
             if is_list(t) or is_tuple(t):
                 return f"py_bytes_from_list({codes[0]}, {mutable})", name
-            if is_class(t) or t.startswith("iterator:"):
+            if isinstance(node.args[0], ast.GeneratorExp):
+                _lc = ast.copy_location(ast.ListComp(
+                    elt=node.args[0].elt,
+                    generators=node.args[0].generators), node)
+                _code, _t = self.gen_expr(_lc, scope)
+                _code = self.cast(_code, _t, make_list("int"))
+                return f"py_bytes_from_list({_code}, {mutable})", name
+            if is_class(t) or t.startswith("iterator:") or \
+                    is_generator_type(t) or t == "range":
                 list_code, _e = self.materialize_list(node.args[0], scope)
                 return f"py_bytes_from_list({list_code}, {mutable})", name
             if t == "foreign":
@@ -51499,6 +55259,13 @@ class CodeGenerator:
             return self.truthy(codes[0], types[0]), "bool"
         if name == "repr":
             return self.to_repr(codes[0], types[0], node), "str"
+        if name == "slice":
+            _parts = [self.cast(codes[i], types[i], "any")
+                      if i < len(codes) else "NULL" for i in range(3)]
+            if len(codes) == 1:
+                _parts = ["NULL", _parts[0], "NULL"]
+            return (f"py_any_sliceval({_parts[0]}, {_parts[1]}, "
+                    f"{_parts[2]})"), "any"
         if name == "format":
             _spec = codes[1] if len(codes) > 1 else c_escape("")
             if len(codes) > 1 and types[1] in ("any", "foreign"):
@@ -51711,8 +55478,10 @@ class CodeGenerator:
             i, j = self.temp("i"), self.temp("j")
             left = self._elem_code(tmp, j, elem_t)
             right = self._elem_code(tmp, f"({j} + 1)", elem_t)
-            lk, lkt = self.key_code(key_node, left, elem_t, scope, node)
-            rk, rkt = self.key_code(key_node, right, elem_t, scope, node)
+            lk, lkt = self.key_code(key_node, left, elem_t, scope,
+                                    node, none_ok=True)
+            rk, rkt = self.key_code(key_node, right, elem_t, scope,
+                                    node, none_ok=True)
             cmp_code = self.compare_code(lk, lkt, ast.Gt(), rk, rkt, node)
             code = (f"({{ List *{tmp} = {list_code}; "
                     f"for (long long {i} = 0; {i} < {tmp}->len; {i}++) "
@@ -51741,8 +55510,13 @@ class CodeGenerator:
                 et = c.iterable_target_types(iter_node, scope, node)[0]
                 elem_ts.append("int" if et == "unknown" else et)
             elem_t = elem_ts[0]
-            result_t = c.key_function_type_multi(
-                func_node, elem_ts, scope, node)
+            if name == "filter" and isinstance(
+                    func_node, ast.Constant) \
+                    and func_node.value is None:
+                result_t = "bool"
+            else:
+                result_t = c.key_function_type_multi(
+                    func_node, elem_ts, scope, node)
             if result_t in ("unknown", "void"):
                 result_t = "int"
             out_t = elem_t if name == "filter" else result_t
@@ -51777,7 +55551,11 @@ class CodeGenerator:
                     value = f"(void *)({value})"
                 inner = f"py_list_append_{suffix}({tmp}, {value});"
             else:
-                cond_code, ct = self.key_code(func_node, var_name, elem_t, scope, node)
+                if isinstance(func_node, ast.Constant) \
+                        and func_node.value is None:
+                    cond_code, ct = var_name, elem_t
+                else:
+                    cond_code, ct = self.key_code(func_node, var_name, elem_t, scope, node)
                 suffix = list_suffix(out_t)
                 value = var_name
                 if suffix == "p":
@@ -51824,6 +55602,16 @@ class CodeGenerator:
                 update = lambda code, t: (
                     f"{acc} = py_any_binop({acc}, "
                     f"{self.cast(code, t, 'any')}, 0);")
+            elif is_list(result_t) or is_tuple(result_t):
+                if len(node.args) == 2:
+                    sc, st = self.gen_expr(node.args[1], scope)
+                    start_code = f"py_list_copy({self.cast(sc, st, result_t)})"
+                else:
+                    start_code = "py_list_new()"
+                init = f"List *{acc} = {start_code};"
+                update = lambda code, t: (
+                    f"py_list_extend({acc}, "
+                    f"{self.cast(code, t, result_t)});")
             elif result_t == "complex":
                 start_code = "py_complex_new(0.0, 0.0)"
                 if len(node.args) == 2:
@@ -51852,14 +55640,45 @@ class CodeGenerator:
             update = lambda code, t: f"if (!{self.truthy(code, t)}) {acc} = 0;"
         else:  # min / max
             flag = self.temp("seen")
+            key_node = None
+            default_code = None
+            for kw in node.keywords:
+                if kw.arg == "key":
+                    key_node = kw.value
+                elif kw.arg == "default":
+                    dc, dt = self.gen_expr(kw.value, scope)
+                    default_code = self.cast(dc, dt, result_t)
             init = (f"{c_type(result_t)} {acc} = "
-                    f"{c_zero(result_t) if result_t != 'str' else chr(34)+chr(34)}; "
+                    f"{default_code if default_code is not None else (c_zero(result_t) if result_t != 'str' else chr(34)+chr(34))}; "
                     f"int {flag} = 0;")
             op = ast.Lt() if name == "min" else ast.Gt()
-            def update(code, t, acc=acc, flag=flag, op=op):
-                cmp_code = self.compare_code(code, t, op, acc, result_t, node)
-                return (f"if (!{flag} || {cmp_code}) "
-                        f"{{ {acc} = {self.cast(code, t, result_t)}; {flag} = 1; }}")
+            if key_node is not None:
+                # Track best key separately (key called once per
+                # element, like CPython).
+                best_key = self.temp("bestkey")
+                cur_key = self.temp("curkey")
+                init += (f" PyAny *{best_key} = NULL; "
+                         f"PyAny *{cur_key} = NULL;")
+                def update(code, t, acc=acc, flag=flag, op=op,
+                           key_node=key_node, best_key=best_key,
+                           cur_key=cur_key):
+                    kc, kt = self.key_code(key_node, code, t,
+                                           scope, node,
+                                           none_ok=True)
+                    cmp_code = self.compare_code(
+                        cur_key, "any", op, best_key, "any", node)
+                    return (f"{{ {cur_key} = "
+                            f"{self.cast(kc, kt, 'any')}; "
+                            f"if (!{flag} || {cmp_code}) "
+                            f"{{ {acc} = "
+                            f"{self.cast(code, t, result_t)}; "
+                            f"{best_key} = {cur_key}; "
+                            f"{flag} = 1; }} }}")
+            else:
+                def update(code, t, acc=acc, flag=flag, op=op):
+                    cmp_code = self.compare_code(code, t, op, acc, result_t, node)
+                    return (f"if (!{flag} || {cmp_code}) "
+                            f"{{ {acc} = {self.cast(code, t, result_t)}; {flag} = 1; }}")
         if isinstance(arg, ast.GeneratorExp):
             code, t = self.gen_expr(arg.elt, scope)
             loop = self.gen_generators_str(arg.generators, scope, update(code, t), node)
@@ -51994,6 +55813,9 @@ class CodeGenerator:
             return f"py_int_from_double({name}({codes[0]}))", "int"
         if name in ("isinf", "isnan"):
             return f"({name}({codes[0]}) != 0)", "bool"
+        if name == "log" and len(codes) == 2:
+            return (f"(log({codes[0]}) / log({codes[1]}))",
+                    "float")
         return f"{c_fn}({', '.join(codes)})", return_t
 
     def _re_pattern_code(self, pat_node, flags_node, scope, node,
@@ -52252,6 +56074,49 @@ class CodeGenerator:
                     f"{maxsplit_code})"), result_t
         raise CompileError(f"re.{name}() is not supported", node)
 
+    def _hashlib_kdf_code(self, name, node, scope):
+        # hashlib.scrypt(password, salt=, n=, r=, p=, maxmem=,
+        # dklen=) / pbkdf2_hmac(hash_name, password, salt,
+        # iterations, dklen=None)
+        def arg_code(index, kw_name, default):
+            if index is not None and len(node.args) > index:
+                code, t = self.gen_expr(node.args[index], scope)
+                return code, t
+            for kw in node.keywords:
+                if kw.arg == kw_name:
+                    code, t = self.gen_expr(kw.value, scope)
+                    return code, t
+            return default, None
+        if name == "pbkdf2_hmac":
+            hash_code, hash_t = arg_code(0, "hash_name", '"sha256"')
+            pw_code, pw_t = arg_code(1, "password", "NULL")
+            salt_code, salt_t = arg_code(2, "salt", "NULL")
+            iter_code, iter_t = arg_code(3, "iterations", "1")
+            dk_code, dk_t = arg_code(4, "dklen", "0")
+            # algo index resolved at runtime from name via
+            # py_hash_named-like lookup: use scrypt helper table
+            return (f"py_pbkdf2_named({hash_code}, "
+                    f"{self.cast(pw_code, pw_t, 'bytes') if pw_t else pw_code}, "
+                    f"{self.cast(salt_code, salt_t, 'bytes') if salt_t else salt_code}, "
+                    f"{self.cast(iter_code, iter_t, 'int') if iter_t else iter_code}, "
+                    f"{self.cast(dk_code, dk_t, 'int') if dk_t and dk_t != 'none' else '0'})")
+        pw_code, pw_t = arg_code(0, "password", "NULL")
+        salt_code, salt_t = arg_code(None, "salt", "NULL")
+        n_code, n_t = arg_code(None, "n", "16384")
+        r_code, r_t = arg_code(None, "r", "8")
+        p_code, p_t = arg_code(None, "p", "1")
+        dk_code, dk_t = arg_code(None, "dklen", "64")
+        for kw in node.keywords:
+            if kw.arg == "maxmem":
+                self.gen_expr(kw.value, scope)
+        return (f"py_scrypt("
+                f"{self.cast(pw_code, pw_t, 'bytes') if pw_t else pw_code}, "
+                f"{self.cast(salt_code, salt_t, 'bytes') if salt_t else salt_code}, "
+                f"{self.cast(n_code, n_t, 'int') if n_t else n_code}, "
+                f"{self.cast(r_code, r_t, 'int') if r_t else r_code}, "
+                f"{self.cast(p_code, p_t, 'int') if p_t else p_code}, "
+                f"{self.cast(dk_code, dk_t, 'int') if dk_t and dk_t != 'none' else '64'})")
+
     def shim_call(self, mod, name, node, scope):
         """Lower a stdlib-shim call (json/os/time/random/uuid/sys/base64,
         os.path, os.environ.get) to C. Types were checked in inference;
@@ -52328,8 +56193,12 @@ class CodeGenerator:
             args = self.c._re_call_args(name, node, is_method=False)
             return self._re_call_code(name, args, scope, node)
         if mod == "hashlib":
+            if name in ("scrypt", "pbkdf2_hmac"):
+                return self._hashlib_kdf_code(name, node, scope), \
+                    "bytes"
             if name == "new":
-                name_code, _ = self.gen_expr(node.args[0], scope)
+                name_code, _nt = self.gen_expr(node.args[0], scope)
+                name_code = self.cast(name_code, _nt, "str")
                 data_code = self.gen_expr(node.args[1], scope)[0] \
                     if len(node.args) > 1 else "NULL"
                 return f"py_hash_named({name_code}, {data_code})", "hash"
@@ -52339,7 +56208,10 @@ class CodeGenerator:
                     "hash")
         if mod == "warnings":
             if name == "warn":
-                msg_code, _ = self.gen_expr(node.args[0], scope)
+                _msg_node = node.args[0] if node.args else next(
+                    kw.value for kw in node.keywords
+                    if kw.arg == "message")
+                msg_code, _ = self.gen_expr(_msg_node, scope)
                 category = '"UserWarning"'
                 cat_node = node.args[1] if len(node.args) > 1 else None
                 for kw in node.keywords:
@@ -52362,7 +56234,17 @@ class CodeGenerator:
                 return (f"py_any_jsoncodec({c_escape(kind)})",
                         "any")
             if name == "dumps":
+                if any(kw.arg is None for kw in node.keywords):
+                    return (self.cast(
+                        self.any_call_code(
+                            'py_any_builtin_fn("__pyaot_json_dumps")',
+                            node, scope), "any", "str"), "str")
                 return self._json_dumps_code(node, scope), "str"
+            if name == "loads" and any(
+                    kw.arg is None for kw in node.keywords):
+                return (self.any_call_code(
+                    'py_any_builtin_fn("__pyaot_json_loads")',
+                    node, scope), "any")
             if name == "dump":
                 text = self._json_dumps_code(node, scope)
                 fcode, ft = self.gen_expr(node.args[1], scope)
@@ -52442,14 +56324,22 @@ class CodeGenerator:
             ("time", "sleep"): ["float"],
             ("time", "localtime"): ["float"],
             ("time", "gmtime"): ["float"],
-            ("time", "strftime"): ["str"],
+            ("time", "strftime"): ["str", make_tuple(["int"] * 9)],
             ("time", "strptime"): ["str", "str"],
             ("time", "ctime"): ["float"],
+            ("time", "mktime"): [make_tuple(["int"] * 9)],
+            ("time", "asctime"): [make_tuple(["int"] * 9)],
+            ("time", "struct_time"): [make_tuple(["int"] * 9)],
             ("random", "seed"): ["int"],
             ("random", "randint"): ["int", "int"],
             ("random", "uniform"): ["float", "float"],
             ("random", "randrange"): ["int", "int", "int"],
             ("random", "getrandbits"): ["int"],
+            ("_pyaot_random", "seed"): ["int"],
+            ("_pyaot_random", "randint"): ["int", "int"],
+            ("_pyaot_random", "uniform"): ["float", "float"],
+            ("_pyaot_random", "randrange"): ["int", "int", "int"],
+            ("_pyaot_random", "getrandbits"): ["int"],
             ("base64", "b64encode"): ["bytes"],
             ("base64", "b64decode"): ["bytes"],
             ("base64", "urlsafe_b64encode"): ["bytes"],
@@ -52625,8 +56515,30 @@ class CodeGenerator:
             if name == "listdir":
                 path = codes[0] if codes else c_escape(".")
                 return f"py_listdir({path})", make_list("str")
-            if name == "cpu_count":
+            if name in ("cpu_count", "process_cpu_count"):
                 return "py_cpu_count()", "int"
+            if name == "sched_getaffinity":
+                return (f"py_sched_getaffinity("
+                        f"{self.cast(codes[0], types[0], 'int')})",
+                        make_set("int"))
+            if name == "fsencode":
+                if types[0] == "bytes":
+                    return codes[0], "bytes"
+                return (self.cast(codes[0], types[0], "bytes"),
+                        "bytes")
+            if name == "fsdecode":
+                if types[0] == "str":
+                    return codes[0], "str"
+                return (self.cast(codes[0], types[0], "str"),
+                        "str")
+            if name == "fspath":
+                # str/bytes pass through; path-like objects go
+                # through __fspath__ via Any dispatch.
+                if types[0] in ("str", "bytes"):
+                    return codes[0], types[0]
+                _any = self.cast(codes[0], types[0], "any")
+                return (f"py_any_call_method0({_any}, "
+                        f"\"__fspath__\", NULL, NULL)"), "any"
             if name == "getpid":
                 return "((long long)getpid())", "int"
             if name in ("getuid", "geteuid", "getgid", "getegid"):
@@ -52647,6 +56559,17 @@ class CodeGenerator:
                         make_tuple(["str"] * 5))
             if name == "pipe":
                 return "py_os_pipe()", make_tuple(["int", "int"])
+            if name == "register_at_fork":
+                hooks = {"before": "py_any_none()",
+                         "after_in_child": "py_any_none()",
+                         "after_in_parent": "py_any_none()"}
+                for kw in node.keywords:
+                    if kw.arg in hooks:
+                        kc, kt = self.gen_expr(kw.value, scope)
+                        hooks[kw.arg] = self.cast(kc, kt, "any")
+                return (f"py_os_register_at_fork({hooks['before']}, "
+                        f"{hooks['after_in_child']}, "
+                        f"{hooks['after_in_parent']})"), "void"
             if name == "fork":
                 return "py_os_fork()", "int"
             if name == "setsid":
@@ -52778,6 +56701,38 @@ class CodeGenerator:
                 follow = "1" if name == "stat" else "0"
                 return (f"py_os_stat({codes[0]}, {follow})",
                         make_tuple(["int"] * 10))
+            if name == "fstat":
+                return (f"py_os_fstat("
+                        f"{self.cast(codes[0], types[0], 'int')})",
+                        make_tuple(["int"] * 10))
+            if name == "system":
+                return (f"((long long)system("
+                        f"{self.cast(codes[0], types[0], 'str')}))",
+                        "int")
+            if name == "startfile":
+                # Windows-only in CPython; standalone Linux build
+                # raises AttributeError honestly if reached.
+                return ("(py_die(\"AttributeError: module 'os' has "
+                        "no attribute 'startfile'\"), ((void)0))",
+                        "void")
+            if name == "lseek":
+                return (f"((long long)lseek("
+                        f"(int){self.cast(codes[0], types[0], 'int')}, "
+                        f"(off_t){self.cast(codes[1], types[1], 'int')}, "
+                        f"(int){self.cast(codes[2], types[2], 'int')}))",
+                        "int")
+            if name == "fdopen":
+                _mode = codes[1] if len(codes) > 1 else c_escape("r")
+                if len(types) > 1 and types[1] in ("any", "foreign"):
+                    _mode = self.cast(_mode, types[1], "str")
+                _binary = len(node.args) > 1 and isinstance(
+                    node.args[1], ast.Constant) and isinstance(
+                    node.args[1].value, str) and \
+                    "b" in node.args[1].value
+                return (f"py_os_fdopen("
+                        f"{self.cast(codes[0], types[0], 'int')}, "
+                        f"{_mode})",
+                        "file_bytes" if _binary else "file")
         if mod == "_pyaot_enum":
             def _any(i):
                 return self.cast(codes[i], types[i], "any")
@@ -53128,6 +57083,9 @@ class CodeGenerator:
                         make_tuple(["int"] * 9))
             if name == "mktime":
                 return f"py_time_mktime({codes[0]})", "float"
+            if name == "struct_time":
+                return (f"py_struct_time_new({codes[0]})",
+                        make_tuple(["int"] * 9))
             if name == "ctime":
                 if codes and types[0] != "none":
                     tmp = self.temp("tm")
@@ -53143,7 +57101,7 @@ class CodeGenerator:
             if name.endswith("_ns"):
                 return f"py_clock_ns({which})", "int"
             return f"py_clock_seconds({which})", "float"
-        if mod == "random":
+        if mod in ("random", "_pyaot_random"):
             if name == "seed":
                 if not codes or types[0] == "none":
                     if codes:
@@ -53187,10 +57145,24 @@ class CodeGenerator:
                     codes[0], types[0], k_code, k_t,
                     sample=(name == "sample"), node=node)
         if mod == "uuid":
+            if name == "UUID":
+                if node.args:
+                    code, t = self.gen_expr(node.args[0], scope)
+                    return (f"py_uuid_new("
+                            f"{self.cast(code, t, 'any')})"), "any"
+                for kw in node.keywords:
+                    code, t = self.gen_expr(kw.value, scope)
+                    return (f"py_uuid_new_kw({c_escape(kw.arg)}, "
+                            f"{self.cast(code, t, 'any')})"), "any"
+                return "py_uuid_new(py_any_none())", "any"
+            if name == "getnode":
+                return "py_uuid_getnode()", "int"
             return "py_uuid4_str()", "str"
         if mod == "sys":
             if name == "exc_info":
                 return "py_exc_info()", make_tuple(["str", "str", "str"])
+            if name == "_getframe":
+                return "py_any_none()", "any"
             if name == "getrecursionlimit":
                 return "py_sys_getrecursionlimit()", "int"
             if name == "setrecursionlimit":
@@ -53978,6 +57950,11 @@ class CodeGenerator:
                 return (self.foreign_call_code(fn_code, node, scope),
                         "foreign")
         shim = resolve_shim_chain(func, scope.module)
+        if shim is not None and isinstance(obj, ast.Name) and \
+                scope.function is not None and (
+                    obj.id in scope.function.locals
+                    or obj.id in scope.function.all_params):
+            shim = None
         if shim is not None and shim[0] not in ("math", "cmath", "asyncio"):
             return self.shim_call(shim[0], shim[1], node, scope)
         _new_key = c.builtin_new_key(scope, obj, attr, node)
@@ -54093,6 +58070,24 @@ class CodeGenerator:
                                 f"((void)0); }})"), "void"
                     return (f"({self.field_ref(self_code, 'args', make_list('str'))} = py_list_new(), "
                             f"((void)0))"), "void"
+                if attr in ("__iadd__", "__isub__", "__ior__",
+                            "__iand__", "__ixor__", "__imul__"):
+                    for _a in node.args:
+                        self.gen_expr(
+                            _a.value if isinstance(_a, ast.Starred)
+                            else _a, scope)
+                    for _kw in node.keywords:
+                        self.gen_expr(_kw.value, scope)
+                    return (self.cast(self_code, "class:" + after,
+                                      "any"), "any")
+                if attr in ("__init__", "__new__"):
+                    for _a in node.args:
+                        _ac, _at = self.gen_expr(
+                            _a.value if isinstance(_a, ast.Starred)
+                            else _a, scope)
+                    if attr == "__init__":
+                        return "((void)0)", "void"
+                    return "py_any_none()", "any"
                 if c.is_unused_mixin(after):
                     msg = c_escape(f"AttributeError: 'super' object has "
                                    f"no attribute {attr!r}")
@@ -54139,8 +58134,15 @@ class CodeGenerator:
                 "int"
         # module.func(...) / module.Class(...) / math.func(...)
         chain = resolve_module_attr(node.func, scope.module, c.modules)
+        if isinstance(obj, ast.Name) and scope.function is not None \
+                and (obj.id in scope.function.locals
+                     or obj.id in scope.function.all_params):
+            chain = None
         if chain is not None or (isinstance(obj, ast.Name)
-                                 and obj.id in scope.module.imports):
+                                 and obj.id in scope.module.imports
+                                 and not (scope.function is not None
+                                          and (obj.id in scope.function.locals
+                                               or obj.id in scope.function.all_params))):
             if chain is not None:
                 mod_name, attr = chain
             else:
@@ -54232,14 +58234,16 @@ class CodeGenerator:
                     f"AttributeError: partially initialized module "
                     f"{mod_name!r} has no attribute {attr!r} (most "
                     f"likely due to a circular import)")
-                return (f"({check}, {fn.c_name}"
+                return (f"(init_{dep.prefix}(), {check}, {fn.c_name}"
                         f"({', '.join(call_args)}))", fn.return_type)
             if attr in dep.classes:
                 return self.constructor_call(f"{dep.prefix}.{attr}", node, scope)
             if c.ffi:
                 fn_code = f"pyffi_import_attr({c_escape(mod_name)}, {c_escape(attr)})"
                 return self.foreign_call_code(fn_code, node, scope), "foreign"
-            return "py_any_none()", "any"
+            fn_code, fn_t = self.gen_expr(node.func, scope)
+            return (self.any_call_code(
+                self.cast(fn_code, fn_t, "any"), node, scope), "any")
         # Class.static(...) / Class.method(obj, ...)
         if isinstance(obj, ast.Name):
             key = c.resolve_class_name(scope.module, obj.id)
@@ -54562,10 +58566,6 @@ class CodeGenerator:
         if attr == "groups":
             ngroups = c._re_info_of_match_node(node.func.value,
                                                scope.module)
-            if ngroups is None:
-                raise CompileError(
-                    "match.groups() needs a statically known group count",
-                    node)
             if node.args:
                 def_code, def_t = self.gen_expr(node.args[0], scope)
                 has_def = "1" if re_kind_of_type(def_t) == kind else "0"
@@ -54575,6 +58575,9 @@ class CodeGenerator:
                 def_code, has_def = "NULL", "0"
             fn = ("py_re_groups_list_bytes" if kind == "bytes"
                   else "py_re_groups_list")
+            if ngroups is None:
+                return (f"{fn}({obj_code}, {def_code}, {has_def})"), \
+                    make_list(kind)
             return (f"{fn}({obj_code}, {def_code}, {has_def})"), \
                 make_tuple([kind] * ngroups)
         if attr == "groupdict":
@@ -54625,7 +58628,12 @@ class CodeGenerator:
     def gen_list_method(self, obj_code, obj_t, attr, node, scope, codes, types):
         elem_t = list_elem_type(obj_t)
         suffix = list_suffix(elem_t)
-        kind = dict_kind(elem_t) if elem_t in ("int", "float", "str", "bool") else 3
+        # any/bytes/complex elements compare by value (kinds
+        # 7/5/6), not pointer identity: list[Any].index("id")
+        # must find the equal string, not the same PyAny*.
+        kind = dict_kind(elem_t) if elem_t in (
+            "int", "float", "str", "bool", "bytes", "complex",
+            "any") else 3
         if attr == "append":
             # list:unknown elements are foreign objects under --ffi
             # (any_descriptor maps unknown -> foreign), Any
@@ -54752,8 +58760,10 @@ class CodeGenerator:
             self.extra_decl(f"long long {j};")
             left = self._elem_code(tmp, j, elem_t)
             right = self._elem_code(tmp, f"({j} + 1)", elem_t)
-            lk, lkt = self.key_code(key_node, left, elem_t, scope, node)
-            rk, rkt = self.key_code(key_node, right, elem_t, scope, node)
+            lk, lkt = self.key_code(key_node, left, elem_t, scope,
+                                    node, none_ok=True)
+            rk, rkt = self.key_code(key_node, right, elem_t, scope,
+                                    node, none_ok=True)
             cmp_code = self.compare_code(lk, lkt, ast.Gt(), rk, rkt, node)
             eq_code = self.compare_code(lk, lkt, ast.Eq(), rk, rkt, node)
             code = (f"({tmp} = {obj_code}, "
@@ -54799,6 +58809,22 @@ class CodeGenerator:
                     raise CompileError(f"bad format field {field!r}", node)
                 attr = m2.group(1)
                 rest = rest[m2.end():]
+                if t in ("any", "foreign", "unknown"):
+                    code = (f"py_any_getattr("
+                            f"{self.cast(code, t, 'any')}, "
+                            f"{c_escape(attr)})")
+                    t = "any"
+                    continue
+                if is_dict(t):
+                    value_t = dict_value_type(t)
+                    ks = dict_key_suffix(dict_key_type(t))
+                    suffix = dict_suffix(value_t)
+                    code = (f"py_dict_get_{ks}{suffix}({code}, "
+                            f"{c_escape(attr)})")
+                    if suffix == "p":
+                        code = f"({c_type(value_t)}){code}"
+                    t = value_t
+                    continue
                 if not is_class(t):
                     raise CompileError(
                         f"format field attribute .{attr} on {t}", node)
@@ -54860,6 +58886,15 @@ class CodeGenerator:
             return (self.cast(self.any_call_code(fn_code, node, scope),
                               "any", "str"), "str")
         fmt = obj.value
+        if any(isinstance(a, ast.Starred) for a in node.args) or \
+                any(kw.arg is None for kw in node.keywords):
+            obj_code, obj_t = self.gen_expr(obj, scope)
+            fn_code = (f"py_any_getattr("
+                       f"{self.cast(obj_code, obj_t, 'any')}, "
+                       f"{c_escape(attr)})")
+            return (self.cast(
+                self.any_call_code(fn_code, node, scope),
+                "any", "str"), "str")
         # evaluate arguments once into temps
         assigns = []
         pos_args = []
@@ -55115,6 +59150,11 @@ class CodeGenerator:
             elif t == "str":
                 kinds += "s"
                 inits.append(f"{{.s = {code}}}")
+            elif is_bytes_like(t):
+                kinds += "s"
+                inits.append(
+                    f"{{.s = py_bytes_decode_utf8({code}, "
+                    f"\"strict\")}}")
             else:
                 # %s/%r of other types: pass rendered string
                 kinds += "s"
@@ -55124,6 +59164,8 @@ class CodeGenerator:
                 f"{c_escape(kinds)}, {array})")
 
     def gen_str_method(self, obj_code, attr, node, scope, codes, types):
+        if attr == "decode":
+            return obj_code, "str"
         if attr in ("upper", "lower", "title", "capitalize"):
             return f"py_str_{attr}({obj_code})", "str"
         if attr in ("strip", "lstrip", "rstrip"):
@@ -56168,12 +60210,377 @@ def _parallel_lto_flags(c_compiler, target, c_bytes, opt):
     return [f"-flto={jobs}", "-flto-partition=balanced"]
 
 
+
+# ---- TU splitting for large generated C -----------------------------
+# A single translation unit of tens of MB (native g4f: ~89 MB of C)
+# makes gcc use multiple GB and get OOM-killed in a 6 GB cell, and
+# -flto partitions each load the whole IR.  Splitting the generated
+# C textually at top-level chunk boundaries into a common header
+# (includes/defines, type definitions, generated prototypes/externs,
+# macro invocations) plus N TUs holding distributed function bodies
+# (globals in TU 0, `static` stripped for external linkage) keeps
+# each cc invocation near ~1 GB and lets them run in parallel.
+# Chunks inside preprocessor conditionals are wrapped in a
+# reconstructed #if of their branch conditions.  Any split failure
+# falls back to the single-TU build in compile_file.
+
+def _tu_scan_chunks(src):
+    """Yield (text, cond_expr_or_None). cond = reconstructed #if expr
+    for chunks inside preprocessor conditionals, else None.
+    Preprocessor directives are yielded as ('directive', line, stack)."""
+    chunks = []  # (kind, text, cond) kind: 'chunk'|'directive'
+    stack = []   # frames: list of branch exprs, current is last
+    def cond():
+        parts = []
+        for frame in stack:
+            cur = frame[-1]
+            prev = frame[:-1]
+            if prev:
+                parts.append("!(" + " || ".join(f"({p})" for p in prev) + ")")
+            if cur is not None:
+                parts.append(f"({cur})")
+        return " && ".join(parts) if parts else None
+    i, n = 0, len(src)
+    start = 0
+    depth = 0
+    paren = 0
+    state = None  # 'str','chr','line_comment','block_comment'
+    at_line_start = True
+    while i < n:
+        ch = src[i]
+        nxt = src[i+1] if i+1 < n else ''
+        if state == 'str':
+            if ch == '\\': i += 2; continue
+            if ch == '"': state = None
+            i += 1; continue
+        if state == 'chr':
+            if ch == '\\': i += 2; continue
+            if ch == "'": state = None
+            i += 1; continue
+        if state == 'line_comment':
+            if ch == '\n': state = None
+            i += 1; continue
+        if state == 'block_comment':
+            if ch == '*' and nxt == '/': state = None; i += 2; continue
+            i += 1; continue
+        # preprocessor directive at line start (only ws before on line, depth 0 chunk start)
+        if ch == '#' and depth == 0 and paren == 0 and (i == 0 or src[src.rfind('\n', 0, i)+1:i].strip() == ''):
+            if src[start:i].strip():
+                chunks.append(('chunk', src[start:i], cond()))
+            # flush whitespace before
+            j = src.find('\n', i)
+            if j == -1: j = n
+            # handle line continuations
+            while j > i and src[j-1] == '\\':
+                j2 = src.find('\n', j+1)
+                j = n if j2 == -1 else j2
+            line = src[i:j]
+            chunks.append(('directive', line, cond()))
+            # update stack
+            m = re.match(r'#\s*(if|ifdef|ifndef|elif|else|endif)\b\s*(.*)', line)
+            if m:
+                kw, rest = m.group(1), m.group(2).strip()
+                if kw == 'if': stack.append([rest or '1'])
+                elif kw == 'ifdef': stack.append([f'defined({rest.split()[0]})'])
+                elif kw == 'ifndef': stack.append([f'!defined({rest.split()[0]})'])
+                elif kw == 'elif':
+                    if stack: stack[-1].append(rest or '1')
+                elif kw == 'else':
+                    if stack: stack[-1].append(None)
+                elif kw == 'endif':
+                    if stack: stack.pop()
+            i = j + 1
+            start = i
+            continue
+        if ch == '/' and nxt == '/': state = 'line_comment'; i += 2; continue
+        if ch == '/' and nxt == '*': state = 'block_comment'; i += 2; continue
+        if ch == '"': state = 'str'; i += 1; continue
+        if ch == "'": state = 'chr'; i += 1; continue
+        if ch == '(': paren += 1
+        elif ch == ')':
+            paren -= 1
+            if paren == 0 and depth == 0 and i+1 < n and src[i+1] == '\n':
+                seg = src[start:i+1].strip()
+                if re.match(r'^[A-Z][A-Z0-9_]+\s*\(', seg):
+                    chunks.append(('chunk', src[start:i+1], cond()))
+                    i += 1; start = i; continue
+        elif ch == '{': depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                # chunk may end here or at following ';'
+                j = i + 1
+                # typedef/struct/array-init: declarators between } and ;
+                k = j
+                while k < n and src[k] not in ';{=\n#':
+                    k += 1
+                # allow same-line tail only, or tail with no '('
+                seg = src[j:k]
+                if k < n and src[k] == ';' and '(' not in seg:
+                    i = k
+                elif '\n' not in seg and k < n and src[k] == ';':
+                    i = k
+                chunks.append(('chunk', src[start:i+1], cond()))
+                i += 1; start = i; continue
+        elif ch == ';' and depth == 0 and paren == 0:
+            chunks.append(('chunk', src[start:i+1], cond()))
+            i += 1; start = i; continue
+        i += 1
+    tail = src[start:]
+    if tail.strip():
+        chunks.append(('chunk', tail, cond()))
+    return chunks
+
+def _tu_strip_comments(s):
+    s = re.sub(r'/\*.*?\*/', ' ', s, flags=re.S)
+    s = re.sub(r'//[^\n]*', ' ', s)
+    return s
+
+_TU_IDENT = r'[A-Za-z_]\w*'
+
+def _tu_classify(text):
+    """Return (kind, name, decl) kind: func|global|header.
+    decl = prototype/extern declaration text (no static)."""
+    body = _tu_strip_comments(text[:4000]).strip() if len(text) > 4000 else _tu_strip_comments(text).strip()
+    if not body:
+        return ('header', None, None)
+    if len(text) > 4000:
+        # large chunk: function def or big table/global; head decides
+        brace = body.find('{')
+        head = body[:brace].strip() if brace != -1 else body
+        m = re.match(r'^(?:static\s+)?(?:PYAOT_UNUSED\s+)?(?:inline\s+)?'
+                     r'(.+?)\b(' + _TU_IDENT + r')\s*\((.*)\)\s*$', head, re.S)
+        if m and '=' not in head and not re.match(r'^(typedef|struct|union|enum)\b', head):
+            ret = re.sub(r'^static\s+', '', m.group(1).strip())
+            ret = ret.replace('PYAOT_UNUSED ', '').replace('PYAOT_HOT ', '')
+            return ('func', m.group(2), f"{ret} {m.group(2)}({m.group(3)});")
+        # fall through with full text for global handling
+        body = _tu_strip_comments(text).strip()
+    # function definition: ... name(params) { ... }
+    if body.endswith('}'):
+        brace = body.find('{')
+        head = body[:brace].strip()
+        # struct/union/enum definition or typedef: head has no '(' before
+        # or starts with typedef/struct/union/enum without paren-call shape
+        m = re.match(r'^(?:static\s+)?(?:PYAOT_UNUSED\s+)?(?:inline\s+)?'
+                     r'(.+?)\b(' + _TU_IDENT + r')\s*\((.*)\)\s*$', head, re.S)
+        if m and not re.match(r'^(typedef|struct|union|enum)\b', head):
+            ret, name, params = m.group(1).strip(), m.group(2), m.group(3)
+            if name in ('if', 'while', 'for', 'switch'):
+                return ('header', None, None)
+            ret = re.sub(r'^static\s+', '', ret)
+            ret = ret.replace('PYAOT_UNUSED ', '').replace('PYAOT_HOT ', '')
+            decl = f"{ret} {name}({params});"
+            return ('func', name, decl)
+        return ('header', None, None)
+    # ends with ';'
+    core = body[:-1].strip()
+    if re.match(r'^(typedef|extern|struct|union|enum)\b', core):
+        # struct/enum forward or definition; but 'struct X *name = ...' is global
+        if re.match(r'^(struct|union|enum)\s+' + _TU_IDENT + r'\s*\*', core) and '=' in core:
+            pass
+        else:
+            return ('header', None, None)
+    # prototype: name(params) with no '=' before '('
+    eq = core.find('=')
+    par = core.find('(')
+    if par != -1 and (eq == -1 or par < eq):
+        # could be function pointer global: (*name)(...) or name = ...
+        if re.search(r'\(\s*\*\s*' + _TU_IDENT + r'\s*\)', core):
+            pass  # global below
+        else:
+            return ('header', None, None)
+    # global variable(s): possibly function-pointer or multi-declarator
+    decl_core = re.sub(r'^static\s+', '', core)
+    decl_core = re.sub(r'^PYAOT_UNUSED\s+', '', decl_core)
+    # split declarators at top-level commas
+    parts, depth, cur = [], 0, ''
+    for ch in decl_core:
+        if ch in '([{': depth += 1
+        elif ch in ')]}': depth -= 1
+        if ch == ',' and depth == 0:
+            parts.append(cur); cur = ''
+        else:
+            cur += ch
+    parts.append(cur)
+    decls = []
+    name = None
+    base = None
+    for idx, part in enumerate(parts):
+        p = part.strip()
+        # drop initializer (top-level =)
+        d, cut = 0, None
+        for j, ch in enumerate(p):
+            if ch in '([{': d += 1
+            elif ch in ')]}': d -= 1
+            elif ch == '=' and d == 0:
+                cut = j; break
+        if cut is not None:
+            p = p[:cut].rstrip()
+        fp = re.search(r'\(\s*\*\s*(' + _TU_IDENT + r')\s*\)', p)
+        if fp:
+            nm = fp.group(1)
+        else:
+            q = re.sub(r'(\[[^\]]*\]\s*)+$', '', p)
+            m = re.search(r'\b(' + _TU_IDENT + r')\s*$', q)
+            if not m:
+                return ('header', None, None)
+            nm = m.group(1)
+        if name is None:
+            name = nm
+        if idx == 0:
+            decls.append(f"extern {p};")
+            # base type for subsequent declarators
+            if fp:
+                base = p[:fp.start()].rstrip()
+            else:
+                base = re.sub(r'[\*\s]*' + nm + r'(\[[^\]]*\])?\s*$', '', p).rstrip()
+        else:
+            decls.append(f"extern {base} {p};")
+    return ('global', name, "\n".join(decls))
+
+def _tu_externalize(text):
+    # strip leading static / PYAOT_UNUSED at very start (after ws/comments)
+    return re.sub(r'^(\s*(?:/\*.*?\*/\s*)*)static\s+', r'\1', text, count=1, flags=re.S)
+
+def _tu_wrap(text, cond):
+    if cond:
+        return f"#if {cond}\n{text}\n#endif\n"
+    return text + "\n"
+
+def _split_c_source(src, n_tus):
+    chunks = _tu_scan_chunks(src)
+    seq = []  # (early, wrapped_text)
+    header = seq
+    funcs = []   # (size, text, cond)
+    globals_ = []  # (text, cond)
+    decls = []
+    seen_decl = set()
+    classified = []
+    func_names = set()
+    for kind, text, cond in chunks:
+        if kind == 'chunk':
+            c0 = _tu_classify(text)
+            classified.append(c0)
+            if c0[0] == 'func':
+                func_names.add(c0[1])
+        else:
+            classified.append(None)
+    for (kind, text, cond), c0 in zip(chunks, classified):
+        if kind == 'directive':
+            # conditional directives handled via cond wrapping; other
+            # directives (include/define/pragma) go to header wrapped
+            if re.match(r'#\s*(if|ifdef|ifndef|elif|else|endif)\b', text):
+                continue
+            seq.append((0 if not re.match(r'#\s*undef\b', text) else 2, _tu_wrap(text, cond)))
+            continue
+        cls, name, decl = c0
+        if cls == 'func':
+            funcs.append((len(text), _tu_externalize(text), cond))
+            if decl and (decl, cond) not in seen_decl:
+                seen_decl.add((decl, cond)); decls.append((decl, cond))
+        elif cls == 'global':
+            globals_.append((_tu_externalize(text), cond))
+            if decl and (decl, cond) not in seen_decl:
+                seen_decl.add((decl, cond)); decls.append((decl, cond))
+        else:
+            body = _tu_strip_comments(text[:2000]).strip()
+            pm = re.match(r'^(?:static\s+)?(?:PYAOT_UNUSED\s+)?(?:PYAOT_HOT\s+)?[\w \*]+?\b(' + _TU_IDENT + r')\s*\(', body)
+            if pm and pm.group(1) in func_names and text.rstrip().endswith(';'):
+                continue  # duplicate prototype; generated decl replaces it
+            cat = 1 if re.match(r'^(typedef|struct|union|enum)\b', body) else 2
+            seq.append((cat, _tu_wrap(_tu_externalize(text), cond)))
+    decl_text = "".join(_tu_wrap(d, c) for d, c in decls)
+    header_text = ("/* pyaot TU-split common header */\n"
+                   + "".join(t for c, t in seq if c == 0)
+                   + "".join(t for c, t in seq if c == 1)
+                   + decl_text
+                   + "".join(t for c, t in seq if c == 2))
+    # distribute funcs by size (greedy bin packing)
+    bins = [[] for _ in range(n_tus)]
+    sizes = [0]*n_tus
+    for size, text, cond in sorted(funcs, reverse=True):
+        k = min(range(n_tus), key=lambda i: sizes[i])
+        bins[k].append((text, cond)); sizes[k] += size
+    tus = []
+    for k in range(n_tus):
+        parts = ['#include "pyaot_tu.h"\n']
+        if k == 0:
+            for text, cond in globals_:
+                parts.append(_tu_wrap(text, cond))
+        for text, cond in bins[k]:
+            parts.append(_tu_wrap(text, cond))
+        tus.append("".join(parts))
+    return header_text, tus
+
+
+#: Generated C at least this large is split into TUs (see above).
+SPLIT_TU_MIN_BYTES = 8 * 1024 * 1024
+
+
+def _want_split_tu(split_tu, c_bytes):
+    if split_tu is not None:
+        return bool(split_tu)
+    env = os.environ.get("PYAOT_SPLIT_TU")
+    if env is not None:
+        return env not in ("", "0")
+    return c_bytes >= SPLIT_TU_MIN_BYTES
+
+
+def _build_split_tu(c_source, output_path, base_flags, link_flags,
+                    tu_jobs=None):
+    """Split generated C and compile TUs in parallel; link objects.
+    Returns (returncode, stderr).  base_flags are the per-TU cc flags
+    (compiler, -std, -O, includes...); link_flags go after objects."""
+    n_tus = int(os.environ.get("PYAOT_TUS") or 0) or max(
+        4, min(16, len(c_source) // (6 * 1024 * 1024)))
+    jobs = tu_jobs or int(os.environ.get("PYAOT_TU_JOBS") or 0) or min(
+        4, os.cpu_count() or 1, n_tus)
+    header, tus = _split_c_source(c_source, n_tus)
+    # TU sources+objects are hundreds of MB on large graphs; /tmp is
+    # often a small tmpfs, so build under the cache dir (real disk).
+    tmp_base = os.environ.get("PYAOT_TMPDIR") or os.path.join(
+        os.environ.get("PYAOT_CACHE_DIR") or os.path.join(
+            os.path.expanduser("~"), ".cache", "pyaot"), "tu-tmp")
+    os.makedirs(tmp_base, exist_ok=True)
+    tmpdir = tempfile.mkdtemp(prefix="pyaot-tu-", dir=tmp_base)
+    try:
+        with open(os.path.join(tmpdir, "pyaot_tu.h"), "w",
+                  encoding="utf-8") as f:
+            f.write(header)
+        objs = []
+        cmds = []
+        for i, tu in enumerate(tus):
+            c_path = os.path.join(tmpdir, f"tu{i}.c")
+            o_path = os.path.join(tmpdir, f"tu{i}.o")
+            with open(c_path, "w", encoding="utf-8") as f:
+                f.write(tu)
+            objs.append(o_path)
+            cmds.append([*base_flags, "-I", tmpdir, "-c", c_path,
+                         "-o", o_path])
+        from concurrent.futures import ThreadPoolExecutor
+        def run(cmd):
+            return subprocess.run(cmd, capture_output=True, text=True)
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            results = list(pool.map(run, cmds))
+        for r in results:
+            if r.returncode != 0:
+                return r.returncode, (r.stderr or r.stdout)
+        link = subprocess.run(
+            [base_flags[0], *objs, "-o", output_path, *link_flags],
+            capture_output=True, text=True)
+        return link.returncode, (link.stderr or link.stdout)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
                  ffi=False, bundle=False, bundle_requirements=None,
                  use_cache=True, bundle_exclude=(), strip=True,
                  exclude_modules=(), target=None, sysroot=None,
                  target_python_config=None, static_python=False,
-                 prewarm_code=None, ffi_only=False):
+                 prewarm_code=None, ffi_only=False,
+                 split_tu=None, tu_jobs=None):
     """Compile a .py file to a native executable. Returns the C source path
     if emit_c was given, else None.
 
@@ -56302,7 +60709,8 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         h = hashlib.sha256()
         h.update(c_source.encode("utf-8"))
         h.update(repr((opt, ffi_cflags, ffi_ldflags, c_compiler, strip,
-                       target, sysroot, xflags, extra_ldflags)).encode())
+                       target, sysroot, xflags, extra_ldflags,
+                       _want_split_tu(split_tu, len(c_source)))).encode())
         try:
             h.update(str(os.stat(shutil.which(c_compiler) or c_compiler).st_mtime_ns).encode())
         except OSError:
@@ -56343,14 +60751,40 @@ def compile_file(input_path, output_path, emit_c=None, cc=None, opt="-O2",
         # ld64 (macOS) spells section garbage collection -dead_strip.
         gc_flag = ("-Wl,-dead_strip" if target_os(target) == "darwin"
                    else "-Wl,--gc-sections")
-        lto_flags = _parallel_lto_flags(c_compiler, target, len(c_source), opt)
-        cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
-               *permissive, *thread_flags, *lto_flags,
-               "-ffunction-sections", "-fdata-sections",
-               *ffi_cflags, "-o", output_path, c_path, "-lm",
-               *dl_flags,
-               gc_flag, *ffi_ldflags, *extra_ldflags]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = None
+        if _want_split_tu(split_tu, len(c_source)):
+            # TU split + parallel cc: bounds per-cc memory on large
+            # graphs where single-TU/LTO gcc OOMs.  Fall back to the
+            # single-TU build below if splitting fails for any reason.
+            try:
+                rc, err = _build_split_tu(
+                    c_source, output_path,
+                    [c_compiler, *xflags, "-std=c11", opt, "-w",
+                     *permissive, *thread_flags,
+                     "-ffunction-sections", "-fdata-sections",
+                     *ffi_cflags],
+                    [*thread_flags, "-lm", *dl_flags, gc_flag,
+                     *ffi_ldflags, *extra_ldflags],
+                    tu_jobs=tu_jobs)
+                if rc == 0:
+                    result = subprocess.CompletedProcess([], 0, "", err)
+                else:
+                    print("pyaot: TU-split build failed, falling back "
+                          "to single TU:\n" + err[:2000],
+                          file=sys.stderr)
+            except Exception as e:
+                print(f"pyaot: TU-split failed ({e}), falling back "
+                      "to single TU", file=sys.stderr)
+        if result is None:
+            lto_flags = _parallel_lto_flags(
+                c_compiler, target, len(c_source), opt)
+            cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
+                   *permissive, *thread_flags, *lto_flags,
+                   "-ffunction-sections", "-fdata-sections",
+                   *ffi_cflags, "-o", output_path, c_path, "-lm",
+                   *dl_flags,
+                   gc_flag, *ffi_ldflags, *extra_ldflags]
+            result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             cmd = [c_compiler, *xflags, "-std=c11", opt, "-w",
                    *permissive, *thread_flags,
