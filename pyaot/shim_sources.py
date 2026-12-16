@@ -95294,7 +95294,7 @@ from typing import Any
 _BARE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 
 
-def _key(k: str):
+def _key(k: str) -> str:
     if k != "":
         ok = True
         for ch in k:
@@ -95305,7 +95305,7 @@ def _key(k: str):
     return _string(k)
 
 
-def _string(s: str):
+def _string(s: str) -> str:
     out = '"'
     for ch in s:
         if ch == '"':
@@ -95329,7 +95329,7 @@ def _string(s: str):
     return out + '"'
 
 
-def _value(v: Any):
+def _value(v: Any) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, int):
@@ -95367,11 +95367,11 @@ def _value(v: Any):
                     + "' is not TOML serializable")
 
 
-def _is_table(v: Any):
+def _is_table(v: Any) -> bool:
     return isinstance(v, dict)
 
 
-def _is_table_array(v: Any):
+def _is_table_array(v: Any) -> bool:
     if not isinstance(v, list) or len(v) == 0:
         return False
     for item in v:
@@ -95380,7 +95380,7 @@ def _is_table_array(v: Any):
     return True
 
 
-def _emit(data: dict[str, Any], prefix: str, lines: list[str]):
+def _emit(data: dict[str, Any], prefix: str, lines: list[str]) -> list[str]:
     # scalar/array values first, then sub-tables
     for k in data:
         v = data[k]
@@ -95393,18 +95393,20 @@ def _emit(data: dict[str, Any], prefix: str, lines: list[str]):
             if lines and lines[-1] != "":
                 lines.append("")
             lines.append("[" + path + "]")
-            _emit(v, path, lines)
+            lines = _emit(v, path, lines)
         elif _is_table_array(v):
             for item in v:
                 if lines and lines[-1] != "":
                     lines.append("")
                 lines.append("[[" + path + "]]")
-                _emit(item, path, lines)
+                lines = _emit(item, path, lines)
+
+    return lines
 
 
 def dumps(data: dict[str, Any], *, multiline_strings: bool = False):
     lines: list[str] = []
-    _emit(data, "", lines)
+    lines = _emit(data, "", lines)
     if not lines:
         return ""
     return "\n".join(lines) + "\n"
