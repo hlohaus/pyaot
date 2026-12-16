@@ -125,6 +125,18 @@ def main(argv=None):
                              "describe target libpython)")
     parser.add_argument("-O", dest="opt", default="2", choices=["0", "1", "2", "3", "s"],
                         help="C optimization level (default: 2)")
+    parser.add_argument("--split-tu", action="store_true", default=None,
+                        help="split generated C into translation units "
+                             "compiled in parallel (bounds cc memory "
+                             "on large graphs; default: auto for "
+                             "generated C >= 8 MB, PYAOT_SPLIT_TU env)")
+    parser.add_argument("--no-split-tu", dest="split_tu",
+                        action="store_false",
+                        help="disable TU splitting")
+    parser.add_argument("--tu-jobs", type=int, default=None,
+                        help="parallel cc jobs for TU splitting "
+                             "(default: min(4, cpu count), "
+                             "PYAOT_TU_JOBS env)")
     args = parser.parse_args(argv)
     if args.bundle_sourceless:
         os.environ["PYAOT_BUNDLE_SOURCELESS"] = "1"
@@ -169,7 +181,8 @@ def main(argv=None):
                      target_python_config=args.target_python_config,
                      static_python=args.static_python,
                      prewarm_code=prewarm_code,
-                     ffi_only=args.ffi_only)
+                     ffi_only=args.ffi_only,
+                     split_tu=args.split_tu, tu_jobs=args.tu_jobs)
     except CompileError as e:
         print(f"pyaot: error: {getattr(e, 'filename', None) or args.input}:{e}",
               file=sys.stderr)

@@ -6,8 +6,9 @@ message naming a line number.
 Usage: python3 tests/run_tests.py [-v] [-j N|--jobs N] [substring ...]
 
 Cases run concurrently (default workers = os.cpu_count(); -j1 is
-serial). Each case gets its own temp/build directory, results are
-collected and printed in stable sorted order. Optional substrings
+serial). Each case gets its own temp/build directory; results are
+streamed (flushed) in completion order with a progress count.
+Optional substrings
 filter cases by "label/filename" (for targeted runs).
 """
 import concurrent.futures
@@ -59,10 +60,11 @@ def _parse_args(argv):
 
 
 def run(cmd, **kw):
-    # 180s: large shim graphs (fastapi/flask/ssl) compile in
-    # ~45-65s alone and slower under CPU quota contention.
+    # 300s: large shim graphs (fastapi/flask/ssl) compile in
+    # ~45-65s alone, the multidict/numpy/pandas graph ~110s,
+    # and slower under CPU quota contention at -j2.
     return subprocess.run(cmd, capture_output=True, text=True,
-                          timeout=180, **kw)
+                          timeout=300, **kw)
 
 
 def check_program(path, tmp):
@@ -98,7 +100,15 @@ def check_program(path, tmp):
             "from urllib3", "import anyio",
             "from anyio", "import pandas",
             "from pandas", "import multidict",
-            "from multidict")):
+            "from multidict",
+            "import certifi", "import attr", "import attrs",
+            "from aiosignal", "from annotated_doc",
+            "from blinker", "from click", "import click",
+            "from dotenv", "from frozenlist", "from idna",
+            "from itsdangerous", "from jinja2", "import jinja2",
+            "from markupsafe", "from propcache",
+            "from python_socks", "from websockets",
+            "import websockets")):
         venv = os.path.expanduser(
             "~/workspace/gpt4free-test/.venv/bin/python")
         if os.path.isfile(venv):
@@ -337,27 +347,38 @@ def main():
                         f in f"{label}/{filename}" for f in filters):
                     continue
                 tasks.append((label, filename, path, check, tmp))
-        if jobs == 1:
-            results = [_run_case(t) for t in tasks]
-        else:
-            with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=jobs) as pool:
-                # map preserves submission order: deterministic output.
-                # Cases are subprocess-bound, so threads parallelize
-                # the cc/interpreter work without shared state; each
-                # case builds in its own temp directory.
-                results = list(pool.map(_run_case, tasks))
-        for label, filename, problem, verbose in results:
+        # Stream each result as its case finishes (flushed), so a
+        # long suite shows progress and a killed run still shows
+        # how far it got; order is completion order, not sorted.
+        def report(result, done):
+            nonlocal passed, failed
+            label, filename, problem, verbose = result
             if verbose:
                 print(verbose, end="")
             if problem is not None and problem.startswith("SKIP:"):
-                print(f"SKIP {label}/{filename}: {problem[5:].strip()}")
+                print(f"SKIP {label}/{filename}: "
+                      f"{problem[5:].strip()}", flush=True)
             elif problem is None:
                 passed += 1
-                print(f"PASS {label}/{filename}")
+                print(f"PASS {label}/{filename} "
+                      f"[{done}/{len(tasks)}]", flush=True)
             else:
                 failed += 1
-                print(f"FAIL {label}/{filename}: {problem}")
+                print(f"FAIL {label}/{filename}: {problem} "
+                      f"[{done}/{len(tasks)}]", flush=True)
+        if jobs == 1:
+            for done, t in enumerate(tasks, 1):
+                report(_run_case(t), done)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=jobs) as pool:
+                # Cases are subprocess-bound, so threads parallelize
+                # the cc/interpreter work without shared state; each
+                # case builds in its own temp directory.
+                futures = [pool.submit(_run_case, t) for t in tasks]
+                for done, fut in enumerate(
+                        concurrent.futures.as_completed(futures), 1):
+                    report(fut.result(), done)
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
 

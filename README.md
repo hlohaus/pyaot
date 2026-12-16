@@ -1459,6 +1459,90 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     package under `--ffi`): imports and exception types
     work; constructing a `Workbook` or calling
     `load_workbook` raises `NotImplementedError`.
+    `getpass` (standalone, real module under `--ffi`):
+    real unix `getpass()` — `/dev/tty`, prompt, echo
+    disabled via libc `tcgetattr`/`tcsetattr` through the
+    ctypes shim, terminal restored, newline written;
+    CPython's fallback (prompt + `GetPassWarning`, stdin
+    line, `EOFError`) without a controlling terminal;
+    `getuser()` env precedence then `/etc/passwd` by uid.
+    Limits: POSIX/glibc only, no `echo_char`.
+    `python_calamine` and `onnx` (+ `helper`/
+    `numpy_helper`/`mapping`/`checker`/`shape_inference`/
+    …; stubs standalone, real packages under `--ffi`):
+    imports, exception types and `SheetTypeEnum` work;
+    constructing a workbook/`ModelProto` or calling
+    `load_workbook`/`onnx.load`/`helper.make_*` raises
+    `NotImplementedError`.
+    `odf` (+ `opendocument`/`element`/`namespaces`/`text`/
+    `table`/`style`/`office`/`config`/`dc`/`meta`/`draw`/
+    `presentation`/`number`/`manifest` re-exports from one
+    core shim; standalone, real odfpy under `--ffi`): a
+    real subset — `Element` tree (`qname` tuples,
+    `attributes` keyed by `(namespace, local)`, `childNodes`
+    with `Text` nodes, `addElement`/`addText`,
+    `getAttribute`/`setAttribute`, `getElementsByType`,
+    `str()` = text content) for the common text/table/
+    style/office/config element classes, odfpy attribute
+    kwargs (`valuetype`, `booleanvalue`, `stylename`,
+    `fontweight`, ...) mapped to namespaced XML names, and
+    `OpenDocumentText`/`Spreadsheet`/`Presentation`/
+    `Drawing`/`Image`/`Chart` with `save()`/`load()` over a
+    real ODF zip (mimetype stored first, `content.xml`/
+    `styles.xml`/`meta.xml`/`settings.xml`/manifest), so
+    pandas' ODS reader/writer shapes work and documents
+    roundtrip. Limits: no schema validation, embedded
+    objects/pictures are kept as elements only, `styles.xml`
+    is regenerated minimal (automatic styles live in
+    `content.xml`), flat XML loads but `save()` writes the
+    zip form, less-common element classes are absent, and
+    `odf.office.Text` is the text-node class (name
+    collision in the union core).
+    `tomllib`/`tomli` (standalone, real modules under
+    `--ffi`): a real TOML 1.0 parser — `load`/`loads`,
+    `TOMLDecodeError`, tables, array-of-tables, dotted and
+    quoted keys, basic/literal single- and multiline
+    strings, dec/hex/oct/bin ints, floats with inf/nan,
+    arrays, inline tables, offset/local datetimes, local
+    dates/times. Limits: duplicate/redefinition checks are
+    best-effort and error messages/positions approximate
+    CPython's. `tomli_w` (standalone, real package under
+    `--ffi`): real writer — `dump`/`dumps`, nested tables,
+    arrays of tables, datetime/date/time; the
+    `multiline_strings` option is ignored (always basic
+    strings). `cStringIO` (both modes; the py2 name):
+    `StringIO` subclass of the `io` shim's.
+    `js` (stub standalone; the real module exists only
+    under Pyodide): Pyodide's JavaScript-global bridge —
+    importing works and common globals (`Object`, `Promise`,
+    `fetch`, `console`, `Atomics`, `TextDecoder`, `Blob`,
+    `URL`, `XMLHttpRequest`, typed arrays, ...) are present
+    as proxies, but calling them or `.new()` raises
+    `NotImplementedError`; browser-only globals (`window`,
+    `self`, `document`, `location`, `process`,
+    `crossOriginIsolated`) are absent, so `hasattr` feature
+    checks answer `False` off-browser.
+    `pyxlsb` (+ `workbook`/`worksheet`/`xlsbpackage`/
+    `record`/`records`; stub standalone, real package under
+    `--ffi`) and `pyodide` (+ `ffi`/`code`/`http`/
+    `webloop`/`console`; stub standalone, real package
+    under Pyodide): imports and subclassing work, `Cell`
+    is a real `(r, c, v)` container and `JsException` a
+    real exception type, `can_run_sync()` honestly returns
+    `False` off-browser; constructing a
+    `Workbook`/`Worksheet`/`JsProxy` or calling
+    `open_workbook()`/`to_js()`/`run_sync()`/`run_js()`/
+    `pyfetch()` raises `NotImplementedError` (no .xlsb
+    reader and no JavaScript engine standalone).
+    `pydantic_core` (+ `_pydantic_core`/`core_schema`;
+    standalone, real package under `--ffi`): the
+    `core_schema` `*_schema()` builders are real dict
+    constructors (as in pydantic-core itself),
+    `to_json`/`from_json`/`to_jsonable_python` run over
+    the `json` shim, sentinels/`Some`/`ArgsKwargs`/error
+    types are real; constructing `SchemaValidator`/
+    `SchemaSerializer`/`Url`/`MultiHostUrl`/`TzInfo`
+    (the Rust engine) raises `NotImplementedError`.
   - `defusedxml` (+ `common`/`ElementTree`/
     `cElementTree`/`minidom`/`sax`/`lxml`; standalone,
     real package under `--ffi`): `parse`/`fromstring`/
@@ -2316,7 +2400,39 @@ count as compiling). Latest, 2026-12-14 against g4f upstream
 `1063c71` (264 files): standalone **264/264 compile, 0 fail**
 (wall 1500.9 s at jobs=2 under a 1.5-core quota, 90 compiles for
 264 uncached files; was 50/264 on 2026-12-13, 0/264 before the
-first eight shims). An entry importing all 264 g4f modules in one
+first eight shims). Slim/min deps recount, 2026-12-16, direct
+`slim` packages only (Crypto, PIL, cryptography, aiohttp, fastapi,
+websockets, werkzeug, uvicorn, ddgs, curl_cffi, flask, requests,
+bs4, pystray, dotenv, aiohttp_socks, a2wsgi, certifi, multipart,
+python_multipart, brotli, nest_asyncio2; 843 files in the
+g4f[slim] venv): standalone **647/843 compile, 196 fail** (wall
+1632.3 s at jobs=2, 429 compiles; local-package precedence means a
+package's own files compile against the real siblings, not the
+shim). Per package: fastapi 54/54, curl_cffi 28/28, pystray
+13/13, cryptography 75/78, aiohttp 53/54, werkzeug 47/52, PIL
+79/97, Crypto 145/248, websockets 33/52, uvicorn 26/46, bs4
+5/15. Top blockers then: `bytearray(str)` without encoding (44),
+unsupported decorators (26), `bytes(range)` (19), `sum()` over
+non-numeric elements (17), missing optional imports (44 files,
+html5lib/watchfiles/socket/...). Those paths are fixed where g4f
+(slim/min) actually uses them (2026-12-16, scope narrowed to
+g4f-used APIs; full recount not rerun): `bytes`/`bytearray` with
+encoding/errors (positional, keyword, non-literal; a str-typed
+non-literal argument is copied as bytes, since inference widens
+bytes parameters to str — a literal str still errors),
+`bytes(range(...))`, `sum()` over lists/tuples with a matching
+start, decorators on classes nested in functions (incl.
+`@pytest.mark.parametrize`), `html5lib`/`watchfiles` stub shims
+(namespaces/`Change` real, parsing/watching raise
+`NotImplementedError`), and the missing `socket` constants plus
+`socket.create_server`. Verified by rebuilding the standalone
+native g4f API (no ffi/bundle/libpython, libc/libm only):
+`/v1/models` 200 with 194 models, chat completions and streaming
+SSE 200 against a local mock upstream with real usage, unknown
+provider 404. Note the single-TU C output for the full API graph
+is ~92 MB and `cc` (gcc) OOMs on it in a 6 GB cell; clang `-O0`
+links it (52 MB unstripped, startup 1.79 s to first models
+response, RSS ~77 MB). An entry importing all 264 g4f modules in one
 graph also generates C standalone, as do `g4f.Provider`,
 `g4f.api`, `g4f.gui`, `g4f.client`, and the integration/locals/mcp
 entries individually. The last walls were: conditional duplicate
@@ -2356,18 +2472,18 @@ is impractical because each entry point re-infers its whole
 dependency graph). Dependency `.py` files: sampled every 50th file in the venv
 site-packages (102 files, excluding g4f) with
 `tools/recount.py --stub` standalone:
-**24/102 compile** (jobs=2, 2026-12-15 after the
-`traitlets` subset, the real `mmap` shim and the
-`openpyxl`/`openpyxl.tests` stub; was 20/102 after the
-`rich` subset — sample alignment shifts as venv contents
-and the root list change, so headlines are not directly
-comparable). `traitlets`, `mmap` and `openpyxl` no
+**24/102 compile** (jobs=2, 2026-12-16 after the
+`tomllib`/`tomli`/`tomli_w`/`cStringIO` shims; was
+25/102 after the `pyxlsb`/`pyodide` stubs — sample
+alignment shifts as venv contents and the root list
+change, so headlines are not directly comparable).
+`cStringIO` (17 before) and `tomllib` (4 before) no
 longer block anything in the sample; the files they
 unblocked hit the next wall. Top remaining blocker:
-`python_calamine` 17, then `getpass` 4, triples
-(`onnx`, `pydantic_core._pydantic_core`). Most of the
-rest are native-extension walls (`torch`,
-`pydantic_core`, `onnxruntime`, ...).
+`tables` 22, then `numpy` 3 and pairs (`anyio`,
+`urllib`, `cryptography`, `win32pdh`, `site`). Most of
+the rest are native-extension walls (`torch`,
+`onnxruntime`, ...).
 Compiling *all* g4f + deps files is not reached; the remaining
 walls are compile time per entry point and the dynamic
 approximations documented above. No g4f speedup is claimed:
@@ -2594,6 +2710,18 @@ Two things cut that:
   `PYAOT_LTO_JOBS=N` caps the jobs, `PYAOT_NO_LTO=1` turns it off.
   clang (also zig cc and macOS cc) and cross builds keep the
   single-job build.
+- At 8 MB of C or more the generated C is instead split into
+  translation units (common header plus distributed function
+  bodies, globals in TU 0) compiled in parallel and linked,
+  because single-TU/LTO gcc OOMs on very large graphs (native
+  g4f API, 89 MB of C: cc1 killed in a 6 GB cell; split into
+  14 TUs at 4 jobs it builds with ~2.9 GB peak sampled RSS,
+  44 MB stripped binary, libc/libm only). `--split-tu` /
+  `--no-split-tu` force it on/off (`PYAOT_SPLIT_TU=1/0`),
+  `--tu-jobs N` / `PYAOT_TU_JOBS` cap parallelism,
+  `PYAOT_TUS` sets the TU count. TU sources/objects build
+  under `~/.cache/pyaot/tu-tmp` (not small tmpfs `/tmp`).
+  A split failure falls back to the single-TU build.
 - The Any dispatch hooks (`py_hook_class_getattr`,
   `py_hook_method_call`, ...) are one `switch` over every class; each
   large case is emitted as its own function, because C compilers are
