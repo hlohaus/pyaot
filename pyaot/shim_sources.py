@@ -3813,7 +3813,7 @@ _DATETIME = '# datetime subset (embedded pyaot shim).\n# Supported: timedelta, d
 
 _ARGPARSE = '# argparse subset (embedded pyaot shim).\n# Supported: ArgumentParser(prog, description, epilog),\n# add_argument with action store/store_true/store_false/store_const/\n# append/count, default, type=int/float/str, choices, required,\n# help, dest, nargs (? * + or int), const, metavar; positionals;\n# add_subparsers/add_parser; parse_args(list or sys.argv);\n# format_help/print_help (approximate layout).\n# Limits (documented deviations): Namespace values are all str\n# (store_true -> "1"/"" so truthiness works; type=int values are\n# decimal strings -- wrap with int()); default values must be str\n# (or bool/int converted via str()); help layout approximates\n# CPython; formatter_class is accepted and ignored.\nimport os\nimport sys\n\n\nclass Namespace:\n    def __init__(self, **kwargs: str):\n        self._values: dict[str, str] = {}\n        for key, value in kwargs.items():\n            self._values[key] = value\n\n    def __getattr__(self, name: str):\n        if name in self._values:\n            return self._values[name]\n        raise AttributeError(\n            "\'Namespace\' object has no attribute " + repr(name))\n\n    def __eq__(self, other: Namespace):\n        return self._values == other._values\n\n    def __repr__(self):\n        parts: list[str] = []\n        for key in sorted(self._values.keys()):\n            parts.append(key + "=" + repr(self._values[key]))\n        return "Namespace(" + ", ".join(parts) + ")"\n\n    def _set(self, name: str, value: str):\n        self._values[name] = value\n\n    def _get(self, name: str, default: str = ""):\n        return self._values.get(name, default)\n\n\nclass _Argument:\n    def __init__(self, names: list[str], dest: str, action: str,\n                 default: str, type_name: str, choices: list[str],\n                 required: bool, help_text: str, nargs: str,\n                 const: str, metavar: str):\n        self.names = names\n        self.dest = dest\n        self.action = action\n        self.default = default\n        self.type_name = type_name\n        self.choices = choices\n        self.required = required\n        self.help_text = help_text\n        self.nargs = nargs\n        self.const = const\n        self.metavar = metavar\n\n    def is_optional(self):\n        return len(self.names) > 0 and self.names[0].startswith("-")\n\n    def display(self):\n        if self.metavar:\n            return self.metavar\n        return self.dest.upper()\n\n\nclass ArgumentParser:\n    def __init__(self, prog: str = None, usage: str = None,\n                 description: str = None, epilog: str = None,\n                 parents: list = None, formatter_class=None,\n                 prefix_chars: str = "-", fromfile_prefix_chars: str = None,\n                 argument_default: str = None, conflict_handler: str = "error",\n                 add_help: bool = True, allow_abbrev: bool = True,\n                 exit_on_error: bool = True):\n        if prog is None:\n            argv = sys.argv\n            prog = os.path.basename(argv[0]) if argv else "prog"\n        self.prog = prog\n        self.usage = usage\n        self.description = description\n        self.epilog = epilog\n        self.add_help = add_help\n        self.exit_on_error = exit_on_error\n        self._arguments: list[_Argument] = []\n        self._subparsers: dict[str, ArgumentParser] = {}\n        self._sub_dest = ""\n        self._sub_required = False\n\n    def add_argument(self, *names: str, action: str = None,\n                     nargs: str = None, const: str = None, default: str = None,\n                     type=None, choices: list[str] = None,\n                     required: bool = False, help: str = None,\n                     metavar: str = None, dest: str = None):\n        if not names:\n            raise TypeError("add_argument() requires at least one name")\n        name_list: list[str] = list(names)\n        if dest is None:\n            long_names = [n for n in name_list if n.startswith("--")]\n            if long_names:\n                dest = long_names[0][2:].replace("-", "_")\n            elif name_list[0].startswith("-"):\n                dest = name_list[0].lstrip("-").replace("-", "_")\n            else:\n                dest = name_list[0]\n        if action is None:\n            action = "store"\n        if action not in ("store", "store_true", "store_false",\n                          "store_const", "append", "count", "help",\n                          "version"):\n            raise ValueError("unknown action " + repr(action))\n        type_name = "str"\n        if type is not None:\n            type_name = type.__name__\n            if type_name not in ("int", "float", "str"):\n                raise ValueError(\n                    "pyaot: argparse type= only supports int/float/str")\n        nargs_text = ""\n        if nargs is not None:\n            nargs_text = str(nargs)\n        default_text: str = None\n        if default is not None:\n            if action in ("store_true", "store_false"):\n                default_text = "1" if default in ("1", "True", "true") else ""\n            else:\n                default_text = str(default)\n        elif action == "store_true":\n            default_text = ""\n        elif action == "store_false":\n            default_text = "1"\n        elif action == "count":\n            default_text = "0"\n        elif action == "append":\n            default_text = ""\n        choice_list: list[str] = []\n        if choices is not None:\n            for choice in choices:\n                choice_list.append(str(choice))\n        argument = _Argument(\n            name_list, dest, action, default_text, type_name,\n            choice_list, required, help if help is not None else "",\n            nargs_text, const if const is not None else "",\n            metavar if metavar is not None else "")\n        self._arguments.append(argument)\n        return argument\n\n    def add_subparsers(self, dest: str = None, required: bool = False,\n                       help: str = None, metavar: str = None):\n        self._sub_dest = dest if dest is not None else ""\n        self._sub_required = required\n        return self\n\n    def add_parser(self, name: str, help: str = None,\n                   description: str = None, epilog: str = None,\n                   formatter_class=None):\n        parser = ArgumentParser(prog=self.prog + " " + name,\n                                description=description,\n                                epilog=epilog)\n        self._subparsers[name] = parser\n        return parser\n\n    def _find_optional(self, token: str):\n        name = token.split("=")[0]\n        for argument in self._arguments:\n            if argument.is_optional() and name in argument.names:\n                return argument\n        return None\n\n    def error(self, message: str):\n        sys.stderr.write(self.format_usage())\n        sys.stderr.write(self.prog + ": error: " + message + "\\n")\n        sys.exit(2)\n\n    def format_usage(self):\n        if self.usage is not None:\n            return "usage: " + self.usage + "\\n"\n        parts: list[str] = ["usage:", self.prog]\n        if self.add_help:\n            parts.append("[-h]")\n        for argument in self._arguments:\n            if argument.is_optional():\n                label = argument.names[0]\n                if argument.action == "store":\n                    label += " " + argument.display()\n                if not argument.required:\n                    label = "[" + label + "]"\n                parts.append(label)\n        for argument in self._arguments:\n            if not argument.is_optional():\n                label = argument.dest\n                if argument.nargs in ("?", "*"):\n                    label = "[" + label + "]"\n                parts.append(label)\n        if len(self._subparsers) > 0:\n            names = ",".join(sorted(self._subparsers.keys()))\n            parts.append("{" + names + "} ...")\n        return " ".join(parts) + "\\n"\n\n    def format_help(self):\n        out = self.format_usage()\n        if self.description:\n            out += "\\n" + self.description + "\\n"\n        positionals = [a for a in self._arguments\n                       if not a.is_optional()]\n        optionals = [a for a in self._arguments if a.is_optional()]\n        if positionals:\n            out += "\\npositional arguments:\\n"\n            for argument in positionals:\n                out += "  " + argument.dest\n                if argument.help_text:\n                    out += "  " + argument.help_text\n                out += "\\n"\n        out += "\\noptions:\\n"\n        if self.add_help:\n            out += "  -h, --help  show this help message and exit\\n"\n        for argument in optionals:\n            label = ", ".join(argument.names)\n            if argument.action == "store":\n                label += " " + argument.display()\n            out += "  " + label\n            if argument.help_text:\n                out += "  " + argument.help_text\n            out += "\\n"\n        if self.epilog:\n            out += "\\n" + self.epilog + "\\n"\n        return out\n\n    def print_help(self, file=sys.stdout):\n        file.write(self.format_help())\n\n    def print_usage(self, file=sys.stdout):\n        file.write(self.format_usage())\n\n    def _convert(self, argument: _Argument, value: str):\n        if len(argument.choices) > 0 and value not in argument.choices:\n            self.error("argument " + argument.names[0]\n                       + ": invalid choice: " + repr(value)\n                       + " (choose from "\n                       + ", ".join([repr(c) for c in argument.choices])\n                       + ")")\n        if argument.type_name == "int":\n            try:\n                return str(int(value))\n            except ValueError:\n                self.error("argument " + argument.names[0]\n                           + ": invalid int value: " + repr(value))\n        if argument.type_name == "float":\n            try:\n                return str(float(value))\n            except ValueError:\n                self.error("argument " + argument.names[0]\n                           + ": invalid float value: " + repr(value))\n        return value\n\n    def parse_args(self, args: list = None, namespace: Namespace = None):\n        if args is None:\n            argv: list[str] = sys.argv[1:]\n        else:\n            argv = list(args)\n        result = namespace if namespace is not None else Namespace()\n        for argument in self._arguments:\n            if argument.default is not None:\n                result._set(argument.dest, argument.default)\n        seen: list[str] = []\n        positionals: list[str] = []\n        i = 0\n        while i < len(argv):\n            token = argv[i]\n            if token == "--":\n                positionals.extend(argv[i + 1:])\n                break\n            if token in ("-h", "--help") and self.add_help:\n                self.print_help()\n                sys.exit(0)\n            if token in self._subparsers and not positionals:\n                sub = self._subparsers[token]\n                if self._sub_dest != "":\n                    result._set(self._sub_dest, token)\n                sub.parse_args(argv[i + 1:], result)\n                i = len(argv)\n                break\n            if token.startswith("-") and token != "-":\n                argument = self._find_optional(token)\n                if argument is None:\n                    self.error("unrecognized arguments: " + token)\n                seen.append(argument.dest)\n                if argument.action == "store_true":\n                    result._set(argument.dest, "1")\n                    i += 1\n                elif argument.action == "store_false":\n                    result._set(argument.dest, "")\n                    i += 1\n                elif argument.action == "store_const":\n                    result._set(argument.dest, argument.const)\n                    i += 1\n                elif argument.action == "count":\n                    current = result._get(argument.dest, "0")\n                    result._set(argument.dest,\n                                str(int(current if current else "0") + 1))\n                    i += 1\n                elif argument.action == "help":\n                    self.print_help()\n                    sys.exit(0)\n                else:\n                    values: list[str] = []\n                    if "=" in token:\n                        values.append(token.split("=", 1)[1])\n                        i += 1\n                    elif argument.nargs in ("*", "+"):\n                        i += 1\n                        while i < len(argv) \\\n                                and not argv[i].startswith("-"):\n                            values.append(argv[i])\n                            i += 1\n                        if argument.nargs == "+" and not values:\n                            self.error("argument " + argument.names[0]\n                                       + ": expected at least one argument")\n                    elif argument.nargs == "?":\n                        if i + 1 < len(argv) \\\n                                and not argv[i + 1].startswith("-"):\n                            values.append(argv[i + 1])\n                            i += 2\n                        else:\n                            values.append(argument.const)\n                            i += 1\n                    elif argument.nargs.isdigit():\n                        count = int(argument.nargs)\n                        for _k in range(count):\n                            if i + 1 >= len(argv):\n                                self.error(\n                                    "argument " + argument.names[0]\n                                    + ": expected " + str(count)\n                                    + " arguments")\n                            values.append(argv[i + 1])\n                            i += 1\n                        i += 1\n                    else:\n                        if i + 1 >= len(argv):\n                            self.error("argument " + argument.names[0]\n                                       + ": expected one argument")\n                        values.append(argv[i + 1])\n                        i += 2\n                    converted = [self._convert(argument, v)\n                                 for v in values]\n                    if argument.action == "append":\n                        existing = result._get(argument.dest, "")\n                        joined = ",".join(converted)\n                        result._set(argument.dest,\n                                    existing + "," + joined\n                                    if existing else joined)\n                    elif len(converted) == 1:\n                        result._set(argument.dest, converted[0])\n                    else:\n                        result._set(argument.dest, ",".join(converted))\n                continue\n            positionals.append(token)\n            i += 1\n        # positionals\n        positional_args = [a for a in self._arguments\n                           if not a.is_optional()]\n        index = 0\n        for argument in positional_args:\n            if argument.nargs in ("*", "+"):\n                values = positionals[index:]\n                index = len(positionals)\n                if argument.nargs == "+" and not values:\n                    self.error("the following arguments are required: "\n                               + argument.dest)\n                converted = [self._convert(argument, v) for v in values]\n                result._set(argument.dest, ",".join(converted))\n            elif argument.nargs == "?":\n                if index < len(positionals):\n                    result._set(argument.dest, self._convert(\n                        argument, positionals[index]))\n                    index += 1\n                elif argument.default is not None:\n                    result._set(argument.dest, argument.default)\n            else:\n                if index >= len(positionals):\n                    self.error("the following arguments are required: "\n                               + argument.dest)\n                result._set(argument.dest, self._convert(\n                    argument, positionals[index]))\n                index += 1\n            seen.append(argument.dest)\n        if index < len(positionals):\n            self.error("unrecognized arguments: "\n                       + " ".join(positionals[index:]))\n        for argument in self._arguments:\n            if argument.required and argument.dest not in seen:\n                self.error("the following arguments are required: "\n                           + argument.names[0])\n        if self._sub_required and self._sub_dest != "" \\\n                and result._get(self._sub_dest, "") == "":\n            self.error("the following arguments are required: "\n                       + self._sub_dest)\n        return result\n\n    def parse_known_args(self, args: list = None,\n                         namespace: Namespace = None):\n        # Known-args parsing is approximated by parse_args (unknown\n        # arguments still error); documented limitation.\n        return (self.parse_args(args, namespace), [])\n\n\nclass HelpFormatter:\n    pass\n\n\nclass RawDescriptionHelpFormatter(HelpFormatter):\n    pass\n\n\nclass RawTextHelpFormatter(HelpFormatter):\n    pass\n\n\nclass ArgumentDefaultsHelpFormatter(HelpFormatter):\n    pass\n\n\nclass MetavarTypeHelpFormatter(HelpFormatter):\n    pass\n'
 
-_INSPECT = '# inspect subset (embedded pyaot shim).\n# Compiled programs have no runtime function/class objects beyond\n# type names, so most introspection is not statically knowable:\n# signature()/getsource()/currentframe() raise clear errors\n# instead of returning invented data. isclass() works for builtin\n# type values (int, str, ...); passing a user function/class as a\n# value is a compile-time error in pyaot generally.\n\n\nclass Parameter:\n    POSITIONAL_ONLY = 0\n    POSITIONAL_OR_KEYWORD = 1\n    VAR_POSITIONAL = 2\n    KEYWORD_ONLY = 3\n    VAR_KEYWORD = 4\n    empty = None\n\n    def __init__(self, name: str, kind: int, default: str = None,\n                 annotation: str = None):\n        self.name = name\n        self.kind = kind\n        self.default = default\n        self.annotation = annotation\n\n    def __repr__(self):\n        return self.name\n\n\nclass Signature:\n    empty = None\n\n    def __init__(self, parameters: list[Parameter] = None,\n                 return_annotation: str = None):\n        self.parameters: dict[str, Parameter] = {}\n        if parameters is not None:\n            for parameter in parameters:\n                self.parameters[parameter.name] = parameter\n        self.return_annotation = return_annotation\n\n    def __str__(self):\n        parts: list[str] = []\n        for parameter in self.parameters.values():\n            parts.append(parameter.name)\n        return "(" + ", ".join(parts) + ")"\n\n\ndef isclass(object) -> bool:\n    return True\n\n\ndef isfunction(object) -> bool:\n    return False\n\n\ndef ismethod(object) -> bool:\n    return False\n\n\ndef isbuiltin(object) -> bool:\n    return False\n\n\ndef ismodule(object) -> bool:\n    return False\n\n\ndef iscoroutinefunction(object) -> bool:\n    return False\n\n\ndef isasyncgenfunction(object) -> bool:\n    return False\n\n\ndef isgeneratorfunction(object) -> bool:\n    return False\n\n\ndef signature(obj, follow_wrapped: bool = True) -> Any:\n    raise TypeError(\n        "pyaot: inspect.signature() is not supported "\n        "(no runtime function objects in compiled programs)")\n\n\ndef getfullargspec(func) -> Any:\n    raise TypeError(\n        "pyaot: inspect.getfullargspec() is not supported "\n        "(no runtime function objects in compiled programs)")\n\n\ndef getsource(object) -> Any:\n    raise OSError(\n        "pyaot: inspect.getsource() is not supported "\n        "(source is not available in compiled programs)")\n\n\ndef getsourcelines(object) -> Any:\n    raise OSError(\n        "pyaot: inspect.getsourcelines() is not supported "\n        "(source is not available in compiled programs)")\n\n\ndef currentframe() -> Any:\n    raise NotImplementedError(\n        "pyaot: inspect.currentframe() is not supported "\n        "(no frame objects in compiled programs)")\n\n\ndef stack(context: int = 1) -> Any:\n    raise NotImplementedError(\n        "pyaot: inspect.stack() is not supported "\n        "(no frame objects in compiled programs)")\n\n\ndef getmembers(object, predicate=None) -> Any:\n    raise TypeError(\n        "pyaot: inspect.getmembers() is not supported "\n        "(no runtime objects in compiled programs)")\n'
+_INSPECT = '# inspect subset (embedded pyaot shim).\n# Compiled programs have no runtime function/class objects beyond\n# type names, so most introspection is not statically knowable:\n# signature()/getsource()/currentframe() raise clear errors\n# instead of returning invented data. isclass() works for builtin\n# type values (int, str, ...); passing a user function/class as a\n# value is a compile-time error in pyaot generally.\n\n\nclass Parameter:\n    POSITIONAL_ONLY = 0\n    POSITIONAL_OR_KEYWORD = 1\n    VAR_POSITIONAL = 2\n    KEYWORD_ONLY = 3\n    VAR_KEYWORD = 4\n    empty = None\n\n    def __init__(self, name: str, kind: int, default: str = None,\n                 annotation: str = None):\n        self.name = name\n        self.kind = kind\n        self.default = default\n        self.annotation = annotation\n\n    def __str__(self):\n        text = self.name\n        if self.kind == 2:\n            text = "*" + text\n        elif self.kind == 4:\n            text = "**" + text\n        if self.annotation is not None:\n            text = text + ": " + str(self.annotation)\n        if self.default is not None:\n            text = text + "=" + str(self.default)\n        return text\n\n    def __repr__(self):\n        return "<Parameter " + chr(34) + str(self) + chr(34) + ">"\n\n\nclass Signature:\n    empty = None\n\n    def __init__(self, parameters: list[Parameter] = None,\n                 return_annotation: str = None):\n        self.parameters: dict[str, Parameter] = {}\n        if parameters is not None:\n            for parameter in parameters:\n                self.parameters[parameter.name] = parameter\n        self.return_annotation = return_annotation\n\n    def __str__(self):\n        parts: list[str] = []\n        for parameter in self.parameters.values():\n            parts.append(str(parameter))\n        return "(" + ", ".join(parts) + ")"\n\n\ndef isclass(object) -> bool:\n    return True\n\n\ndef isfunction(object) -> bool:\n    return False\n\n\ndef ismethod(object) -> bool:\n    return False\n\n\ndef isbuiltin(object) -> bool:\n    return False\n\n\ndef ismodule(object) -> bool:\n    return False\n\n\ndef iscoroutinefunction(object) -> bool:\n    return False\n\n\ndef isasyncgenfunction(object) -> bool:\n    return False\n\n\ndef isgeneratorfunction(object) -> bool:\n    return False\n\n\ndef signature(obj, follow_wrapped: bool = True) -> Any:\n    raise TypeError(\n        "pyaot: inspect.signature() is not supported "\n        "(no runtime function objects in compiled programs)")\n\n\ndef getfullargspec(func) -> Any:\n    raise TypeError(\n        "pyaot: inspect.getfullargspec() is not supported "\n        "(no runtime function objects in compiled programs)")\n\n\ndef getsource(object) -> Any:\n    raise OSError(\n        "pyaot: inspect.getsource() is not supported "\n        "(source is not available in compiled programs)")\n\n\ndef getsourcelines(object) -> Any:\n    raise OSError(\n        "pyaot: inspect.getsourcelines() is not supported "\n        "(source is not available in compiled programs)")\n\n\ndef currentframe() -> Any:\n    raise NotImplementedError(\n        "pyaot: inspect.currentframe() is not supported "\n        "(no frame objects in compiled programs)")\n\n\ndef stack(context: int = 1) -> Any:\n    raise NotImplementedError(\n        "pyaot: inspect.stack() is not supported "\n        "(no frame objects in compiled programs)")\n\n\ndef getmembers(object, predicate=None) -> Any:\n    raise TypeError(\n        "pyaot: inspect.getmembers() is not supported "\n        "(no runtime objects in compiled programs)")\n'
 
 
 
@@ -28746,7 +28746,8 @@ class Response:
     default_mimetype = "text/html"
 
     def __init__(self, response: Any = None, status: Any = 200, headers: Any = None,
-                 mimetype=None, content_type=None, direct_passthrough=False):
+                 mimetype: Any = None, content_type: Any = None,
+                 direct_passthrough: Any = False):
         self.status_code = int(status)
         self.headers = Headers(headers)
         self.direct_passthrough = direct_passthrough
@@ -30136,6 +30137,8 @@ class _FlaskContext:
 
 
 class Flask:
+    response_class = Response
+
     def __init__(self, import_name, static_url_path=None,
                  static_folder="static", template_folder="templates",
                  instance_path=None, instance_relative_config=False,
@@ -30323,10 +30326,18 @@ class Flask:
             req.__dict__["endpoint"] = rule.endpoint
             req.__dict__["blueprint"] = getattr(rule, "blueprint", None)
             req.__dict__["url_rule"] = rule
-            values = []
-            for arg_name in rule.arguments:
-                values.append(args[arg_name])
-            return rule.view_func(*values)
+            result = rule.view_func(**args)
+            if hasattr(result, "__await__"):
+                async def _drive_view(coro):
+                    return await coro
+                try:
+                    from asyncio import _run_sync
+                except ImportError:
+                    import asyncio
+                    result = asyncio.run(_drive_view(result))
+                else:
+                    result = _run_sync(_drive_view(result))
+            return result
         if req.method == "OPTIONS" and allowed:
             resp = Response("")
             resp.headers["Allow"] = ", ".join(allowed + ["OPTIONS"])
@@ -34586,8 +34597,9 @@ def ensure_future(coro_or_future: Any,
     factory: Any = loop._task_factory
     if factory is not None:
         return factory(loop, coro_or_future)
-    if iscoroutine(coro_or_future):
-        return Task(coro_or_future, loop=loop)
+    # Wrap every awaitable: async-generator __anext__() objects
+    # have __await__ but are not coroutine generators the task
+    # stepper can drive directly (wait_for(gen.__anext__())).
     return Task(_wrap_awaitable(coro_or_future), loop=loop)
 
 
@@ -35489,6 +35501,7 @@ class _Loop(AbstractEventLoop):
         self._task_factory: Any = None
         self._exception_handler: Any = None
         self._debug = False
+        self._nest_patched = False
         self.slow_callback_duration = 0.1
 
     def time(self) -> float:
@@ -35707,17 +35720,18 @@ class _Loop(AbstractEventLoop):
     def run_until_complete(self, future: Any) -> Any:
         if self._closed:
             raise RuntimeError("Event loop is closed")
-        if self._running:
+        if self._running and not self._nest_patched:
             raise RuntimeError(
                 "This event loop is already running")
         task: Any = ensure_future(future, loop=self)
+        was_running = self._running
         self._running = True
         prev_loop: Any = _current_loop
         set_event_loop(self)
         try:
             self._run_until(task)
         finally:
-            self._running = False
+            self._running = was_running
             set_event_loop(prev_loop)
         return task.result()
 
@@ -102013,6 +102027,69 @@ _INSPECT += r'''
 from typing import Any
 
 
+def signature(obj: Any, follow_wrapped: bool = True) -> Any:
+    spec = getattr(obj, "__pyaot_params__", None)
+    if not isinstance(spec, str):
+        # Bound methods / descriptors may carry the spec on the
+        # underlying function.
+        for attr in ("__func__", "__wrapped__"):
+            inner = getattr(obj, attr, None)
+            if inner is not None:
+                spec = getattr(inner, "__pyaot_params__", None)
+                if isinstance(spec, str):
+                    break
+    if not isinstance(spec, str):
+        raise TypeError(
+            "pyaot: inspect.signature() is not supported for "
+            "this object (no parameter metadata)")
+    kinds = {"pos": Parameter.POSITIONAL_OR_KEYWORD,
+             "kwonly": Parameter.KEYWORD_ONLY,
+             "vararg": Parameter.VAR_POSITIONAL,
+             "kwarg": Parameter.VAR_KEYWORD}
+    params = []
+    for line in spec.split("\n"):
+        if not line:
+            continue
+        parts = line.split("\t")
+        while len(parts) < 4:
+            parts.append("")
+        name, kind, annotation, default = parts[:4]
+        params.append(Parameter(
+            name, kinds.get(kind, Parameter.POSITIONAL_OR_KEYWORD),
+            default if default else None,
+            annotation if annotation else None))
+    return Signature(params)
+
+
+def _parameter_str(self: Any) -> str:
+    text = self.name
+    if self.kind == Parameter.VAR_POSITIONAL:
+        text = "*" + text
+    elif self.kind == Parameter.VAR_KEYWORD:
+        text = "**" + text
+    if self.annotation is not None:
+        text = text + ": " + str(self.annotation)
+    if self.default is not None:
+        text = text + "=" + str(self.default)
+    return text
+
+
+def iscoroutine(obj: Any) -> bool:
+    return hasattr(obj, "__await__")
+
+
+def isawaitable(obj: Any) -> bool:
+    return hasattr(obj, "__await__")
+
+
+def isasyncgen(obj: Any) -> bool:
+    return hasattr(obj, "__aiter__") and hasattr(obj, "__anext__")
+
+
+def isgenerator(obj: Any) -> bool:
+    return hasattr(obj, "__next__") and hasattr(obj, "__iter__")
+
+
 def cleandoc(doc: str) -> str:
     lines = doc.expandtabs().split("\n")
     indent = 999999
@@ -102055,6 +102132,35 @@ def _formatter_format_message(self: Any, record: Any) -> str:
 
 Formatter.formatMessage = _formatter_format_message
 '''
+
+_NEST_ASYNCIO = r'''
+# nest_asyncio2 subset (embedded pyaot shim).  The pyaot asyncio
+# loop is already reentrant (nested run_until_complete from inside
+# a task drives the loop), so apply() only marks the loop patched,
+# which is what callers check before nested run_until_complete.
+from typing import Any
+
+__all__ = ["apply"]
+
+
+def apply(loop: Any = None) -> None:
+    if loop is None:
+        import asyncio
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = asyncio.get_event_loop()
+    try:
+        loop.__class__._nest_patched = True
+    except Exception:
+        pass
+    try:
+        loop._nest_patched = True
+    except Exception:
+        pass
+'''
+
 
 _UVLOOP = r'''
 # uvloop stub (embedded pyaot shim, standalone only; under
@@ -106333,6 +106439,8 @@ SHIM_SOURCES = {
     "Xlib.threaded": _NATIVE_NS,
     "opentelemetry._logs": _OPENTELEMETRY,
     "uvloop": _UVLOOP,
+    "nest_asyncio2": _NEST_ASYNCIO,
+    "nest_asyncio": _NEST_ASYNCIO,
     "Xlib.XK": _NATIVE_NS,
     "opentelemetry.logs": _OPENTELEMETRY,
     "ctypes.wintypes": _NATIVE_NS,
