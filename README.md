@@ -6,6 +6,57 @@ The compiler itself is written in Python using only the standard library
 (`ast`); there are no third-party dependencies. The compiled program does
 not need a Python interpreter.
 
+## Why pyaot
+
+Ship a Python project as **one native executable** — no interpreter, no
+virtualenv, no `pip install` on the target machine. pyaot infers types,
+generates C11, and lets your system C compiler do the optimizing. The
+result starts like a native program because it is one.
+
+Proven on a real, large project — [gpt4free](https://github.com/xtekky/gpt4free)
+(g4f), an LLM provider aggregator with an OpenAI-compatible API and a web
+GUI:
+
+| | CPython + g4f[slim] | pyaot native |
+|---|---|---|
+| Runtime needed | Python interpreter + venv + packages | libc/libm only |
+| g4f source compiling standalone | — | **264/264 files, 0 fail** |
+| g4f[slim] dependency files compiling | — | **647/843** (fastapi 54/54, aiohttp 53/54, curl_cffi 28/28) |
+| API binary | — | 37.4 MB ELF PIE, no libpython |
+| Startup to first `GET /v1/models` | interpreter + import stack | **1.07 s**, 194 models, HTTP 200 |
+| RSS after serving | — | ~115 MB |
+| Chat completions + streaming SSE | 200 | 200, same content/usage/`[DONE]` |
+| Architectures | wherever Python runs | amd64 + arm64 CLI+GUI builds (arm64 qemu-verified) |
+| Test suite | — | 329 tests, CPython-diffed |
+
+Large programs stay buildable: at ≥8 MB of generated C, pyaot splits the
+output into translation units and compiles them in parallel (the full g4f
+API graph — 89 MB of C — builds in 14 TUs at ~2.9 GB peak RSS where
+single-TU gcc OOMs in a 6 GB cell).
+
+### Quickstart
+
+```sh
+git clone https://github.com/hlohaus/pyaot
+cd pyaot
+python3 -m pyaot examples/fibonacci.py -o fibonacci
+./fibonacci            # native executable, no Python needed to run it
+
+# your project:
+python3 -m pyaot path/to/main.py -o myapp
+./myapp --help
+```
+
+### Honest limits
+
+pyaot compiles a large subset of Python, not all of it. Code outside the
+subset gets a clear, line-numbered compile error instead of a silent
+miscompile. Native-extension packages are covered by shims for the APIs
+real projects use (documented per shim below); where a shim cannot be
+sound, it raises `NotImplementedError` rather than faking behavior.
+Compiling is not the same as every optional code path working — the
+recounts and validation results below state exactly what was measured.
+
 ## Requirements
 
 - **Compiler:** Python >= 3.10 (uses `ast.Match*` node types;
