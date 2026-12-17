@@ -7391,6 +7391,8 @@ static PYAOT_UNUSED const char *py_any_type_name(PyAny *a) {
         return a->i == 2 ? "async_generator" :
                a->i == 3 ? "coroutine" :
                a->i == 1 ? "generator" : "list_iterator";
+    case PY_ANY_FILE:
+        return a->i ? "BufferedReader" : "TextIOWrapper";
     case PY_ANY_FUNCTION: return "function";
     case PY_ANY_STATICMETHOD: return "staticmethod";
     case PY_ANY_BOUND_BUILTIN: case PY_ANY_BOUND_METHOD:
@@ -7518,8 +7520,10 @@ static PYAOT_UNUSED PyAny *py_any_from_slot_desc(ListEntry e,
         if (e.p) r->p = e.p;
     } else if (py_any_desc_is(d, "any")) r = py_any_or_none((PyAny *)e.p);
     else if (py_any_desc_is(d, "typeobj")) {
-        r = e.s ? py_any_new(PY_ANY_TYPEOBJ) : py_any_none();
-        if (e.s) r->s = e.s;
+        /* cls (classmethod) is a class-name string; resolve to the
+           class object so issubclass(cls, Base) and attribute
+           access on cls work (builtin names fall back to typeobj). */
+        r = e.s ? py_any_classobj_by_name(e.s) : py_any_none();
     } else if (py_any_desc_is(d, "generator") ||
                py_any_desc_is(d, "async_generator") ||
                py_any_desc_is(d, "coroutine") ||
@@ -7847,6 +7851,28 @@ static PYAOT_UNUSED void py_any_to_slot_desc(PyAny *a, const char **desc,
                     py_any_setattr(inst, "_data", data);
                     out->p = inst->p;
                     wrapped = 1;
+                }
+            }
+            if (!wrapped && a->tag == PY_ANY_CLASSOBJ
+                    && py_any_new_instance_hook) {
+                /* A class object passed where an instance of a
+                   base class is annotated (provider classes are
+                   used duck-typed as instances in g4f): materialize
+                   a dummy instance of that class; attribute access
+                   falls back to class vars/methods by tid.  Only
+                   when the class is in the descriptor's allowed
+                   tids (the annotated class or a subclass). */
+                const char *tp = d + 6;
+                int ok = 0;
+                while (*tp && *tp != ':') {
+                    long long v = strtoll(tp, (char **)&tp, 10);
+                    if (v == a->i) ok = 1;
+                    if (*tp == ',') tp++;
+                }
+                if (ok) {
+                    PyAny *inst =
+                        py_any_new_instance_hook((int)a->i);
+                    if (inst) { out->p = inst->p; wrapped = 1; }
                 }
             }
             if (!wrapped) py_any_check_fail(a, "instance");
@@ -9631,6 +9657,22 @@ static PYAOT_UNUSED List *py_any_iter_list(PyAny *a) {
         }
         return r;
     }
+    case PY_ANY_FILE: {
+        FILE *file = (FILE *)a->p;
+        char *line = NULL;
+        size_t cap = 0;
+        ssize_t n;
+        while (file && (n = getline(&line, &cap, file)) >= 0) {
+            if (a->i) {
+                py_list_append_p(r, py_any_bytesval(
+                    py_bytes_new((unsigned char *)line, n, 0), 0));
+            } else {
+                py_list_append_p(r, py_any_strval(py_strdup(line)));
+            }
+        }
+        free(line);
+        return r;
+    }
     case PY_ANY_FOREIGN:
         if (py_any_foreign_iter_hook) return py_any_foreign_iter_hook(a);
         break;
@@ -9887,6 +9929,10 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
                 strcmp(name, "truncate") == 0 ||
                 strcmp(name, "fileno") == 0 ||
                 strcmp(name, "isatty") == 0 ||
+                strcmp(name, "__enter__") == 0 ||
+                strcmp(name, "__exit__") == 0 ||
+                strcmp(name, "__iter__") == 0 ||
+                strcmp(name, "__next__") == 0 ||
                 strcmp(name, "close") == 0)
             return py_any_bound_builtin(a, name);
         if (strcmp(name, "closed") == 0)
@@ -10019,13 +10065,38 @@ static PYAOT_UNUSED PyAny *py_any_getattr_opt(PyAny *a, const char *name,
             }
         }
         break;
-    case PY_ANY_GEN:
-        if (py_any_name_in(name, (const char *const []){
-                "__next__", "send", "throw", "close", "__iter__",
-                "__await__", "__aiter__", "__anext__", "asend", "athrow",
-                "aclose", NULL}))
+    case PY_ANY_GEN: {
+        /* Protocol attributes depend on the PyGen kind, exactly
+           as in CPython: an async generator has no __await__
+           (so asyncio.iscoroutine(agen) is False and
+           to_sync_generator-style dispatch iterates it instead
+           of awaiting it), a coroutine has no
+           __aiter__/__anext__, a plain generator/iterator has
+           neither.  Kinds: 1 generator, 2 async generator,
+           3 coroutine, 4 awaitable step (__anext__ result /
+           sleep), other kinds are plain iterators. */
+        int gen_kind = a->p ? ((PyGen *)a->p)->kind : 0;
+        const char *const *gen_attrs;
+        static const char *const gen_attrs_1[] = {
+            "__next__", "send", "throw", "close", "__iter__", NULL};
+        static const char *const gen_attrs_2[] = {
+            "__aiter__", "__anext__", "asend", "athrow", "aclose",
+            NULL};
+        static const char *const gen_attrs_3[] = {
+            "__await__", "send", "throw", "close", NULL};
+        static const char *const gen_attrs_4[] = {
+            "__await__", "__next__", "send", "throw", "close",
+            "__iter__", NULL};
+        static const char *const gen_attrs_iter[] = {
+            "__next__", "close", "__iter__", NULL};
+        gen_attrs = gen_kind == 1 ? gen_attrs_1 :
+                    gen_kind == 2 ? gen_attrs_2 :
+                    gen_kind == 3 ? gen_attrs_3 :
+                    gen_kind == 4 ? gen_attrs_4 : gen_attrs_iter;
+        if (py_any_name_in(name, gen_attrs))
             return py_any_bound_builtin(a, name);
         break;
+    }
     case PY_ANY_EXC:
         if (strcmp(name, "__class__") == 0)
             return py_any_typeobjval(py_strdup(a->s));
@@ -10449,6 +10520,31 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_method(PyAny *recv,
     }
     if (recv->tag == PY_ANY_FILE) {
         FILE *file = (FILE *)recv->p;
+        if (strcmp(name, "__enter__") == 0 ||
+                strcmp(name, "__iter__") == 0)
+            return recv;
+        if (strcmp(name, "__exit__") == 0) {
+            if (file && file != stdout && file != stderr &&
+                    file != stdin)
+                fclose(file);
+            return py_any_bool(0);
+        }
+        if (strcmp(name, "__next__") == 0) {
+            char *line = NULL;
+            size_t cap = 0;
+            ssize_t n = file ? getline(&line, &cap, file) : -1;
+            if (n < 0) {
+                free(line);
+                py_die_stop(py_entry_none());
+            }
+            if (recv->i) {
+                PyBytes *b = py_bytes_new(
+                    (unsigned char *)line, n, 0);
+                free(line);
+                return py_any_bytesval(b, 0);
+            }
+            return py_any_strval(line);
+        }
         if (strcmp(name, "write") == 0) {
             if (nargs != 1) py_die("TypeError: write() takes one argument");
             PyAny *value = py_any_or_none(py_any_arg(args, 0));
@@ -13571,6 +13667,8 @@ static ListEntry py_any_iter_next_cb(void *obj) {
 static PYAOT_UNUSED PyGen *py_any_iter_gen(PyAny *a) {
     a = py_any_or_none(a);
     if (a->tag == PY_ANY_GEN) return (PyGen *)a->p;
+    if (a->tag == PY_ANY_FILE)
+        return py_callback_iter_new(a, py_any_iter_next_cb, NULL);
     if (a->tag == PY_ANY_CLASS) {
         int found = 0;
         PyAny *it = py_any_getattr_opt(a, "__iter__", &found);
@@ -13607,7 +13705,7 @@ static PYAOT_UNUSED PyGen *py_any_iter_gen(PyAny *a) {
 }
 static PYAOT_UNUSED PyAny *py_any_iter(PyAny *a) {
     a = py_any_or_none(a);
-    if (a->tag == PY_ANY_GEN) return a;
+    if (a->tag == PY_ANY_GEN || a->tag == PY_ANY_FILE) return a;
     if (a->tag == PY_ANY_CLASS) {
         int found = 0;
         PyAny *it = py_any_getattr_opt(a, "__iter__", &found);
@@ -36079,6 +36177,35 @@ def __eq__(self, other):
         # One walk serves the three scans below (the tree does not change
         # between them).
         nodes = list(_ast_walk(node))
+        # Duck-typed annotated param: body isinstance-checks it
+        # against an incompatible builtin (model: str but
+        # isinstance(model, dict) branch) -- the annotation is a
+        # lie at runtime, widen to Any so dict values convert.
+        _builtin_ann = {"dict": "dict", "list": "list", "set": "set",
+                        "tuple": "tuple", "str": "str", "bytes": "bytes",
+                        "bytearray": "bytearray", "int": "int",
+                        "float": "float", "bool": "bool"}
+        for sub in nodes:
+            if isinstance(sub, ast.Call) and \
+                    isinstance(sub.func, ast.Name) and \
+                    sub.func.id == "isinstance" and len(sub.args) == 2 \
+                    and isinstance(sub.args[0], ast.Name):
+                _pname = sub.args[0].id
+                if _pname not in fn.pinned_params:
+                    continue
+                _ann = fn.param_types.get(_pname, "")
+                _names = []
+                _t = sub.args[1]
+                if isinstance(_t, ast.Name):
+                    _names = [_t.id]
+                elif isinstance(_t, ast.Tuple):
+                    _names = [e.id for e in _t.elts
+                              if isinstance(e, ast.Name)]
+                for _bn in _names:
+                    _base = _builtin_ann.get(_bn)
+                    if _base and not _ann.startswith(_base):
+                        fn.pinned_params.discard(_pname)
+                        fn.param_types[_pname] = "any"
         for sub in nodes:
             if isinstance(sub, ast.Global):
                 fn.declared_globals.update(sub.names)
@@ -36440,6 +36567,27 @@ def __eq__(self, other):
                         method.return_type = base_method.return_type
                         method.value_return_type = base_method.return_type
                         self.changed = True
+                    elif base_method.return_type not in ("unknown", "void") \
+                            and method.return_type not in ("unknown", "void") \
+                            and base_method.return_type != method.return_type:
+                        # Override returns an incompatible type
+                        # (Api._format_json -> dict, Backend override
+                        # -> str): dispatch through the base must
+                        # carry both, so widen both to the promoted
+                        # type (Any) instead of reinterpreting the
+                        # override's value as the base type.
+                        merged = self.promote_type(
+                            base_method.return_type, method.return_type)
+                        if merged is None:
+                            merged = "any"
+                        if merged != base_method.return_type:
+                            base_method.return_type = merged
+                            base_method.value_return_type = merged
+                            self.changed = True
+                        if merged != method.return_type:
+                            method.return_type = merged
+                            method.value_return_type = merged
+                            self.changed = True
             for module in self.module_order:
                 self.infer_stmts(module.tree.body, Scope(module))
             for fn in self.all_functions():
@@ -39163,17 +39311,73 @@ def __eq__(self, other):
                             kwarg_entries.append((key, v_node))
                         else:
                             pass
-                    if leftover_values and fn.kwarg:
+                    if leftover_values:
                         leftover = ast.copy_location(ast.Dict(
                             keys=leftover_keys,
                             values=leftover_values), node)
-                        if kwarg_starred is not None:
+                        # **{**kwargs, "model": x}: named parameters
+                        # not bound by a literal key still bind from
+                        # the merged mapping (CPython semantics);
+                        # only the rest lands in **kwargs.
+                        import copy as _copy
+                        for param in params + list(fn.kwonly):
+                            if param in assigned:
+                                continue
+                            sub = ast.copy_location(ast.Subscript(
+                                value=_copy.deepcopy(leftover),
+                                slice=ast.Constant(value=param),
+                                ctx=ast.Load()), node)
+                            if param in fn.defaults:
+                                sub = ast.copy_location(ast.IfExp(
+                                    test=ast.Compare(
+                                        left=ast.Constant(
+                                            value=param),
+                                        ops=[ast.In()],
+                                        comparators=[
+                                            _copy.deepcopy(
+                                                leftover)]),
+                                    body=sub,
+                                    orelse=_copy.deepcopy(
+                                        fn.defaults[param])), node)
+                            assigned[param] = _splat(sub, param)
+                        if fn.kwarg:
+                            named = tuple(params + list(fn.kwonly))
+                            leftover = ast.copy_location(
+                                ast.DictComp(
+                                    key=ast.Name(
+                                        id="_pyaot_k",
+                                        ctx=ast.Load()),
+                                    value=ast.Subscript(
+                                        value=_copy.deepcopy(
+                                            leftover),
+                                        slice=ast.Name(
+                                            id="_pyaot_k",
+                                            ctx=ast.Load()),
+                                        ctx=ast.Load()),
+                                    generators=[ast.comprehension(
+                                        target=ast.Name(
+                                            id="_pyaot_k",
+                                            ctx=ast.Store()),
+                                        iter=_copy.deepcopy(
+                                            leftover),
+                                        ifs=[ast.Compare(
+                                            left=ast.Name(
+                                                id="_pyaot_k",
+                                                ctx=ast.Load()),
+                                            ops=[ast.NotIn()],
+                                            comparators=[ast.Tuple(
+                                                elts=[ast.Constant(
+                                                          value=n)
+                                                      for n in named],
+                                                ctx=ast.Load())])],
+                                        is_async=0)]), node)
+                        if fn.kwarg and kwarg_starred is not None:
                             kwarg_starred = ast.copy_location(
                                 ast.Dict(
                                     keys=[None, None],
                                     values=[kwarg_starred, leftover]),
                                 node)
-                        else:
+                        elif fn.kwarg:
                             kwarg_starred = leftover
                 elif fn.kwarg:
                     # Named parameters still bind from **kwargs
@@ -44489,18 +44693,25 @@ class CodeGenerator:
                         continue
                     seen.add(mname)
                     if m.is_static:
+                        _fv = self.function_any_code(
+                            m, f"anytramp_method_{m.c_name}", mname)
                         L.append(
                             f"        if (strcmp(_name, "
                             f"{c_escape(mname)}) == 0) return "
-                            f"py_any_function((void *)"
-                            f"anytramp_method_{m.c_name}, "
-                            f"{c_escape(mname)});")
+                            f"{_fv};")
                     else:
+                        _spec, _mk = self._function_params_spec(m)
+                        _spec = "\n".join(_spec.split("\n")[1:])
+                        _bv = (f"py_any_bound_method(_obj, "
+                               f"{c_escape(mname)})")
+                        if _spec:
+                            _bv = (f"py_any_attrs_set({_bv}, "
+                                   f"\"__pyaot_params__\", "
+                                   f"py_any_strval({c_escape(_spec)}))")
                         L.append(
                             f"        if (strcmp(_name, "
                             f"{c_escape(mname)}) == 0) return "
-                            f"py_any_bound_method(_obj, "
-                            f"{c_escape(mname)});")
+                            f"{_bv};")
             # Callable instance (closure endpoint): expose the
             # __call__ parameter metadata so FastAPI-style
             # injection can parse params from the instance.
@@ -44996,6 +45207,15 @@ class CodeGenerator:
                                 _mn)
                         elif _m.is_classmethod:
                             _mv = None
+                            _spec, _mk = self._function_params_spec(_m)
+                            _spec = "\n".join(_spec.split("\n")[1:])
+                            _bv = ("py_any_bound_method(_dummy, "
+                                   f"{c_escape(_mn)})")
+                            if _spec:
+                                _bv = (f"py_any_attrs_set({_bv}, "
+                                       f"\"__pyaot_params__\", "
+                                       f"py_any_strval("
+                                       f"{c_escape(_spec)}))")
                             _dict_parts.append(
                                 "{ struct "
                                 f"{info.struct_name} *_dummy = "
@@ -45005,8 +45225,7 @@ class CodeGenerator:
                                 f"_dummy->_tid = {info.tid}; "
                                 "py_any_setitem(_d, "
                                 f"py_any_strval({c_escape(_mn)}), "
-                                "py_any_bound_method(_dummy, "
-                                f"{c_escape(_mn)})); }}")
+                                f"{_bv}); }}")
                             continue
                         else:
                             _mv = self.function_any_code(
@@ -45091,6 +45310,17 @@ class CodeGenerator:
                                     f"{c_escape(mname)}) == 0) "
                                     f"return {_fv};")
                             else:
+                                _spec, _mk = \
+                                    self._function_params_spec(impl)
+                                _spec = "\n".join(
+                                    _spec.split("\n")[1:])
+                                _bv = (f"py_any_bound_method(_dummy, "
+                                       f"{c_escape(mname)})")
+                                if _spec:
+                                    _bv = (f"py_any_attrs_set({_bv}, "
+                                           f"\"__pyaot_params__\", "
+                                           f"py_any_strval("
+                                           f"{c_escape(_spec)}))")
                                 L.append(
                                     f"        if (strcmp(_name, "
                                     f"{c_escape(mname)}) == 0) {{ "
@@ -45100,8 +45330,7 @@ class CodeGenerator:
                                     f"sizeof(struct "
                                     f"{info.struct_name})); "
                                     f"_dummy->_tid = {info.tid}; "
-                                    f"return py_any_bound_method("
-                                    f"_dummy, {c_escape(mname)}); }}")
+                                    f"return {_bv}; }}")
                 L.append("        break; }")
             L.append("    default: break;")
             L.append("    }")
@@ -45736,14 +45965,17 @@ class CodeGenerator:
         if method.is_classmethod:
             params.append("char *v_cls")
         params += [
-            f"{c_type(method.param_types[p])} v_{p}" for p in method.all_params[1:]]
+            f"{c_type(method.param_types[p])} v_{p}"
+            for p in (method.all_params if method.is_static
+                      else method.all_params[1:])]
         return (f"static PYAOT_UNUSED {c_type(method.return_type)} "
                 f"dispatch_{info.module.prefix}_{info.name}_{name}"
                 f"({', '.join(params)})")
 
     def dispatch_args(self, method, impl, self_arg):
         rest = impl.all_params if impl.is_static else impl.all_params[1:]
-        method_params = method.all_params[1:]
+        method_params = method.all_params if method.is_static \
+            else method.all_params[1:]
         args = list(self_arg)
         for i, q in enumerate(rest):
             if q in method_params:
@@ -45887,7 +46119,8 @@ class CodeGenerator:
     def super_dispatch_signature(self, after, attr, method):
         params = ["void *v_self", "char *v_cls"]
         params += [f"{c_type(method.param_types[p])} v_{p}"
-                   for p in method.all_params[1:]]
+                   for p in (method.all_params if method.is_static
+                             else method.all_params[1:])]
         return (f"static PYAOT_UNUSED {c_type(method.return_type)} "
                 f"{self.super_dispatch_name(after, attr, method)}"
                 f"({', '.join(params)})")
@@ -52734,10 +52967,10 @@ class CodeGenerator:
                     if _owner is None and _desc is None:
                         if _m is not None and not _m.is_property:
                             if _m.is_static:
-                                return (f"py_any_function((void *)"
-                                        f"anytramp_method_{_m.c_name}, "
-                                        f"{c_escape(node.attr)})",
-                                        "any")
+                                return (self.function_any_code(
+                                    _m,
+                                    f"anytramp_method_{_m.c_name}",
+                                    node.attr), "any")
                             # unbound function value
                             return (f"py_any_getattr(py_any_classobj("
                                     f"{_info.tid}, "
@@ -52800,10 +53033,10 @@ class CodeGenerator:
                                          node.attr) is None:
                     obj_code, _ = self.gen_expr(node.value, scope)
                     if _m.is_static:
-                        return (f"((void)({obj_code}), "
-                                f"py_any_function((void *)"
-                                f"anytramp_method_{_m.c_name}, "
-                                f"{c_escape(node.attr)}))"), "any"
+                        _fv = self.function_any_code(
+                            _m, f"anytramp_method_{_m.c_name}",
+                            node.attr)
+                        return (f"((void)({obj_code}), {_fv})"), "any"
                     # instance attribute may shadow the method
                     return (f"py_dyn_getattr_obj((void *)({obj_code}), "
                             f"{c_escape(node.attr)})"), "any"
@@ -52982,12 +53215,12 @@ class CodeGenerator:
                                             f"{self.cast(_v, 'any', _vt)} "
                                             f": {code}; }})")
                                 return code, owner.class_vars[node.attr]
-                            if getattr(c, "uses_dyn_type", False):
-                                return (f"py_any_getattr("
-                                        f"py_any_classobj_by_name("
-                                        f"v_{node.value.id}), "
-                                        f"{c_escape(node.attr)})"), "any"
-                            return "py_any_none()", "any"
+                            # cls.method / cls.attr on the actual
+                            # subclass: resolve by class name.
+                            return (f"py_any_getattr("
+                                    f"py_any_classobj_by_name("
+                                    f"v_{node.value.id}), "
+                                    f"{c_escape(node.attr)})"), "any"
                     # Captured cls (closure cell) or other typeobj
                     # value: resolve the class by its stored name.
                     return (f"py_any_getattr("
@@ -58185,7 +58418,8 @@ class CodeGenerator:
             if method.is_static and not class_arg and self_node is not None:
                 pass  # self still evaluated for side effects below
             call_args = [f"(void *)({self_code})", cls_code] + \
-                self.build_call_codes(method, node, scope, skip_self=True)
+                self.build_call_codes(method, node, scope,
+                                      skip_self=not method.is_static)
             # Register dispatch in case the pre-scan missed this call
             # (e.g. synthesized code); generate() already ran its scan
             # before functions, so only pre-scanned keys are emitted.
