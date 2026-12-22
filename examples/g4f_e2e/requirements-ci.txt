@@ -24,3 +24,5 @@ a2wsgi
 python-dotenv
 ddgs
 pystray
+primp
+pydantic
