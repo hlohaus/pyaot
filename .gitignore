@@ -1,2 +1,6 @@
 __pycache__/
 *.pyc
+browser-marker.txt
+fake-browser.sh
+exitmod.py
+main.c
