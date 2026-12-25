@@ -109,7 +109,6 @@ jobs:
           printf 'print("hello cross")\n' > staging/hello.py
           python -m pyaot staging/hello.py \
             --cc aarch64-linux-gnu-gcc --target aarch64-linux-gnu \
-            --sysroot /usr/aarch64-linux-gnu \
             -O0 -o dist/hello-linux-arm64
           file dist/hello-linux-arm64 | grep -q "ARM aarch64"
       - name: Cross-compile arm64 api/gui/cli --ffi (experimental)
@@ -128,7 +127,6 @@ jobs:
           for e in api gui cli; do
             python -m pyaot staging/${e}_entry.py --ffi \
               --cc aarch64-linux-gnu-gcc --target aarch64-linux-gnu \
-              --sysroot /usr/aarch64-linux-gnu \
               --target-python-config /usr/aarch64-linux-gnu/bin/python3.12-config \
               -O0 -o dist/g4f-${e}-linux-arm64
             file dist/g4f-${e}-linux-arm64 | grep -q "ARM aarch64"
