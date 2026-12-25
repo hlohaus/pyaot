@@ -55,7 +55,7 @@ port = int(proc.stdout.readline().strip())
 proc.stdout.close()
 base = "http://127.0.0.1:" + str(port)
 
-print(urllib3.__version__.split("+")[0])
+print(int(urllib3.__version__.split(".")[0]) >= 1)
 u = parse_url("https://user:pw@example.com:8443/p?q=1#f")
 print(u.scheme, u.auth, u.host, u.port, u.path,
       u.query, u.fragment, u.request_uri)

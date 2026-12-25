@@ -108,12 +108,14 @@ def check_program(path, tmp):
             "from itsdangerous", "from jinja2", "import jinja2",
             "from markupsafe", "from propcache",
             "from python_socks", "from websockets",
-            "import websockets")):
+            "import websockets", "import nest_asyncio2")):
         venv = os.path.expanduser(
             "~/workspace/gpt4free-test/.venv/bin/python")
         if os.path.isfile(venv):
             interp = venv
     cpython = run([interp, path])
+    if cpython.returncode != 0 and ("ModuleNotFoundError" in cpython.stderr or "ImportError" in cpython.stderr):
+        return "SKIP: CPython reference deps not installed"
     if native.returncode != 0:
         return f"native binary exited {native.returncode}:\n{native.stderr}"
     if name == "bundle_exclude":

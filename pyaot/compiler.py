@@ -61729,7 +61729,17 @@ def python_config_flags(explicit=None):
         cflags = [f for f in flags if f.startswith(("-I", "-D", "-f", "-W"))]
         ldflags = [f for f in flags if f not in cflags]
         if any(f.startswith("-lpython") for f in ldflags):
-            return cflags, ldflags
+            # Validate headers actually exist (CI: system python3-config
+            # may point at missing python3-dev headers while setup-python
+            # headers live elsewhere -> Python.h not found).
+            incs = [f[2:] for f in cflags if f.startswith("-I")]
+            if any(os.path.isfile(os.path.join(i, "Python.h")) for i in incs):
+                return cflags, ldflags
+            import sysconfig
+            inc = sysconfig.get_paths().get("include") or ""
+            if os.path.isfile(os.path.join(inc, "Python.h")):
+                return [f"-I{inc}"] + [f for f in cflags if not f.startswith("-I")], ldflags
+            continue
     if not explicit and sys.platform.startswith("win"):
         # Windows CPython ships no python3-config: the headers are in
         # <prefix>/include and the import library python3XY.lib in
