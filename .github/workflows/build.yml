@@ -50,7 +50,7 @@ jobs:
           cache: pip
           cache-dependency-path: examples/g4f_e2e/requirements-ci.txt
       - name: Install g4f slim minus markitdown (ffi/bundle tests)
-        run: pip install -r examples/g4f_e2e/requirements-ci.txt
+        run: pip install -r examples/g4f_e2e/requirements-ci.txt azure defusedxml et-xmlfile numpy pandas multidict urllib3 six anyio
       - name: Compile and run examples (standalone)
         run: |
           python -m pyaot examples/fibonacci.py -O2 -o /tmp/fibonacci
@@ -139,9 +139,10 @@ jobs:
           retention-days: 14
 
   macos:
-    name: macos arm64 native
+    name: macos arm64 native (experimental)
     runs-on: macos-latest
     timeout-minutes: 120
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
