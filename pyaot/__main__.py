@@ -56,6 +56,13 @@ def main(argv=None):
                              "dependencies) instead of only those "
                              "providing the program's foreign imports; "
                              "implies --bundle and --ffi")
+    parser.add_argument("--lenient", action="store_true",
+                        help="standalone builds: compile what pyaot "
+                             "supports and stub the rest -- imports "
+                             "that are neither local nor shimmed, and "
+                             "functions pyaot cannot compile, raise "
+                             "NotImplementedError when used (decisions "
+                             "cached in ~/.cache/pyaot/lenient.json)")
     parser.add_argument("--static-python", action="store_true",
                         help="link libpython statically and embed "
                              "the standard library in the bundle "
@@ -135,8 +142,8 @@ def main(argv=None):
                         help="disable TU splitting")
     parser.add_argument("--tu-jobs", type=int, default=None,
                         help="parallel cc jobs for TU splitting "
-                             "(default: min(4, cpu count), "
-                             "PYAOT_TU_JOBS env)")
+                             "(default: one per CPU, bounded by available "
+                             "memory at ~1.5 GB per job; PYAOT_TU_JOBS env)")
     args = parser.parse_args(argv)
     if args.bundle_sourceless:
         os.environ["PYAOT_BUNDLE_SOURCELESS"] = "1"
@@ -182,7 +189,8 @@ def main(argv=None):
                      static_python=args.static_python,
                      prewarm_code=prewarm_code,
                      ffi_only=args.ffi_only,
-                     split_tu=args.split_tu, tu_jobs=args.tu_jobs)
+                     split_tu=args.split_tu, tu_jobs=args.tu_jobs,
+                     lenient=args.lenient)
     except CompileError as e:
         print(f"pyaot: error: {getattr(e, 'filename', None) or args.input}:{e}",
               file=sys.stderr)
