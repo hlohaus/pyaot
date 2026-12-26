@@ -274,7 +274,8 @@ SHIM_FUNCS = {
     "_pyaot_random": {"seed", "random", "randint", "uniform",
                       "choice", "randrange", "shuffle",
                       "getrandbits", "choices", "sample"},
-    "uuid": {"uuid4", "UUID", "getnode"},
+    "uuid": {"uuid1", "uuid3", "uuid4", "uuid5", "UUID", "getnode",
+             "_generate_time_safe"},
     "sys": {"exit", "exc_info", "_getframe", "getrecursionlimit",
             "setrecursionlimit", "getsizeof", "__excepthook__",
             "excepthook", "getprofile", "setprofile",
@@ -328,6 +329,16 @@ SHIM_CONSTS = {
             "stdout": ("file", "stdout"),
             "stderr": ("file", "stderr"),
             "stdin": ("file", "stdin")},
+    "uuid": {
+        "NAMESPACE_DNS": ("any", 'py_uuid_new(py_any_strval('
+                          '"6ba7b810-9dad-11d1-80b4-00c04fd430c8"))'),
+        "NAMESPACE_URL": ("any", 'py_uuid_new(py_any_strval('
+                          '"6ba7b811-9dad-11d1-80b4-00c04fd430c8"))'),
+        "NAMESPACE_OID": ("any", 'py_uuid_new(py_any_strval('
+                          '"6ba7b812-9dad-11d1-80b4-00c04fd430c8"))'),
+        "NAMESPACE_X500": ("any", 'py_uuid_new(py_any_strval('
+                           '"6ba7b814-9dad-11d1-80b4-00c04fd430c8"))'),
+        "_has_uuid_generate_time_safe": ("bool", "1")},
 }
 SHIM_SUBMODULES = {"os": {"path": "os.path"},
                   "json": {"decoder": "json.decoder",
@@ -11629,6 +11640,15 @@ static PYAOT_UNUSED PyAny *py_any_call_typeobj(const char *name,
     py_die(msg);
     return NULL;
 }
+static PYAOT_UNUSED char *py_uuid4_str(void);
+static PYAOT_UNUSED long long py_uuid_getnode(void);
+static PYAOT_UNUSED PyAny *py_uuid_new(PyAny *v);
+static PYAOT_UNUSED PyAny *py_uuid_new_kw(const char *kw, PyAny *v);
+static PYAOT_UNUSED PyAny *py_uuid1(long long node, int has_node,
+                                    long long clock_seq, int has_seq);
+static PYAOT_UNUSED PyAny *py_uuid35(PyAny *ns, const char *name,
+                                     int version);
+static PYAOT_UNUSED PyAny *py_uuid_generate_time_safe(void);
 static PYAOT_UNUSED PyAny *py_any_call_builtin_fn(const char *name, List *args, Dict *kwargs);
 static PYAOT_UNUSED PyAny *py_json_parse_any(char *text);
 static PYAOT_UNUSED char *py_any_json_encode(PyAny *a, int ensure,
@@ -13952,6 +13972,66 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_fn(const char *name,
                    a0->tag == PY_ANY_BYTEARRAY)
                 ? py_bytes_decode_utf8((PyBytes *)a0->p, "strict")
                 : py_any_to_slot(a0, "str").s);
+    if (strncmp(name, "__pyaot_uuid_", 13) == 0) {
+        const char *fn = name + 13;
+        if (strcmp(fn, "uuid4") == 0)
+            return py_any_strval(py_uuid4_str());
+        if (strcmp(fn, "getnode") == 0)
+            return py_any_int(py_uuid_getnode());
+        if (strcmp(fn, "_generate_time_safe") == 0)
+            return py_uuid_generate_time_safe();
+        if (strcmp(fn, "UUID") == 0) {
+            if (kwargs) {
+                const char *keys[] = {"hex", "bytes", "bytes_le",
+                                      "int", NULL};
+                for (int i = 0; keys[i]; i++) {
+                    PyAny *v = (PyAny *)py_dict_get_sp(kwargs,
+                                                       keys[i]);
+                    if (v) return py_uuid_new_kw(keys[i], v);
+                }
+            }
+            return py_uuid_new(a0 ? a0 : py_any_none());
+        }
+        if (strcmp(fn, "uuid1") == 0) {
+            long long node = 0, seq = 0;
+            int has_node = 0, has_seq = 0;
+            if (nargs > 0 && a0->tag != PY_ANY_NONE) {
+                node = py_any_to_slot(a0, "int").i; has_node = 1;
+            }
+            if (nargs > 1) {
+                PyAny *a1 = py_any_or_none(
+                    (PyAny *)args->data[1].p);
+                if (a1->tag != PY_ANY_NONE) {
+                    seq = py_any_to_slot(a1, "int").i; has_seq = 1;
+                }
+            }
+            if (kwargs) {
+                PyAny *v;
+                if ((v = (PyAny *)py_dict_get_sp(kwargs, "node"))
+                        && v->tag != PY_ANY_NONE) {
+                    node = py_any_to_slot(v, "int").i; has_node = 1;
+                }
+                if ((v = (PyAny *)py_dict_get_sp(kwargs,
+                                                 "clock_seq"))
+                        && v->tag != PY_ANY_NONE) {
+                    seq = py_any_to_slot(v, "int").i; has_seq = 1;
+                }
+            }
+            return py_uuid1(node, has_node, seq, has_seq);
+        }
+        if (strcmp(fn, "uuid3") == 0 || strcmp(fn, "uuid5") == 0) {
+            PyAny *a1 = nargs > 1 ? py_any_or_none(
+                (PyAny *)args->data[1].p) : py_any_none();
+            const char *nm = a1->tag == PY_ANY_STR ? a1->s
+                : a1->tag == PY_ANY_BYTES
+                ? py_bytes_decode_utf8((PyBytes *)a1->p, "strict")
+                : "";
+            return py_uuid35(a0 ? a0 : py_any_none(), nm,
+                             fn[4] == '3' ? 3 : 5);
+        }
+        py_die("TypeError: uuid function value not supported "
+               "in pyaot Any");
+    }
     if (strncmp(name, "__pyaot_math_", 13) == 0) {
         const char *fn = name + 13;
         double x = a0 && a0->tag == PY_ANY_FLOAT ? a0->f
@@ -18681,7 +18761,7 @@ static PYAOT_UNUSED char *py_uuid4_str(void) {
              b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
     return out;
 }
-static PYAOT_UNUSED long long py_uuid_getnode(void) {
+static PYAOT_UNUSED long long py_uuid_getnode_uncached(void) {
     /* MAC address from /sys/class/net, else a random 48-bit
        value with the multicast bit set (CPython fallback). */
     DIR *dir = opendir("/sys/class/net");
@@ -18726,6 +18806,22 @@ static PYAOT_UNUSED long long py_uuid_getnode(void) {
     long long node = 0;
     for (int i = 0; i < 6; i++) node = (node << 8) | b[i];
     return node | (1LL << 40);
+}
+static long long py_uuid_node_cache = -1;
+static PYAOT_UNUSED long long py_uuid_getnode(void) {
+    /* CPython caches getnode() in _node; the random fallback
+       must be stable within the process or uuid1() node fields
+       and repeated getnode() calls disagree. */
+    long long node =
+        __atomic_load_n(&py_uuid_node_cache, __ATOMIC_SEQ_CST);
+    if (node >= 0) return node;
+    long long fresh = py_uuid_getnode_uncached();
+    long long expected = -1;
+    if (__atomic_compare_exchange_n(&py_uuid_node_cache, &expected,
+                                    fresh, 0, __ATOMIC_SEQ_CST,
+                                    __ATOMIC_SEQ_CST))
+        return fresh;
+    return expected;
 }
 static PYAOT_UNUSED PyAny *py_uuid_from_hex(const char *hex32) {
     char *out = (char *)malloc(37);
@@ -18800,6 +18896,97 @@ static PYAOT_UNUSED PyAny *py_uuid_new_kw(const char *kw, PyAny *v) {
     }
     py_die("TypeError: UUID() got an unexpected keyword argument");
     return NULL;
+}
+static PYAOT_UNUSED PyAny *py_uuid35(PyAny *ns, const char *name,
+                                     int version);
+/* Thread-safe uuid1: monotonic 100ns timestamp claimed with an
+   atomic CAS loop, so concurrent threads (and the GIL-less
+   paths) can never receive the same timestamp; clock_seq is a
+   per-process random 14-bit value unless given. */
+static unsigned long long py_uuid_last_ts = 0;
+static long long py_uuid_clock_seq = -1;
+static PYAOT_UNUSED void py_uuid1_bytes(unsigned char b[16],
+                                        long long node, int has_node,
+                                        long long clock_seq,
+                                        int has_seq) {
+    unsigned long long ts = (unsigned long long)(py_clock_ns(0) / 100)
+        + 0x01b21dd213814000ULL;
+    for (;;) {
+        unsigned long long last =
+            __atomic_load_n(&py_uuid_last_ts, __ATOMIC_SEQ_CST);
+        unsigned long long want = ts > last ? ts : last + 1;
+        if (__atomic_compare_exchange_n(&py_uuid_last_ts, &last,
+                                        want, 0, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_SEQ_CST)) {
+            ts = want;
+            break;
+        }
+    }
+    if (!has_seq) {
+        long long seq =
+            __atomic_load_n(&py_uuid_clock_seq, __ATOMIC_SEQ_CST);
+        if (seq < 0) {
+            unsigned char rb[2];
+            long long fresh = py_read_urandom(rb, sizeof rb)
+                ? ((rb[0] << 8) | rb[1]) & 0x3fff
+                : (long long)(ts & 0x3fff);
+            long long expected = -1;
+            if (__atomic_compare_exchange_n(&py_uuid_clock_seq,
+                                            &expected, fresh, 0,
+                                            __ATOMIC_SEQ_CST,
+                                            __ATOMIC_SEQ_CST))
+                seq = fresh;
+            else
+                seq = expected;
+        }
+        clock_seq = seq;
+    }
+    if (!has_node) node = py_uuid_getnode();
+    unsigned long long time_low = ts & 0xffffffffULL;
+    unsigned long long time_mid = (ts >> 32) & 0xffffULL;
+    unsigned long long time_hi = (ts >> 48) & 0x0fffULL;
+    b[0] = (unsigned char)(time_low >> 24);
+    b[1] = (unsigned char)(time_low >> 16);
+    b[2] = (unsigned char)(time_low >> 8);
+    b[3] = (unsigned char)time_low;
+    b[4] = (unsigned char)(time_mid >> 8);
+    b[5] = (unsigned char)time_mid;
+    b[6] = (unsigned char)(0x10 | (time_hi >> 8));
+    b[7] = (unsigned char)time_hi;
+    b[8] = (unsigned char)(0x80 | ((clock_seq >> 8) & 0x3f));
+    b[9] = (unsigned char)(clock_seq & 0xff);
+    for (int i = 0; i < 6; i++)
+        b[10 + i] = (unsigned char)((node >> (40 - 8 * i)) & 0xff);
+}
+static PYAOT_UNUSED PyAny *py_uuid_from_bytes16(
+        const unsigned char b[16]) {
+    static const char *hd = "0123456789abcdef";
+    char hex[33];
+    for (int i = 0; i < 16; i++) {
+        hex[2*i] = hd[(b[i] >> 4) & 15];
+        hex[2*i+1] = hd[b[i] & 15];
+    }
+    hex[32] = '\0';
+    return py_uuid_from_hex(hex);
+}
+static PYAOT_UNUSED PyAny *py_uuid1(long long node, int has_node,
+                                    long long clock_seq, int has_seq) {
+    unsigned char b[16];
+    py_uuid1_bytes(b, node, has_node, clock_seq, has_seq);
+    return py_uuid_from_bytes16(b);
+}
+/* CPython _uuid.generate_time_safe(): (16 bytes, SafeUUID int).
+   Ours is always callable and thread-safe (atomic timestamp),
+   unlike CPython builds without the _uuid extension where
+   uuid._generate_time_safe is None. */
+static PYAOT_UNUSED PyAny *py_uuid_generate_time_safe(void) {
+    unsigned char b[16];
+    py_uuid1_bytes(b, 0, 0, 0, 0);
+    List *out = py_list_new();
+    py_list_append_p(out, py_any_bytesval(
+        py_bytes_new(b, 16, 0), 0));
+    py_list_append_p(out, py_any_int(0));  /* SafeUUID.safe */
+    return py_any_container(PY_ANY_TUPLE, out, NULL);
 }
 /* base64: bytes in/out (b64decode also accepts str) */
 static PYAOT_UNUSED char *py_b64encode_str(const char *s, int urlsafe) {
@@ -22840,6 +23027,35 @@ static PYAOT_UNUSED PyBytes *py_hash_digest_bytes(PyHash *hs) {
     int n = py_hash_digestsize(hs->algo);
     return py_bytes_new(digest, n, 0);
 }
+/* uuid3 (MD5) / uuid5 (SHA-1) over namespace bytes + name. */
+static PYAOT_UNUSED PyAny *py_uuid35(PyAny *ns, const char *name,
+                                     int version) {
+    PyAny *u = py_uuid_new(ns);
+    unsigned char nb[16];
+    int j = 0;
+    for (int i = 0; u->s[i] && j < 16; i++) {
+        if (u->s[i] == '-') continue;
+        int hi = u->s[i] >= '0' && u->s[i] <= '9' ? u->s[i] - '0'
+               : u->s[i] >= 'a' && u->s[i] <= 'f' ? u->s[i] - 'a' + 10
+               : u->s[i] - 'A' + 10;
+        int lo = u->s[i+1] >= '0' && u->s[i+1] <= '9'
+               ? u->s[i+1] - '0'
+               : u->s[i+1] >= 'a' && u->s[i+1] <= 'f'
+               ? u->s[i+1] - 'a' + 10 : u->s[i+1] - 'A' + 10;
+        nb[j++] = (unsigned char)((hi << 4) | lo);
+        i++;
+    }
+    PyHash *hs = py_hash_new(version == 3 ? 0 : 1, NULL);
+    py_hash_update(hs, py_bytes_new(nb, 16, 0));
+    /* name is a native str: embedded NUL is C0 80, encode it */
+    py_hash_update(hs, py_str_encode_utf8(name ? name : ""));
+    PyBytes *digest = py_hash_digest_bytes(hs);
+    unsigned char b[16];
+    memcpy(b, digest->data, 16);
+    b[6] = (unsigned char)((b[6] & 0x0f) | (version << 4));
+    b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);
+    return py_uuid_from_bytes16(b);
+}
 static PYAOT_UNUSED PyHash *py_hash_copy(PyHash *hs) {
     PyHash *out = (PyHash *)malloc(sizeof(PyHash));
     if (!out) py_die("MemoryError");
@@ -24388,7 +24604,17 @@ static PYAOT_UNUSED PyObject *pyffi_from_bool(int v) {
 }
 static PYAOT_UNUSED PyObject *pyffi_from_str(const char *s) {
     if (!s) return Py_None;
-    return pyffi_check(PyUnicode_FromString(s));
+    /* Native str stores an embedded NUL as C0 80 (overlong UTF-8);
+       PyUnicode_FromString would reject it (UnicodeDecodeError
+       byte 0xc0 -- e.g. argparse's _NONE sentinel compared via
+       Any under --ffi, breaking the g4f CLI smoke).  Decode with
+       an explicit length after mapping C0 80 back to 0. */
+    if (!strstr(s, "\xc0\x80"))
+        return pyffi_check(PyUnicode_FromString(s));
+    PyBytes *b = py_str_encode_utf8(s);
+    PyObject *r = PyUnicode_DecodeUTF8((const char *)b->data,
+                                       (Py_ssize_t)b->len, NULL);
+    return pyffi_check(r);
 }
 static PYAOT_UNUSED PyObject *pyffi_from_bytes(PyBytes *b, int mutable_) {
     if (!b) return Py_None;
@@ -24441,9 +24667,22 @@ static PYAOT_UNUSED char *pyffi_to_str(PyObject *o) {
         py_die(py_str_concat(
             "TypeError: expected str from foreign value, got ", tn));
     }
-    const char *u = PyUnicode_AsUTF8(o);
+    Py_ssize_t n = 0;
+    const char *u = PyUnicode_AsUTF8AndSize(o, &n);
     if (!u) pyffi_die_exc();
-    return py_strdup(u);
+    /* Embedded NUL -> C0 80 native encoding (py_strdup would
+       truncate at the NUL). */
+    long long nul = 0;
+    for (Py_ssize_t i = 0; i < n; i++) nul += u[i] == 0;
+    char *out = (char *)malloc((size_t)(n + nul) + 1);
+    if (!out) py_die("MemoryError");
+    long long o2 = 0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        if (u[i] == 0) { out[o2++] = (char)0xC0; out[o2++] = (char)0x80; }
+        else out[o2++] = u[i];
+    }
+    out[o2] = '\0';
+    return out;
 }
 static PYAOT_UNUSED PyBytes *pyffi_to_bytes(PyObject *o, int mutable_) {
     if (!o || o == Py_None) return NULL;
@@ -41302,6 +41541,20 @@ def __eq__(self, other):
                 for kw in node.keywords:
                     self.expr_type(kw.value, scope)
                 return "any"
+            if name == "uuid1":
+                for a in node.args:
+                    self.expr_type(a, scope)
+                for kw in node.keywords:
+                    self.expr_type(kw.value, scope)
+                return "any"
+            if name in ("uuid3", "uuid5"):
+                self._shim_arg_types(mod, name, node, scope, 2, 2,
+                                     None)
+                return "any"
+            if name == "_generate_time_safe":
+                self._shim_arg_types(mod, name, node, scope, 0, 0,
+                                     None)
+                return "any"
             self._shim_arg_types(mod, name, node, scope, 0, 0, None)
             return "int" if name == "getnode" else "str"
         if mod == "sys":
@@ -48060,6 +48313,15 @@ class CodeGenerator:
                         f"{c_escape(fn_name)}, (void *)"
                         "py_any_builtin_fn("
                         f"{c_escape('__pyaot_json_' + fn_name)}));")
+            if name == "uuid":
+                for fn_name in ("uuid1", "uuid3", "uuid4", "uuid5",
+                                "UUID", "getnode",
+                                "_generate_time_safe"):
+                    lines.append(
+                        "        py_dict_set_sp(_d, "
+                        f"{c_escape(fn_name)}, (void *)"
+                        "py_any_builtin_fn("
+                        f"{c_escape('__pyaot_uuid_' + fn_name)}));")
             if name == "math":
                 for fn_name in sorted(math_fns):
                     lines.append(
@@ -54158,6 +54420,11 @@ class CodeGenerator:
                     return (f"py_any_builtin_fn("
                             f"{c_escape('__pyaot_json_' + name)})"
                             ), "any"
+                if mod == "uuid" and name in SHIM_FUNCS.get(mod,
+                                                            set()):
+                    return (f"py_any_builtin_fn("
+                            f"{c_escape('__pyaot_uuid_' + name)})"
+                            ), "any"
                 if name in SHIM_FUNCS.get(mod, set()):
                     return (f"py_any_function((void *)"
                             f"py_any_identity_tramp, "
@@ -55584,6 +55851,11 @@ class CodeGenerator:
                     if dep_name == "math" and orig in MATH_FUNCS:
                         return (f"py_any_builtin_fn("
                                 f"{c_escape('__pyaot_math_' + orig)})"
+                                ), "any"
+                    if dep_name == "uuid" and orig in \
+                            SHIM_FUNCS.get("uuid", set()):
+                        return (f"py_any_builtin_fn("
+                                f"{c_escape('__pyaot_uuid_' + orig)})"
                                 ), "any"
                     if dep_name not in c.modules:
                         # Shim / unavailable synthetic bind: the
@@ -58928,6 +59200,39 @@ class CodeGenerator:
                 return "py_uuid_new(py_any_none())", "any"
             if name == "getnode":
                 return "py_uuid_getnode()", "int"
+            if name == "_generate_time_safe":
+                return "py_uuid_generate_time_safe()", "any"
+            if name == "uuid1":
+                node_code, has_node = "0", "0"
+                seq_code, has_seq = "0", "0"
+                if len(node.args) > 0:
+                    c0, t0 = codes[0], types[0]
+                    if t0 != "none":
+                        node_code = self.cast(c0, t0, "int")
+                        has_node = "1"
+                if len(node.args) > 1:
+                    c1, t1 = codes[1], types[1]
+                    if t1 != "none":
+                        seq_code = self.cast(c1, t1, "int")
+                        has_seq = "1"
+                for kw in node.keywords:
+                    ck, tk = self.gen_expr(kw.value, scope)
+                    if tk == "none":
+                        continue
+                    if kw.arg == "node":
+                        node_code = self.cast(ck, tk, "int")
+                        has_node = "1"
+                    elif kw.arg == "clock_seq":
+                        seq_code = self.cast(ck, tk, "int")
+                        has_seq = "1"
+                return (f"py_uuid1({node_code}, {has_node}, "
+                        f"{seq_code}, {has_seq})"), "any"
+            if name in ("uuid3", "uuid5"):
+                ns_code, ns_t = codes[0], types[0]
+                nm_code, nm_t = codes[1], types[1]
+                return (f"py_uuid35({self.cast(ns_code, ns_t, 'any')}, "
+                        f"{self.cast(nm_code, nm_t, 'str')}, "
+                        f"{3 if name == 'uuid3' else 5})"), "any"
             return "py_uuid4_str()", "str"
         if mod == "sys":
             if name == "exc_info":
