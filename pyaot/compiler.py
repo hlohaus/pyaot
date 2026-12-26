@@ -13421,6 +13421,26 @@ static pthread_mutex_t py_threads_mu = PTHREAD_MUTEX_INITIALIZER;
 static long long py_thread_next_ident = 1000003;
 static pthread_t py_main_tid;
 static long long py_thread_stack_size = 0;
+/* After fork() only the calling thread survives, but the
+   recursive GIL mutex is still owned by the parent's tid:
+   unlock-by-non-owner is a no-op and the next restore locks
+   forever (child hung in accept/recv GIL restore).  Reinstate
+   the GIL owned by this thread at the inherited depth, and
+   reset the thread registry (other threads do not exist). */
+static PYAOT_UNUSED void py_fork_child_reset(void) {
+    int depth = py_gil_depth;
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&py_gil, &attr);
+    pthread_mutexattr_destroy(&attr);
+    py_gil_depth = 0;
+    for (int i = 0; i < depth; i++) py_gil_acquire();
+    pthread_mutex_init(&py_threads_mu, NULL);
+    py_threads = NULL;
+    py_main_tid = pthread_self();
+    py_thread_ident_tls = 0;
+}
 static PyThreadRec *py_thread_find(long long ident) {
     for (PyThreadRec *r = py_threads; r; r = r->next)
         if (r->ident == ident) return r;
@@ -14914,7 +14934,10 @@ static PYAOT_UNUSED long long py_os_fork(void) {
     py_atfork_run(py_atfork_before, 1);
     pid_t pid = fork();
     if (pid < 0) py_os_error2("");
-    if (pid == 0) py_atfork_run(py_atfork_child, 0);
+    if (pid == 0) {
+        py_fork_child_reset();
+        py_atfork_run(py_atfork_child, 0);
+    }
     else py_atfork_run(py_atfork_parent, 0);
     return (long long)pid;
 }
