@@ -9545,6 +9545,7 @@ class HTTPResponse:
         self._length: Any = None
         self._chunked = False
         self._chunk_left = 0
+        self._chunk_end = False
         self._body: Any = b""
         self._body_read = False
         self.will_close = True
@@ -9607,7 +9608,49 @@ class HTTPResponse:
     def info(self) -> Any:
         return self.headers
 
+    def read1(self, n: Any = -1) -> bytes:
+        """What is available of the body (at least one byte, at most n);
+        empty at its end."""
+        limit = 65536 if n is None or n < 0 else int(n)
+        if self._chunk_end:
+            self._chunk_end = False
+            self._readline()
+        if self._chunked:
+            if self._chunk_left == 0:
+                line = self._readline().strip()
+                if not line:
+                    return b""
+                size = int(line.split(b";")[0], 16)
+                if size == 0:
+                    while True:
+                        trailer = self._readline()
+                        if trailer in (b"\r\n", b"\n", b""):
+                            break
+                    self._chunked = False
+                    self._length = 0
+                    return b""
+                self._chunk_left = size
+            limit = min(limit, self._chunk_left)
+        elif self._length is not None:
+            limit = min(limit, self._length)
+        if limit <= 0:
+            return b""
+        if hasattr(self._fp, "read1"):
+            data = self._fp.read1(limit)
+        else:
+            data = self._fp.read(limit)
+        if self._chunked:
+            self._chunk_left -= len(data)
+            # The line end after the chunk may arrive later.
+            self._chunk_end = self._chunk_left == 0
+        elif self._length is not None:
+            self._length -= len(data)
+        return data
+
     def _read_chunked(self, amount: int) -> bytes:
+        if self._chunk_end:
+            self._chunk_end = False
+            self._readline()
         chunks: Any = []
         remaining = amount
         while remaining > 0:
@@ -21114,6 +21157,32 @@ class Raw:
         self.url = url
         self.history: list[Any] = []
         self.cookies: list[Any] = []
+        self.stream: Any = None
+
+
+class BodyStream:
+    """The body of a response that is still being received."""
+
+    def __init__(self, conn: Any, resp: Any):
+        self._conn: Any = conn
+        self._resp: Any = resp
+        self.incomplete = False
+
+    def read_any(self) -> bytes:
+        if self._resp is None:
+            return b""
+        data: bytes = self._resp.read1(65536)
+        if not data:
+            self.incomplete = bool(self._resp._chunked) or \
+                bool(self._resp._length)
+            self.close()
+        return data
+
+    def close(self) -> None:
+        if self._resp is not None:
+            self._resp.close()
+            self._conn.close()
+            self._resp = None
 
 
 def _parse_set_cookies(headers: Any, jar: list) -> None:
@@ -21166,7 +21235,10 @@ def fetch(method: str, url: str, headers: Any = None,
           body: Any = None, timeout: Any = None,
           allow_redirects: bool = True, max_redirects: int = 30,
           proxy: Any = None, cookies: Any = None,
-          verify: Any = True, ssl_context: Any = None) -> Any:
+          verify: Any = True, ssl_context: Any = None,
+          wrap: Any = None) -> Any:
+    # wrap(socket, timeout) -> a socket to talk through; the body is then
+    # not read here but left to Raw.stream.
     jar: list[Any] = []
     if cookies:
         if hasattr(cookies, "items"):
@@ -21264,27 +21336,40 @@ def fetch(method: str, url: str, headers: Any = None,
         else:
             conn = http.client.HTTPConnection(
                 connect_host, connect_port, timeout=timeout)
+        stream: Any = None
         try:
+            if wrap is not None:
+                conn.connect()
+                conn.sock = wrap(conn.sock, timeout)
             conn.request(current_method, request_target,
                          body=current_body,
                          headers=dict(hdrs.items()))
             resp = conn.getresponse()
-            data = resp.read()
             resp_headers = CIMultiDict(resp.getheaders())
             status = int(resp.status)
             reason = str(resp.reason)
+            follow = allow_redirects and status in (
+                301, 302, 303, 307, 308) and \
+                resp_headers.get("Location")
+            if wrap is not None and not follow and \
+                    not resp_headers.get("Content-Encoding"):
+                data = b""
+                stream = BodyStream(conn, resp)
+            else:
+                data = resp.read()
         except ssl.SSLError as exc:
             raise TlsError(str(exc))
         except TimeoutError as exc:
             raise TimeoutErr(str(exc))
         except OSError as exc:
             message = str(exc)
-            if "Errno 11" in message or "Errno 110" in message or \
+            if "Errno 11]" in message or "Errno 110" in message or \
                     "timed out" in message.lower():
                 raise TimeoutErr(message)
             raise ConnError(message)
         finally:
-            conn.close()
+            if stream is None:
+                conn.close()
         encoding = resp_headers.get("Content-Encoding")
         if encoding and "gzip" in str(encoding).lower() and data:
             try:
@@ -21292,6 +21377,7 @@ def fetch(method: str, url: str, headers: Any = None,
             except Exception:
                 pass
         raw = Raw(status, reason, resp_headers, data, current_url)
+        raw.stream = stream
         jar = _parse_set_cookies(resp_headers, jar)
         location = resp_headers.get("Location")
         if allow_redirects and location and status in (
@@ -21326,10 +21412,9 @@ _AIOHTTP = r'''
 # ClientError hierarchy, WSMsgType.
 # Limits: https:// works via the ssl shim (ssl=/ssl_context=
 # on TCPConnector or per-request; ssl=False disables verify);
-# bodies are
-# fully buffered before the response is returned (streaming
-# iterates the buffer, not the socket); requests run
-# synchronously inside the coroutine (no concurrent I/O);
+# only connecting and sending block the event loop: waiting for
+# the response suspends the task, and bodies are read from the
+# socket as they arrive (compressed ones are buffered);
 # ws_connect raises ClientError (no WebSocket client);
 # aiohttp.web is a stub (server side not implemented).
 import json
@@ -21337,6 +21422,7 @@ import urllib.parse
 from typing import Any
 
 import _pyaot_httpcore as _core
+from asyncio import _suspend_fd
 
 __version__ = "3.0-pyaot"
 
@@ -21563,12 +21649,118 @@ class FormData:
                 "multipart/form-data; boundary=" + boundary)
 
 
+class _TaskSocket:
+    """A connected socket (plain or TLS) and its buffered reader.
+
+    Waiting for data suspends only the current task."""
+
+    def __init__(self, sock: Any, timeout: Any):
+        self._sock: Any = sock
+        self._fd = int(sock.fileno())
+        self._timeout: Any = timeout
+        self._buffer: bytes = b""
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def sendall(self, data: Any) -> None:
+        self._sock.sendall(data)
+
+    def makefile(self, mode: str = "rb", *args: Any) -> Any:
+        return self
+
+    def _receive(self) -> bytes:
+        # At least one TLS record: what stays decrypted inside the TLS
+        # layer would not make the socket readable again.
+        _suspend_fd(self._fd, True, self._timeout)
+        data: bytes = self._sock.recv(65536)
+        return data
+
+    def readline(self, limit: int = -1) -> bytes:
+        end = self._buffer.find(b"\n")
+        while end < 0:
+            data = self._receive()
+            if not data:
+                end = len(self._buffer) - 1
+                break
+            start = len(self._buffer)
+            self._buffer += data
+            end = self._buffer.find(b"\n", start)
+        line = self._buffer[:end + 1]
+        self._buffer = self._buffer[end + 1:]
+        return line
+
+    def read1(self, n: int = -1) -> bytes:
+        data = self._buffer
+        self._buffer = b""
+        if not data:
+            data = self._receive()
+        if n >= 0 and len(data) > n:
+            self._buffer = data[n:]
+            data = data[:n]
+        return data
+
+    def read(self, n: int = -1) -> bytes:
+        parts: list[bytes] = []
+        size = 0
+        while n < 0 or size < n:
+            data = self.read1(-1 if n < 0 else n - size)
+            if not data:
+                break
+            parts.append(data)
+            size += len(data)
+        return b"".join(parts)
+
+    def close(self) -> None:
+        self._sock.close()
+
+
 class StreamReader:
-    def __init__(self, data: bytes = b""):
-        self._data = data
+    def __init__(self, data: bytes = b"", source: Any = None):
+        self._data: bytes = data
         self._pos = 0
+        self._source: Any = source
+
+    async def _more(self) -> bool:
+        """Receive more of the body; False at its end."""
+        source: Any = self._source
+        if source is None:
+            return False
+        try:
+            chunk: bytes = source.read_any()
+        except TimeoutError as exc:
+            source.close()
+            self._source = None
+            raise ServerTimeoutError(str(exc))
+        except OSError as exc:
+            source.close()
+            self._source = None
+            raise ClientPayloadError(str(exc))
+        if not chunk:
+            self._source = None
+            if source.incomplete:
+                raise ClientPayloadError(
+                    "Response payload is not completed")
+            return False
+        self._data = self._data[self._pos:] + chunk
+        self._pos = 0
+        return True
+
+    async def _all(self) -> None:
+        parts: list[bytes] = []
+        more = True
+        while more:
+            parts.append(self._data[self._pos:])
+            self._data = b""
+            self._pos = 0
+            more = await self._more()
+        self._data = b"".join(parts)
 
     async def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            await self._all()
+        elif self._pos >= len(self._data):
+            await self._more()
         if n is None or n < 0:
             chunk = self._data[self._pos:]
             self._pos = len(self._data)
@@ -21578,9 +21770,11 @@ class StreamReader:
         return chunk
 
     async def readline(self) -> bytes:
+        end = self._data.find(b"\n", self._pos)
+        while end < 0 and await self._more():
+            end = self._data.find(b"\n", self._pos)
         if self._pos >= len(self._data):
             return b""
-        end = self._data.find(b"\n", self._pos)
         if end < 0:
             end = len(self._data)
         else:
@@ -21590,21 +21784,27 @@ class StreamReader:
         return chunk
 
     async def readany(self) -> bytes:
-        return await self.read()
+        if self._pos >= len(self._data):
+            await self._more()
+        chunk = self._data[self._pos:]
+        self._pos = len(self._data)
+        return chunk
 
     def at_eof(self) -> bool:
-        return self._pos >= len(self._data)
+        return self._pos >= len(self._data) and self._source is None
 
     async def iter_any(self) -> Any:
-        while self._pos < len(self._data):
-            chunk = self._data[self._pos:self._pos + 65536]
-            self._pos += len(chunk)
+        while True:
+            chunk = await self.readany()
+            if not chunk:
+                break
             yield chunk
 
     async def iter_chunked(self, n: int) -> Any:
-        while self._pos < len(self._data):
-            chunk = self._data[self._pos:self._pos + n]
-            self._pos += len(chunk)
+        while True:
+            chunk = await self.read(n)
+            if not chunk:
+                break
             yield chunk
 
     async def _lines(self) -> Any:
@@ -21635,8 +21835,9 @@ class ClientResponse:
                         for pair in raw.cookies}
         self.history = [ClientResponse(item)
                         for item in raw.history]
-        self.content = StreamReader(raw.body)
-        self._body = raw.body
+        self._stream: Any = raw.stream
+        self.content = StreamReader(raw.body, raw.stream)
+        self._body: Any = None if raw.stream is not None else raw.body
         self._closed = False
 
     @property
@@ -21665,12 +21866,15 @@ class ClientResponse:
         return int(value)
 
     async def read(self) -> bytes:
+        if self._body is None:
+            self._body = await self.content.read()
         return self._body
 
     async def text(self, encoding: Any = None,
                    errors: str = "strict") -> str:
         enc = encoding or self.charset or "utf-8"
-        return self._body.decode(str(enc), errors)
+        body: bytes = await self.read()
+        return body.decode(str(enc), errors)
 
     async def json(self, encoding: Any = None,
                    loads: Any = None,
@@ -21696,10 +21900,13 @@ class ClientResponse:
                 headers=self.headers, history=self.history)
 
     def release(self) -> None:
-        self._closed = True
+        self.close()
 
     def close(self) -> None:
         self._closed = True
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
 
     @property
     def closed(self) -> bool:
@@ -21755,8 +21962,9 @@ class _TraceSignal:
 class _TraceParams:
     def __init__(self, method: Any = None, url: Any = None,
                  headers: Any = None, response: Any = None,
-                 exception: Any = None):
+                 exception: Any = None, chunk: Any = None):
         self.method = method
+        self.chunk: Any = chunk
         self.url = url
         self.headers = headers
         self.response = response
@@ -21771,6 +21979,10 @@ class TraceConfig:
     def __init__(self, *args: Any, **kwargs: Any):
         self.on_request_start = _TraceSignal()
         self.on_request_end = _TraceSignal()
+        self.on_request_headers_sent = _TraceSignal()
+        self.on_request_chunk_sent = _TraceSignal()
+        self.on_connection_queued_start = _TraceSignal()
+        self.on_connection_queued_end = _TraceSignal()
         self.on_request_exception = _TraceSignal()
         self.on_response_chunk_received = _TraceSignal()
         self.on_request_redirect = _TraceSignal()
@@ -21807,6 +22019,7 @@ class ClientSession:
                 self._cookies[str(key)] = str(value)
         self._timeout = timeout
         self._connector = connector
+        self._connector_owner = connector_owner
         self._cookie_jar = cookie_jar
         self._raise_for_status = raise_for_status
         self._proxy = proxy
@@ -21831,9 +22044,22 @@ class ClientSession:
 
     async def close(self) -> None:
         self._closed = True
-        if self._connector is not None and \
-                hasattr(self._connector, "close"):
+        if self._connector is not None and self._connector_owner \
+                and hasattr(self._connector, "close"):
             await self._connector.close()
+
+    def _fetch(self, method: str, url: str, **kwargs: Any) -> Any:
+        """The transport, with its errors as aiohttp's."""
+        try:
+            return _core.fetch(method, url, **kwargs)
+        except _core.TlsError as exc:
+            raise ClientConnectorError(str(exc))
+        except _core.TimeoutErr as exc:
+            raise ServerTimeoutError(str(exc))
+        except _core.RedirectError as exc:
+            raise TooManyRedirects(str(exc), exc.history)
+        except _core.ConnError as exc:
+            raise ClientConnectorError(str(exc))
 
     async def _request(self, method: str, url: str,
                        **kwargs: Any) -> Any:
@@ -21908,22 +22134,33 @@ class ClientSession:
             for cb in tc.on_request_start:
                 await cb(self, ctx, _TraceParams(
                     method=method, url=full_url, headers=headers))
+        for tc, ctx in trace_ctxs:
+            for cb in tc.on_request_headers_sent:
+                await cb(self, ctx, _TraceParams(
+                    method=method, url=full_url, headers=headers))
+            if body:
+                for cb in tc.on_request_chunk_sent:
+                    await cb(self, ctx, _TraceParams(
+                        method=method, url=full_url, chunk=body))
+        # Compressed bodies cannot be streamed: ask for plain ones.
+        sent_headers = _core.merge_headers(
+            headers, {"Accept-Encoding": "identity"})
         try:
-            raw = _core.fetch(
-                method, full_url, headers=headers, body=body,
+            raw = self._fetch(
+                method, full_url, headers=sent_headers,
+                body=body, wrap=_TaskSocket,
                 timeout=_timeout_value(timeout),
                 allow_redirects=bool(allow_redirects),
                 max_redirects=max_redirects, proxy=proxy,
                 cookies=cookies, verify=verify,
                 ssl_context=ssl_context)
-        except _core.TlsError as exc:
-            raise ClientConnectorError(str(exc))
-        except _core.TimeoutErr as exc:
-            raise ServerTimeoutError(str(exc))
-        except _core.RedirectError as exc:
-            raise TooManyRedirects(str(exc), exc.history)
-        except _core.ConnError as exc:
-            raise ClientConnectorError(str(exc))
+        except ClientError as exc:
+            for tc, ctx in trace_ctxs:
+                for cb in tc.on_request_exception:
+                    await cb(self, ctx, _TraceParams(
+                        method=method, url=full_url,
+                        headers=headers, exception=exc))
+            raise
         # Real aiohttp CookieJar(unsafe=False) rejects cookies
         # for IP-address hosts.
         host_part = full_url.split("://", 1)[-1].split("/")[0]
@@ -22975,6 +23212,12 @@ class Headers:
     def copy(self) -> Any:
         return Headers(list(self._pairs))
 
+    def mutablecopy(self) -> Any:
+        return Headers(list(self._pairs))
+
+    def getlist(self, name: str) -> Any:
+        return self.get_list(name)
+
     def __repr__(self) -> str:
         return "Headers(" + repr(self._pairs) + ")"
 
@@ -23475,13 +23718,18 @@ class _SourceMarker:
 def _source_marker(annotation: str, default_src: str,
                    param_default: Any) -> Any:
     text = annotation + " " + default_src
-    for name, kind in (("Depends", "depends"), ("Query", "query"),
+    for name, kind in (("Depends", "depends"),
+                       ("Security", "depends"), ("Query", "query"),
                        ("Header", "header"), ("Cookie", "cookie"),
                        ("Form", "form"), ("File", "file"),
                        ("Body", "body"), ("Path", "path")):
         if name + "(" in text:
             if kind == "depends":
-                return None
+                # As a query parameter the check could be skipped.
+                raise TypeError(
+                    "pyaot: cannot evaluate the dependency " +
+                    (default_src or annotation) +
+                    ": use module-level names in it")
             return _SourceMarker(kind, default=param_default)
     return None
 
@@ -23515,7 +23763,17 @@ def parse_params(fn: Any) -> Any:
             default_src = fields[3]
             has_default = default_src != ""
             default = None
-            if marker is not None:
+            # A default using names of an enclosing function was
+            # evaluated when the closure was made and is kept there.
+            kept: Any = None
+            if marker is None and has_default:
+                kept = getattr(target, "__pyaot_default_" + name, None)
+                if kept is not None and getattr(
+                        kept, "_pyaot_marker_kind", None) is not None:
+                    marker = kept
+            if marker is None and kept is not None:
+                default = kept
+            elif marker is not None:
                 default = marker
             elif has_default:
                 default = _literal_default(default_src)
@@ -23725,20 +23983,43 @@ def _is_model_annotation(annotation: str) -> bool:
     return True
 
 
+class _ModelErrors:
+    """Returned in place of the model for a body that does not fit it."""
+
+    def __init__(self, details: Any):
+        self.details: Any = details
+
+
+def _model_errors(exc: Any) -> Any:
+    """Details of a pydantic ValidationError with FastAPI's "body"
+    prefix, None for any other exception."""
+    if type(exc).__name__ != "ValidationError" \
+            or not hasattr(exc, "errors"):
+        return None
+    details: Any = []
+    for item in exc.errors():
+        loc: Any = ["body"]
+        for part in item.get("loc") or []:
+            loc.append(part)
+        details.append(_validation_error(
+            loc, str(item.get("msg")), str(item.get("type"))))
+    return details
+
+
 def _construct_model(param: Any, data: Any) -> Any:
     """Construct annotation class from body data when the class
     object is available (CPython); otherwise return data as-is."""
     cls = param.get("annotation_obj")
     if cls is None or not isinstance(data, dict):
         return data
-    if hasattr(cls, "model_validate"):
-        try:
-            return cls.model_validate(data)
-        except Exception:
-            return data
     try:
+        if hasattr(cls, "model_validate"):
+            return cls.model_validate(data)
         return cls(**data)
-    except Exception:
+    except Exception as exc:
+        details = _model_errors(exc)
+        if details is not None:
+            return _ModelErrors(details)
         return data
 
 
@@ -23938,6 +24219,12 @@ async def inject_call(fn: Any, ctx: Any, extra: Any = None) -> Any:
                     loc_kind = "body"
                     found = True
                     value = _construct_model(param, body)
+        if found and isinstance(value, dict) \
+                and _is_model_annotation(annotation):
+            value = _construct_model(param, value)
+        if found and isinstance(value, _ModelErrors):
+            errors.extend(value.details)
+            continue
         if found:
             try:
                 if isinstance(value, UploadFile) \
@@ -23946,7 +24233,7 @@ async def inject_call(fn: Any, ctx: Any, extra: Any = None) -> Any:
                     kwargs[name] = value
                 elif _is_model_annotation(annotation) \
                         and isinstance(value, dict):
-                    kwargs[name] = _construct_model(param, value)
+                    kwargs[name] = value
                 else:
                     kwargs[name] = convert_value(value, annotation)
             except Exception:
@@ -24728,6 +25015,15 @@ async def _handle_asgi_connection_async(app: Any, conn: Any, host: str,
             body_sent[0] = True
             return {"type": "http.request", "body": request.body,
                     "more_body": False}
+        # The request is complete, so all that can still arrive is the end
+        # of the connection: wait for it, as a real server does (the
+        # sequential fallback cannot wait without blocking everything).
+        if isinstance(conn, _CoopSocket):
+            try:
+                while conn.recv(4096):
+                    pass
+            except OSError:
+                pass
         return {"type": "http.disconnect"}
 
     sender = _AsgiSender(conn, request)
@@ -25480,26 +25776,28 @@ class FormData:
 
 
 class State:
-    def __init__(self, state: Any = None):
-        self._state: Any = dict(state) if state else {}
+    """Attributes kept in a dict. The dict is the caller's own one:
+    request.state set in a middleware is seen by the endpoint."""
 
-    def __getattr__(self, name: str) -> Any:
-        state = self.__dict__.get("_state") or {}
-        if name in state:
-            return state[name]
-        raise AttributeError(name)
+    _state: Any
+
+    def __init__(self, state: Any = None):
+        if state is None:
+            state = {}
+        object.__setattr__(self, "_state", state)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name == "_state":
-            self.__dict__["_state"] = value
-        else:
-            self._state[name] = value
+        self._state[name] = value
+
+    def __getattr__(self, name: str) -> Any:
+        state: Any = self._state
+        if name in state:
+            return state[name]
+        raise AttributeError(
+            "'State' object has no attribute '" + name + "'")
 
     def __delattr__(self, name: str) -> None:
-        if name in self._state:
-            del self._state[name]
-        else:
-            raise AttributeError(name)
+        del self._state[name]
 
 
 class Address:
@@ -25606,8 +25904,9 @@ RequestResponseEndpoint = Any
 
 
 class _ReplayReceive:
-    def __init__(self, body: Any):
+    def __init__(self, body: Any, receive: Any = None):
         self._body: Any = body
+        self._receive: Any = receive
         self._sent = False
 
     async def __call__(self) -> Any:
@@ -25615,6 +25914,8 @@ class _ReplayReceive:
             self._sent = True
             return {"type": "http.request", "body": self._body,
                     "more_body": False}
+        if self._receive is not None:
+            return await self._receive()
         return {"type": "http.disconnect"}
 
 
@@ -25627,13 +25928,14 @@ class _CaptureSend:
 
 
 class _CallNext:
-    def __init__(self, app: Any, body: Any):
+    def __init__(self, app: Any, body: Any, receive: Any = None):
         self._app: Any = app
         self._body: Any = body
+        self._receive: Any = receive
 
     async def __call__(self, request: Any) -> Any:
         capture = _CaptureSend()
-        await self._app(request.scope, _ReplayReceive(self._body),
+        await self._app(request.scope, _ReplayReceive(self._body, self._receive),
                         capture)
         status = 200
         raw_headers: Any = []
@@ -25685,7 +25987,7 @@ class BaseHTTPMiddleware:
             return
         request = Request(scope, receive)
         body = await request.body()
-        call_next = _CallNext(self.app, body)
+        call_next = _CallNext(self.app, body, receive)
         if self.dispatch_func is not None:
             response = await self.dispatch_func(request, call_next)
         else:
@@ -25824,6 +26126,10 @@ from starlette.datastructures import (Address, FormData, Headers,
 from typing import Any
 
 
+class ClientDisconnect(Exception):
+    pass
+
+
 class HTTPConnection:
     def __init__(self, scope: Any, receive: Any = None):
         self.scope: Any = scope
@@ -25832,7 +26138,8 @@ class HTTPConnection:
         self._body: Any = None
         self._form: Any = None
         self._is_disconnected = False
-        self.headers = Headers(raw=scope.get("headers") or [])
+        self._headers: Any = None
+        self._headers_raw: Any = None
         query = scope.get("query_string") or b""
         if isinstance(query, bytes):
             query = query.decode("latin-1")
@@ -25858,11 +26165,23 @@ class HTTPConnection:
         self.auth: Any = scope.get("auth")
         self.user: Any = scope.get("user")
 
+    @property
+    def headers(self) -> Any:
+        # Middlewares replace scope["headers"].
+        raw: Any = self.scope.get("headers")
+        cached: Any = getattr(self, "_headers", None)
+        if cached is None or raw is not self._headers_raw:
+            cached = Headers(raw=raw or [])
+            self._headers = cached
+            self._headers_raw = raw
+        return cached
+
 
 class Request(HTTPConnection):
     def __init__(self, scope: Any, receive: Any = None,
                  send: Any = None):
         super().__init__(scope, receive)
+        self.receive: Any = receive
         self._send: Any = send
         self.method = str(scope.get("method") or "GET")
 
@@ -28024,11 +28343,10 @@ class HTTPBase(SecurityBase):
         value = request.headers.get("authorization")
         if not value:
             return None
-        parts = str(value).split(" ", 1)
-        if len(parts) != 2 or parts[0].lower() != \
-                self.scheme.lower():
+        scheme, _, param = str(value).partition(" ")
+        if scheme.lower() != self.scheme.lower():
             return None
-        return parts[1].strip()
+        return param.strip()
 
 
 class HTTPBearer(HTTPBase):
@@ -28040,12 +28358,12 @@ class HTTPBearer(HTTPBase):
                          auto_error=auto_error)
         self.bearer_format = bearerFormat
 
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         credentials = self._authorization(request)
-        if credentials is None:
+        if not credentials:
             if self.auto_error:
                 raise HTTPException(
-                    status_code=403, detail="Not authenticated",
+                    status_code=401, detail="Not authenticated",
                     headers={"WWW-Authenticate": "Bearer"})
             return None
         return HTTPAuthorizationCredentials(
@@ -28059,7 +28377,7 @@ class HTTPBasic(HTTPBase):
                          description=description,
                          auto_error=auto_error)
 
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         credentials = self._authorization(request)
         if credentials is None:
             if self.auto_error:
@@ -28072,12 +28390,12 @@ class HTTPBasic(HTTPBase):
                 credentials.encode("latin-1")).decode("utf-8")
         except Exception:
             decoded = ""
-        if ":" in decoded:
-            username = decoded.split(":", 1)[0]
-            password = decoded.split(":", 1)[1]
-        else:
-            username = decoded
-            password = ""
+        username, separator, password = decoded.partition(":")
+        if not separator:
+            # Malformed credentials are refused even without auto_error.
+            raise HTTPException(
+                status_code=401, detail="Not authenticated",
+                headers={"WWW-Authenticate": "Basic"})
         return HTTPBasicCredentials(username=username,
                                     password=password)
 
@@ -28093,24 +28411,25 @@ class APIKeyBase(SecurityBase):
     def _check(self, value: Any) -> Any:
         if not value:
             if self.auto_error:
-                raise HTTPException(status_code=403,
-                                    detail="Not authenticated")
+                raise HTTPException(
+                    status_code=401, detail="Not authenticated",
+                    headers={"WWW-Authenticate": "APIKey"})
             return None
         return value
 
 
 class APIKeyHeader(APIKeyBase):
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         return self._check(request.headers.get(self.name))
 
 
 class APIKeyQuery(APIKeyBase):
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         return self._check(request.query_params.get(self.name))
 
 
 class APIKeyCookie(APIKeyBase):
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         return self._check(request.cookies.get(self.name))
 
 
@@ -28124,7 +28443,7 @@ class OAuth2PasswordBearer(SecurityBase):
         self.description = description
         self.auto_error = bool(auto_error)
 
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         value = request.headers.get("authorization")
         token = None
         if value:
@@ -31638,13 +31957,27 @@ def computed_field(*args, **kwargs: Any):
 
 
 def _init_private(obj: Any, cls: Any) -> None:
-    """PrivateAttr(...) defaults become instance attributes (reads
-    otherwise fall back to the class-level FieldInfo)."""
+    """Give private attributes (PrivateAttr) their defaults."""
+    for entry in _collect_private(cls):
+        d = entry[1].get_default()
+        setattr(obj, entry[0], None if d is PydanticUndefined else d)
+
+
+def _collect_private(cls: Any) -> Any:
+    found = _private_cache.get(cls)
+    if found is None:
+        found = _find_private(cls)
+        _private_cache[cls] = found
+    return found
+
+
+def _find_private(cls: Any) -> Any:
+    found = []
+    done = []
     try:
         mro = list(cls.__mro__)
     except Exception:
-        return
-    done = []
+        return found
     for klass in mro:
         kdict = getattr(klass, "__dict__", {}) or {}
         for name in kdict:
@@ -31654,11 +31987,35 @@ def _init_private(obj: Any, cls: Any) -> None:
             value = kdict[name]
             if isinstance(value, FieldInfo):
                 done.append(name)
-                d = value.get_default()
-                setattr(obj, name, None if d is PydanticUndefined else d)
+                found.append([name, value])
+    return found
+
+
+# Both are asked for on every use of a model; a class does not change.
+_fields_cache: Any = {}
+_markers_cache: Any = {}
+_private_cache: Any = {}
 
 
 def _collect_fields(cls: Any) -> Any:
+    fields = _fields_cache.get(cls)
+    if fields is None:
+        fields = _find_fields(cls)
+        _fields_cache[cls] = fields
+    return fields
+
+
+def _collect_markers(cls: Any, kind: Any) -> Any:
+    kinds = _markers_cache.get(cls)
+    if kinds is None:
+        kinds = {}
+        _markers_cache[cls] = kinds
+    if kind not in kinds:
+        kinds[kind] = _find_markers(cls, kind)
+    return kinds[kind]
+
+
+def _find_fields(cls: Any) -> Any:
     """Ordered {name: FieldInfo} from annotations + defaults, base first."""
     fields = {}
     try:
@@ -31700,7 +32057,7 @@ def _collect_fields(cls: Any) -> Any:
     return fields
 
 
-def _collect_markers(cls: Any, kind: Any) -> Any:
+def _find_markers(cls: Any, kind: Any) -> Any:
     out = []
     seen = []
     try:
@@ -34395,6 +34752,32 @@ def _suspend(wait: Any) -> Any:
     return _pyaot_asyncio.suspend(wait)
 
 
+def _suspend_fd(fd: int, reading: bool, timeout: Any = None) -> None:
+    """Suspend the current task until fd is ready; TimeoutError after
+    timeout seconds.  Without a task there is nothing to switch to."""
+    task: Any = current_task()
+    if task is None:
+        return
+    if timeout is None:
+        _suspend(("fd", fd, 1 if reading else 0))
+        return
+    loop: Any = get_running_loop()
+    state: Any = {"waiting": True}
+
+    def expire() -> None:
+        if state["waiting"] and task._waiting is not None:
+            loop._unregister_wait(task)
+            task._waiting = None
+            task._schedule_wake(1, TimeoutError("timed out"))
+
+    handle: Any = loop.call_at(loop.time() + float(timeout), expire)
+    try:
+        _suspend(("fd", fd, 1 if reading else 0))
+    finally:
+        state["waiting"] = False
+        handle.cancel()
+
+
 def _without(items: list, item: Any) -> list:
     # Identity removal: list.remove() equality on Task/Future
     # instances is not identity in pyaot.
@@ -34437,7 +34820,10 @@ class _Handle:
         self._cancelled = False
 
     def cancel(self) -> None:
-        self._cancelled = True
+        if not self._cancelled:
+            self._cancelled = True
+            if self._when is not None:
+                self._loop._timer_cancelled()
 
     def cancelled(self) -> bool:
         return self._cancelled
@@ -34573,6 +34959,7 @@ class Task(Future):
         self._name = name
         self._started = False
         self._waiting: Any = None
+        self._timer: Any = None
         self._scheduled = False
         self._cancel_pending = False
         self._cancel_msg: Any = None
@@ -35576,6 +35963,7 @@ class _Loop(AbstractEventLoop):
     def __init__(self):
         self._ready: list = []
         self._timers: list = []
+        self._dead_timers = 0
         self._seq = 0
         self._tasks: list = []
         self._current: Any = None
@@ -35642,12 +36030,25 @@ class _Loop(AbstractEventLoop):
         handle: Any = _Handle(callback, args, self, when)
         self._seq += 1
         entry: Any = (when, self._seq, handle)
-        index = 0
-        while index < len(self._timers) and \
-                self._timers[index][0] <= when:
-            index += 1
-        self._timers.insert(index, entry)
+        low = 0
+        high = len(self._timers)
+        while low < high:
+            middle = (low + high) // 2
+            if self._timers[middle][0] <= when:
+                low = middle + 1
+            else:
+                high = middle
+        self._timers.insert(low, entry)
         return handle
+
+    def _timer_cancelled(self) -> None:
+        # Most timeouts are cancelled long before they are due.
+        self._dead_timers += 1
+        if self._dead_timers > 32 and \
+                self._dead_timers * 2 > len(self._timers):
+            self._timers = [entry for entry in self._timers
+                            if not entry[2].cancelled()]
+            self._dead_timers = 0
 
     def _register_task(self, task: Any) -> None:
         self._tasks.append(task)
@@ -35666,7 +36067,8 @@ class _Loop(AbstractEventLoop):
         if kind == "yield":
             task._schedule_wake(0, None)
         elif kind == "timer":
-            self.call_at(wait[1], task._schedule_wake, 0, None)
+            task._timer = self.call_at(wait[1], task._schedule_wake,
+                                       0, None)
         elif kind == "fd":
             table: Any = self._fd_read_waiters if wait[2] \
                 else self._fd_write_waiters
@@ -35690,7 +36092,10 @@ class _Loop(AbstractEventLoop):
             waiters: Any = table.get(int(wait[1]))
             if waiters is not None:
                 table[int(wait[1])] = _without(waiters, task)
-        # Timer/yield wakes are already scheduled handles;
+        elif isinstance(wait, tuple) and wait[0] == "timer":
+            # Left alone, it would wake the task from its next wait.
+            task._timer.cancel()
+        # Yield wakes are already scheduled handles;
         # _step ignores them once the task is done, and a
         # cancel wake queued first wins via _scheduled.
 
@@ -35757,12 +36162,13 @@ class _Loop(AbstractEventLoop):
             if not entry[2].cancelled():
                 self._ready.append(entry[2])
         if not self._ready:
+            while self._timers and self._timers[0][2].cancelled():
+                self._timers.pop(0)
             timeout_ms = -1
             if self._timers:
                 delay = self._timers[0][0] - self.time()
-                timeout_ms = int(delay * 1000)
-                if timeout_ms < 0:
-                    timeout_ms = 0
+                # Round up: waking early only spins until it is due.
+                timeout_ms = int(delay * 1000) + 1 if delay > 0 else 0
             self._poll_once(timeout_ms)
             now = self.time()
             while self._timers and self._timers[0][0] <= now:
@@ -106729,4 +107135,53 @@ SHIM_SOURCES = {
     "html5lib.treebuilders.base": _HTML5LIB,
     "html5lib.treewalkers": _HTML5LIB,
     "watchfiles": _WATCHFILES,
+}
+
+
+# Under --ffi these replace the SHIM_SOURCES entry of the same name: the
+# embedded CPython has the real module, so names delegate to it.  The
+# module itself stays a shim because its parent package is one and
+# `urllib.request.x` resolves through it.
+_URLLIB_REQUEST_FFI = """
+# urllib.request over the real stdlib module (--ffi).
+from importlib import import_module
+
+from urllib.error import ContentTooShortError, HTTPError, URLError
+
+_real = import_module("urllib.request")
+
+Request = _real.Request
+OpenerDirector = _real.OpenerDirector
+BaseHandler = _real.BaseHandler
+ProxyHandler = _real.ProxyHandler
+HTTPHandler = _real.HTTPHandler
+HTTPSHandler = _real.HTTPSHandler
+HTTPRedirectHandler = _real.HTTPRedirectHandler
+HTTPCookieProcessor = _real.HTTPCookieProcessor
+HTTPErrorProcessor = _real.HTTPErrorProcessor
+urlopen = _real.urlopen
+urlretrieve = _real.urlretrieve
+build_opener = _real.build_opener
+install_opener = _real.install_opener
+getproxies = _real.getproxies
+proxy_bypass = _real.proxy_bypass
+pathname2url = _real.pathname2url
+url2pathname = _real.url2pathname
+"""
+
+_URLLIB_ERROR_FFI = """
+# urllib.error over the real stdlib module (--ffi): `except HTTPError`
+# has to match the exceptions the real urllib.request raises.
+from importlib import import_module
+
+_real = import_module("urllib.error")
+
+URLError = _real.URLError
+HTTPError = _real.HTTPError
+ContentTooShortError = _real.ContentTooShortError
+"""
+
+FFI_SHIM_SOURCES = {
+    "urllib.error": _URLLIB_ERROR_FFI,
+    "urllib.request": _URLLIB_REQUEST_FFI,
 }
