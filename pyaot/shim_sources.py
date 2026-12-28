@@ -23212,6 +23212,12 @@ class Headers:
     def copy(self) -> Any:
         return Headers(list(self._pairs))
 
+    def mutablecopy(self) -> Any:
+        return Headers(list(self._pairs))
+
+    def getlist(self, name: str) -> Any:
+        return self.get_list(name)
+
     def __repr__(self) -> str:
         return "Headers(" + repr(self._pairs) + ")"
 
@@ -23712,13 +23718,18 @@ class _SourceMarker:
 def _source_marker(annotation: str, default_src: str,
                    param_default: Any) -> Any:
     text = annotation + " " + default_src
-    for name, kind in (("Depends", "depends"), ("Query", "query"),
+    for name, kind in (("Depends", "depends"),
+                       ("Security", "depends"), ("Query", "query"),
                        ("Header", "header"), ("Cookie", "cookie"),
                        ("Form", "form"), ("File", "file"),
                        ("Body", "body"), ("Path", "path")):
         if name + "(" in text:
             if kind == "depends":
-                return None
+                # As a query parameter the check could be skipped.
+                raise TypeError(
+                    "pyaot: cannot evaluate the dependency " +
+                    (default_src or annotation) +
+                    ": use module-level names in it")
             return _SourceMarker(kind, default=param_default)
     return None
 
@@ -23752,7 +23763,17 @@ def parse_params(fn: Any) -> Any:
             default_src = fields[3]
             has_default = default_src != ""
             default = None
-            if marker is not None:
+            # A default using names of an enclosing function was
+            # evaluated when the closure was made and is kept there.
+            kept: Any = None
+            if marker is None and has_default:
+                kept = getattr(target, "__pyaot_default_" + name, None)
+                if kept is not None and getattr(
+                        kept, "_pyaot_marker_kind", None) is not None:
+                    marker = kept
+            if marker is None and kept is not None:
+                default = kept
+            elif marker is not None:
                 default = marker
             elif has_default:
                 default = _literal_default(default_src)
@@ -25755,26 +25776,28 @@ class FormData:
 
 
 class State:
-    def __init__(self, state: Any = None):
-        self._state: Any = dict(state) if state else {}
+    """Attributes kept in a dict. The dict is the caller's own one:
+    request.state set in a middleware is seen by the endpoint."""
 
-    def __getattr__(self, name: str) -> Any:
-        state = self.__dict__.get("_state") or {}
-        if name in state:
-            return state[name]
-        raise AttributeError(name)
+    _state: Any
+
+    def __init__(self, state: Any = None):
+        if state is None:
+            state = {}
+        object.__setattr__(self, "_state", state)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name == "_state":
-            self.__dict__["_state"] = value
-        else:
-            self._state[name] = value
+        self._state[name] = value
+
+    def __getattr__(self, name: str) -> Any:
+        state: Any = self._state
+        if name in state:
+            return state[name]
+        raise AttributeError(
+            "'State' object has no attribute '" + name + "'")
 
     def __delattr__(self, name: str) -> None:
-        if name in self._state:
-            del self._state[name]
-        else:
-            raise AttributeError(name)
+        del self._state[name]
 
 
 class Address:
@@ -26115,7 +26138,8 @@ class HTTPConnection:
         self._body: Any = None
         self._form: Any = None
         self._is_disconnected = False
-        self.headers = Headers(raw=scope.get("headers") or [])
+        self._headers: Any = None
+        self._headers_raw: Any = None
         query = scope.get("query_string") or b""
         if isinstance(query, bytes):
             query = query.decode("latin-1")
@@ -26140,6 +26164,17 @@ class HTTPConnection:
         self.session: Any = scope.get("session")
         self.auth: Any = scope.get("auth")
         self.user: Any = scope.get("user")
+
+    @property
+    def headers(self) -> Any:
+        # Middlewares replace scope["headers"].
+        raw: Any = self.scope.get("headers")
+        cached: Any = getattr(self, "_headers", None)
+        if cached is None or raw is not self._headers_raw:
+            cached = Headers(raw=raw or [])
+            self._headers = cached
+            self._headers_raw = raw
+        return cached
 
 
 class Request(HTTPConnection):
@@ -28308,11 +28343,10 @@ class HTTPBase(SecurityBase):
         value = request.headers.get("authorization")
         if not value:
             return None
-        parts = str(value).split(" ", 1)
-        if len(parts) != 2 or parts[0].lower() != \
-                self.scheme.lower():
+        scheme, _, param = str(value).partition(" ")
+        if scheme.lower() != self.scheme.lower():
             return None
-        return parts[1].strip()
+        return param.strip()
 
 
 class HTTPBearer(HTTPBase):
@@ -28324,12 +28358,12 @@ class HTTPBearer(HTTPBase):
                          auto_error=auto_error)
         self.bearer_format = bearerFormat
 
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         credentials = self._authorization(request)
-        if credentials is None:
+        if not credentials:
             if self.auto_error:
                 raise HTTPException(
-                    status_code=403, detail="Not authenticated",
+                    status_code=401, detail="Not authenticated",
                     headers={"WWW-Authenticate": "Bearer"})
             return None
         return HTTPAuthorizationCredentials(
@@ -28343,7 +28377,7 @@ class HTTPBasic(HTTPBase):
                          description=description,
                          auto_error=auto_error)
 
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         credentials = self._authorization(request)
         if credentials is None:
             if self.auto_error:
@@ -28356,12 +28390,12 @@ class HTTPBasic(HTTPBase):
                 credentials.encode("latin-1")).decode("utf-8")
         except Exception:
             decoded = ""
-        if ":" in decoded:
-            username = decoded.split(":", 1)[0]
-            password = decoded.split(":", 1)[1]
-        else:
-            username = decoded
-            password = ""
+        username, separator, password = decoded.partition(":")
+        if not separator:
+            # Malformed credentials are refused even without auto_error.
+            raise HTTPException(
+                status_code=401, detail="Not authenticated",
+                headers={"WWW-Authenticate": "Basic"})
         return HTTPBasicCredentials(username=username,
                                     password=password)
 
@@ -28377,24 +28411,25 @@ class APIKeyBase(SecurityBase):
     def _check(self, value: Any) -> Any:
         if not value:
             if self.auto_error:
-                raise HTTPException(status_code=403,
-                                    detail="Not authenticated")
+                raise HTTPException(
+                    status_code=401, detail="Not authenticated",
+                    headers={"WWW-Authenticate": "APIKey"})
             return None
         return value
 
 
 class APIKeyHeader(APIKeyBase):
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         return self._check(request.headers.get(self.name))
 
 
 class APIKeyQuery(APIKeyBase):
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         return self._check(request.query_params.get(self.name))
 
 
 class APIKeyCookie(APIKeyBase):
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         return self._check(request.cookies.get(self.name))
 
 
@@ -28408,7 +28443,7 @@ class OAuth2PasswordBearer(SecurityBase):
         self.description = description
         self.auto_error = bool(auto_error)
 
-    def __call__(self, request: Any) -> Any:
+    async def __call__(self, request: Any) -> Any:
         value = request.headers.get("authorization")
         token = None
         if value:

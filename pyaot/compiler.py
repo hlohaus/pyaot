@@ -33072,10 +33072,31 @@ class Compiler:
     def object_setattr_store(self, scope, node):
         """`object.__setattr__(x, "name", v)` (frozen dataclasses,
         h11's events) as the raw store `x.name = v`: an ast.Assign
-        when x is a pyaot class instance with that field and no
-        __setattr__ of its own (which the plain store would
-        bypass anyway), else None."""
+        when x is a pyaot class instance with that field, else
+        None.  The store is marked raw: it bypasses a __setattr__
+        of the class.  `super().__setattr__("name", v)` in a class
+        without bases is the same."""
         func = node.func
+        if isinstance(func, ast.Attribute) \
+                and func.attr == "__setattr__" \
+                and isinstance(func.value, ast.Call) \
+                and isinstance(func.value.func, ast.Name) \
+                and func.value.func.id == "super" \
+                and not func.value.args and len(node.args) == 2 \
+                and scope.function is not None \
+                and scope.function.owner_class is not None \
+                and scope.function.params \
+                and not self.classes[
+                    scope.function.owner_class].base_keys:
+            this = ast.copy_location(ast.Name(
+                id=scope.function.params[0], ctx=ast.Load()), node)
+            func = ast.copy_location(ast.Attribute(
+                value=ast.copy_location(
+                    ast.Name(id="object", ctx=ast.Load()), node),
+                attr="__setattr__", ctx=ast.Load()), node)
+            node = ast.copy_location(ast.Call(
+                func=func, args=[this] + node.args,
+                keywords=node.keywords), node)
         if not (isinstance(func, ast.Attribute)
                 and func.attr == "__setattr__"
                 and isinstance(func.value, ast.Name)
@@ -33098,11 +33119,16 @@ class Compiler:
             return None
         key = class_key(t)
         name = node.args[1].value
-        if self.find_method(key, "__setattr__")[1] is not None or \
-                name not in self.all_fields(key):
+        fn = scope.function
+        is_self = (fn is not None and fn.owner_class is not None
+                   and fn.params and isinstance(node.args[0], ast.Name)
+                   and node.args[0].id == fn.params[0])
+        # On self the store defines the field, like `self.x = v`.
+        if not is_self and name not in self.all_fields(key):
             return None
         target = ast.copy_location(ast.Attribute(
             value=node.args[0], attr=name, ctx=ast.Store()), node)
+        target._pyaot_raw_store = True
         return ast.copy_location(ast.Assign(
             targets=[target], value=node.args[2]), node)
 
@@ -52901,6 +52927,12 @@ class CodeGenerator:
         else:
             self.assign_to(targets[0], code, t, scope, indent, node)
 
+    @staticmethod
+    def _is_placeholder(lvalue):
+        """True for attribute_lvalue's stand-in for an attribute not
+        known statically: use the run-time lookup instead."""
+        return re.fullmatch(r"_attr\d+", lvalue) is not None
+
     def attribute_lvalue(self, target, scope):
         """(C lvalue code, type) for an attribute target/read."""
         obj, attr = target.value, target.attr
@@ -53078,7 +53110,8 @@ class CodeGenerator:
                 if is_class(obj_t):
                     if self.c.find_method(
                             class_key(obj_t), "__setattr__")[1] \
-                            is not None:
+                            is not None and not getattr(
+                                target, "_pyaot_raw_store", False):
                         self.emit(
                             indent,
                             f"py_dyn_setattr_obj((void *)({obj_code}), "
@@ -53140,6 +53173,13 @@ class CodeGenerator:
                         f"{c_escape(target.attr)}, "
                         f"{self.cast(code, t, 'any')});")
             lvalue, target_t = self.attribute_lvalue(target, scope)
+            if self._is_placeholder(lvalue):
+                _oc, _ot = self.gen_expr(target.value, scope)
+                self.emit(indent,
+                          f"py_any_setattr({self.cast(_oc, _ot, 'any')}, "
+                          f"{c_escape(target.attr)}, "
+                          f"{self.cast(code, t, 'any')});")
+                return
             self.emit(indent, f"{lvalue} = {self.cast(code, t, target_t)};")
             if "py_field_ptr(" in lvalue and isinstance(
                     target.value, ast.Name):
@@ -53428,7 +53468,10 @@ class CodeGenerator:
                     self.emit(indent + 1, f"{call};")
                     self.emit(indent, "}")
                     return
-            if obj_t == "any" and obj_code is not None:
+            if obj_code is not None and (
+                    obj_t == "any" or is_class(obj_t) and
+                    self._is_placeholder(
+                        self.attribute_lvalue(node.target, scope)[0])):
                 # Augmented assignment on a dynamic attribute
                 # (provider.live += 1 where provider is a dynamic
                 # class): read through getattr, write through
@@ -55966,7 +56009,7 @@ class CodeGenerator:
                     return (f"(g_def_{dep.prefix}___getattr__ ? {call} : "
                             f"(py_die({msg}), py_any_none()))"), "any"
             lvalue, t = self.attribute_lvalue(node, scope)
-            if re.fullmatch(r"_attr\d+", lvalue):
+            if self._is_placeholder(lvalue):
                 # Not known statically, e.g. a list's bound method:
                 # look it up when the program runs.
                 obj_code, obj_t = self.gen_expr(node.value, scope)
@@ -56801,7 +56844,7 @@ class CodeGenerator:
         return (f"py_any_classobj({info.tid}, "
                 f"{c_escape(info.name)})")
 
-    _MARKER_NAMES = {"Depends", "Query", "Header", "Form", "Body",
+    _MARKER_NAMES = {"Depends", "Security", "Query", "Header", "Form", "Body",
                      "File", "Cookie", "Path"}
 
     def _marker_expr(self, fn, ann, default):
@@ -61142,7 +61185,16 @@ class CodeGenerator:
         if _store is not None:
             lvalue, lt = self.attribute_lvalue(_store.targets[0], scope)
             vcode, vt = self.gen_expr(_store.value, scope)
-            return f"({lvalue} = {self.cast(vcode, vt, lt)}, NULL)", "none"
+            mark = ""
+            this = _store.targets[0].value
+            if "py_field_ptr(" in lvalue and isinstance(this, ast.Name):
+                # As in gen_assign_target: the field is set now.
+                oc, _ot = self.gen_expr(this, scope)
+                name = c_escape(_store.targets[0].attr)
+                mark = (f"py_dyn_clear_deleted((void *)({oc}), {name}), "
+                        f"py_mark_explicit((void *)({oc}), {name}), ")
+            return (f"({lvalue} = {self.cast(vcode, vt, lt)}, {mark}NULL)",
+                    "none")
         if c.ffi:
             try:
                 _ot = c.expr_type(obj, scope)
