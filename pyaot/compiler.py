@@ -25,9 +25,9 @@ except ImportError:  # compiler.py imported as a top-level module
     import lenient as _lenient
 
 try:
-    from .shim_sources import SHIM_SOURCES
+    from .shim_sources import FFI_SHIM_SOURCES, SHIM_SOURCES
 except ImportError:  # compiler.py imported as a top-level module
-    from shim_sources import SHIM_SOURCES
+    from shim_sources import FFI_SHIM_SOURCES, SHIM_SOURCES
 
 # Types: 'int' (long long; arbitrary precision via the tagged
 # big-int table in C_RUNTIME), 'float' (double), 'bool' (int 0/1),
@@ -576,6 +576,17 @@ def dict_value_type(t):
         return "unknown"
     parts = _split_top(t[len("dict("):-1])
     return parts[1] if len(parts) > 1 else "unknown"
+
+
+def none_with_number(a, b):
+    """`x if c else None` with a numeric x: numbers have no None, so
+    the result has to be Any (it read as 0)."""
+    return "none" in (a, b) and bool({a, b} & {"int", "float", "bool"})
+
+
+class ParamTypes(dict):
+    """Parameter types of a function that takes **kwargs."""
+    kwarg = None
 
 
 def make_dict(value_type, key_type="str"):
@@ -1247,7 +1258,8 @@ def _split_enumerate_zip_targets(tree):
     gets its own temporary (one static type per variable)."""
     counter = 0
     for node in list(_ast_walk(tree)):
-        if not isinstance(node, (ast.For, ast.AsyncFor)):
+        if not isinstance(node, (ast.For, ast.AsyncFor,
+                                 ast.comprehension)):
             continue
         target, it = node.target, node.iter
         if not (isinstance(target, ast.Tuple) and len(target.elts) == 2
@@ -1260,6 +1272,15 @@ def _split_enumerate_zip_targets(tree):
                      or (isinstance(it.args[0].func, ast.Attribute)
                          and it.args[0].func.attr in
                          ("items", "keys", "values")))):
+            continue
+        if isinstance(node, ast.comprehension):
+            # Nested targets unpack directly here; only the source has
+            # to be a list.
+            pairs = it.args[0]
+            it.args[0] = ast.copy_location(ast.Call(
+                func=ast.copy_location(
+                    ast.Name(id="list", ctx=ast.Load()), pairs),
+                args=[pairs], keywords=[]), pairs)
             continue
         counter += 1
         name = f"_pyaot_pair{counter}"
@@ -1816,6 +1837,14 @@ typedef struct {
     char *s;
     void *p;
 } ListEntry;
+/* Classes may use a field name with different types (say int and Any)
+   but share its storage type: every field needs room for the widest,
+   which pointers only have on 64-bit targets. */
+#if UINTPTR_MAX < 0xffffffffffffffffULL
+#define PY_FIELD _Alignas(8)
+#else
+#define PY_FIELD
+#endif
 typedef struct PyAny PyAny;
 static PYAOT_UNUSED int py_any_eq(PyAny *a, PyAny *b);
 static PYAOT_UNUSED int py_any_cmp(PyAny *a, PyAny *b);
@@ -2589,6 +2618,19 @@ static PYAOT_UNUSED long long py_pow_ll(long long a, long long b) {
 }
 static PYAOT_UNUSED long long py_int_to_count(long long v);
 /* round(int, ndigits): banker's rounding at 10^-ndigits, stays int. */
+static PYAOT_UNUSED double py_float_round_ndigits(double x, long long nd) {
+    /* Like CPython, round the exact decimal value: x * 10**nd is itself
+       rounded, so round(2.675, 2) came out as 2.68. */
+    if (!isfinite(x) || nd > 323) return x;
+    if (nd < -308) return copysign(0.0, x);
+    if (nd < 0) {
+        double p = pow(10.0, (double)-nd);
+        return rint(x / p) * p;
+    }
+    char buf[700];
+    snprintf(buf, sizeof buf, "%.*f", (int)nd, x);
+    return strtod(buf, NULL);
+}
 static PYAOT_UNUSED long long py_int_round_ndigits(long long v,
                                                    long long ndigits) {
     if (py_int_sign(ndigits) >= 0) return v;
@@ -3439,7 +3481,7 @@ static PYAOT_UNUSED List *py_list_new(void) {
 }
 static PYAOT_UNUSED ListEntry *py_list_slot(List *l) {
     if (l->len == l->cap) {
-        l->cap = l->cap ? l->cap * 2 : 8;
+        l->cap = l->cap ? l->cap * 2 : 2;
         l->data = (ListEntry *)realloc(l->data, sizeof(ListEntry) * (size_t)l->cap);
         if (!l->data) py_die("MemoryError");
     }
@@ -3613,7 +3655,7 @@ struct PyGen {
     int kind;
     int state;               /* 0 unstarted, 1 suspended,
                                 2 running, 3 finished */
-    py_ctx_t ctx;
+    py_ctx_t *ctx;           /* at the end of the stack block */
     py_ctx_t *caller;        /* resumer context while running */
     void *stack;
     void *args;              /* heap parameter struct for body */
@@ -3630,6 +3672,7 @@ struct PyGen {
     ListEntry throw_value;   /* StopIteration.value when thrown */
     int throw_has_value;
     int closing;             /* close()/aclose() in progress */
+    int close_starts;        /* closing runs the body when unstarted */
     int has_exc;
     const char *exc_msg;
     void *exc_obj;
@@ -3750,8 +3793,8 @@ static void py_gen_entry(void) {
     }
     py_handler = prev;
     g->state = 3;
-    py_ctx_swap(&g->ctx, g->caller);
-    for (;;) py_ctx_swap(&g->ctx, g->caller);  /* never resumed */
+    py_ctx_swap(g->ctx, g->caller);
+    for (;;) py_ctx_swap(g->ctx, g->caller);  /* never resumed */
 }
 #if defined(_WIN32)
 static VOID CALLBACK py_gen_fiber_entry(LPVOID arg) {
@@ -3759,7 +3802,28 @@ static VOID CALLBACK py_gen_fiber_entry(LPVOID arg) {
     py_gen_entry();
 }
 #endif
+#ifndef PY_GEN_STACK_SIZE
 #define PY_GEN_STACK_SIZE (512 * 1024)
+#endif
+#ifdef __EMSCRIPTEN__
+/* Wasm has no ucontext: the program that embeds the generated C supplies
+   swapcontext and friends, and drops the context of a finished generator. */
+extern void pyaot_context_free(ucontext_t *ctx);
+#endif
+/* Finished generators leave their stack to the next one.  Returned to
+   malloc, small objects would be carved out of it and every new
+   generator would need fresh memory. */
+#define PY_GEN_POOL 64
+static void *py_gen_pool[PY_GEN_POOL];
+static int py_gen_pool_n = 0;
+static PYAOT_UNUSED void *py_gen_stack_take(void) {
+    return py_gen_pool_n ? py_gen_pool[--py_gen_pool_n]
+                         : malloc(PY_GEN_STACK_SIZE + sizeof(py_ctx_t));
+}
+static PYAOT_UNUSED void py_gen_stack_give(void *stack) {
+    if (py_gen_pool_n < PY_GEN_POOL) py_gen_pool[py_gen_pool_n++] = stack;
+    else free(stack);
+}
 static PYAOT_UNUSED PyGen *py_gen_new(int kind, void (*body)(PyGen *),
                                       void *args, const char *name) {
     PyGen *g = py_gen_alloc(kind);
@@ -3767,31 +3831,43 @@ static PYAOT_UNUSED PyGen *py_gen_new(int kind, void (*body)(PyGen *),
     g->args = args;
     g->name = name;
     g->elem_desc = "any";
+    return g;
+}
+/* The stack comes with the first resume: a generator that is never
+   started costs nothing but its struct. */
+static void py_gen_take_stack(PyGen *g) {
 #if defined(_WIN32)
     /* The fiber owns its stack; g->stack holds the fiber handle so
        the existing "finished -> free the stack" paths release it. */
-    g->ctx.fiber = CreateFiber(PY_GEN_STACK_SIZE, py_gen_fiber_entry, NULL);
-    if (!g->ctx.fiber) py_die("MemoryError");
-    g->stack = g->ctx.fiber;
+    g->ctx = (py_ctx_t *)calloc(1, sizeof(py_ctx_t));
+    if (!g->ctx) py_die("MemoryError");
+    g->ctx->fiber = CreateFiber(PY_GEN_STACK_SIZE, py_gen_fiber_entry, NULL);
+    if (!g->ctx->fiber) py_die("MemoryError");
+    g->stack = g->ctx->fiber;
 #else
-    g->stack = malloc(PY_GEN_STACK_SIZE);
+    g->stack = py_gen_stack_take();
     if (!g->stack) py_die("MemoryError");
-    if (getcontext(&g->ctx) != 0) py_die("RuntimeError: getcontext failed");
-    g->ctx.uc_stack.ss_sp = g->stack;
-    g->ctx.uc_stack.ss_size = PY_GEN_STACK_SIZE;
-    g->ctx.uc_link = NULL;
-    makecontext(&g->ctx, py_gen_entry, 0);
+    g->ctx = (py_ctx_t *)((char *)g->stack + PY_GEN_STACK_SIZE);
+    if (getcontext(g->ctx) != 0) py_die("RuntimeError: getcontext failed");
+    g->ctx->uc_stack.ss_sp = g->stack;
+    g->ctx->uc_stack.ss_size = PY_GEN_STACK_SIZE;
+    g->ctx->uc_link = NULL;
+    makecontext(g->ctx, py_gen_entry, 0);
 #endif
-    return g;
 }
 static void py_gen_free_stack(PyGen *g) {
     if (!g->stack) return;
 #if defined(_WIN32)
     DeleteFiber(g->stack);
+    free(g->ctx);
 #else
-    free(g->stack);
+#ifdef __EMSCRIPTEN__
+    pyaot_context_free(g->ctx);
+#endif
+    py_gen_stack_give(g->stack);
 #endif
     g->stack = NULL;
+    g->ctx = NULL;
 }
 /* Resume a suspended/unstarted generator.  Returns 1 if it yielded,
    0 if it finished (return value in ret_value, or has_exc set). */
@@ -3808,12 +3884,13 @@ static int py_gen_resume(PyGen *g) {
     int first = g->state == 0;
     g->state = 2;
     if (first) {
+        py_gen_take_stack(g);
         py_gen_starting = g;
         py_handler = NULL;
     } else {
         py_handler = g->handler;
     }
-    py_ctx_swap(&caller_ctx, &g->ctx);
+    py_ctx_swap(&caller_ctx, g->ctx);
     py_handler = prev_handler;
     py_running_coro = prev_running;
     g->caller = NULL;
@@ -3835,7 +3912,7 @@ static PYAOT_UNUSED void (*py_foreign_await_hook)(PyGen *) = NULL;
 static PYAOT_UNUSED void py_gen_suspend(PyGen *g) {
     g->handler = py_handler;
     g->state = 1;
-    py_ctx_swap(&g->ctx, g->caller);
+    py_ctx_swap(g->ctx, g->caller);
     py_handler = g->handler;
 }
 /* Inner coroutine suspended at a foreign await: hand the pending
@@ -3902,7 +3979,7 @@ static PYAOT_UNUSED ListEntry py_gen_yield(PyGen *g, ListEntry value) {
     g->yield_value = value;
     g->handler = py_handler;
     g->state = 1;
-    py_ctx_swap(&g->ctx, g->caller);
+    py_ctx_swap(g->ctx, g->caller);
     py_handler = g->handler;
     if (g->has_throw) {
         g->has_throw = 0;
@@ -3965,8 +4042,23 @@ static ListEntry *py_gen_throw_entry(PyGen *g, const char *msg,
    it stays suspended, as in CPython), 0 if it finished.  A
    GeneratorExit (or StopIteration/StopAsyncIteration) escaping the
    body is swallowed; any other exception propagates. */
-static int py_gen_close_core(PyGen *g) {
+static int py_gen_close_core(PyGen *outer, PyGen *g) {
     if (g->state == 3) return 0;
+    if (g->state == 0 && g->close_starts) {
+        /* Wrapper of a foreign generator: its body closes the
+           source, so it runs even if nothing was read. */
+        g->closing = 1;
+        g->send_value = py_entry_none();
+        g->send_is_none = 1;
+        while (py_gen_resume(g)) {
+            if (!py_gen_propagate_pending(outer, g)) return 1;
+            g->send_value = py_entry_none();
+            g->send_is_none = 1;
+        }
+        g->closing = 0;
+        if (g->has_exc) py_gen_reraise_exc(g);
+        return 0;
+    }
     if (g->state == 0) {
         g->state = 3;
         py_gen_free_stack(g);
@@ -3983,10 +4075,10 @@ static int py_gen_close_core(PyGen *g) {
     g->send_value = py_entry_none();
     int yielded = py_gen_resume(g);
     while (yielded && g->pending_await
-            && py_gen_propagate_pending(NULL, g)) {
-        /* finally/aclose awaited a foreign awaitable: drive it
-           synchronously (no resumer to yield it to here) and
-           keep closing. */
+            && py_gen_propagate_pending(outer, g)) {
+        /* finally/aclose awaited a foreign awaitable: hand it to
+           the resumer of the awaiting coroutine, or drive it
+           synchronously without one, and keep closing. */
         g->send_value = py_entry_none();
         g->send_is_none = 1;
         yielded = py_gen_resume(g);
@@ -4012,7 +4104,11 @@ static int py_gen_close_core(PyGen *g) {
     }
     return 0;
 }
+static PYAOT_UNUSED void py_gen_close_in(PyGen *outer, PyGen *g);
 static PYAOT_UNUSED void py_gen_close(PyGen *g) {
+    py_gen_close_in(NULL, g);
+}
+static PYAOT_UNUSED void py_gen_close_in(PyGen *outer, PyGen *g) {
     if (!g) return;
     if (g->kind == 0) {  /* list/range iterator */
         if (g->list) g->idx = g->list->len;
@@ -4038,7 +4134,7 @@ static PYAOT_UNUSED void py_gen_close(PyGen *g) {
                 py_gen_close((PyGen *)g->list->data[i].p);
         return;
     }
-    if (py_gen_close_core(g))
+    if (py_gen_close_core(outer, g))
         py_die(g->kind == 2
                ? "RuntimeError: async generator ignored GeneratorExit"
                : "RuntimeError: generator ignored GeneratorExit");
@@ -4310,7 +4406,7 @@ static PYAOT_UNUSED ListEntry py_gen_await_entry_in(PyGen *outer,
         if (g->step_op == 3) return py_entry_none();  /* sleep */
         PyGen *t = g->target;
         if (g->step_op == 2) {  /* aclose */
-            py_gen_close(t);
+            py_gen_close_in(outer, t);
             return py_entry_none();
         }
         if (g->step_op == 1) {  /* athrow */
@@ -5721,7 +5817,7 @@ static PYAOT_UNUSED long long py_dict_find_entry(Dict *d, DictEntry *e) {
 }
 static PYAOT_UNUSED DictEntry *py_dict_new_entry(Dict *d) {
     if (d->len == d->cap) {
-        d->cap = d->cap ? d->cap * 2 : 8;
+        d->cap = d->cap ? d->cap * 2 : 2;
         d->data = (DictEntry *)realloc(
             d->data, sizeof(DictEntry) * (size_t)d->cap);
         if (!d->data) py_die("MemoryError");
@@ -7017,12 +7113,50 @@ static PYAOT_UNUSED long long py_ord(const char *s) {
                ((u[2] & 0x3F) << 6) | (u[3] & 0x3F);
     return u[0];
 }
+static PYAOT_UNUSED void py_int_literal_error(const char *s, long long base) {
+    char head[64];
+    snprintf(head, sizeof head,
+             "ValueError: invalid literal for int() with base %lld: ", base);
+    py_die(py_str_concat(head, py_str_repr(s)));
+}
+/* float(text): the whole text has to be a number. strtod alone also takes
+   hex, "nan(...)" and any prefix, and returns 0 when there is no number. */
+static PYAOT_UNUSED double py_float_parse(const char *s) {
+    if (!s) py_die("TypeError: float() argument must be a string or a "
+                   "real number, not 'NoneType'");
+    const char *p = s;
+    while (py_is_space_char(*p)) p++;
+    size_t n = strlen(p), k = 0;
+    while (n && py_is_space_char(p[n - 1])) n--;
+    char *buf = (char *)malloc(n + 1);
+    if (!buf) py_die("MemoryError");
+    int ok = n > 0;
+    for (size_t i = 0; i < n && ok; i++) {
+        if (p[i] == '_') {
+            ok = i > 0 && isdigit((unsigned char)p[i - 1]) &&
+                 i + 1 < n && isdigit((unsigned char)p[i + 1]);
+            continue;
+        }
+        if (p[i] == 'x' || p[i] == 'X' || p[i] == '(' ||
+            py_is_space_char(p[i])) ok = 0;
+        buf[k++] = p[i];
+    }
+    buf[k] = '\0';
+    char *end = buf;
+    double v = ok ? strtod(buf, &end) : 0.0;
+    ok = ok && end != buf && !*end;
+    free(buf);
+    if (!ok) py_die(py_str_concat(
+        "ValueError: could not convert string to float: ", py_str_repr(s)));
+    return v;
+}
 static PYAOT_UNUSED long long py_str_to_int(const char *s, long long base) {
     if (py_is_big(base))
         py_die("ValueError: int() base must be >= 2 and <= 36, or 0");
     if (base != 0 && (base < 2 || base > 36))
         py_die("ValueError: int() base must be >= 2 and <= 36, or 0");
     const char *p = s;
+    long long shown_base = base;
     while (py_is_space_char(*p)) p++;
     int neg = 0;
     if (*p == '+' || *p == '-') { neg = *p == '-'; p++; }
@@ -7035,26 +7169,33 @@ static PYAOT_UNUSED long long py_str_to_int(const char *s, long long base) {
     if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
     else if (base == 8 && p[0] == '0' && (p[1] == 'o' || p[1] == 'O')) p += 2;
     else if (base == 2 && p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) p += 2;
-    if (!*p) py_die("ValueError: invalid literal for int()");
+    if (!*p) py_int_literal_error(s, shown_base);
     const char *digits_start = p;
+    int prefixed = p >= s + 2 && isalpha((unsigned char)p[-1]);
     int any = 0;
     for (; *p; p++) {
-        if (*p == '_') continue;
+        if (*p == '_') {
+            /* Only between digits, or right after a base prefix. */
+            if ((p == digits_start && !prefixed) ||
+                !isalnum((unsigned char)p[1]))
+                py_int_literal_error(s, shown_base);
+            continue;
+        }
         if (py_is_space_char(*p)) {
             const char *q = p;
             while (py_is_space_char(*q)) q++;
-            if (*q) py_die("ValueError: invalid literal for int()");
+            if (*q) py_int_literal_error(s, shown_base);
             break;
         }
         int digit;
         if (*p >= '0' && *p <= '9') digit = *p - '0';
         else if (*p >= 'a' && *p <= 'z') digit = *p - 'a' + 10;
         else if (*p >= 'A' && *p <= 'Z') digit = *p - 'A' + 10;
-        else py_die("ValueError: invalid literal for int()");
-        if (digit >= base) py_die("ValueError: invalid literal for int()");
+        else py_int_literal_error(s, shown_base);
+        if (digit >= base) py_int_literal_error(s, shown_base);
         any = 1;
     }
-    if (!any) py_die("ValueError: invalid literal for int()");
+    if (!any) py_int_literal_error(s, shown_base);
     return py_big_parse_digits(digits_start, p, (int)base, neg);
 }
 static PYAOT_UNUSED char *py_int_base(long long n, int base,
@@ -7139,6 +7280,8 @@ struct PyAny {
 #define PY_ANY_STATICMETHOD 31 /* p = wrapped callable PyAny* */
 static PYAOT_UNUSED const char *const *py_any_class_names = NULL;
 static PYAOT_UNUSED const char *const *py_any_class_bases = NULL;
+/* own classmethods per tid, comma separated (--ffi wrappers) */
+static PYAOT_UNUSED const char *const *py_any_class_classmethods = NULL;
 static PYAOT_UNUSED const int *py_any_class_has_dict = NULL;
 static PYAOT_UNUSED int py_any_class_count = 0;
 const char *const *py_any_subclass_tids = NULL;
@@ -7185,6 +7328,8 @@ static PYAOT_UNUSED PyAny *(*py_any_new_instance_hook)(long long) = NULL;
 static PYAOT_UNUSED char *(*py_any_foreign_str_hook)(PyAny *, int) = NULL;
 static PYAOT_UNUSED int (*py_any_foreign_truthy_hook)(PyAny *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_foreign_binop_hook)(PyAny *, PyAny *, int) = NULL;
+/* int(x[, base]) / float(x) of a CPython object */
+static PYAOT_UNUSED PyAny *(*py_any_foreign_number_hook)(const char *, PyAny *, PyAny *) = NULL;
 static PYAOT_UNUSED int (*py_any_foreign_compare_hook)(PyAny *, PyAny *, int) = NULL;
 static PYAOT_UNUSED long long (*py_any_foreign_len_hook)(PyAny *) = NULL;
 static PYAOT_UNUSED PyAny *(*py_any_foreign_getitem_hook)(PyAny *, PyAny *) = NULL;
@@ -7340,10 +7485,16 @@ static PYAOT_UNUSED PyAny *py_any_jsoncodec(const char *kind) {
    parameters: type object by name, and the exception value (user
    exception instance, or a builtin-exception value carrying type
    name + message body). */
+/* --ffi: raised objects are CPython objects; wrap one (or its type). */
+PyAny *(*py_any_exc_foreign_hook)(void *obj, int want_type) = NULL;
 static PYAOT_UNUSED PyAny *py_any_exit_exc_type(void) {
+    if (py_exc_obj && py_any_exc_foreign_hook)
+        return py_any_exc_foreign_hook(py_exc_obj, 1);
     return py_any_typeobjval(py_exc_type_name());
 }
 static PYAOT_UNUSED PyAny *py_any_exit_exc_value(void) {
+    if (py_exc_obj && py_any_exc_foreign_hook)
+        return py_any_exc_foreign_hook(py_exc_obj, 0);
     if (py_exc_obj) return py_any_classval(py_exc_obj);
     PyAny *a = py_any_new(PY_ANY_EXC);
     a->s = py_exc_type_name();
@@ -7365,8 +7516,15 @@ static PYAOT_UNUSED PyAny *py_any_notimpl(void) {
     static PyAny v = {PY_ANY_NOTIMPL, 0, 0.0, NULL, NULL};
     return &v;
 }
+/* Builtin base of each exception class, by tid. */
+static const char *const *py_any_exc_bases = NULL;
 static PYAOT_UNUSED int py_exc_name_matches(const char *type_name,
                                             const char *query) {
+    /* IOError and EnvironmentError are other names of OSError. */
+    if (strcmp(type_name, "IOError") == 0 ||
+        strcmp(type_name, "EnvironmentError") == 0) type_name = "OSError";
+    if (strcmp(query, "IOError") == 0 ||
+        strcmp(query, "EnvironmentError") == 0) query = "OSError";
     if (strcmp(type_name, query) == 0) return 1;
     if (strcmp(query, "BaseException") == 0) return 1;
     if (strcmp(query, "Exception") == 0)
@@ -7993,19 +8151,44 @@ static PYAOT_UNUSED ListEntry py_any_to_slot(PyAny *a, const char *desc) {
     return e;
 }
 /* ---- dynamic instance attributes ---- */
-static PYAOT_UNUSED Dict *py_dyn_map = NULL;  /* obj ptr -> Dict* */
-static PYAOT_UNUSED Dict *py_dyn_dict(void *obj, int create) {
-    if (!obj) return NULL;
-    if (!py_dyn_map) {
-        if (!create) return NULL;
-        py_dyn_map = py_dict_new_kind(4);
+/* Hash table: object -> names (Dict* with str keys, or PyNameList*). */
+typedef struct { void *obj; void *names; } PyObjNames;
+typedef struct { PyObjNames *data; size_t cap, len; } PyObjTable;
+static PYAOT_UNUSED PyObjNames *py_obj_slot(PyObjNames *data, size_t cap,
+                                            void *obj) {
+    size_t h = (size_t)obj >> 4;
+    h ^= h >> 15;
+    for (;; h++) {
+        PyObjNames *e = &data[h & (cap - 1)];
+        if (!e->obj || e->obj == obj) return e;
     }
-    long long i = py_dict_find_p(py_dyn_map, obj);
-    if (i >= 0) return (Dict *)py_dyn_map->data[i].p;
-    if (!create) return NULL;
-    Dict *d = py_dict_new_kind(2);
-    py_dict_slot_p(py_dyn_map, obj)->p = d;
-    return d;
+}
+static PYAOT_UNUSED PyObjNames *py_obj_entry(PyObjTable *t, void *obj,
+                                             int create) {
+    if (!obj || (!t->cap && !create)) return NULL;
+    if (create && (t->len + 1) * 2 > t->cap) {
+        size_t cap = t->cap ? t->cap * 2 : 256;
+        PyObjNames *data = (PyObjNames *)calloc(cap, sizeof(PyObjNames));
+        if (!data) py_die("MemoryError");
+        for (size_t i = 0; i < t->cap; i++)
+            if (t->data[i].obj)
+                *py_obj_slot(data, cap, t->data[i].obj) = t->data[i];
+        free(t->data);
+        t->data = data;
+        t->cap = cap;
+    }
+    PyObjNames *e = py_obj_slot(t->data, t->cap, obj);
+    if (!e->obj && create) {
+        e->obj = obj;
+        t->len++;
+    }
+    return e->obj ? e : NULL;
+}
+static PYAOT_UNUSED PyObjTable py_dyn_map;
+static PYAOT_UNUSED Dict *py_dyn_dict(void *obj, int create) {
+    PyObjNames *e = py_obj_entry(&py_dyn_map, obj, create);
+    if (e && !e->names) e->names = py_dict_new_kind(2);
+    return e ? (Dict *)e->names : NULL;
 }
 static PYAOT_UNUSED int py_dyn_has(void *obj, const char *name) {
     Dict *d = py_dyn_dict(obj, 0);
@@ -8072,33 +8255,43 @@ static PYAOT_UNUSED void py_dyn_clear_deleted(void *obj, const char *name) {
    dynamic-class-attribute initialization, so getattr can let a
    dynamic subclass attribute (and its later mutation) win over
    the field default while explicit assignments still win. */
-static PYAOT_UNUSED Dict *py_explicit_map = NULL;
-static PYAOT_UNUSED Dict *py_explicit_dict(void *obj, int create) {
-    if (!obj) return NULL;
-    if (!py_explicit_map) {
-        if (!create) return NULL;
-        py_explicit_map = py_dict_new_kind(4);
-    }
-    long long i = py_dict_find_p(py_explicit_map, obj);
-    if (i >= 0) return (Dict *)py_explicit_map->data[i].p;
-    if (!create) return NULL;
-    Dict *d = py_dict_new_kind(2);
-    py_dict_slot_p(py_explicit_map, obj)->p = d;
-    return d;
+typedef struct { int len, cap; const char **names; } PyNameList;
+static PYAOT_UNUSED PyObjTable py_explicit_map;
+static PYAOT_UNUSED int py_name_find(PyNameList *l, const char *name) {
+    for (int i = 0; l && i < l->len; i++)
+        if (l->names[i] == name || strcmp(l->names[i], name) == 0) return i;
+    return -1;
 }
+/* name is a literal of the generated code: it is not copied. */
 static PYAOT_UNUSED void py_mark_explicit(void *obj,
                                           const char *name) {
-    Dict *d = py_explicit_dict(obj, 1);
-    if (d) py_dict_slot_s(d, name)->p = py_any_bool(1);
+    PyObjNames *e = py_obj_entry(&py_explicit_map, obj, 1);
+    if (!e) return;
+    PyNameList *l = (PyNameList *)e->names;
+    if (!l) {
+        l = (PyNameList *)calloc(1, sizeof(PyNameList));
+        if (!l) py_die("MemoryError");
+        e->names = l;
+    }
+    if (py_name_find(l, name) >= 0) return;
+    if (l->len == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 4;
+        l->names = (const char **)realloc(
+            (void *)l->names, sizeof(char *) * (size_t)l->cap);
+        if (!l->names) py_die("MemoryError");
+    }
+    l->names[l->len++] = name;
 }
 static PYAOT_UNUSED int py_is_explicit(void *obj, const char *name) {
-    Dict *d = py_explicit_dict(obj, 0);
-    return d && py_dict_find_s(d, name) >= 0;
+    PyObjNames *e = py_obj_entry(&py_explicit_map, obj, 0);
+    return e && py_name_find((PyNameList *)e->names, name) >= 0;
 }
 static PYAOT_UNUSED void py_clear_explicit(void *obj,
                                            const char *name) {
-    Dict *d = py_explicit_dict(obj, 0);
-    if (d && py_dict_find_s(d, name) >= 0) py_dict_del_s(d, name);
+    PyObjNames *e = py_obj_entry(&py_explicit_map, obj, 0);
+    PyNameList *l = e ? (PyNameList *)e->names : NULL;
+    int i = py_name_find(l, name);
+    if (i >= 0) l->names[i] = l->names[--l->len];
 }
 /* Class-level monkey-patch table: tid -> Dict* (str -> PyAny*). */
 static PYAOT_UNUSED Dict **py_class_dyn_table = NULL;
@@ -8162,7 +8355,12 @@ typedef struct PyDynClass {
     List *bases;   /* PyAny* class objects */
     Dict *attrs;   /* str -> PyAny* */
     long long base_tid;
+    void *foreign; /* --ffi: the CPython subclass this stands for */
 } PyDynClass;
+/* --ffi: attributes of an interpreted subclass of a native class are
+   read from and written to the real CPython class. */
+PyAny *(*py_dynclass_foreign_get_hook)(void *, const char *, int *) = NULL;
+void (*py_dynclass_foreign_set_hook)(void *, const char *, PyAny *) = NULL;
 static PYAOT_UNUSED PyAny *py_dynclass_of_obj(void *obj) {
     if (!obj) return NULL;
     int found = 0;
@@ -8196,6 +8394,11 @@ static PYAOT_UNUSED PyAny *py_dynclass_raw_getattr(PyAny *cls,
     if (!cls || cls->tag != PY_ANY_CLASSOBJ) return NULL;
     if (cls->p) {
         PyDynClass *dc = (PyDynClass *)cls->p;
+        if (dc->foreign && py_dynclass_foreign_get_hook) {
+            PyAny *fv = py_dynclass_foreign_get_hook(dc->foreign, name,
+                                                     found);
+            if (*found) return fv;
+        }
         long long i = py_dict_find_s(dc->attrs, name);
         if (i >= 0) {
             *found = 1;
@@ -8246,11 +8449,67 @@ static PyAny *py_dynclass_registry = NULL;  /* list Any */
 static PYAOT_UNUSED PyAny *py_dynclass_lookup_name(const char *name) {
     if (!py_dynclass_registry || !name) return NULL;
     List *items = (List *)py_dynclass_registry->p;
+    /* The name's address identifies the class: interpreted
+       subclasses in different modules may share a name. */
     for (long long i = items->len - 1; i >= 0; i--) {
         PyAny *cls = (PyAny *)items->data[i].p;
-        if (cls->s && strcmp(cls->s, name) == 0) return cls;
+        if (cls->s == name) return cls;
+    }
+    for (long long i = items->len - 1; i >= 0; i--) {
+        PyAny *cls = (PyAny *)items->data[i].p;
+        if (cls->s && strcmp(cls->s, name) == 0) {
+            if (cls->p && ((PyDynClass *)cls->p)->foreign &&
+                    py_any_class_names) {
+                /* Not by address: a native class of that name wins. */
+                int native = 0;
+                for (int t = 1; t < py_any_class_count && !native; t++)
+                    native = py_any_class_names[t] &&
+                        strcmp(py_any_class_names[t], name) == 0;
+                if (native) return NULL;
+            }
+            return cls;
+        }
     }
     return NULL;
+}
+/* cls.attr / cls.method in a native classmethod running for an
+   interpreted subclass (--ffi): that class's own attribute. */
+static PYAOT_UNUSED PyAny *py_cls_foreign_attr(const char *cls_name,
+                                               const char *name,
+                                               int *found) {
+    *found = 0;
+    PyAny *cls = py_dynclass_lookup_name(cls_name);
+    if (!cls || !cls->p || !((PyDynClass *)cls->p)->foreign ||
+            !py_dynclass_foreign_get_hook)
+        return NULL;
+    return py_dynclass_foreign_get_hook(
+        ((PyDynClass *)cls->p)->foreign, name, found);
+}
+static PYAOT_UNUSED int py_cls_is_foreign(const char *cls_name) {
+    PyAny *cls = py_dynclass_lookup_name(cls_name);
+    return cls && cls->p && ((PyDynClass *)cls->p)->foreign;
+}
+/* Name of the native class whose class variables an interpreted
+   subclass inherits: its first native base below owner_tid. */
+static PYAOT_UNUSED const char *py_cls_native_name(const char *cls_name,
+                                                   long long owner_tid) {
+    PyAny *cls = py_dynclass_lookup_name(cls_name);
+    if (!cls || !cls->p || !((PyDynClass *)cls->p)->foreign)
+        return cls_name;
+    List *bases = ((PyDynClass *)cls->p)->bases;
+    for (long long b = 0; b < bases->len; b++) {
+        long long tid = ((PyAny *)bases->data[b].p)->i;
+        if (tid <= 0 || tid >= py_any_class_count) continue;
+        if (tid == owner_tid) return py_any_class_names[tid];
+        const char *q = py_any_subclass_tids
+            ? py_any_subclass_tids[owner_tid] : NULL;
+        while (q && *q) {
+            long long v = strtoll(q, (char **)&q, 10);
+            if (v == tid) return py_any_class_names[tid];
+            if (*q == ',') q++;
+        }
+    }
+    return cls_name;
 }
 static PYAOT_UNUSED PyAny *py_dynclass_name_own_getattr(
         const char *cls_name, const char *name, int *found) {
@@ -8833,6 +9092,11 @@ static PYAOT_UNUSED int py_any_isinstance_builtin(PyAny *a,
         }
     }
     if (strcmp(name, "object") == 0) return 1;
+    if (a->tag == PY_ANY_CLASS && a->p && py_any_exc_bases) {
+        /* an exception class of the program with a builtin base */
+        const char *base = py_any_exc_bases[*(int *)a->p];
+        if (base && py_exc_name_matches(base, name)) return 1;
+    }
     if (a->tag == PY_ANY_FOREIGN && py_any_foreign_type_hook) {
         const char *tn = py_any_foreign_type_hook(a);
         if (tn && strcmp(tn, name) == 0) return 1;
@@ -9590,6 +9854,8 @@ static PYAOT_UNUSED void py_any_del_slice(PyAny *a, long long start,
                       "' object does not support item deletion"));
     py_die(msg);
 }
+/* `key in a` for a CPython object; set by the FFI runtime. */
+static PYAOT_UNUSED int (*py_any_foreign_contains_hook)(PyAny *, PyAny *);
 static PYAOT_UNUSED int py_any_contains(PyAny *a, PyAny *key) {
     a = py_any_or_none(a); key = py_any_or_none(key);
     switch (a->tag) {
@@ -9630,10 +9896,8 @@ static PYAOT_UNUSED int py_any_contains(PyAny *a, PyAny *key) {
         break;
     }
     case PY_ANY_FOREIGN:
-        if (py_any_foreign_binop_hook) {
-            /* contains via foreign hook is encoded in compare hook
-               by the FFI runtime through getitem fallback below */
-        }
+        if (py_any_foreign_contains_hook)
+            return py_any_foreign_contains_hook(a, key);
         break;
     default: break;
     }
@@ -10309,6 +10573,10 @@ static PYAOT_UNUSED void py_any_setattr(PyAny *a, const char *name,
     if (a->tag == PY_ANY_CLASSOBJ) {
         if (a->p) {
             PyDynClass *dc = (PyDynClass *)a->p;
+            if (dc->foreign && py_dynclass_foreign_set_hook) {
+                py_dynclass_foreign_set_hook(dc->foreign, name, v);
+                return;
+            }
             py_dict_set_sp(dc->attrs, py_strdup(name), (void *)v);
             if (v->tag == PY_ANY_STR && v->s) {
                 if (strcmp(name, "__name__") == 0) {
@@ -10355,6 +10623,10 @@ static PYAOT_UNUSED void py_any_delattr(PyAny *a, const char *name) {
     if (a->tag == PY_ANY_CLASSOBJ) {
         if (a->p) {
             PyDynClass *dc = (PyDynClass *)a->p;
+            if (dc->foreign && py_dynclass_foreign_set_hook) {
+                py_dynclass_foreign_set_hook(dc->foreign, name, NULL);
+                return;
+            }
             if (py_dict_find_s(dc->attrs, name) >= 0) {
                 py_dict_del_s(dc->attrs, name);
                 return;
@@ -11412,6 +11684,10 @@ static PYAOT_UNUSED PyAny *py_any_call_typeobj(const char *name,
                                                List *args, Dict *kwargs) {
     long long nargs = args ? args->len : 0;
     PyAny *a0 = py_any_arg(args, 0);
+    if (a0 && a0->tag == PY_ANY_FOREIGN && py_any_foreign_number_hook &&
+            (strcmp(name, "int") == 0 || strcmp(name, "float") == 0))
+        return py_any_foreign_number_hook(name, a0,
+            nargs > 1 ? py_any_arg(args, 1) : py_any_kwarg(kwargs, "base"));
     if (strcmp(name, "int") == 0) {
         if (!a0) return py_any_int(0);
         if (a0->tag == PY_ANY_INT || a0->tag == PY_ANY_BOOL)
@@ -11452,12 +11728,12 @@ static PYAOT_UNUSED PyAny *py_any_call_typeobj(const char *name,
         if (a0->tag == PY_ANY_INT || a0->tag == PY_ANY_BOOL)
             return py_any_float(py_int_to_double(a0->i));
         if (a0->tag == PY_ANY_STR)
-            return py_any_float(strtod(a0->s, NULL));
+            return py_any_float(py_float_parse(a0->s));
         if (a0->tag == PY_ANY_BYTES ||
             a0->tag == PY_ANY_BYTEARRAY) {
             PyBytes *b = (PyBytes *)a0->p;
             char *tmp = py_strndup(b ? b->data : "", b ? b->len : 0);
-            double v = strtod(tmp, NULL);
+            double v = py_float_parse(tmp);
             free(tmp);
             return py_any_float(v);
         }
@@ -11860,6 +12136,15 @@ static PYAOT_UNUSED char *py_any_percent_args(const char *fmt, List *args) {
     }
     for (long long i = 0; i < n; i++) {
         PyAny *a = py_any_or_none((PyAny *)args->data[i].p);
+        if (a->tag == PY_ANY_FOREIGN && py_any_foreign_type_hook &&
+                py_any_foreign_number_hook) {
+            /* CPython numbers keep their kind for %d/%f */
+            const char *tn = py_any_foreign_type_hook(a);
+            if (tn && strcmp(tn, "int") == 0)
+                a = py_any_foreign_number_hook("int", a, NULL);
+            else if (tn && strcmp(tn, "float") == 0)
+                a = py_any_foreign_number_hook("float", a, NULL);
+        }
         if (reprflags[i] && a->tag != PY_ANY_INT &&
             a->tag != PY_ANY_BOOL && a->tag != PY_ANY_FLOAT) {
             kinds[i] = 's'; vals[i].s = py_any_repr(a);
@@ -11991,6 +12276,20 @@ static PYAOT_UNUSED PyAny *py_any_attrs_set(PyAny *a,
                    (void *)py_any_or_none(value));
     return a;
 }
+/* A method's parameter description (a literal) never changes: every
+   bound object of that method shares one dict. */
+static PYAOT_UNUSED PyAny *py_any_method_params(PyAny *a,
+                                                const char *params) {
+    static PyObjTable shared;
+    PyObjNames *e = py_obj_entry(&shared, (void *)params, 1);
+    if (!e->names) {
+        Dict *d = py_dict_new();
+        py_dict_set_sp(d, "__pyaot_params__", (void *)py_any_strval(params));
+        e->names = d;
+    }
+    a->attrs = (Dict *)e->names;
+    return a;
+}
 static PYAOT_UNUSED PyAny *py_any_function(void *tramp, const char *name) {
     PyAny *a = py_any_new(PY_ANY_FUNCTION);
     a->p = tramp; a->s = py_strdup(name);
@@ -12058,9 +12357,16 @@ static PYAOT_UNUSED void py_any_kwargs_update(Dict *kwargs, PyAny *src) {
         py_dict_set_sp(kwargs, k->s, py_any_getitem(src, k));
     }
 }
+/* --ffi: the native instance behind a CPython object (an instance of an
+   interpreted subclass of a native class), or NULL. */
+PyAny *(*py_any_foreign_native_hook)(void *) = NULL;
 static PYAOT_UNUSED int py_any_isinstance_tids(PyAny *a,
                                                const char *tids) {
     a = py_any_or_none(a);
+    if (a->tag == PY_ANY_FOREIGN && py_any_foreign_native_hook) {
+        PyAny *native = py_any_foreign_native_hook(a->p);
+        if (native) a = native;
+    }
     if (a->tag != PY_ANY_CLASS || !a->p) return 0;
     int tid = *(int *)a->p;
     const char *p = tids;
@@ -12117,6 +12423,24 @@ static PYAOT_UNUSED int py_any_isinstance_any(PyAny *a, PyAny *cls) {
     }
     py_die("TypeError: isinstance() arg 2 must be a type or tuple of types");
     return 0;
+}
+/* `except <expression>`: does the exception match a class (or tuple of
+   classes) known only at run time? */
+static PYAOT_UNUSED int py_exc_matches_value(PyAny *exc, PyAny *cls) {
+    cls = py_any_or_none(cls);
+    if (cls->tag == PY_ANY_TUPLE) {
+        List *items = py_any_iter_list(cls);
+        for (long long i = 0; i < items->len; i++)
+            if (py_exc_matches_value(exc, (PyAny *)items->data[i].p))
+                return 1;
+        return 0;
+    }
+    if (cls->tag == PY_ANY_TYPEOBJ && cls->s) {
+        /* "json.JSONDecodeError": exceptions carry the bare name */
+        const char *dot = strrchr(cls->s, '.');
+        if (py_exc_matches(dot ? dot + 1 : cls->s)) return 1;
+    }
+    return py_any_isinstance_any(exc, cls);
 }
 /* ---- dynamic class attribute binding / construction ---- */
 static PYAOT_UNUSED PyAny *py_dynclass_bind(PyAny *value,
@@ -13198,6 +13522,14 @@ static PYAOT_UNUSED PyAny *py_any_await(PyGen *outer, PyAny *a) {
             if (it != a) return py_any_await(outer, it);
         }
     }
+    if (a->tag == PY_ANY_FOREIGN && py_any_foreign_to_slot_hook) {
+        /* A CPython awaitable, driven by a native coroutine. */
+        const char *cd = "coroutine:any";
+        ListEntry co = py_entry_none();
+        if (py_any_foreign_to_slot_hook(a->p, &cd, &co) && co.p)
+            return py_any_or_none((PyAny *)py_gen_await_entry_in(
+                outer, (PyGen *)co.p).p);
+    }
     char *msg = py_str_concat("TypeError: object ", py_str_concat(
         py_any_type_name(a),
         " can't be used in 'await' expression"));
@@ -13856,6 +14188,12 @@ static PYAOT_UNUSED PyGen *py_any_to_gen(PyAny *a, int is_async) {
     a = py_any_or_none(a);
     if (a->tag == PY_ANY_GEN) return (PyGen *)a->p;
     if (!is_async) return py_any_iter_gen(a);
+    if (a->tag == PY_ANY_FOREIGN && py_any_foreign_to_slot_hook) {
+        const char *gd = "async_generator:any";
+        ListEntry ge = py_entry_none();
+        if (py_any_foreign_to_slot_hook(a->p, &gd, &ge) && ge.p)
+            return (PyGen *)ge.p;
+    }
     py_die(py_str_concat(py_str_concat("TypeError: expected an async "
         "generator, got '", py_any_type_name(a)),
         "' (Any conversion check in pyaot)"));
@@ -14356,9 +14694,9 @@ static PYAOT_UNUSED PyAny *py_any_call_builtin_fn(const char *name,
         }
         double x = py_any_to_slot(a0, "float").f;
         if (nargs > 1) {
-            double nd = (double)py_any_to_slot(
+            long long nd = py_any_to_slot(
                 (PyAny *)args->data[1].p, "int").i;
-            return py_any_float(rint(x * pow(10.0, nd)) / pow(10.0, nd));
+            return py_any_float(py_float_round_ndigits(x, nd));
         }
         return py_any_int(py_int_from_double(rint(x)));
     }
@@ -24107,7 +24445,14 @@ static PYAOT_UNUSED void pyffi_install_excluded(void) {
         "            raise ImportError(\n"
         "                \"No module named '%s'\" % name)\n"
         "        return None\n"
-        "sys.meta_path.insert(0, _PyaotExcludedFinder())\n",
+        "sys.meta_path.insert(0, _PyaotExcludedFinder())\n"
+        "import importlib.util as _u\n"
+        "_find_spec = _u.find_spec\n"
+        "def find_spec(name, package=None):\n"
+        "    if name.split('.')[0] in _pyaot_excluded_names:\n"
+        "        return None\n"
+        "    return _find_spec(name, package)\n"
+        "_u.find_spec = find_spec\n",
         Py_file_input, globals, globals);
     Py_XDECREF(r);
     Py_DECREF(globals);
@@ -24214,7 +24559,16 @@ static PYAOT_UNUSED void pyffi_register_module(const char *name,
     if (!mod) { PyErr_Clear(); return; }
     PyObject *dict = PyModule_GetDict(mod);
     int is_pkg = 0;
-    if (dict && path && path[0]) {
+    size_t dir_len = path ? strlen(path) : 0;
+    if (dict && dir_len && (path[dir_len - 1] == '/'
+                            || path[dir_len - 1] == '\\')) {
+        /* A folder without __init__.py (namespace package). */
+        is_pkg = 1;
+        PyObject *pp = pyffi_package_path(name, path,
+                                          (Py_ssize_t)(dir_len - 1));
+        PyDict_SetItemString(dict, "__path__", pp);
+        Py_DECREF(pp);
+    } else if (dict && dir_len) {
         PyDict_SetItemString(dict, "__file__",
                              PyUnicode_FromString(path));
         /* Package: __path__ so foreign submodule imports
@@ -24423,13 +24777,49 @@ static PYAOT_UNUSED long long pyffi_len(PyObject *o) {
     if (n < 0) pyffi_die_exc();
     return (long long)n;
 }
+/* CPython str <-> pyaot str.  pyaot keeps a NUL inside a str as the
+   overlong pair C0 80 (see c_escape), which CPython's UTF-8 decoder
+   rejects; the other way a plain copy would end at the NUL. */
+static PYAOT_UNUSED char *pyffi_utf8_dup(PyObject *o) {
+    Py_ssize_t n = 0;
+    const char *u = PyUnicode_AsUTF8AndSize(o, &n);
+    if (!u) pyffi_die_exc();
+    if (!memchr(u, 0, (size_t)n)) return py_strdup(u);
+    char *tmp = (char *)malloc((size_t)n * 2 + 1);
+    if (!tmp) py_die("MemoryError");
+    size_t j = 0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        if (u[i]) { tmp[j++] = u[i]; continue; }
+        tmp[j++] = (char)0xC0;
+        tmp[j++] = (char)0x80;
+    }
+    tmp[j] = '\0';
+    char *out = py_strdup(tmp);
+    free(tmp);
+    return out;
+}
+static PYAOT_UNUSED PyObject *pyffi_utf8_decode(const char *s) {
+    if (!strstr(s, "\300\200")) return PyUnicode_FromString(s);
+    size_t n = strlen(s), j = 0;
+    char *tmp = (char *)malloc(n + 1);
+    if (!tmp) py_die("MemoryError");
+    for (size_t i = 0; i < n; i++) {
+        if ((unsigned char)s[i] == 0xC0 && (unsigned char)s[i + 1] == 0x80) {
+            tmp[j++] = '\0';
+            i++;
+        } else {
+            tmp[j++] = s[i];
+        }
+    }
+    PyObject *o = PyUnicode_DecodeUTF8(tmp, (Py_ssize_t)j, NULL);
+    free(tmp);
+    return o;
+}
 static PYAOT_UNUSED char *pyffi_to_cstr(PyObject *o, int repr_) {
     if (!o) return py_strdup("None");
     PyObject *s = repr_ ? PyObject_Repr(o) : PyObject_Str(o);
     if (!s) pyffi_die_exc();
-    const char *u = PyUnicode_AsUTF8(s);
-    if (!u) pyffi_die_exc();
-    return py_strdup(u);
+    return pyffi_utf8_dup(s);
 }
 static PYAOT_UNUSED int pyffi_compare(PyObject *a, PyObject *b, int op) {
     /* op: Py_LT/Py_LE/Py_EQ/Py_NE/Py_GT/Py_GE */
@@ -24444,6 +24834,20 @@ static PYAOT_UNUSED int pyffi_contains(PyObject *o, PyObject *k) {
     int r = PySequence_Contains(o, k);
     if (r < 0) pyffi_die_exc();
     return r;
+}
+static PYAOT_UNUSED PyObject *pyffi_builtin_type(const char *name);
+static PYAOT_UNUSED ListEntry pyffi_to_slot(PyObject *o, const char *desc);
+static PYAOT_UNUSED PyAny *pyffi_any_number(const char *name, PyAny *a,
+                                            PyAny *base) {
+    PyObject *x = pyffi_from_any(a);
+    PyObject *t = pyffi_builtin_type(name);
+    PyObject *n = pyffi_check(base
+        ? PyObject_CallFunctionObjArgs(t, x, pyffi_from_any(base), NULL)
+        : PyObject_CallFunctionObjArgs(t, x, NULL));
+    return py_any_from_slot(pyffi_to_slot(n, name), name);
+}
+static PYAOT_UNUSED int pyffi_any_contains(PyAny *a, PyAny *key) {
+    return pyffi_contains(pyffi_from_any(a), pyffi_from_any(key));
 }
 static PYAOT_UNUSED PyObject *pyffi_binop(PyObject *a, PyObject *b, int op) {
     if (!a) a = Py_None;
@@ -24553,6 +24957,10 @@ static PYAOT_UNUSED int pyffi_callable(PyObject *o) {
 static PYAOT_UNUSED PyObject *pyffi_builtin_type(const char *name) {
     /* Qualified type values ("typing.Annotated", "typing.Type" from
        the typing shim) live in their module, not in builtins. */
+    /* A parameterized alias ("list[dict[str, str]]") has no runtime
+       object of its own here: use the class it is an alias of. */
+    const char *sub = name ? strchr(name, '[') : NULL;
+    if (sub && sub != name) name = py_strndup(name, (size_t)(sub - name));
     const char *dot = name ? strrchr(name, '.') : NULL;
     if (dot && dot != name) {
         char *mod = py_strndup(name, (size_t)(dot - name));
@@ -24627,17 +25035,7 @@ static PYAOT_UNUSED PyObject *pyffi_from_bool(int v) {
 }
 static PYAOT_UNUSED PyObject *pyffi_from_str(const char *s) {
     if (!s) return Py_None;
-    /* Native str stores an embedded NUL as C0 80 (overlong UTF-8);
-       PyUnicode_FromString would reject it (UnicodeDecodeError
-       byte 0xc0 -- e.g. argparse's _NONE sentinel compared via
-       Any under --ffi, breaking the g4f CLI smoke).  Decode with
-       an explicit length after mapping C0 80 back to 0. */
-    if (!strstr(s, "\xc0\x80"))
-        return pyffi_check(PyUnicode_FromString(s));
-    PyBytes *b = py_str_encode_utf8(s);
-    PyObject *r = PyUnicode_DecodeUTF8((const char *)b->data,
-                                       (Py_ssize_t)b->len, NULL);
-    return pyffi_check(r);
+    return pyffi_check(pyffi_utf8_decode(s));
 }
 static PYAOT_UNUSED PyObject *pyffi_from_bytes(PyBytes *b, int mutable_) {
     if (!b) return Py_None;
@@ -24690,22 +25088,7 @@ static PYAOT_UNUSED char *pyffi_to_str(PyObject *o) {
         py_die(py_str_concat(
             "TypeError: expected str from foreign value, got ", tn));
     }
-    Py_ssize_t n = 0;
-    const char *u = PyUnicode_AsUTF8AndSize(o, &n);
-    if (!u) pyffi_die_exc();
-    /* Embedded NUL -> C0 80 native encoding (py_strdup would
-       truncate at the NUL). */
-    long long nul = 0;
-    for (Py_ssize_t i = 0; i < n; i++) nul += u[i] == 0;
-    char *out = (char *)malloc((size_t)(n + nul) + 1);
-    if (!out) py_die("MemoryError");
-    long long o2 = 0;
-    for (Py_ssize_t i = 0; i < n; i++) {
-        if (u[i] == 0) { out[o2++] = (char)0xC0; out[o2++] = (char)0x80; }
-        else out[o2++] = u[i];
-    }
-    out[o2] = '\0';
-    return out;
+    return pyffi_utf8_dup(o);
 }
 static PYAOT_UNUSED PyBytes *pyffi_to_bytes(PyObject *o, int mutable_) {
     if (!o || o == Py_None) return NULL;
@@ -24745,6 +25128,11 @@ static const char *pyffi_desc_skip(const char *d) {
     /* Return pointer just past one descriptor. */
     if (strncmp(d, "list:", 5) == 0) return pyffi_desc_skip(d + 5);
     if (strncmp(d, "set:", 4) == 0) return pyffi_desc_skip(d + 4);
+    if (strncmp(d, "generator:", 10) == 0 ||
+            strncmp(d, "coroutine:", 10) == 0 ||
+            strncmp(d, "async_generator:", 16) == 0 ||
+            strncmp(d, "iterator:", 9) == 0)
+        return pyffi_desc_skip(strchr(d, ':') + 1);
     if (strncmp(d, "dict(", 5) == 0 || strncmp(d, "tuple(", 6) == 0 ||
         strncmp(d, "generator(", 10) == 0 ||
         strncmp(d, "coroutine(", 10) == 0 ||
@@ -24799,8 +25187,12 @@ static PyObject *pyffi_slot_to_foreign(ListEntry *e, const char **desc) {
     else if (pyffi_desc_is(d, "none")) r = Py_None;
     else if (pyffi_desc_is(d, "notimpl")) r = Py_NotImplemented;
     else if (pyffi_desc_is(d, "typeobj"))
-        r = (e->s && e->s[0]) ? pyffi_import_attr("builtins", e->s)
-                              : Py_None;
+    {
+        PyAny *co = e->s && e->s[0] ? py_any_classobj_by_name(e->s) : NULL;
+        r = !co ? Py_None
+            : co->tag == PY_ANY_CLASSOBJ ? pyffi_from_any(co)
+            : pyffi_import_attr("builtins", e->s);
+    }
     else if (pyffi_desc_is(d, "file")) {
         if (!e->p) r = Py_None;
         else if (e->p == (void *)stdout)
@@ -24938,6 +25330,30 @@ static PyObject *pyffi_slot_to_foreign(ListEntry *e, const char **desc) {
     *desc = pyffi_desc_skip(d);
     return r;
 }
+static PyAny *pyffi_native_from_token(PyObject *token);
+/* "typeobj" value of a class: an interpreted subclass of a native
+   class keeps its identity through its runtime class's name. */
+static char *pyffi_class_slot_name(PyObject *o) {
+    if (o && PyType_Check(o) && PyObject_HasAttrString(
+            (PyObject *)Py_TYPE(o), "_pyaot_sub")) {
+        PyObject *own = PyObject_GetAttrString(o, "_pyaot_ops");
+        PyErr_Clear();
+        if (own) {
+            PyObject *ns = pyffi_getattr(o, "__dict__");
+            if (PyMapping_HasKeyString(ns, "_pyaot_class_token"))
+                return pyffi_utf8_dup(pyffi_getattr(o, "__name__"));
+            PyAny *a = pyffi_native_from_token(pyffi_call(
+                pyffi_getattr(o, "_pyaot_sub"), pyffi_tuple_new(0),
+                NULL));
+            if (a) return a->s;
+            PyErr_Clear();
+        }
+    }
+    return pyffi_type_name(o);
+}
+static int pyffi_lazy_desc(const char *d, const char **elem);
+static PyGen *pyffi_lazy_from_foreign(PyObject *o, int kind,
+                                      const char *desc);
 static void pyffi_slot_from_foreign(PyObject *o, const char **desc,
                                     ListEntry *e) {
     const char *d = *desc;
@@ -24948,9 +25364,11 @@ static void pyffi_slot_from_foreign(PyObject *o, const char **desc,
              strncmp(d, "coroutine(", 10) == 0 ||
              strncmp(d, "async_generator(", 16) == 0 ||
              strncmp(d, "iterator(", 9) == 0)
-        py_die("TypeError: foreign values cannot be converted to a "
-               "native generator/coroutine/iterator in pyaot; keep "
-               "the value foreign and iterate/await it as foreign");
+    {
+        const char *lazy_elem = NULL;
+        int lazy = pyffi_lazy_desc(d, &lazy_elem);
+        e->p = pyffi_lazy_from_foreign(o, lazy, lazy_elem);
+    }
     else if (pyffi_desc_is(d, "foreign")) e->p = o;
     else if (pyffi_desc_is(d, "int")) e->i = pyffi_to_int(o);
     else if (pyffi_desc_is(d, "bool")) e->i = pyffi_truthy(o);
@@ -24958,7 +25376,7 @@ static void pyffi_slot_from_foreign(PyObject *o, const char **desc,
     else if (pyffi_desc_is(d, "str")) e->s = pyffi_to_str(o);
     else if (pyffi_desc_is(d, "bytes")) e->p = pyffi_to_bytes(o, 0);
     else if (pyffi_desc_is(d, "bytearray")) e->p = pyffi_to_bytes(o, 1);
-    else if (pyffi_desc_is(d, "typeobj")) e->s = pyffi_type_name(o);
+    else if (pyffi_desc_is(d, "typeobj")) e->s = pyffi_class_slot_name(o);
     else if (pyffi_desc_is(d, "file")) {
         if (o == Py_None) e->p = NULL;
         else if (o == pyffi_import_attr("sys", "stdout"))
@@ -25148,10 +25566,41 @@ static PYAOT_UNUSED void pyffi_raise_foreign(PyObject *o) {
     py_die_obj(msg, (void *)o);
 }
 static PYAOT_UNUSED int pyffi_exc_isinstance(PyObject *cls) {
-    if (!py_exc_obj || !cls) return 0;
+    if (!cls) return 0;
+    if (!py_exc_obj) {
+        /* A builtin exception raised by compiled code has only a message:
+           compare its class. */
+        const char *end = strchr(py_exc_msg, ':');
+        char *name = py_strndup(py_exc_msg, end
+            ? (size_t)(end - py_exc_msg) : strlen(py_exc_msg));
+        PyObject *kind = PyDict_GetItemString(PyEval_GetBuiltins(), name);
+        if (!kind || !PyExceptionClass_Check(kind)) return 0;
+        int sub = PyObject_IsSubclass(kind, cls);
+        if (sub < 0) PyErr_Clear();
+        return sub > 0;
+    }
     int r = PyObject_IsInstance((PyObject *)py_exc_obj, cls);
     if (r < 0) PyErr_Clear();
     return r > 0;
+}
+/* print(..., file=<foreign object>).  C stdio is flushed before the first
+   write and the object after the last one, so output keeps its order when
+   both end up on the same descriptor. */
+static PYAOT_UNUSED void pyffi_print_write(PyObject *f, const char *s) {
+    if (!f || f == Py_None) { fputs(s, stdout); return; }
+    PyObject *text = pyffi_utf8_decode(s);
+    if (!text) pyffi_die_exc();
+    PyObject *r = PyObject_CallMethod(f, "write", "O", text);
+    Py_DECREF(text);
+    if (!r) pyffi_die_exc();
+    Py_DECREF(r);
+}
+static PYAOT_UNUSED void pyffi_print_flush(PyObject *f, int required) {
+    if (!f || f == Py_None) { if (required) fflush(stdout); return; }
+    PyObject *r = PyObject_HasAttrString(f, "flush")
+        ? PyObject_CallMethod(f, "flush", NULL) : Py_NewRef(Py_None);
+    if (!r) { if (required) pyffi_die_exc(); PyErr_Clear(); return; }
+    Py_DECREF(r);
 }
 static PYAOT_UNUSED PyObject *pyffi_exc_value_or_make(void) {
     if (py_exc_obj) return (PyObject *)py_exc_obj;
@@ -25282,36 +25731,35 @@ static PYAOT_UNUSED PyObject *pyffi_await_drive_sync(PyObject *coro) {
         pyffi_tuple_set(args, 0, coro);
         return pyffi_call(run, args, NULL);
     }
-    if (PyCoro_CheckExact(coro))
-        return pyffi_asyncio_run(coro);
+    /* No loop runs: drive it on this thread's own persistent loop.
+       A new loop per await would break anything that outlives one
+       (sessions, locks, async generators). */
     if (PyObject_HasAttrString(coro, "__await__")) {
-        /* Non-coroutine awaitable (e.g. pyaot_awaitable from an
-           async-generator __anext__): drive its __await__
-           iterator synchronously; asyncio.run would reject it. */
-        PyObject *await_m = pyffi_check(
-            PyObject_GetAttrString(coro, "__await__"));
-        PyObject *it = pyffi_check(
-            PyObject_CallNoArgs(await_m));
-        for (;;) {
-            /* Call __next__ directly: PyIter_Next would clear
-               the StopIteration carrying the awaited value. */
-            PyObject *v = PyObject_CallMethodNoArgs(
-                it, PyUnicode_FromString("__next__"));
-            if (v) { Py_DECREF(v); continue; }
-            if (PyErr_Occurred() &&
-                PyErr_ExceptionMatches(PyExc_StopIteration)) {
-                PyObject *type, *value, *tb;
-                PyErr_Fetch(&type, &value, &tb);
-                PyObject *result = Py_None;
-                if (value && PyObject_HasAttrString(value, "value"))
-                    result = PyObject_GetAttrString(value, "value");
-                if (!result) result = Py_None;
-                Py_INCREF(result);
-                return result;
-            }
-            if (PyErr_Occurred()) pyffi_die_exc();
-            return Py_None;
-        }
+        PyObject *run = pyffi_factory("_pyaot_run_on_own_loop",
+            "import asyncio, threading, warnings\n"
+            "__name__ = 'asyncio.pyaot'\n"
+            "_pyaot_tls = threading.local()\n"
+            "def _pyaot_run_on_own_loop(awaitable):\n"
+            "    async def wrap():\n"
+            "        return await awaitable\n"
+            "    loop = getattr(_pyaot_tls, 'loop', None)\n"
+            "    if loop is None or loop.is_closed():\n"
+            "        # The one gather() etc. pick when no loop runs.\n"
+            "        with warnings.catch_warnings():\n"
+            "            warnings.simplefilter('ignore')\n"
+            "            policy = asyncio.get_event_loop_policy()\n"
+            "            try:\n"
+            "                loop = policy.get_event_loop()\n"
+            "            except RuntimeError:\n"
+            "                loop = None\n"
+            "            if loop is None or loop.is_closed():\n"
+            "                loop = asyncio.new_event_loop()\n"
+            "                policy.set_event_loop(loop)\n"
+            "        _pyaot_tls.loop = loop\n"
+            "    return loop.run_until_complete(wrap())\n");
+        PyObject *args = pyffi_tuple_new(1);
+        pyffi_tuple_set(args, 0, coro);
+        return pyffi_call(run, args, NULL);
     }
     return coro;
 }
@@ -25500,6 +25948,7 @@ static PYAOT_UNUSED void pyffi_exc_msg_obj(PyObject *o,
         if (!inst) pyffi_die_exc();
         o = inst;
     }
+    Py_INCREF(o);  /* outlives the caller's borrowed reference */
     char *tname = pyffi_type_name(o);
     char *body = pyffi_to_cstr(o, 0);
     *msg_out = body[0]
@@ -26009,6 +26458,15 @@ typedef struct {
     char *send_desc;
     char *ret_desc;
 } PyffiGenObject;
+/* PyErr_SetObject would unpack a tuple value into the exception's
+   arguments, leaving only its first item as .value. */
+static void pyffi_set_stop_iteration(PyObject *v) {
+    PyObject *exc = PyObject_CallFunctionObjArgs(
+        PyExc_StopIteration, v ? v : Py_None, NULL);
+    if (!exc) return;
+    PyErr_SetObject(PyExc_StopIteration, exc);
+    Py_DECREF(exc);
+}
 static PyObject *pyffi_gen_drive(PyffiGenObject *self, int op,
                                  PyObject *arg) {
     /* op: 0 next/send (arg or NULL), 1 throw (arg tuple), 2 close */
@@ -26021,7 +26479,7 @@ static PyObject *pyffi_gen_drive(PyffiGenObject *self, int op,
             PyObject *v = py_exc_has_value
                 ? pyffi_from_slot(py_exc_value, self->ret_desc)
                 : Py_None;
-            PyErr_SetObject(PyExc_StopIteration, v);
+            pyffi_set_stop_iteration(v);
             return NULL;
         }
         pyffi_raise_from_pyaot();
@@ -26168,6 +26626,11 @@ static PyObject *pyffi_await_drive(PyffiAwaitObject *self,
     py_handler = &buf;
     if (setjmp(buf) != 0) {
         py_handler = prev;
+        /* First: matching StopIteration also accepts this one. */
+        if (py_exc_matches("StopAsyncIteration")) {
+            PyErr_SetNone(PyExc_StopAsyncIteration);
+            return NULL;
+        }
         if (py_exc_matches("StopIteration")) {
             if (self->op == 1 || self->op == 2) {
                 PyErr_SetNone(PyExc_StopAsyncIteration);
@@ -26176,11 +26639,7 @@ static PyObject *pyffi_await_drive(PyffiAwaitObject *self,
             PyObject *v = py_exc_has_value
                 ? pyffi_from_slot(py_exc_value, self->ret_desc)
                 : Py_None;
-            PyErr_SetObject(PyExc_StopIteration, v);
-            return NULL;
-        }
-        if (py_exc_matches("StopAsyncIteration")) {
-            PyErr_SetNone(PyExc_StopAsyncIteration);
+            pyffi_set_stop_iteration(v);
             return NULL;
         }
         pyffi_raise_from_pyaot();
@@ -26262,7 +26721,7 @@ static PyObject *pyffi_await_drive(PyffiAwaitObject *self,
         if (!gen->pending_await) {
             PyObject *v = pyffi_from_slot(*e, self->yield_desc);
             py_handler = prev;
-            PyErr_SetObject(PyExc_StopIteration, v);
+            pyffi_set_stop_iteration(v);
             return NULL;
         }
     } else {
@@ -26277,7 +26736,7 @@ static PyObject *pyffi_await_drive(PyffiAwaitObject *self,
         if (!gen->pending_await) {
             PyObject *v = pyffi_from_slot(*e, self->yield_desc);
             py_handler = prev;
-            PyErr_SetObject(PyExc_StopIteration, v);
+            pyffi_set_stop_iteration(v);
             return NULL;
         }
         /* pending: yield the Future, then continue the async
@@ -26314,7 +26773,7 @@ static PyObject *pyffi_await_drive(PyffiAwaitObject *self,
             PyObject *v = pyffi_from_slot(gen->ret_value,
                                           self->ret_desc);
             py_handler = prev;
-            PyErr_SetObject(PyExc_StopIteration, v);
+            pyffi_set_stop_iteration(v);
             return NULL;
         }
         /* anext/athrow step: a yield completes the step. */
@@ -26322,7 +26781,7 @@ static PyObject *pyffi_await_drive(PyffiAwaitObject *self,
             PyObject *v = pyffi_from_slot(gen->yield_value,
                                           self->yield_desc);
             py_handler = prev;
-            PyErr_SetObject(PyExc_StopIteration, v);
+            pyffi_set_stop_iteration(v);
             return NULL;
         }
         if (gen->has_exc) py_gen_reraise_exc(gen);
@@ -26448,11 +26907,14 @@ static PyObject *pyffi_agen_athrow(PyObject *self, PyObject *args) {
     return pyffi_make_awaitable(o->gen, 2, args, o->yield_desc,
                                 o->send_desc, "foreign");
 }
+static PyObject *pyffi_from_gen(PyGen *g);
 static PyObject *pyffi_agen_aclose(PyObject *self, PyObject *ignored) {
     (void)ignored;
     PyffiAsyncGenObject *o = (PyffiAsyncGenObject *)self;
-    return pyffi_make_awaitable(o->gen, 3, NULL, o->yield_desc,
-                                o->send_desc, "foreign");
+    /* A coroutine, so awaits in the generator's finally blocks run on
+       the caller's event loop. */
+    return pyffi_from_gen(py_gen_step_new(
+        o->gen, 2, py_entry_none(), 1, NULL, NULL, py_entry_none(), 0));
 }
 /* tp_as_async slots: without these, aiter()/async for and
    Starlette lifespan reject the wrapper as "not an async
@@ -26500,6 +26962,42 @@ static PYAOT_UNUSED PyObject *pyffi_wrap_asyncgen(
     return (PyObject *)o;
 }
 /* ---- Any <-> foreign bridge ---- */
+static PyObject *pyffi_native_meta = NULL;  /* _PyaotNativeMeta */
+static PyObject *pyffi_instance_cache = NULL;  /* native ptr -> wrapper */
+static PyAny *pyffi_native_from_token(PyObject *token);
+/* Native instance behind a wrapper object, or NULL; *exact is 0 for an
+   instance of an interpreted subclass. */
+static PyAny *pyffi_native_instance(PyObject *o, int *exact) {
+    if (!pyffi_native_meta ||
+            (PyObject *)Py_TYPE((PyObject *)Py_TYPE(o)) != pyffi_native_meta)
+        return NULL;
+    PyObject *name = PyUnicode_InternFromString("_token");
+    PyObject *token = PyObject_GenericGetAttr(o, name);
+    Py_DECREF(name);
+    if (!token) { PyErr_Clear(); return NULL; }
+    PyAny *a = pyffi_native_from_token(token);
+    Py_DECREF(token);
+    if (!a) { PyErr_Clear(); return NULL; }
+    if (a->tag != PY_ANY_CLASS) return NULL;
+    if (exact) {
+        PyObject *ns = PyObject_GetAttrString((PyObject *)Py_TYPE(o),
+                                              "__dict__");
+        *exact = ns && PyMapping_HasKeyString(ns, "_pyaot_class_token");
+        Py_XDECREF(ns);
+        PyErr_Clear();
+    }
+    return a;
+}
+static PyAny *pyffi_exc_any_hook(void *obj, int want_type) {
+    PyObject *o = (PyObject *)obj;
+    PyAny *a = py_any_new(PY_ANY_FOREIGN);
+    a->p = want_type ? (PyObject *)Py_TYPE(o) : o;
+    Py_INCREF((PyObject *)a->p);
+    return a;
+}
+static PyAny *pyffi_native_hook(void *o) {
+    return pyffi_native_instance((PyObject *)o, NULL);
+}
 static PYAOT_UNUSED PyAny *pyffi_to_any(PyObject *o) {
     if (!o || o == Py_None) return py_any_none();
     /* Native code stores the raw pointer (fields, Any values)
@@ -26508,6 +27006,19 @@ static PYAOT_UNUSED PyAny *pyffi_to_any(PyObject *o) {
        instance passed to another middleware's __init__ must not
        be freed when the foreign caller drops its reference. */
     Py_INCREF(o);
+    int exact = 0;
+    PyAny *native = pyffi_native_instance(o, &exact);
+    if (native && exact) {
+        /* Wrapper of a native instance coming back: the instance
+           itself, so class checks and field access are native.  The
+           wrapper stays its one CPython identity. */
+        PyObject *key = PyLong_FromVoidPtr(native->p);
+        if (!pyffi_instance_cache) pyffi_instance_cache = PyDict_New();
+        if (!PyDict_GetItemWithError(pyffi_instance_cache, key))
+            PyDict_SetItem(pyffi_instance_cache, key, o);
+        Py_DECREF(key);
+        return native;
+    }
     PyAny *a = py_any_new(PY_ANY_FOREIGN);
     a->p = o;
     return a;
@@ -26620,6 +27131,7 @@ static PyObject *pyffi_cb_native_construct(PyObject *capsule,
     py_handler = prev;
     return pyffi_native_token(inst);
 }
+static PyAny *pyffi_subclass_new(PyObject *tokens, PyObject *cls);
 static PyObject *pyffi_cb_native_op(PyObject *capsule,
                                     PyObject *args,
                                     PyObject *kwargs) {
@@ -26638,7 +27150,18 @@ static PyObject *pyffi_cb_native_op(PyObject *capsule,
         return NULL;
     }
     PyObject *result = NULL;
-    if (strcmp(op, "getattr") == 0) {
+    if (strcmp(op, "subclass") == 0) {
+        result = pyffi_native_token(pyffi_subclass_new(
+            PyTuple_GET_ITEM(args, 1), PyTuple_GET_ITEM(args, 2)));
+    } else if (strcmp(op, "bind") == 0) {
+        /* classmethod of this native class bound to a subclass
+           (super().method() in an interpreted override). */
+        PyAny *cls = pyffi_native_from_token(PyTuple_GET_ITEM(args, 1));
+        if (!cls) pyffi_die_exc();
+        const char *name = PyUnicode_AsUTF8(PyTuple_GET_ITEM(args, 2));
+        result = pyffi_from_any(py_dynclass_bind(
+            py_any_getattr(self, name), NULL, cls, name));
+    } else if (strcmp(op, "getattr") == 0) {
         const char *name = PyUnicode_AsUTF8(
             PyTuple_GET_ITEM(args, 1));
         int found = 0;
@@ -26700,11 +27223,81 @@ static PyObject *pyffi_cb_native_op(PyObject *capsule,
     py_handler = prev;
     return result;
 }
+/* Runtime class for a CPython subclass of native wrapper classes, so
+   native classmethods run with that subclass as cls. */
+static PyAny *pyffi_subclass_new(PyObject *tokens, PyObject *cls) {
+    PyDynClass *dc = (PyDynClass *)calloc(1, sizeof(PyDynClass));
+    if (!dc) py_die("MemoryError");
+    dc->name = pyffi_utf8_dup(pyffi_getattr(cls, "__name__"));
+    dc->module = pyffi_utf8_dup(pyffi_getattr(cls, "__module__"));
+    dc->bases = py_list_new();
+    dc->attrs = py_dict_new();
+    Py_INCREF(cls);
+    dc->foreign = cls;
+    for (Py_ssize_t i = 0; i < PyTuple_Size(tokens); i++) {
+        PyAny *base = pyffi_native_from_token(
+            PyTuple_GET_ITEM(tokens, i));
+        if (!base) pyffi_die_exc();
+        py_list_append_p(dc->bases, base);
+        if (!dc->base_tid && base->i) dc->base_tid = base->i;
+    }
+    PyAny *a = py_any_new(PY_ANY_CLASSOBJ);
+    a->i = dc->base_tid;
+    a->s = dc->name;
+    a->p = dc;
+    if (!py_dynclass_registry)
+        py_dynclass_registry = py_any_container(
+            PY_ANY_LIST, py_list_new(), "any");
+    py_list_append_p((List *)py_dynclass_registry->p, a);
+    return a;
+}
+static PyObject *pyffi_subclass_helper(void) {
+    return pyffi_factory("_pyaot_subclass_lookup",
+        "def _pyaot_subclass_lookup(cls, name):\n"
+        "    natives = []\n"
+        "    for klass in cls.__mro__:\n"
+        "        ns = klass.__dict__\n"
+        "        if '_pyaot_class_token' in ns:\n"
+        "            natives.append(ns)\n"
+        "        elif name in ns and klass is not object:\n"
+        "            for n in natives:\n"
+        "                try:\n"
+        "                    n['_pyaot_ops']['getattr'](\n"
+        "                        n['_pyaot_class_token'], name)\n"
+        "                except AttributeError:\n"
+        "                    continue\n"
+        "                return None\n"
+        "            return (getattr(cls, name),)\n"
+        "    return None\n");
+}
+static PyAny *pyffi_subclass_get_hook(void *cls, const char *name,
+                                      int *found) {
+    *found = 0;
+    static PyObject *fn = NULL;
+    if (!fn) fn = pyffi_subclass_helper();
+    PyObject *args = PyTuple_Pack(2, (PyObject *)cls,
+                                  pyffi_from_str(name));
+    PyObject *r = pyffi_check(PyObject_CallObject(fn, args));
+    Py_DECREF(args);
+    if (r == Py_None) return NULL;
+    *found = 1;
+    return pyffi_to_any(PyTuple_GET_ITEM(r, 0));
+}
+static void pyffi_subclass_set_hook(void *cls, const char *name,
+                                    PyAny *v) {
+    if (PyObject_SetAttrString((PyObject *)cls, name,
+                               v ? pyffi_from_any(v) : NULL) < 0)
+        pyffi_die_exc();
+}
 static PyObject *pyffi_native_class(PyAny *a) {
     if (a->p) {
         /* Dynamic class passed to foreign code: a real subclass
            of the native base wrappers carrying the namespace. */
         PyDynClass *dc = (PyDynClass *)a->p;
+        if (dc->foreign) {
+            Py_INCREF((PyObject *)dc->foreign);
+            return (PyObject *)dc->foreign;
+        }
         static PyObject *dyn_cache = NULL;
         if (!dyn_cache) dyn_cache = PyDict_New();
         PyObject *dkey = PyLong_FromVoidPtr(dc);
@@ -26792,7 +27385,21 @@ static PyObject *pyffi_native_class(PyAny *a) {
         "            if ops is not None and token is not None:\n"
         "                out.append((ops, token))\n"
         "        return out\n"
+        "    def _pyaot_sub(cls):\n"
+        "        # Token of the runtime class standing for this\n"
+        "        # interpreted subclass.\n"
+        "        token = cls.__dict__.get('_pyaot_sub_token')\n"
+        "        if token is None:\n"
+        "            bases = cls._pyaot_bases()\n"
+        "            token = bases[0][0]['subclass'](bases[0][1],\n"
+        "                tuple(t for _, t in bases), cls)\n"
+        "            type.__setattr__(cls, '_pyaot_sub_token', token)\n"
+        "        return token\n"
         "    def __getattr__(cls, attr):\n"
+        "        if (attr[:7] != '_pyaot_'\n"
+        "                and '_pyaot_class_token' not in cls.__dict__):\n"
+        "            for ops, token in cls._pyaot_bases():\n"
+        "                return ops['getattr'](cls._pyaot_sub(), attr)\n"
         "        # Multiple native bases: try each wrapper in MRO\n"
         "        # order (kind from base A, extra from mixin B).\n"
         "        for ops, token in cls._pyaot_bases():\n"
@@ -26841,8 +27448,26 @@ static PyObject *pyffi_native_class(PyAny *a) {
         "            ops['delattr'](token, attr)\n"
         "            return\n"
         "        raise AttributeError(attr)\n"
+        "class _PyaotClassMethod:\n"
+        "    # In the wrapper's __dict__, where super() looks.\n"
+        "    def __init__(self, name, ops, token):\n"
+        "        self.name, self.ops, self.token = name, ops, token\n"
+        "    def __get__(self, obj, cls=None):\n"
+        "        cls = type(obj) if cls is None else cls\n"
+        "        own = cls.__dict__.get('_pyaot_class_token')\n"
+        "        if own is not None:\n"
+        "            return self.ops['getattr'](own, self.name)\n"
+        "        cache = cls.__dict__.get('_pyaot_bound')\n"
+        "        if cache is None:\n"
+        "            cache = {}\n"
+        "            type.__setattr__(cls, '_pyaot_bound', cache)\n"
+        "        key = (self.token, self.name)\n"
+        "        if key not in cache:\n"
+        "            cache[key] = self.ops['bind'](\n"
+        "                self.token, cls._pyaot_sub(), self.name)\n"
+        "        return cache[key]\n"
         "def _pyaot_make_native_class(name, construct, ops,\n"
-        "                             class_token, bases):\n"
+        "                             class_token, bases, methods):\n"
         "    class _PyaotNative(*bases, metaclass=_PyaotNativeMeta):\n"
         /* No __slots__ on the wrapper: subclassing two native
            wrappers from foreign code (provider pattern) would
@@ -26936,11 +27561,16 @@ static PyObject *pyffi_native_class(PyAny *a) {
         "            return self.__getattr__('__anext__')()\n"
         "    _PyaotNative._pyaot_ops = ops\n"
         "    _PyaotNative._pyaot_class_token = class_token\n"
+        "    for m in methods.split(','):\n"
+        "        if m:\n"
+        "            type.__setattr__(_PyaotNative, m,\n"
+        "                _PyaotClassMethod(m, ops, class_token))\n"
         "    _PyaotNative.__name__ = name\n"
         "    _PyaotNative.__qualname__ = name\n"
         "    _PyaotNative.__module__ = '__main__'\n"
         "    return _PyaotNative\n");
     static const char *const op_names[] = {
+        "subclass", "bind",
         "getattr", "setattr", "delattr", "call", "bool", "len",
         "iter", "getitem", "setitem", "contains", "repr", "str",
         NULL};
@@ -26969,13 +27599,144 @@ static PyObject *pyffi_native_class(PyAny *a) {
     }
     PyObject *base_tuple = pyffi_check(PyList_AsTuple(bases));
     Py_DECREF(bases);
-    PyObject *args = PyTuple_Pack(5,
+    PyObject *args = PyTuple_Pack(6,
         pyffi_from_str(a->s && a->s[0] ? a->s : "object"),
-        construct, ops, pyffi_native_token(a), base_tuple);
+        construct, ops, pyffi_native_token(a), base_tuple,
+        pyffi_from_str(py_any_class_classmethods && a->i >= 0
+                       && a->i < py_any_class_count
+                       ? py_any_class_classmethods[a->i] : ""));
     cls = pyffi_check(PyObject_CallObject(make, args));
+    if (!pyffi_native_meta) pyffi_native_meta = (PyObject *)Py_TYPE(cls);
     PyDict_SetItem(cache, key, cls);
     Py_INCREF(cls);
     return cls;
+}
+/* Element of a generator whose own element type is desc. */
+static PYAOT_UNUSED PyObject *pyffi_entry_foreign(ListEntry e,
+                                                  const char *desc) {
+    if (!desc || pyffi_desc_is(desc, "foreign")) return (PyObject *)e.p;
+    return pyffi_from_any(py_any_from_slot(e, desc));
+}
+/* Foreign generator/async generator/coroutine -> native PyGen. */
+typedef struct { PyObject *obj; char *desc; } PyffiLazyArgs;
+static void pyffi_lazy_body(PyGen *g) {
+    PyffiLazyArgs *la = (PyffiLazyArgs *)g->args;
+    PyObject *obj = la->obj;
+    char *desc = la->desc;
+    if (g->kind == 3) {
+        g->ret_value = pyffi_to_slot(pyffi_await_run(g, obj), desc);
+        return;
+    }
+    int is_async = g->kind == 2;
+    const char *closer = is_async ? "aclose" : "close";
+    if (g->closing) {
+        if (PyObject_HasAttrString(obj, closer)) {
+            PyObject *r = pyffi_call(pyffi_getattr(obj, closer),
+                                     pyffi_tuple_new(0), NULL);
+            if (is_async) (void)pyffi_await_run(g, r);
+        }
+        return;
+    }
+    PyObject *it = is_async
+        ? pyffi_call(pyffi_getattr(obj, "__aiter__"),
+                     pyffi_tuple_new(0), NULL)
+        : pyffi_iter(obj);
+    for (;;) {
+        PyObject *volatile v = NULL;
+        if (is_async) {
+            jmp_buf buf;
+            jmp_buf *prev = py_handler;
+            py_handler = &buf;
+            if (setjmp(buf) != 0) {
+                py_handler = prev;
+                if (py_exc_matches("StopAsyncIteration")) return;
+                py_reraise(py_exc_msg, py_exc_obj, py_exc_value,
+                           py_exc_has_value);
+            }
+            v = pyffi_await_run(g, pyffi_call(
+                pyffi_getattr(it, "__anext__"), pyffi_tuple_new(0),
+                NULL));
+            py_handler = prev;
+        } else {
+            PyObject *n = NULL;
+            if (!pyffi_next(it, &n)) return;
+            v = n;
+        }
+        ListEntry e = pyffi_to_slot(v, desc);
+        jmp_buf buf;
+        jmp_buf *prev = py_handler;
+        py_handler = &buf;
+        if (setjmp(buf) != 0) {
+            /* close() or throw() at the yield: end the source too. */
+            py_handler = prev;
+            const char *msg = py_exc_msg;
+            void *eobj = py_exc_obj;
+            ListEntry ev = py_exc_value;
+            int eh = py_exc_has_value;
+            if (PyObject_HasAttrString(it, closer)) {
+                PyObject *r = pyffi_call(pyffi_getattr(it, closer),
+                                         pyffi_tuple_new(0), NULL);
+                if (is_async) (void)pyffi_await_run(g, r);
+            }
+            py_reraise(msg, eobj, ev, eh);
+        }
+        (void)py_gen_yield(g, e);
+        py_handler = prev;
+    }
+}
+static PyGen *pyffi_lazy_from_foreign(PyObject *o, int kind,
+                                      const char *desc) {
+    if (!o || o == Py_None) return NULL;
+    PyffiLazyArgs *la = (PyffiLazyArgs *)malloc(sizeof *la);
+    if (!la) py_die("MemoryError");
+    const char *end = pyffi_desc_skip(desc);
+    size_t n = (size_t)(end - desc);
+    la->desc = (char *)malloc(n + 1);
+    if (!la->desc) py_die("MemoryError");
+    memcpy(la->desc, desc, n);
+    la->desc[n] = '\0';
+    Py_INCREF(o);
+    la->obj = o;
+    PyGen *g = py_gen_new(kind, pyffi_lazy_body, la, "foreign");
+    g->elem_desc = la->desc;
+    g->close_starts = kind != 3;
+    return g;
+}
+/* Element descriptor of a lazy type, in either spelling
+   ("async_generator:foreign" or "async_generator(foreign;any)"). */
+static int pyffi_lazy_desc(const char *d, const char **elem) {
+    static const struct { const char *name; int kind; } names[] = {
+        {"async_generator", 2}, {"coroutine", 3}, {"generator", 1},
+        {"iterator", 1}, {NULL, 0}};
+    for (int i = 0; names[i].name; i++) {
+        size_t n = strlen(names[i].name);
+        if (strncmp(d, names[i].name, n) == 0 &&
+                (d[n] == ':' || d[n] == '(')) {
+            *elem = d + n + 1;
+            return names[i].kind;
+        }
+    }
+    return 0;
+}
+static void pyffi_step_body(PyGen *g) {
+    g->ret_value = py_gen_await_entry_in(g, *(PyGen **)g->args);
+}
+/* Native lazy value held as Any -> foreign object. */
+static PyObject *pyffi_from_gen(PyGen *g) {
+    if (!g) return Py_None;
+    const char *desc = g->elem_desc ? g->elem_desc : "any";
+    if (g->kind == 2) return pyffi_wrap_asyncgen(g, desc, desc);
+    if (g->kind == 3) return pyffi_wrap_coroutine(g, desc);
+    if (g->kind == 4) {
+        /* aclose()/__anext__()... step: await it in a coroutine. */
+        PyGen **arg = (PyGen **)malloc(sizeof *arg);
+        if (!arg) py_die("MemoryError");
+        *arg = g;
+        PyGen *co = py_gen_new(3, pyffi_step_body, arg, "step");
+        return pyffi_wrap_coroutine(
+            co, g->step_op == 2 || g->step_op == 3 ? "none" : desc);
+    }
+    return pyffi_wrap_generator(g, desc, desc, "none");
 }
 /* Any(foreign) -> typed slot: convert the foreign value with the
    FFI descriptor conversion (str/int/containers/...), and unwrap
@@ -26997,11 +27758,15 @@ static int pyffi_foreign_to_slot_hook(void *obj, const char **desc,
         *desc = pyffi_desc_skip(d);
         return 1;
     }
-    if (strncmp(d, "generator(", 10) == 0
-            || strncmp(d, "coroutine(", 10) == 0
-            || strncmp(d, "async_generator(", 16) == 0
-            || strncmp(d, "iterator:", 9) == 0)
-        return 0;
+    const char *lazy_elem = NULL;
+    int lazy = pyffi_lazy_desc(d, &lazy_elem);
+    if (lazy) {
+        ListEntry e = py_entry_none();
+        e.p = pyffi_lazy_from_foreign(o, lazy, lazy_elem);
+        *out = e;
+        *desc = pyffi_desc_skip(d);
+        return 1;
+    }
     *out = pyffi_to_slot(o, d);
     *desc = pyffi_desc_skip(d);
     return 1;
@@ -27057,6 +27822,7 @@ static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a) {
         const char *d = "file";
         return pyffi_slot_to_foreign(&e, &d);
     }
+    case PY_ANY_GEN: return pyffi_from_gen((PyGen *)a->p);
     case PY_ANY_TYPEOBJ: return pyffi_builtin_type(a->s);
     case PY_ANY_EXC: {
         PyObject *cls = pyffi_builtin_type(a->s);
@@ -27079,8 +27845,8 @@ static PYAOT_UNUSED PyObject *pyffi_from_any(PyAny *a) {
         /* Wrapper instance delegating live to the native instance
            (fields, methods, async __call__), identity-stable per
            native pointer. */
-        static PyObject *cache = NULL;
-        if (!cache) cache = PyDict_New();
+        if (!pyffi_instance_cache) pyffi_instance_cache = PyDict_New();
+        PyObject *cache = pyffi_instance_cache;
         PyObject *key = PyLong_FromVoidPtr(a->p);
         PyObject *inst = PyDict_GetItemWithError(cache, key);
         if (!inst) {
@@ -27303,6 +28069,8 @@ static PYAOT_UNUSED void pyffi_install_any_hooks(void) {
     py_any_foreign_str_hook = pyffi_any_str_hook;
     py_any_foreign_truthy_hook = pyffi_any_truthy_hook;
     py_any_foreign_binop_hook = pyffi_any_binop_hook;
+    py_any_foreign_contains_hook = pyffi_any_contains;
+    py_any_foreign_number_hook = pyffi_any_number;
     py_any_foreign_compare_hook = pyffi_any_compare_hook;
     py_any_foreign_len_hook = pyffi_any_len_hook;
     py_any_foreign_getitem_hook = pyffi_any_getitem_hook;
@@ -27318,6 +28086,10 @@ static PYAOT_UNUSED void pyffi_install_any_hooks(void) {
     py_any_to_foreign_hook = pyffi_any_to_foreign_hook;
     py_foreign_await_hook = pyffi_foreign_await_hook;
     py_any_foreign_to_slot_hook = pyffi_foreign_to_slot_hook;
+    py_any_foreign_native_hook = pyffi_native_hook;
+    py_any_exc_foreign_hook = pyffi_exc_any_hook;
+    py_dynclass_foreign_get_hook = pyffi_subclass_get_hook;
+    py_dynclass_foreign_set_hook = pyffi_subclass_set_hook;
     py_any_issubclass_foreign_hook = pyffi_issubclass_any_hook;
     py_any_foreign_callable_hook = pyffi_foreign_callable_hook;
 }
@@ -29175,7 +29947,20 @@ class _ExceptVarRenamer(ast.NodeTransformer):
         return node
 
 
+def _normalize_enumerate(tree):
+    """enumerate(x, start=n) -> enumerate(x, n): inference and codegen
+    handle the positional form."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and \
+                isinstance(node.func, ast.Name) and \
+                node.func.id == "enumerate" and len(node.args) == 1 and \
+                len(node.keywords) == 1 and \
+                node.keywords[0].arg == "start":
+            node.args.append(node.keywords.pop().value)
+
+
 def _rename_except_vars(tree):
+    _normalize_enumerate(tree)
     return _ExceptVarRenamer().visit(tree)
 
 
@@ -33845,6 +34630,11 @@ class Compiler:
                         if not (m.name.split(".")[0] == _top
                                 and (m.path or "").startswith(
                                     "<pyaot-shim:"))]
+                _parent = mod_name.rpartition(".")[0]
+                if _parent and _parent not in self.modules:
+                    self._import_module(_parent, node, importer)
+                    if mod_name in self.modules:
+                        return mod_name
                 if os.path.isdir(_candidate):
                     self._load_module(mod_name, "", _candidate,
                                       namespace=True)
@@ -34359,7 +35149,10 @@ class Compiler:
             if "." in mod_name:
                 self._import_module(mod_name.rsplit(".", 1)[0], node,
                                     importer)
-            self._load_module(mod_name, SHIM_SOURCES[mod_name],
+            source = SHIM_SOURCES[mod_name]
+            if self.ffi:
+                source = FFI_SHIM_SOURCES.get(mod_name, source)
+            self._load_module(mod_name, source,
                               f"<pyaot-shim:{mod_name}>")
             return mod_name
         if mod_name in SHIM_MODULES:
@@ -34392,6 +35185,12 @@ class Compiler:
                 f"{', '.join(sorted(SHIM_MODULES | set(SHIM_SOURCES)))} "
                 "are supported; external packages cannot be compiled "
                 "by pyaot)", node)
+        parent = mod_name.rpartition(".")[0]
+        if parent and parent not in self.modules:
+            # The packages on the way are imported first, like in CPython.
+            self._import_module(parent, node, importer)
+            if mod_name in self.modules:
+                return mod_name
         if os.path.isdir(candidate):
             # PEP 420 namespace package: no __init__ code to run.
             self._load_module(mod_name, "", candidate, namespace=True)
@@ -36715,6 +37514,20 @@ def __eq__(self, other):
 
     def exc_match_names(self, module, name_node):
         """Runtime exception names that an except clause matches."""
+        names = self._exc_match_names(module, name_node)
+        if names and names[0] == "TimeoutError" and \
+                not (isinstance(name_node, ast.Name)
+                     and name_node.id in EXCEPTIONS):
+            # asyncio.TimeoutError is the builtin one.
+            for info in self.classes.values():
+                if info.is_exception and info.exc_base and \
+                        "TimeoutError" in self.builtin_exc_ancestors(
+                            info.exc_base) and info.name not in names:
+                    names.append(info.name)
+        return names
+
+    def _exc_match_names(self, module, name_node):
+        """Runtime exception names that an except clause matches."""
         if isinstance(name_node, ast.Attribute):
             chain = resolve_module_attr(name_node, module,
                                         self.modules)
@@ -37167,6 +37980,9 @@ def __eq__(self, other):
                     fn.param_types[p] = "str"
         if fn.vararg and fn.param_types[fn.vararg] == "unknown":
             fn.param_types[fn.vararg] = make_list("unknown")
+        if fn.kwarg:
+            fn.param_types = ParamTypes(fn.param_types)
+            fn.param_types.kwarg = fn.kwarg
         if fn.kwarg and fn.param_types[fn.kwarg] == "unknown":
             fn.param_types[fn.kwarg] = make_dict("unknown")
         ann_return = annotation_type(node.returns, "return value",
@@ -37412,6 +38228,12 @@ def __eq__(self, other):
             return
         if new_type == "void":
             raise CompileError(f"cannot assign the result of a void call/None to {what} {name!r}", node)
+        if self.ffi and is_dict(new_type) and \
+                dict_key_type(new_type) != "str" and \
+                name == getattr(table, "kwarg", None):
+            # **kwargs keys are str whatever `kwargs[key] = v` stores
+            # through; callers build the dict str-keyed.
+            new_type = make_dict(dict_value_type(new_type))
         old = table.get(name, "unknown")
         if what == "parameter" and "none" in (old, new_type) and \
                 {old, new_type} - {"none", "unknown"}:
@@ -38208,6 +39030,21 @@ def __eq__(self, other):
                             elif self.ffi:
                                 handler_t = "foreign"
                         elif self.ffi:
+                            handler_t = "foreign"
+                    if handler_t == "any" and self.ffi and \
+                            handler.type is not None:
+                        # A name bound to a foreign class
+                        # (HTTPError = _real.HTTPError) catches
+                        # CPython instances: py_exc_obj is a PyObject,
+                        # not a native class instance.
+                        _names = handler.type.elts if isinstance(
+                            handler.type, ast.Tuple) else [handler.type]
+                        if any(self._is_foreign_expr(n, scope)
+                               for n in _names) and not any(
+                                isinstance(n, ast.Name) and
+                                self.resolve_exception_name(
+                                    scope.module, n.id)
+                                for n in _names):
                             handler_t = "foreign"
                     if isinstance(handler.type, ast.Name) and \
                             handler.type.id == "StopIteration":
@@ -39665,6 +40502,8 @@ def __eq__(self, other):
             self.expr_type(node.test, scope)
             bt = self.expr_type(node.body, scope)
             ot = self.expr_type(node.orelse, scope)
+            if none_with_number(bt, ot):
+                return "any"
             merged = self.promote_type(bt, ot)
             if merged is None:
                 return "any"  # heterogeneous conditional result
@@ -40742,7 +41581,7 @@ def __eq__(self, other):
         if name in ("gcd", "lcm"):
             for a in node.args:
                 t = self.expr_type(a, scope)
-                if t not in ("int", "bool", "unknown", "any"):
+                if t not in ("int", "bool", "unknown", "any", "foreign"):
                     raise CompileError(
                         f"math.{name}() arguments must be int", a)
             return "int"
@@ -40758,10 +41597,10 @@ def __eq__(self, other):
         for a in node.args:
             t = self.expr_type(a, scope)
             if name in ("isqrt", "factorial", "comb", "perm"):
-                if t not in ("int", "bool", "unknown", "any"):
+                if t not in ("int", "bool", "unknown", "any", "foreign"):
                     raise CompileError(
                         f"math.{name}() arguments must be int", a)
-            elif t not in NUMERIC and t not in ("unknown", "any"):
+            elif t not in NUMERIC and t not in ("unknown", "any", "foreign"):
                 raise CompileError(f"math.{name}() arguments must be numeric", a)
         return MATH_FUNCS[name][0]
 
@@ -43358,7 +44197,8 @@ def __eq__(self, other):
                 if kw.arg in ("sep", "end") and t not in ("str", "unknown", "none"):
                     raise CompileError(f"print() {kw.arg}= must be a string", kw.value)
                 if kw.arg == "file" and t not in ("file", "unknown", "none") \
-                        and not is_class(t):
+                        and not is_class(t) \
+                        and not (self.ffi and t in ("foreign", "any")):
                     raise CompileError(
                         "print() file= must be a text file object "
                         "(sys.stdout/sys.stderr/open(...)/StringIO)", kw.value)
@@ -45959,9 +46799,8 @@ class CodeGenerator:
                         _bv = (f"py_any_bound_method(_obj, "
                                f"{c_escape(mname)})")
                         if _spec:
-                            _bv = (f"py_any_attrs_set({_bv}, "
-                                   f"\"__pyaot_params__\", "
-                                   f"py_any_strval({c_escape(_spec)}))")
+                            _bv = (f"py_any_method_params({_bv}, "
+                                   f"{c_escape(_spec)})")
                         L.append(
                             f"        if (strcmp(_name, "
                             f"{c_escape(mname)}) == 0) return "
@@ -46240,10 +47079,12 @@ class CodeGenerator:
             defining, init = c.find_method(info.key, "__init__")
             ctor = f"new_{info.module.prefix}_{info.name}"
             if init is None:
+                L.append(f"    case {info.tid}: {{")
                 L.append(
-                    f"    case {info.tid}: if (_args && _args->len) "
-                    f"py_die({c_escape('TypeError: ' + info.name + '() takes no arguments')}); "
-                    f"return py_any_classval({ctor}());")
+                    f"        if (_args && _args->len) "
+                    f"py_die({c_escape('TypeError: ' + info.name + '() takes no arguments')});")
+                L.append(f"        return py_any_classval({ctor}());")
+                L.append("        break; }")
             else:
                 # reuse _any_call_expr shape but calling constructor:
                 # build a fake by temporarily swapping c_name via a
@@ -46256,7 +47097,10 @@ class CodeGenerator:
                 fake._any_skip_self = True
                 fake._any_default_c_name = init.c_name
                 expr = self._any_call_expr(fake, None)
-                L.append(f"    case {info.tid}: return {expr};")
+                # In this shape _outline_large_hooks can split the hook.
+                L.append(f"    case {info.tid}: {{")
+                L.append(f"        return {expr};")
+                L.append("        break; }")
         L.append("    default: break;")
         L.append("    }")
         L.append("    py_die(\"TypeError: unknown class object\");")
@@ -46466,10 +47310,8 @@ class CodeGenerator:
                             _bv = ("py_any_bound_method(_dummy, "
                                    f"{c_escape(_mn)})")
                             if _spec:
-                                _bv = (f"py_any_attrs_set({_bv}, "
-                                       f"\"__pyaot_params__\", "
-                                       f"py_any_strval("
-                                       f"{c_escape(_spec)}))")
+                                _bv = (f"py_any_method_params({_bv}, "
+                                   f"{c_escape(_spec)})")
                             _dict_parts.append(
                                 "{ struct "
                                 f"{info.struct_name} *_dummy = "
@@ -46571,10 +47413,8 @@ class CodeGenerator:
                                 _bv = (f"py_any_bound_method(_dummy, "
                                        f"{c_escape(mname)})")
                                 if _spec:
-                                    _bv = (f"py_any_attrs_set({_bv}, "
-                                           f"\"__pyaot_params__\", "
-                                           f"py_any_strval("
-                                           f"{c_escape(_spec)}))")
+                                    _bv = (f"py_any_method_params({_bv}, "
+                                   f"{c_escape(_spec)})")
                                 L.append(
                                     f"        if (strcmp(_name, "
                                     f"{c_escape(mname)}) == 0) {{ "
@@ -46810,14 +47650,15 @@ class CodeGenerator:
             self.lines.append("    int _tid;")
             for fname, ftype in c.all_fields(info.key).items():
                 self.lines.append(
-                    f"    {self.field_storage_type(fname)} f_{fname};")
+                    f"    PY_FIELD {self.field_storage_type(fname)} "
+                    f"f_{fname};")
             self.lines.append("};")
         if infos:
             self.lines.append("")
             nslots = max(1, len(self.field_slots))
             max_tid = max(i.tid for i in infos)
             self.lines.append(
-                f"static const int py_field_offsets[{max_tid + 1}]"
+                f"static const unsigned short py_field_offsets[{max_tid + 1}]"
                 f"[{nslots}] = {{")
             by_tid = {i.tid: i for i in infos}
             for tid in range(max_tid + 1):
@@ -46915,6 +47756,14 @@ class CodeGenerator:
                     subtids.append(c_escape(tids))
                 else:
                     subtids.append("NULL")
+            exc_bases = {info.tid: info.exc_base for info in infos
+                         if info.is_exception and info.exc_base}
+            self.lines.append(
+                f"static const char *const _py_any_exc_bases"
+                f"[{max_tid + 1}] = {{"
+                + ", ".join(c_escape(exc_bases[tid]) if tid in exc_bases
+                            else "NULL" for tid in range(max_tid + 1))
+                + "};")
             self.lines.append(
                 f"static const char *const _py_any_subclass_tids"
                 f"[{max_tid + 1}] = {{{', '.join(subtids)}}};")
@@ -46962,6 +47811,17 @@ class CodeGenerator:
                 self.lines.append(
                     f"static const char *const _py_any_class_bases"
                     f"[{max_tid + 1}] = {{{', '.join(bases)}}};")
+                cms = [
+                    c_escape(",".join(
+                        name for name, m in by_tid[tid].methods.items()
+                        if m.is_classmethod
+                        and not name.startswith("__")))
+                    if tid in by_tid else '""'
+                    for tid in range(max_tid + 1)
+                ]
+                self.lines.append(
+                    f"static const char *const _py_any_class_classmethods"
+                    f"[{max_tid + 1}] = {{{', '.join(cms)}}};")
         for module in c.module_order:
             for fn in module.functions.values():
                 self.lines.append(
@@ -47057,10 +47917,13 @@ class CodeGenerator:
             self.emit(1, f"py_any_class_count = {max_tid + 1};")
             self.emit(1, "py_any_subclass_tids = "
                          "_py_any_subclass_tids;")
+            self.emit(1, "py_any_exc_bases = _py_any_exc_bases;")
             self.emit(1, "py_any_builtin_bases = "
                          "_py_any_builtin_bases;")
             if c.ffi:
                 self.emit(1, "py_any_class_bases = _py_any_class_bases;")
+                self.emit(1, "py_any_class_classmethods = "
+                             "_py_any_class_classmethods;")
             self.emit(1, f"py_class_dyn_table = (Dict **)calloc("
                          f"{max_tid + 1}, sizeof(Dict *));")
             for hook in ("str", "truthy", "len", "call", "getattr",
@@ -47100,7 +47963,7 @@ class CodeGenerator:
                     continue
                 self.emit(1, f"pyffi_register_module("
                              f"{c_escape(module.name)}, "
-                             f"{c_escape(module.path or '')});")
+                             f"{c_escape(self._register_path(module))});")
                 # Functions/classes/re-exports, so dynamically
                 # loaded foreign submodules importing from a
                 # compiled module whose init has not run yet
@@ -48018,6 +48881,13 @@ class CodeGenerator:
         L.append("")
         return L
 
+    def _register_path(self, module):
+        """Path for pyffi_register_module: ends in a slash for a
+        namespace package, which has a folder but no file."""
+        path = module.path or ""
+        return path.rstrip("/\\") + "/" if module.is_namespace and path \
+            else path
+
     def _module_is_package(self, module):
         return module.is_namespace or bool(
             module.path and module.path.endswith("__init__.py"))
@@ -48575,7 +49445,7 @@ class CodeGenerator:
                 and module.name.split(".")[0] not in SHIM_SOURCES:
             self.emit(1, f"pyffi_register_module("
                          f"{c_escape(module.name)}, "
-                         f"{c_escape(module.path or '')});")
+                         f"{c_escape(self._register_path(module))});")
         self.emit(1, "{")
         self.emit(2, "jmp_buf _init_buf;")
         self.emit(2, "jmp_buf *_init_prev = py_handler;")
@@ -48899,6 +49769,18 @@ class CodeGenerator:
             self.gen_expr_stmt(node.value, scope, indent)
         elif isinstance(node, ast.Expr):
             self.gen_expr_stmt(node.value, scope, indent)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) \
+                and not getattr(node, "_pyaot_cls_store", False) \
+                and self._cls_store_target(node, scope) is not None:
+            wrapped = self.gen_cls_store(
+                node, self._cls_store_target(node, scope), scope, indent)
+            node._pyaot_cls_store = True
+            try:
+                self.gen_stmt(node, scope, indent + 1 if wrapped else indent)
+            finally:
+                node._pyaot_cls_store = False
+            if wrapped:
+                self.emit(indent, "}")
         elif isinstance(node, ast.Assign):
             self.gen_assign(node.targets, node.value, scope, indent, node)
         elif isinstance(node, ast.AnnAssign):
@@ -50159,16 +51041,21 @@ class CodeGenerator:
         self.emit(indent + 2, normal_closer)
         self.emit(indent + 1, "} else {")
         self.emit(indent + 2, f"py_handler = {prev};")
+        # Saved: the exit call (and whatever runs while it is awaited)
+        # may raise and handle exceptions of its own.
+        es = self.temp("es")
+        self.emit(indent + 2,
+                  f"const char *{es}_m = py_exc_msg; "
+                  f"void *{es}_o = py_exc_obj; "
+                  f"ListEntry {es}_v = py_exc_value; "
+                  f"int {es}_h = py_exc_has_value;")
+        reraise = f"py_reraise({es}_m, {es}_o, {es}_v, {es}_h);"
         if exc_suppress is not None:
-            self.emit(indent + 2,
-                      f"if (!{exc_suppress}) py_reraise(py_exc_msg, "
-                      f"py_exc_obj, py_exc_value, py_exc_has_value);")
+            self.emit(indent + 2, f"if (!{exc_suppress}) {reraise}")
         else:
             if exc_closer:
                 self.emit(indent + 2, exc_closer)
-            self.emit(indent + 2,
-                      "py_reraise(py_exc_msg, py_exc_obj, "
-                      "py_exc_value, py_exc_has_value);")
+            self.emit(indent + 2, reraise)
         self.emit(indent + 1, "}")
         self.emit(indent, "}")
         self.emit(indent - 1, "}")
@@ -50200,9 +51087,12 @@ class CodeGenerator:
                  "prev_handler": prev,
                  "loop_depth": len(self.loop_stack)}
         self.exit_stack.append(frame)
+        # A `return` in here must also restore this level's handler.
+        self.try_stack.append(prev)
         try:
             self._gen_try_inner(node, scope, indent + 2)
         finally:
+            self.try_stack.pop()
             self.exit_stack.pop()
         self.emit(indent + 2, f"py_handler = {prev};")
         self.emit(indent + 1, "} else {")
@@ -50223,6 +51113,32 @@ class CodeGenerator:
                   f"if ({pending}) py_reraise({pmsg}, {pobj}, "
                   f"{pvalue}, {phas});")
         self.emit(indent, "}")
+
+    def _dynamic_exc_match(self, node, scope):
+        """Condition for an except clause whose class is a run-time value
+        (a variable, an attribute of a module held in one, a call), or
+        None when the expression has no such value."""
+        try:
+            kind = self.c.expr_type(node, scope)
+            if kind not in ("any", "typeobj") and \
+                    not kind.startswith("tuple"):
+                return None
+            code, kind = self.gen_expr(node, scope)
+            code = self.cast(code, kind, "any")
+        except CompileError:
+            return None
+        # Evaluating the expression may itself raise and catch.
+        saved = self.temp("xm")
+        return (f"({{ PyAny *{saved}_e = py_any_exit_exc_value(); "
+                f"const char *{saved}_m = py_exc_msg; "
+                f"void *{saved}_o = py_exc_obj; "
+                f"ListEntry {saved}_v = py_exc_value; "
+                f"int {saved}_h = py_exc_has_value; "
+                f"PyAny *{saved}_c = {code}; "
+                f"py_exc_msg = {saved}_m; py_exc_obj = {saved}_o; "
+                f"py_exc_value = {saved}_v; "
+                f"py_exc_has_value = {saved}_h; "
+                f"py_exc_matches_value({saved}_e, {saved}_c); }})")
 
     def _gen_try_inner(self, node, scope, indent):
         buf, prev = self.temp("jmp"), self.temp("prev")
@@ -50264,12 +51180,13 @@ class CodeGenerator:
                         parts.append(
                             f"pyffi_exc_isinstance({cls_code})")
                         attr = n.attr if isinstance(n, ast.Attribute) \
-                            else n.id
+                            else getattr(n, "id", None)
                         if isinstance(n, ast.Name) and \
                                 n.id in scope.module.from_imports:
                             # from m import X as Y: match by X
                             attr = scope.module.from_imports[n.id][1]
-                        parts.append(f'py_exc_matches("{attr}")')
+                        if attr:
+                            parts.append(f'py_exc_matches("{attr}")')
                     elif isinstance(n, ast.Attribute):
                         match_names = self.c.exc_match_names(
                             scope.module, n)
@@ -50283,15 +51200,22 @@ class CodeGenerator:
                             parts.append('py_exc_matches("re.error")')
                         else:
                             parts.append(
-                                f'py_exc_matches("{n.attr}")')
+                                self._dynamic_exc_match(n, scope)
+                                or f'py_exc_matches("{n.attr}")')
                     elif scope.module.from_imports.get(
                             getattr(n, "id", "")) == ("re", "error"):
                         parts.append('py_exc_matches("re.error")')
                     else:
                         match_names = self.c.exc_match_names(
-                            scope.module, n) or [n.id]
-                        parts.extend(
-                            f'py_exc_matches("{m}")' for m in match_names)
+                            scope.module, n)
+                        dynamic = None if match_names else \
+                            self._dynamic_exc_match(n, scope)
+                        if dynamic:
+                            parts.append(dynamic)
+                        else:
+                            parts.extend(
+                                f'py_exc_matches("{m}")'
+                                for m in match_names or [n.id])
                         if self.c.ffi and isinstance(n, ast.Name) \
                                 and n.id in EXCEPTIONS:
                             # A foreign exception subclass instance
@@ -50601,7 +51525,13 @@ class CodeGenerator:
                 parts.append(f"py_list_append_{suffix}({tmp}, {value})")
             if vararg_starred is not None:
                 code, t = self.gen_expr(vararg_starred, scope)
-                if is_list(t) or is_tuple(t) or is_set(t):
+                if elem_t in ("any", "unknown") and t != "foreign" \
+                        and t != "list:any":
+                    # The elements are not stored as Any values.
+                    parts.append(
+                        f"py_list_extend({tmp}, py_any_iter_list("
+                        f"{self.cast(code, t, 'any')}))")
+                elif is_list(t) or is_tuple(t) or is_set(t):
                     parts.append(f"py_list_extend({tmp}, {code})")
                 elif t == "foreign":
                     desc = "list:" + (self.ffi_descriptor(elem_t) or "foreign")
@@ -50812,6 +51742,8 @@ class CodeGenerator:
             # (str, int, ...); its elem_desc says which.
             _ex = (f"py_any_from_slot({entry}, {tmp}->elem_desc ? "
                    f"{tmp}->elem_desc : \"any\")") if elem_t == "any" \
+                else (f"pyffi_entry_foreign({entry}, "
+                      f"{tmp}->elem_desc)") if elem_t == "foreign" \
                 else self.entry_extract(entry, elem_t)
             bind = self._bind_target_str(
                 target, [elem_t], [_ex], scope, node)
@@ -50944,7 +51876,48 @@ class CodeGenerator:
                 f"for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) "
                 f"{{ {bind} {inner} }} }}")
 
-    def loop_str(self, it, target, types, scope, inner, node):
+    def _is_fresh_generator(self, it, scope):
+        """True if evaluating `it` creates a generator that only this
+        expression can hold: CPython closes it when it is dropped."""
+        if not isinstance(it, (ast.GeneratorExp, ast.Call)):
+            return False
+        try:
+            if iter_elem_type(self.c.expr_type(it, scope)) is None:
+                return False
+        except CompileError:
+            return False
+        if isinstance(it, ast.GeneratorExp):
+            return True
+        fn = None
+        if isinstance(it.func, ast.Call):
+            # A generator expression, lowered to closure(...)(iterable).
+            try:
+                func_t = self.c.expr_type(it.func, scope)
+            except CompileError:
+                return False
+            if is_class(func_t) and func_t.rpartition(".")[2].startswith(
+                    "__pyaot_closure_"):
+                _owner, fn = self.c.find_method(class_key(func_t),
+                                                "__call__")
+        elif isinstance(it.func, ast.Name):
+            local = scope.function is not None and (
+                it.func.id in scope.function.lambdas or
+                it.func.id in getattr(scope, "vars", ()))
+            if not local:
+                fn = scope.module.functions.get(it.func.id)
+        elif isinstance(it.func, ast.Attribute):
+            try:
+                obj_t = self.c.expr_type(it.func.value, scope)
+            except CompileError:
+                return False
+            if is_class(obj_t):
+                _owner, fn = self.c.find_method(class_key(obj_t),
+                                                it.func.attr)
+        return bool(fn is not None and fn.is_generator
+                    and not fn.is_async and not fn.node.decorator_list)
+
+    def loop_str(self, it, target, types, scope, inner, node,
+                 iter_name=None):
         """C statements iterating `it`, binding target, running inner."""
         c = self.c
         if len(types) == 1 and isinstance(it, ast.Call) and \
@@ -51074,7 +52047,7 @@ class CodeGenerator:
                 view = it.func.attr
                 iter_node = it.func.value
         code, t = self.gen_expr(iter_node, scope)
-        tmp, idx = self.temp("iter"), self.temp("i")
+        tmp, idx = iter_name or self.temp("iter"), self.temp("i")
         if t == "foreign":
             elem = self.temp("elem")
             bind = self._bind_target_str(target, types, [elem],
@@ -51172,6 +52145,9 @@ class CodeGenerator:
             if suffix == "p":
                 value = f"({c_type(elem_t)}){value}"
             bind = self._bind_target_str(target, types, [value], scope, node)
+            # Reached by `break`; without effect on a finished generator.
+            close = f"py_gen_close({tmp}); " \
+                if self._is_fresh_generator(it, scope) else ""
             return (f"{{ PyGen *{tmp} = {code}; while (1) {{ "
                     f"jmp_buf _buf{tmp}; jmp_buf *_prev{tmp} = py_handler; "
                     f"py_handler = &_buf{tmp}; "
@@ -51179,7 +52155,7 @@ class CodeGenerator:
                     f"py_handler = _prev{tmp}; "
                     f"if (py_exc_matches(\"StopIteration\")) break; "
                     f"py_reraise(py_exc_msg, py_exc_obj, py_exc_value, py_exc_has_value); }} "
-                    f"{bind} py_handler = _prev{tmp}; {inner} }} }}")
+                    f"{bind} py_handler = _prev{tmp}; {inner} }} {close}}}")
         if is_class(t):
             if c.find_method(class_key(t), "__iter__")[1] is not None:
                 _d, iter_m = c.find_method(class_key(t), "__iter__")
@@ -51732,14 +52708,24 @@ class CodeGenerator:
 
     def gen_for(self, node, scope, indent, flag):
         types = self.c.iterable_target_types(node.iter, scope, node)
+        fresh = self.temp("iter") if self._is_fresh_generator(
+            node.iter, scope) else None
+        if fresh:  # closed by a `return` in the body
+            self.exit_stack.append({
+                "kind": "with", "closers": [f"py_gen_close({fresh});"],
+                "prev_handler": None,
+                "loop_depth": len(self.loop_stack)})
         self.loop_stack.append((flag, self.current_handler_expr))
         try:
             body_lines = self._capture_body(
                 lambda: self.gen_block(node.body, scope, 0))
         finally:
             self.loop_stack.pop()
+            if fresh:
+                self.exit_stack.pop()
         inner = "\n".join(body_lines)
-        code = self.loop_str(node.iter, node.target, types, scope, inner, node)
+        code = self.loop_str(node.iter, node.target, types, scope, inner,
+                             node, fresh)
         for line in code.split("\n"):
             self.emit(indent, line)
 
@@ -52617,6 +53603,8 @@ class CodeGenerator:
         file_code, file_t = "stdout", "file"
         if file_node is not None:
             fc, ft = self.gen_expr(file_node, scope)
+            if ft == "any" and self.c.ffi:
+                fc, ft = self.cast(fc, ft, "foreign"), "foreign"
             if ft != "none":
                 ftmp = self.temp("pfile")
                 self.emit(indent, "{")
@@ -52651,6 +53639,13 @@ class CodeGenerator:
                     file_code, file_t, "flush", [])
                 self.emit(indent + 1,
                           f"if ({flush_code}) (void)({call});")
+        elif file_t == "foreign":
+            self.emit(indent + 1, "fflush(stdout); fflush(stderr);")
+            for piece in pieces:
+                self.emit(indent + 1,
+                          f"pyffi_print_write({file_code}, {piece});")
+            self.emit(indent + 1, f"pyffi_print_flush({file_code}, "
+                                  f"{flush_code or '0'});")
         else:
             for piece in pieces:
                 self.emit(indent + 1,
@@ -54750,17 +55745,22 @@ class CodeGenerator:
                             owner = c.find_class_var(cls_key, node.attr)
                             if owner is not None:
                                 _vt = owner.class_vars[node.attr]
-                                _subs = [
-                                    info for info in c.classes.values()
-                                    if info.key != cls_key and
-                                    c.is_subclass(info.key, cls_key) and
-                                    node.attr in info.class_vars]
+                                # Every subclass that does not resolve
+                                # to this owner, also through a parent.
+                                _subs = []
+                                for _i in c.classes.values():
+                                    if _i.key == cls_key or not \
+                                            c.is_subclass(_i.key, cls_key):
+                                        continue
+                                    _o = c.find_class_var(_i.key, node.attr)
+                                    if _o is not None and _o is not owner:
+                                        _subs.append((_i, _o))
                                 # Subclasses that rebind the attribute
                                 # with another type (models: a list here,
                                 # a dict there): read it as Any.
                                 _mixed = any(
-                                    info.class_vars[node.attr] != _vt
-                                    for info in _subs)
+                                    _o.class_vars[node.attr] != _vt
+                                    for _i, _o in _subs)
                                 _rt = "any" if _mixed else _vt
 
                                 def _ref(info, t):
@@ -54769,12 +55769,40 @@ class CodeGenerator:
                                     return self.cast(ref, t, _rt) \
                                         if _mixed else ref
                                 code = _ref(owner, _vt)
-                                for info in _subs:
+                                _cn = f"v_{node.value.id}"
+                                if _subs and c.ffi:
+                                    # An interpreted subclass inherits
+                                    # from its native base.
+                                    _cn = self.temp("clsname")
+                                    self.extra_decl(f"const char *{_cn};")
+                                for info, _o in _subs:
                                     code = (
-                                        f"(strcmp(v_{node.value.id}, "
+                                        f"(strcmp({_cn}, "
                                         f"{c_escape(info.name)}) == 0 "
-                                        f"? {_ref(info, info.class_vars[node.attr])} "
+                                        f"? {_ref(_o, _o.class_vars[node.attr])} "
                                         f": {code})")
+                                if _subs and c.ffi:
+                                    code = (
+                                        f"({_cn} = py_cls_native_name("
+                                        f"v_{node.value.id}, "
+                                        f"{c.classes[cls_key].tid}), {code})")
+                                if c.ffi:
+                                    _f = self.temp("found")
+                                    _v = self.temp("dynval")
+                                    try:
+                                        _fv = self.cast(_v, "any", _rt)
+                                    except CompileError:
+                                        _fv = None
+                                    if _fv is not None:
+                                        self.extra_decl(f"int {_f};")
+                                        self.extra_decl(f"PyAny *{_v};")
+                                        code = (
+                                            f"({{ {_v} = "
+                                            f"py_cls_foreign_attr("
+                                            f"v_{node.value.id}, "
+                                            f"{c_escape(node.attr)}, "
+                                            f"&{_f}); {_f} ? {_fv} "
+                                            f": {code}; }})")
                                 if getattr(c, "uses_dyn_type", False):
                                     _vt = _rt
                                     try:
@@ -54938,6 +55966,13 @@ class CodeGenerator:
                     return (f"(g_def_{dep.prefix}___getattr__ ? {call} : "
                             f"(py_die({msg}), py_any_none()))"), "any"
             lvalue, t = self.attribute_lvalue(node, scope)
+            if re.fullmatch(r"_attr\d+", lvalue):
+                # Not known statically, e.g. a list's bound method:
+                # look it up when the program runs.
+                obj_code, obj_t = self.gen_expr(node.value, scope)
+                return (f"py_any_getattr("
+                        f"{self.cast(obj_code, obj_t, 'any')}, "
+                        f"{c_escape(node.attr)})"), "any"
             if t == "unknown":
                 raise CompileError(
                     f"cannot infer the type of attribute {node.attr!r}", node)
@@ -55074,6 +56109,8 @@ class CodeGenerator:
                 oc, ot = self.gen_expr(node.orelse, scope)
             if getattr(node, "_pyaot_kw_splat", False):
                 result_t = "foreign" if c.ffi else "any"
+            elif none_with_number(bt, ot):
+                result_t = "any"
             else:
                 result_t = c.promote_type(bt, ot) or "any"
             return (f"({self.truthy(tc, tt)} ? {self.cast(bc, bt, result_t)} "
@@ -55554,6 +56591,66 @@ class CodeGenerator:
                     f"(void *)({self.cast(code, t, 'any')}))")
         return "(" + ", ".join(parts + [atmp]) + ")", ktmp
 
+    def _cls_foreign_call(self, cls_name, attr, code, ret_t, node, scope):
+        """cls.method(...) under --ffi: the override of an interpreted
+        subclass when it has one, the native call otherwise."""
+        found, fn = self.temp("found"), self.temp("clsfn")
+        try:
+            call = self.any_call_code(fn, node, scope)
+            if ret_t in ("void", "none"):
+                call, code = f"(void)({call})", f"(void)({code})"
+            else:
+                call = self.cast(call, "any", ret_t)
+        except CompileError:
+            return code
+        self.extra_decl(f"int {found};")
+        self.extra_decl(f"PyAny *{fn};")
+        return (f"({fn} = py_cls_foreign_attr(v_{cls_name}, "
+                f"{c_escape(attr)}, &{found}), {found} ? {call} : {code})")
+
+    def _cls_store_target(self, node, scope):
+        """Attribute target of a cls.attr = ... store under --ffi."""
+        if isinstance(node, ast.Assign):
+            target = node.targets[0] if len(node.targets) == 1 else None
+        else:
+            target = node.target
+        if not (self.c.ffi and isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and getattr(node, "value", None) is not None):
+            return None
+        key = self.c.cls_owner_key(scope, target.value.id)
+        if not key or self.c.find_class_var(key, target.attr) is None:
+            return None
+        return target
+
+    def gen_cls_store(self, node, target, scope, indent):
+        """Interpreted subclass: store on the CPython class, not in the
+        native base class's slot.  Returns False when not expressible."""
+        value = node.value
+        if isinstance(node, ast.AugAssign):
+            load = ast.copy_location(ast.Attribute(
+                value=target.value, attr=target.attr, ctx=ast.Load()), target)
+            value = ast.copy_location(ast.BinOp(
+                left=load, op=node.op, right=node.value), node)
+            self._cls_store_nodes = getattr(self, "_cls_store_nodes", [])
+            self._cls_store_nodes.append(value)  # ids are cache keys
+        saved, self.lines = self.lines, []
+        try:
+            code, t = self.gen_expr(value, scope)
+            code = self.cast(code, t, "any")
+        except CompileError:
+            self.lines = saved
+            return False
+        body, self.lines = self.lines, saved
+        name = target.value.id
+        self.emit(indent, f"if (py_cls_is_foreign(v_{name})) {{")
+        self.lines.extend(body)
+        self.emit(indent + 1,
+                  f"py_any_setattr(py_any_classobj_by_name(v_{name}), "
+                  f"{c_escape(target.attr)}, {code});")
+        self.emit(indent, "} else {")
+        return True
+
     def any_call_code(self, func_any_code, node, scope):
         args_code, kwargs_code = self.any_args_code(node, scope)
         ftmp, atmp, ktmp = (self.temp("anyfn"), self.temp("anyargv"),
@@ -55898,6 +56995,10 @@ class CodeGenerator:
                             return (f"py_any_function((void *)"
                                     f"py_any_identity_tramp, "
                                     f"{c_escape(orig)})"), "any"
+                        if c.ffi:
+                            return (f"pyffi_to_any(pyffi_import_attr("
+                                    f"{c_escape(dep_name)}, "
+                                    f"{c_escape(orig)}))"), "any"
                         return (f"(py_die({c_escape('NameError: name ' + repr(orig) + ' is not defined')}), "
                                 f"py_any_none())"), "any"
                 if isinstance(target, ast.Name) and \
@@ -56588,10 +57689,17 @@ class CodeGenerator:
             if iter_elem_type(t) is not None:
                 elem_t = iter_elem_type(t)
                 suffix = list_suffix(elem_t)
-                entry = f"py_iter_next_entry({code})"
+                fresh = self.temp("gen") if self._is_fresh_generator(
+                    node.args[0], scope) else None
+                entry = f"py_iter_next_entry({fresh or code})"
                 elem_code = f"{entry}->{suffix}"
                 if suffix == "p":
                     elem_code = f"({c_type(elem_t)}){elem_code}"
+                if fresh:
+                    elem_code = (
+                        f"({{ PyGen *{fresh} = {code}; "
+                        f"{c_type(elem_t)} _v{fresh} = {elem_code}; "
+                        f"py_gen_close({fresh}); _v{fresh}; }})")
             elif is_class(t):
                 elem_code = self.method_call_code(code, t, "__next__",
                                                   None)
@@ -57262,7 +58370,7 @@ class CodeGenerator:
                 return (f"(py_die(\"TypeError: can't convert complex to float\"), "
                         f"0.0)"), "float"
             if types[0] == "str":
-                return f"strtod({codes[0]}, NULL)", "float"
+                return f"py_float_parse({codes[0]})", "float"
             return self.cast(codes[0], types[0], "float"), "float"
         if name == "str":
             return self.to_str(codes[0], types[0], node), "str"
@@ -57418,8 +58526,7 @@ class CodeGenerator:
                 return (f"py_int_round_ndigits({codes[0]}, {codes[1]})",
                         "int")
             nd = self.cast(codes[1], types[1], "float")
-            return (f"(rint(({codes[0]}) * pow(10.0, {nd})) "
-                    f"/ pow(10.0, {nd}))"), "float"
+            return (f"py_float_round_ndigits({codes[0]}, {nd})"), "float"
         if name == "range":
             code, elem_t = self.iter_code(node, scope)
             return code, "range"
@@ -60420,6 +61527,9 @@ class CodeGenerator:
                                 f"{c_escape(info.name)}) == 0 ? "
                                 f"{impl.c_name}({', '.join(sub_args)}) "
                                 f": {code})")
+                if c.ffi and (method.is_classmethod or method.is_static):
+                    code = self._cls_foreign_call(
+                        obj.id, attr, code, method.return_type, node, scope)
                 return code, method.return_type
         if attr in ("format", "format_map") \
                 and self.c.expr_type(obj, scope) == "str":
