@@ -1418,7 +1418,7 @@ def promote(a, b):
             return None
         merged = []
         for x, y in zip(ea, eb):
-            m = promote(x, y)
+            m = "any" if none_with_number(x, y) else promote(x, y)
             if m is None:
                 return None
             merged.append(m)
@@ -6939,16 +6939,19 @@ static PYAOT_UNUSED char *py_str_swapcase(const char *s) {
     return out;
 }
 static PYAOT_UNUSED char *py_str_join(const char *sep, List *parts) {
-    size_t cap = 1;
+    size_t cap = 1, gap = strlen(sep);
     for (long long i = 0; i < parts->len; i++)
-        cap += strlen(parts->data[i].s) + strlen(sep);
+        cap += strlen(parts->data[i].s) + gap;
     char *out = (char *)malloc(cap);
     if (!out) py_die("MemoryError");
-    out[0] = '\0';
+    char *end = out;
     for (long long i = 0; i < parts->len; i++) {
-        if (i) strcat(out, sep);
-        strcat(out, parts->data[i].s);
+        if (i) { memcpy(end, sep, gap); end += gap; }
+        size_t n = strlen(parts->data[i].s);
+        memcpy(end, parts->data[i].s, n);
+        end += n;
     }
+    *end = '\0';
     return out;
 }
 static PYAOT_UNUSED char *py_str_title(const char *s) {
@@ -8639,10 +8642,7 @@ static PYAOT_UNUSED long long py_any_len(PyAny *a) {
     return 0;
 }
 static PYAOT_UNUSED char *py_any_join_pieces(List *pieces) {
-    char *out = py_strdup("");
-    for (long long i = 0; i < pieces->len; i++)
-        out = py_str_concat(out, pieces->data[i].s);
-    return out;
+    return py_str_join("", pieces);
 }
 static PYAOT_UNUSED char *py_default_repr(void *obj,
         const char *name) {
@@ -19558,31 +19558,31 @@ static PYAOT_UNUSED void py_buf_put_utf8(PyBuf *b, unsigned int cp) {
         py_buf_putc(b, (char)(0x80 | (cp & 0x3f)));
     }
 }
-static PYAOT_UNUSED char *py_json_escape(const char *s, int ensure_ascii) {
-    PyBuf out; py_buf_init(&out);
-    py_buf_putc(&out, '"');
+static PYAOT_UNUSED void py_json_escape_to(PyBuf *out, const char *s,
+        int ensure_ascii) {
+    py_buf_putc(out, '"');
     const unsigned char *p = (const unsigned char *)s;
     while (*p) {
         unsigned char c = *p;
         switch (c) {
-        case '"': py_buf_puts(&out, "\\\""); p++; continue;
-        case '\\': py_buf_puts(&out, "\\\\"); p++; continue;
-        case '\b': py_buf_puts(&out, "\\b"); p++; continue;
-        case '\f': py_buf_puts(&out, "\\f"); p++; continue;
-        case '\n': py_buf_puts(&out, "\\n"); p++; continue;
-        case '\r': py_buf_puts(&out, "\\r"); p++; continue;
-        case '\t': py_buf_puts(&out, "\\t"); p++; continue;
+        case '"': py_buf_puts(out, "\\\""); p++; continue;
+        case '\\': py_buf_puts(out, "\\\\"); p++; continue;
+        case '\b': py_buf_puts(out, "\\b"); p++; continue;
+        case '\f': py_buf_puts(out, "\\f"); p++; continue;
+        case '\n': py_buf_puts(out, "\\n"); p++; continue;
+        case '\r': py_buf_puts(out, "\\r"); p++; continue;
+        case '\t': py_buf_puts(out, "\\t"); p++; continue;
         default: break;
         }
         if (c < 0x20 || (c == 0x7f && ensure_ascii)) {
             char tmp[8];
             snprintf(tmp, sizeof tmp, "\\u%04x", c);
-            py_buf_puts(&out, tmp);
+            py_buf_puts(out, tmp);
             p++;
             continue;
         }
         if (c < 0x80 || !ensure_ascii) {
-            py_buf_putc(&out, (char)c);
+            py_buf_putc(out, (char)c);
             p++;
             continue;
         }
@@ -19606,10 +19606,14 @@ static PYAOT_UNUSED char *py_json_escape(const char *s, int ensure_ascii) {
             snprintf(tmp, sizeof tmp, "\\u%04x\\u%04x",
                      0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
         }
-        py_buf_puts(&out, tmp);
+        py_buf_puts(out, tmp);
         p += 1 + extra;
     }
-    py_buf_putc(&out, '"');
+    py_buf_putc(out, '"');
+}
+static PYAOT_UNUSED char *py_json_escape(const char *s, int ensure_ascii) {
+    PyBuf out; py_buf_init(&out);
+    py_json_escape_to(&out, s, ensure_ascii);
     return out.buf;
 }
 static PYAOT_UNUSED char *py_json_float(double v) {
@@ -19617,53 +19621,60 @@ static PYAOT_UNUSED char *py_json_float(double v) {
     if (isinf(v)) return py_strdup(v < 0 ? "-Infinity" : "Infinity");
     return py_float_to_str(v);
 }
-static PYAOT_UNUSED char *py_any_json_encode(PyAny *a, int ensure,
+/* Everything goes straight into the one buffer of the result. */
+static PYAOT_UNUSED void py_json_break(PyBuf *out, const char *indent,
+        long long level) {
+    if (!indent) return;
+    py_buf_putc(out, '\n');
+    for (long long k = 0; k < level; k++) py_buf_puts(out, indent);
+}
+static PYAOT_UNUSED void py_any_json_write(PyBuf *out, PyAny *a, int ensure,
         int sort_keys, const char *indent, const char *item_sep,
         const char *key_sep, long long level) {
     a = py_any_or_none(a);
     switch (a->tag) {
-    case PY_ANY_NONE: return py_strdup("null");
-    case PY_ANY_BOOL: return py_strdup(a->i ? "true" : "false");
-    case PY_ANY_INT: return py_int_to_str(a->i);
-    case PY_ANY_FLOAT: return py_json_float(a->f);
-    case PY_ANY_STR: return py_json_escape(a->s ? a->s : "", ensure);
+    case PY_ANY_NONE: py_buf_puts(out, "null"); return;
+    case PY_ANY_BOOL: py_buf_puts(out, a->i ? "true" : "false"); return;
+    case PY_ANY_INT:
+        if (py_is_big(a->i)) py_buf_puts(out, py_int_to_str(a->i));
+        else {
+            char digits[32];
+            snprintf(digits, sizeof digits, "%lld", a->i);
+            py_buf_puts(out, digits);
+        }
+        return;
+    case PY_ANY_FLOAT: py_buf_puts(out, py_json_float(a->f)); return;
+    case PY_ANY_STR:
+        py_json_escape_to(out, a->s ? a->s : "", ensure);
+        return;
     case PY_ANY_FOREIGN:
-        if (py_any_foreign_json_hook)
-            return py_any_foreign_json_hook(a, ensure, sort_keys,
-                                            indent, item_sep, key_sep,
-                                            level);
+        if (py_any_foreign_json_hook) {
+            py_buf_puts(out, py_any_foreign_json_hook(a, ensure, sort_keys,
+                                                      indent, item_sep,
+                                                      key_sep, level));
+            return;
+        }
         py_die("TypeError: Object of type foreign is not JSON "
                "serializable");
-        return NULL;
+        return;
     case PY_ANY_LIST: case PY_ANY_TUPLE: {
         long long n = py_any_container_len(a);
-        if (!n) return py_strdup("[]");
-        List *pieces = py_list_new();
-        py_list_append_s(pieces, py_strdup("["));
+        if (!n) { py_buf_puts(out, "[]"); return; }
+        py_buf_putc(out, '[');
         for (long long i = 0; i < n; i++) {
-            if (indent) {
-                py_list_append_s(pieces, py_strdup(i ? item_sep : ""));
-                py_list_append_s(pieces, py_strdup("\n"));
-                for (long long k = 0; k <= level; k++)
-                    py_list_append_s(pieces, py_strdup(indent));
-            } else if (i) {
-                py_list_append_s(pieces, py_strdup(item_sep));
-            }
-            py_list_append_s(pieces, py_any_json_encode(
+            if (i) py_buf_puts(out, item_sep);
+            py_json_break(out, indent, level + 1);
+            py_any_json_write(out,
                 py_any_elem_at(a, i), ensure, sort_keys, indent,
-                item_sep, key_sep, level + 1));
+                item_sep, key_sep, level + 1);
         }
-        if (indent) {
-            py_list_append_s(pieces, py_strdup("\n"));
-            for (long long k = 0; k < level; k++)
-                py_list_append_s(pieces, py_strdup(indent));
-        }
-        py_list_append_s(pieces, py_strdup("]"));
-        return py_any_join_pieces(pieces);
+        py_json_break(out, indent, level);
+        py_buf_putc(out, ']');
+        return;
     }
     case PY_ANY_DICT: {
         long long n = py_any_container_len(a);
-        if (!n) return py_strdup("{}");
+        if (!n) { py_buf_puts(out, "{}"); return; }
         long long *order = (long long *)malloc(
             sizeof(long long) * (size_t)n);
         for (long long i = 0; i < n; i++) order[i] = i;
@@ -19679,18 +19690,11 @@ static PYAOT_UNUSED char *py_any_json_encode(PyAny *a, int ensure,
                 order[k + 1] = v;
             }
         }
-        List *pieces = py_list_new();
-        py_list_append_s(pieces, py_strdup("{"));
+        py_buf_putc(out, '{');
         for (long long i = 0; i < n; i++) {
             long long j = order[i];
-            if (indent) {
-                py_list_append_s(pieces, py_strdup(i ? item_sep : ""));
-                py_list_append_s(pieces, py_strdup("\n"));
-                for (long long k = 0; k <= level; k++)
-                    py_list_append_s(pieces, py_strdup(indent));
-            } else if (i) {
-                py_list_append_s(pieces, py_strdup(item_sep));
-            }
+            if (i) py_buf_puts(out, item_sep);
+            py_json_break(out, indent, level + 1);
             PyAny *key = py_any_dict_key_at(a, j);
             const char *ktext;
             if (key->tag == PY_ANY_STR) ktext = key->s ? key->s : "";
@@ -19702,21 +19706,18 @@ static PYAOT_UNUSED char *py_any_json_encode(PyAny *a, int ensure,
             else {
                 py_die("TypeError: keys must be str, int, float, "
                        "bool or None, not JSON serializable key");
-                return NULL;
+                return;
             }
-            py_list_append_s(pieces, py_json_escape(ktext, ensure));
-            py_list_append_s(pieces, py_strdup(key_sep));
-            py_list_append_s(pieces, py_any_json_encode(
+            py_json_escape_to(out, ktext, ensure);
+            py_buf_puts(out, key_sep);
+            py_any_json_write(out,
                 py_any_dict_value_at(a, j), ensure, sort_keys, indent,
-                item_sep, key_sep, level + 1));
+                item_sep, key_sep, level + 1);
         }
-        if (indent) {
-            py_list_append_s(pieces, py_strdup("\n"));
-            for (long long k = 0; k < level; k++)
-                py_list_append_s(pieces, py_strdup(indent));
-        }
-        py_list_append_s(pieces, py_strdup("}"));
-        return py_any_join_pieces(pieces);
+        py_json_break(out, indent, level);
+        free(order);
+        py_buf_putc(out, '}');
+        return;
     }
     default: {
         char buf[256];
@@ -19724,9 +19725,17 @@ static PYAOT_UNUSED char *py_any_json_encode(PyAny *a, int ensure,
                  "TypeError: Object of type %s is not JSON "
                  "serializable", py_any_type_name(a));
         py_die(buf);
-        return NULL;
+        return;
     }
     }
+}
+static PYAOT_UNUSED char *py_any_json_encode(PyAny *a, int ensure,
+        int sort_keys, const char *indent, const char *item_sep,
+        const char *key_sep, long long level) {
+    PyBuf out; py_buf_init(&out);
+    py_any_json_write(&out, a, ensure, sort_keys, indent, item_sep,
+                      key_sep, level);
+    return out.buf;
 }
 static PYAOT_UNUSED void py_json_error(void) {
     py_die("JSONDecodeError: invalid JSON (pyaot json.loads)");
@@ -39751,7 +39760,7 @@ def __eq__(self, other):
             result = "unknown"
             for e in elems:
                 merged = self.promote_type(result, e)
-                if merged is None:
+                if merged is None or none_with_number(result, e):
                     merged = "any"
                 result = merged
             return result
@@ -44533,11 +44542,8 @@ def __eq__(self, other):
                 if is_set(t):
                     return make_list(set_elem_type(t))
                 if is_tuple(t):
-                    result = "unknown"
-                    for e in tuple_elem_types(t):
-                        merged = self.promote_type(result, e)
-                        result = merged if merged is not None else "any"
-                    return make_list(result)
+                    return make_list(
+                        self.iterable_target_types(args[0], scope, node)[0])
                 if t == "str":
                     return make_list("str")
                 if is_dict(t):
@@ -44561,11 +44567,8 @@ def __eq__(self, other):
                 if is_list(t):
                     return make_set(list_elem_type(t))
                 if is_tuple(t):
-                    _result = "unknown"
-                    for _e in tuple_elem_types(t):
-                        _m = self.promote_type(_result, _e)
-                        _result = _m if _m is not None else "any"
-                    return make_set(_result)
+                    return make_set(
+                        self.iterable_target_types(args[0], scope, node)[0])
                 if t == "str":
                     return make_set("str")
                 if is_dict(t):
@@ -45137,6 +45140,22 @@ class CodeGenerator:
         return (f"({{ List *{src} = (List *)({code}); "
                 f"List *{dst} = py_list_new(); "
                 f"if ({src}) {{ {' '.join(parts)} }} {dst}; }})")
+
+    def _tuple_as_list(self, code, t, elem_t):
+        """Tuple value of type t as a list of elem_t, the common type of
+        its elements: slots are stored by the type of each element."""
+        elems = tuple_elem_types(t)
+        if elem_t in (None, "unknown", "none", "void") \
+                or all(e == elem_t for e in elems):
+            return code
+        src, dst = self.temp("tuple"), self.temp("list")
+        parts = "".join(
+            f"py_list_append_{list_suffix(elem_t)}({dst}, "
+            + ("(void *)" if list_suffix(elem_t) == "p" else "")
+            + f"({self.cast(self._elem_code(src, i, e), e, elem_t)})); "
+            for i, e in enumerate(elems))
+        return (f"({{ List *{src} = (List *)({code}); "
+                f"List *{dst} = py_list_new(); {parts}{dst}; }})")
 
     def _classvar_override_read(self, key, attr, obj, ft, field_read):
         """Read of instance field attr that is also a class variable
@@ -49034,12 +49053,14 @@ class CodeGenerator:
         # ---- lookup ----
         lines.append("static PYAOT_UNUSED PyAny *"
                      "py_pyaot_module_child(char *_name);")
-        lines.append("static PYAOT_UNUSED PyAny *"
-                     "py_pyaot_module_snapshot_raw(char *_name, int _init) {")
+        # One function per module: a snapshot takes those of the
+        # submodules, and as branches of one function every level
+        # of that recursion had the stack frame of all modules
+        # (34 KB in wasm for g4f).
+        own_frame = "static PYAOT_UNUSED __attribute__((noinline)) PyAny *"
         for module in modules:
-            lines.append(
-                f"    if (strcmp(_name, {c_escape(module.name)})"
-                " == 0) {")
+            lines.append(own_frame + "py_pyaot_module_snapshot_of_"
+                         f"{module.prefix}(int _init) {{")
             lines.append(
                 f"        if (_init) init_{module.prefix}();")
             lines.append(
@@ -49188,7 +49209,9 @@ class CodeGenerator:
             lines.append(
                 "        return py_any_container(PY_ANY_DICT, "
                 "_d, \"str;any\");")
-            lines.append("    }")
+            lines.append("}")
+        lines.append(own_frame +
+                     "py_pyaot_module_snapshot_shim(char *_name) {")
         # Native C shims: namespace with constants and the
         # function values the Any builtin dispatch supports.
         math_fns = {"floor", "ceil", "trunc", "isinf", "isnan",
@@ -49261,6 +49284,14 @@ class CodeGenerator:
                 "_d, \"str;any\");")
             lines.append("    }")
         lines.append("    return py_any_none();")
+        lines.append("}")
+        lines.append("static PYAOT_UNUSED PyAny *"
+                     "py_pyaot_module_snapshot_raw(char *_name, int _init) {")
+        for module in modules:
+            lines.append(
+                f"    if (strcmp(_name, {c_escape(module.name)}) == 0) "
+                f"return py_pyaot_module_snapshot_of_{module.prefix}(_init);")
+        lines.append("    return py_pyaot_module_snapshot_shim(_name);")
         lines.append("}")
         lines.append("")
         lines.extend(self._globals_runtime_lines(modules))
@@ -51466,8 +51497,12 @@ class CodeGenerator:
                 tmp = self.temp("kwkeys")
                 idx = self.temp("i")
                 self.extra_decl(f"Dict *{tmp};")
+                key = f"{tmp}->data[{idx}].key"
+                if is_dict(src_t) and dict_key_type(src_t) == "any":
+                    key = (f"({tmp}->key_kind == 7 ? py_any_str("
+                           f"(PyAny *){tmp}->data[{idx}].kp) : {key})")
                 conds = " && ".join(
-                    f"strcmp({tmp}->data[{idx}].key, "
+                    f"strcmp({key}, "
                     f"{c_escape(a)}) != 0" for a in allowed) or "1"
                 msg = (f"TypeError: {fname}() got an unexpected "
                        "keyword argument")
@@ -52109,6 +52144,8 @@ class CodeGenerator:
             # are stored as e.g. char*; binding must box via cast.
             elem_t = (list_elem_type(t) if is_list(t) else
                       set_elem_type(t) if is_set(t) else types[0])
+            if is_tuple(t):
+                code = self._tuple_as_list(code, t, elem_t)
             value = self._elem_code(tmp, idx, elem_t)
             bind = self._bind_target_str(
                 target, [elem_t], [value], scope, node)
@@ -52321,7 +52358,9 @@ class CodeGenerator:
             return f"py_list_copy({code})", elem_t
         if is_tuple(t):
             elem_t = self.c.iterable_target_types(node, scope, node)[0]
-            return f"py_list_copy({code})", elem_t
+            converted = self._tuple_as_list(code, t, elem_t)
+            return (f"py_list_copy({code})" if converted == code
+                    else converted), elem_t
         if is_bytes_like(t):
             tmp, idx = self.temp("list"), self.temp("i")
             code2 = ("({ " + f"PyBytes *_b{tmp} = {code}; "
@@ -54176,7 +54215,12 @@ class CodeGenerator:
         if is_tuple(lt) and is_tuple(rt):
             return f"py_list_concat({lc}, {rc})"
         if is_list(lt) and is_list(rt):
-            return f"py_list_concat({lc}, {rc})"
+            # Elements are stored by type: convert both sides.
+            both = result if is_list(result) else make_list("any")
+            code = (f"py_list_concat({self.cast(lc, lt, both)}, "
+                    f"{self.cast(rc, rt, both)})")
+            return code if both == result else \
+                self.cast(code, both, result)
         if isinstance(op, ast.Mult) and (is_list(lt) or is_list(rt)
                                          or is_tuple(lt)
                                          or is_tuple(rt)):
@@ -58243,6 +58287,9 @@ class CodeGenerator:
                     or types[0] == "range":
                 list_code, _e = self.materialize_list(node.args[0], scope)
                 return list_code, result_t
+            if is_tuple(types[0]):
+                list_code, _e = self.materialize_list(node.args[0], scope)
+                return list_code, result_t
             return f"py_list_copy({codes[0]})", result_t
         if name in ("set", "frozenset"):
             if not codes:
@@ -58279,7 +58326,9 @@ class CodeGenerator:
             if types[0] == "foreign":
                 return (f"(List *)pyffi_to_slot({codes[0]}, "
                         f"\"set:foreign\").p"), result_t
-            code = ("({ " + f"List *_l{tmp} = {codes[0]}; "
+            source = self._tuple_as_list(codes[0], types[0], elem_t) \
+                if is_tuple(types[0]) else codes[0]
+            code = ("({ " + f"List *_l{tmp} = {source}; "
                     f"List *{tmp} = py_list_new(); "
                     f"for (long long {idx} = 0; {idx} < _l{tmp}->len; {idx}++) "
                     f"py_list_add_unique({tmp}, {kind}, _l{tmp}->data[{idx}].i, "
@@ -60765,15 +60814,16 @@ class CodeGenerator:
             encoded = self._json_encode_typed(elem, elem_t, level + 1,
                                               ctx, node)
             return (f"({{ List *{tmp} = {code}; "
-                    f"char *{buf} = py_strdup(\"[\"); "
+                    f"PyBuf {buf}; py_buf_init(&{buf}); "
+                    f"py_buf_puts(&{buf}, \"[\"); "
                     f"for (long long {idx} = 0; {idx} < {tmp}->len; "
                     f"{idx}++) {{ "
-                    f"{buf} = py_str_concat({buf}, "
+                    f"py_buf_puts(&{buf}, "
                     f"{idx} ? {c_escape(sep)} : {c_escape(first)}); "
-                    f"{buf} = py_str_concat({buf}, {encoded}); }} "
-                    f"if ({tmp}->len) {buf} = py_str_concat({buf}, "
+                    f"py_buf_puts(&{buf}, {encoded}); }} "
+                    f"if ({tmp}->len) py_buf_puts(&{buf}, "
                     f"{c_escape(close)}); "
-                    f"{buf} = py_str_concat({buf}, \"]\"); {buf}; }})")
+                    f"py_buf_puts(&{buf}, \"]\"); {buf}.buf; }})")
         if is_dict(t):
             value_t = dict_value_type(t)
             tmp, buf, idx, jdx = self.temp("dict"), self.temp("buf"), \
@@ -60806,22 +60856,23 @@ class CodeGenerator:
                          f"{jdx}_ord[_k{idx} + 1] = _v{idx}; }} ")
                 index_expr = f"{jdx}_ord[{idx}]"
             return (f"({{ Dict *{tmp} = {code}; {order}"
-                    f"char *{buf} = py_strdup(\"{{\"); "
+                    f"PyBuf {buf}; py_buf_init(&{buf}); "
+                    f"py_buf_puts(&{buf}, \"{{\"); "
                     f"for (long long {idx} = 0; {idx} < {tmp}->len; "
                     f"{idx}++) {{ long long {jdx} = {index_expr}; "
-                    f"{buf} = py_str_concat({buf}, "
+                    f"py_buf_puts(&{buf}, "
                     f"{idx} ? {c_escape(sep)} : {c_escape(first)}); "
-                    f"{buf} = py_str_concat({buf}, py_json_escape("
+                    f"py_json_escape_to(&{buf}, "
                     f"({tmp}->key_kind == 7 && "
                     f"((PyAny *){tmp}->data[{jdx}].kp)->tag == "
                     f"PY_ANY_STR ? "
                     f"((PyAny *){tmp}->data[{jdx}].kp)->s : "
-                    f"{tmp}->data[{jdx}].key), {ensure})); "
-                    f"{buf} = py_str_concat({buf}, {c_escape(ctx[2])}); "
-                    f"{buf} = py_str_concat({buf}, {encoded}); }} "
-                    f"if ({tmp}->len) {buf} = py_str_concat({buf}, "
+                    f"{tmp}->data[{jdx}].key), {ensure}); "
+                    f"py_buf_puts(&{buf}, {c_escape(ctx[2])}); "
+                    f"py_buf_puts(&{buf}, {encoded}); }} "
+                    f"if ({tmp}->len) py_buf_puts(&{buf}, "
                     f"{c_escape(close)}); "
-                    f"{buf} = py_str_concat({buf}, \"}}\"); {buf}; }})")
+                    f"py_buf_puts(&{buf}, \"}}\"); {buf}.buf; }})")
         if is_tuple(t):
             elems = tuple_elem_types(t)
             if not elems:
