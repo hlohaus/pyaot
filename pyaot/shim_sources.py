@@ -25890,14 +25890,13 @@ _STARLETTE_MIDDLEWARE_BASE = r'''
 #
 # BaseHTTPMiddleware with a dispatch(request, call_next) function
 # (the @app.middleware("http") pattern) or a dispatch method
-# override.  Subset limits: the request body is buffered before
-# dispatch so both dispatch and the inner app can read it, and
-# the inner response is buffered into a Response (streaming
-# responses lose their streaming nature and background tasks of
-# the inner response do not run).
-import _pyaot_webcore as _core
+# override.  The inner app runs in its own task and its response is
+# passed on chunk by chunk.  Subset limit: the request body is
+# buffered before dispatch so both dispatch and the inner app can
+# read it.
+import asyncio
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import StreamingResponse
 from typing import Any
 
 RequestResponseEndpoint = Any
@@ -25919,12 +25918,78 @@ class _ReplayReceive:
         return {"type": "http.disconnect"}
 
 
-class _CaptureSend:
-    def __init__(self):
-        self.messages: Any = []
+class _InnerResponse:
+    """The messages of the inner app, which runs in its own task."""
 
-    async def __call__(self, message: Any) -> None:
-        self.messages.append(message)
+    def __init__(self):
+        self.queue: Any = asyncio.Queue(1)
+        self.task: Any = None
+        self.error: Any = None
+        self.closed = False
+
+    async def send(self, message: Any) -> None:
+        if not self.closed:
+            await self.queue.put(message)
+            await self.queue.join()  # until it is passed on
+        elif message.get("more_body"):
+            raise OSError("the response is closed")
+
+    async def run(self, app: Any, scope: Any, receive: Any) -> None:
+        try:
+            await app(scope, receive, self.send)
+        except Exception as exc:
+            if self.closed:
+                return
+            self.error = exc
+        if not self.closed:
+            await self.queue.put(None)
+
+    async def start(self) -> Any:
+        while True:
+            message: Any = await self.queue.get()
+            if message is None:
+                if self.error is not None:
+                    raise self.error
+                raise RuntimeError("No response returned.")
+            self.queue.task_done()
+            if message.get("type") == "http.response.start":
+                return message
+
+    async def body(self) -> Any:
+        while True:
+            message: Any = await self.queue.get()
+            if message is None:
+                if self.error is not None:
+                    raise self.error
+                return
+            if message.get("type") == "http.response.body":
+                chunk: Any = message.get("body")
+                if chunk:
+                    yield bytes(chunk)
+                if not message.get("more_body"):
+                    return
+            self.queue.task_done()
+
+    def release(self) -> None:
+        # The app waits for the message that was last taken, and for one
+        # that nobody took.
+        while not self.queue.empty():
+            self.queue.get_nowait()
+        while self.queue._unfinished > 0:
+            self.queue.task_done()
+
+    async def finish(self) -> None:
+        """The response is sent: let the app run its background tasks."""
+        self.closed = True
+        self.release()
+        if self.task is not None:
+            await asyncio.wait({self.task})
+
+    async def abort(self) -> None:
+        self.closed = True
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+            await asyncio.wait({self.task})
 
 
 class _CallNext:
@@ -25932,35 +25997,19 @@ class _CallNext:
         self._app: Any = app
         self._body: Any = body
         self._receive: Any = receive
+        self.inner: Any = []
 
     async def __call__(self, request: Any) -> Any:
-        capture = _CaptureSend()
-        await self._app(request.scope, _ReplayReceive(self._body, self._receive),
-                        capture)
-        status = 200
-        raw_headers: Any = []
-        chunks: Any = []
-        for message in capture.messages:
-            mtype = message.get("type")
-            if mtype == "http.response.start":
-                status = int(message.get("status") or 200)
-                raw_headers = message.get("headers") or []
-            elif mtype == "http.response.body":
-                chunk = message.get("body") or b""
-                if chunk:
-                    chunks.append(bytes(chunk))
-        body_bytes: Any = _core.join_bytes(chunks)
-        response = Response(content=body_bytes, status_code=status)
-
-        async def _body_iterator() -> Any:
-            if body_bytes:
-                yield body_bytes
-
-        # starlette's call_next returns a _StreamingResponse: middleware
-        # (request logging) reads/tees response.body_iterator.
-        response.body_iterator = _body_iterator()
+        inner: Any = _InnerResponse()
+        self.inner.append(inner)
+        inner.task = asyncio.ensure_future(inner.run(
+            self._app, request.scope,
+            _ReplayReceive(self._body, self._receive)))
+        message: Any = await inner.start()
+        response = StreamingResponse(
+            inner.body(), status_code=int(message.get("status") or 200))
         pairs: Any = []
-        for pair in raw_headers:
+        for pair in message.get("headers") or []:
             key = pair[0]
             value = pair[1]
             if isinstance(key, bytes):
@@ -25988,11 +26037,18 @@ class BaseHTTPMiddleware:
         request = Request(scope, receive)
         body = await request.body()
         call_next = _CallNext(self.app, body, receive)
-        if self.dispatch_func is not None:
-            response = await self.dispatch_func(request, call_next)
-        else:
-            response = await self.dispatch(request, call_next)
-        await response(scope, receive, send)
+        try:
+            if self.dispatch_func is not None:
+                response = await self.dispatch_func(request, call_next)
+            else:
+                response = await self.dispatch(request, call_next)
+            await response(scope, receive, send)
+        except BaseException:
+            for inner in call_next.inner:
+                await inner.abort()
+            raise
+        for inner in call_next.inner:
+            await inner.finish()
 '''
 
 _STARLETTE_MIDDLEWARE_CORS = r'''
@@ -26355,8 +26411,13 @@ class Response:
             elif type(iterator).__name__ == "async_generator" or (
                     hasattr(iterator, "__anext__")
                     and not hasattr(iterator, "__next__")):
-                async for chunk in iterator:
-                    await self._send_chunk(send, chunk)
+                try:
+                    async for chunk in iterator:
+                        await self._send_chunk(send, chunk)
+                finally:
+                    # Nothing else closes it if the client is gone.
+                    if hasattr(iterator, "aclose"):
+                        await iterator.aclose()
             else:
                 for chunk in iterator:
                     if _core.is_awaitable(chunk):
@@ -34680,6 +34741,7 @@ from typing import Any
 
 import _pyaot_asyncio
 import _pyaot_io
+from contextvars import copy_context as _copy_context
 
 __all__ = ["run", "sleep", "create_task", "ensure_future",
            "gather", "wait", "wait_for", "shield", "timeout",
@@ -34957,6 +35019,8 @@ class Task(Future):
             _task_counter[0] += 1
             name = "Task-" + str(_task_counter[0])
         self._name = name
+        self._context: Any = _copy_context() \
+            if context is None else context
         self._started = False
         self._waiting: Any = None
         self._timer: Any = None
@@ -35030,10 +35094,12 @@ class Task(Future):
         self._started = True
         status: int = 2
         val: Any = None
+        outer: Any = self._context._enter()
         try:
             status, val = _pyaot_asyncio.step(
                 self._coro, mode, value)
         finally:
+            self._context._leave(outer)
             self._loop._current = prev_current
         if status == 1:
             self._waiting = val
@@ -35084,7 +35150,7 @@ def create_task(coro: Any, name: Any = None,
     factory: Any = loop._task_factory
     if factory is not None:
         return factory(loop, coro)
-    return Task(coro, loop=loop, name=name)
+    return Task(coro, loop=loop, name=name, context=context)
 
 
 def current_task(loop: Any = None) -> Any:
@@ -35337,7 +35403,8 @@ class TaskGroup:
 
     def create_task(self, coro: Any, name: Any = None,
                     context: Any = None) -> Any:
-        task: Any = create_task(coro, name=name)
+        task: Any = create_task(coro, name=name,
+                                context=context)
         self._tasks.append(task)
         return task
 
@@ -35358,7 +35425,12 @@ class TaskGroup:
 
 async def to_thread(func: Any, *args: list[Any],
                     **kwargs: dict[str, Any]) -> Any:
-    return func(*args, **kwargs)
+    outer: Any = _copy_context()
+    previous: Any = outer._enter()
+    try:
+        return func(*args, **kwargs)
+    finally:
+        outer._leave(previous)
 
 
 def _wake_waiters(waiters: list) -> None:
@@ -36002,7 +36074,7 @@ class _Loop(AbstractEventLoop):
                     context: Any = None) -> Any:
         if self._task_factory is not None:
             return self._task_factory(self, coro)
-        return Task(coro, loop=self, name=name)
+        return Task(coro, loop=self, name=name, context=context)
 
     def set_task_factory(self, factory: Any) -> None:
         self._task_factory = factory
@@ -46112,9 +46184,10 @@ _CONTEXTVARS = r'''
 #
 # Single-threaded context semantics: ContextVar get/set/reset
 # with Token, copy_context() snapshots, Context.run() swapping
-# the current mapping.  Limits: no per-thread/asyncio-task
-# isolation (one global current context; asyncio tasks share
-# it), Context is a plain mapping snapshot.
+# the current mapping.  Each asyncio task has its own context.
+# A mapping is never changed in place, so that a snapshot is
+# only a reference.  Limits: threads share the current context,
+# loop callbacks run in the context of the loop.
 from typing import Any
 
 __all__ = ["ContextVar", "Context", "Token", "copy_context"]
@@ -46166,11 +46239,15 @@ class ContextVar:
         raise LookupError(self)
 
     def set(self, value: Any) -> Any:
+        global _current
         old = _current.get(self, _MISSING)
-        _current[self] = value
+        mapping: Any = dict(_current)
+        mapping[self] = value
+        _current = mapping
         return Token(self, old)
 
     def reset(self, token: Any) -> None:
+        global _current
         if token._var is not self:
             raise ValueError(
                 "Token was created by a different ContextVar")
@@ -46178,11 +46255,13 @@ class ContextVar:
             raise RuntimeError(
                 "Token has already been used once")
         token._used = True
+        mapping: Any = dict(_current)
         if token._old_value is _MISSING:
-            if self in _current:
-                del _current[self]
+            if self in mapping:
+                del mapping[self]
         else:
-            _current[self] = token._old_value
+            mapping[self] = token._old_value
+        _current = mapping
 
     def __repr__(self) -> str:
         if self._default is _MISSING:
@@ -46194,18 +46273,25 @@ class ContextVar:
 
 class Context:
     def __init__(self, mapping: Any = None):
-        self._mapping: Any = dict(mapping) if mapping else {}
+        self._mapping: Any = mapping if mapping else {}
 
-    def run(self, callable: Any, *args: Any, **kwargs: Any) -> Any:
+    def _enter(self) -> Any:
         global _current
         old = _current
-        _current = dict(self._mapping)
+        _current = self._mapping
+        return old
+
+    def _leave(self, old: Any) -> None:
+        global _current
+        self._mapping = _current
+        _current = old
+
+    def run(self, callable: Any, *args: Any, **kwargs: Any) -> Any:
+        old: Any = self._enter()
         try:
-            result = callable(*args, **kwargs)
-            self._mapping = dict(_current)
-            return result
+            return callable(*args, **kwargs)
         finally:
-            _current = old
+            self._leave(old)
 
     def copy(self) -> Any:
         return Context(self._mapping)

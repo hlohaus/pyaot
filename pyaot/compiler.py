@@ -58663,7 +58663,8 @@ class CodeGenerator:
                             f"{tmp}->data[{j} + 1] = _swap{tmp}; }} "
                             f"{tmp}; }})")
                     return code, make_list(elem_t)
-                if elem_t in ("foreign", "any", "unknown"):
+                if elem_t in ("foreign", "any", "unknown") \
+                        or is_list(elem_t) or is_tuple(elem_t):
                     i, j = self.temp("i"), self.temp("j")
                     left = self._elem_code(tmp, j, elem_t)
                     right = self._elem_code(tmp, f"({j} + 1)", elem_t)
@@ -62035,7 +62036,8 @@ class CodeGenerator:
             tmp = self.temp("list")
             self.extra_decl(f"List *{tmp};")
             if key_node is None:
-                if elem_t in ("foreign", "any", "unknown"):
+                if elem_t in ("foreign", "any", "unknown") \
+                        or is_list(elem_t) or is_tuple(elem_t):
                     i, j = self.temp("i"), self.temp("j")
                     self.extra_decl(f"long long {i};")
                     self.extra_decl(f"long long {j};")
