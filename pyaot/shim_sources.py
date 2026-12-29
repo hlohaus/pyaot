@@ -105951,6 +105951,804 @@ class Match:
 """
 
 
+_YAML = r'''
+# yaml subset (embedded pyaot shim, standalone only): safe_load()
+# of one document into dict/list/str/int/float/bool/None with the
+# YAML 1.1 rules of PyYAML.  Block and flow collections, all
+# scalar styles, comments, anchors, aliases and "<<" work.
+# Limits: tags, directives, "? " keys, several documents and dates
+# raise YAMLError (put a date in quotes); no dumping.
+from typing import Any
+
+__all__ = ["YAMLError", "MarkedYAMLError", "SafeLoader", "FullLoader",
+           "Loader", "load", "safe_load", "full_load"]
+
+__version__ = "6.0"
+__with_libyaml__ = False
+
+
+class YAMLError(Exception):
+    pass
+
+
+class MarkedYAMLError(YAMLError):
+    pass
+
+
+class SafeLoader:
+    pass
+
+
+class FullLoader(SafeLoader):
+    pass
+
+
+class Loader(SafeLoader):
+    pass
+
+
+_ESCAPES = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t",
+            "n": "\n", "v": "\v", "f": "\f", "r": "\r", "e": "\x1b",
+            " ": " ", '"': '"', "/": "/", "\\": "\\",
+            "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029"}
+_HEX_ESCAPES = {"x": 2, "u": 4, "U": 8}
+
+
+def _digits(text: str, allowed: str) -> bool:
+    if text == "":
+        return False
+    for ch in text:
+        if ch not in allowed:
+            return False
+    return True
+
+
+def _is_date(text: str) -> bool:
+    if len(text) < 8 or not _digits(text[:4], "0123456789") \
+            or text[4] != "-":
+        return False
+    parts = text[5:].split("-", 1)
+    if len(parts) != 2 or not _digits(parts[0], "0123456789") \
+            or len(parts[0]) > 2:
+        return False
+    day = 0
+    while day < len(parts[1]) and parts[1][day] in "0123456789":
+        day += 1
+    if day == 0 or day > 2:
+        return False
+    rest = parts[1][day:]
+    if rest == "":
+        return len(text) == 10
+    return rest[0] in "Tt \t" and ":" in rest
+
+
+def _int(text: str) -> Any:
+    sign = 1
+    body = text
+    if body[:1] in ("-", "+"):
+        if body[0] == "-":
+            sign = -1
+        body = body[1:]
+    if body[:1] not in ("0", "1", "2", "3", "4", "5", "6", "7", "8", "9"):
+        return None
+    if body == "0":
+        return 0
+    if body[:2] == "0b" and _digits(body[2:], "01_"):
+        body = body[2:].replace("_", "")
+        return sign * int(body, 2) if body else None
+    if body[:2] == "0x" and _digits(body[2:], "0123456789abcdefABCDEF_"):
+        body = body[2:].replace("_", "")
+        return sign * int(body, 16) if body else None
+    if body[0] == "0":
+        if _digits(body[1:], "01234567_"):
+            return sign * int(body.replace("_", ""), 8)
+        return None
+    if _digits(body, "0123456789_"):
+        return sign * int(body.replace("_", ""))
+    if ":" in body:
+        pieces = body.split(":")
+        if not _digits(pieces[0], "0123456789_"):
+            return None
+        total = int(pieces[0].replace("_", ""))
+        for piece in pieces[1:]:
+            if not _digits(piece, "0123456789") or len(piece) > 2 \
+                    or int(piece) > 59:
+                return None
+            total = total * 60 + int(piece)
+        return sign * total
+    return None
+
+
+def _float(text: str) -> Any:
+    body = text
+    sign = 1.0
+    if body[:1] in ("-", "+"):
+        if body[0] == "-":
+            sign = -1.0
+        body = body[1:]
+    if body in (".inf", ".Inf", ".INF"):
+        return sign * float("inf")
+    if text in (".nan", ".NaN", ".NAN"):
+        return float("nan")
+    if "." not in body:
+        return None
+    mantissa = body
+    exponent = ""
+    at = body.lower().find("e")
+    if at >= 0:
+        mantissa = body[:at]
+        exponent = body[at + 1:]
+        if exponent[:1] not in ("-", "+") \
+                or not _digits(exponent[1:], "0123456789"):
+            return None
+    whole, _dot, fraction = mantissa.partition(".")
+    if whole == "":
+        if not _digits(fraction, "0123456789_") or fraction[0] == "_":
+            return None
+    elif ":" in whole:
+        pieces = whole.split(":")
+        if at >= 0 or not _digits(pieces[0], "0123456789_") \
+                or pieces[0][0] == "_" \
+                or (fraction and not _digits(fraction, "0123456789_")):
+            return None
+        total = float(pieces[0].replace("_", ""))
+        for index in range(1, len(pieces)):
+            piece = pieces[index]
+            if not _digits(piece, "0123456789") or len(piece) > 2 \
+                    or int(piece) > 59:
+                return None
+            total = total * 60.0 + float(piece)
+        fraction = fraction.replace("_", "")
+        if fraction:
+            total += float("0." + fraction)
+        return sign * total
+    elif not _digits(whole, "0123456789_") or whole[0] == "_" \
+            or (fraction and not _digits(fraction, "0123456789_")):
+        return None
+    number = mantissa.replace("_", "")
+    if number == ".":
+        return None
+    if exponent:
+        number += "e" + exponent
+    return sign * float(number)
+
+
+class _Parser:
+    def __init__(self, text: str):
+        self.text = text
+        self.end = len(text)
+        self.pos = 0
+        self.start = 0  # of the current line
+        self.anchors: Any = {}
+
+    # ---- position ----
+    def fail(self, message: str) -> Any:
+        line = self.text.count("\n", 0, min(self.pos, self.end)) + 1
+        raise MarkedYAMLError(
+            message + "\n  in line " + str(line) + ", column "
+            + str(self.pos - self.start + 1))
+
+    def at(self, offset: int = 0) -> str:
+        index = self.pos + offset
+        return self.text[index] if index < self.end else ""
+
+    def blank(self, offset: int = 0) -> bool:
+        return self.at(offset) in ("", " ", "\t", "\n")
+
+    def newline(self) -> None:
+        self.pos += 1
+        self.start = self.pos
+
+    def spaces(self) -> bool:
+        """Skip spaces and a comment; True at the end of the line."""
+        while self.at() == " " or self.at() == "\t":
+            self.pos += 1
+        if self.at() == "#":
+            while self.at() not in ("", "\n"):
+                self.pos += 1
+        return self.at() in ("", "\n")
+
+    def marker(self) -> bool:
+        """At "---" or "..." in the first column."""
+        return self.pos == self.start \
+            and self.text[self.pos:self.pos + 3] in ("---", "...") \
+            and self.blank(3)
+
+    def token(self) -> int:
+        """Go to the next token; its column, or -1 at the end."""
+        while True:
+            fresh = self.pos == self.start
+            while self.at() == " ":
+                self.pos += 1
+            if fresh and self.at() == "\t":
+                tab = self.pos
+                if not self.spaces():
+                    self.pos = tab
+                    self.fail("a tab cannot indent")
+            elif self.at() == "\t" or self.at() == "#":
+                self.spaces()
+            if self.pos >= self.end:
+                return -1
+            if self.at() != "\n":
+                break
+            self.newline()
+        if self.marker():
+            return -1
+        return self.pos - self.start
+
+    # ---- document ----
+    def document(self) -> Any:
+        if self.token() == -1 and self.text[self.pos:self.pos + 3] == "---":
+            self.pos += 3
+            if not self.spaces():
+                value: Any = self.inline(-1, -1)
+            else:
+                value = self.node(0)
+        else:
+            if self.at() == "%":
+                self.fail("directives are not supported")
+            value = self.node(0)
+        while self.token() == -1 and self.pos < self.end:
+            if self.text[self.pos:self.pos + 3] == "---":
+                self.fail("expected a single document")
+            self.pos += 3
+            if not self.spaces():
+                self.fail("expected the end of the document")
+            if self.token() != -1:
+                self.fail("expected a single document")
+        if self.pos < self.end:
+            self.fail("expected the end of the document")
+        return value
+
+    # ---- block nodes ----
+    def node(self, indent: int) -> Any:
+        """The node that starts in column indent or later."""
+        column = self.token()
+        if column < indent:
+            return None
+        ch = self.at()
+        if ch == "-" and self.blank(1):
+            return self.sequence(column)
+        if ch == "?" and self.blank(1):
+            self.fail('"? " keys are not supported')
+        if self.has_key():
+            return self.mapping(column)
+        return self.inline(indent - 1, indent - 1)
+
+    def has_key(self) -> bool:
+        """Does "key:" start here?  Leaves the position alone."""
+        pos = self.pos
+        start = self.start
+        found = False
+        while self.at() in ("&", "*"):
+            while not self.blank():
+                self.pos += 1
+            while self.at() == " ":
+                self.pos += 1
+        ch = self.at()
+        if ch == "#":
+            self.pos = pos
+            return False
+        if ch in ("[", "{"):
+            depth = 0
+            while self.at() not in ("", "\n"):
+                ch = self.at()
+                if ch in ('"', "'"):
+                    self.quoted()
+                    continue
+                if ch in ("[", "{"):
+                    depth += 1
+                elif ch in ("]", "}"):
+                    depth -= 1
+                    if depth == 0:
+                        self.pos += 1
+                        break
+                self.pos += 1
+        elif ch in ('"', "'"):
+            self.quoted()
+        elif self.plain_line(False) == "":
+            self.pos = pos
+            return False
+        if self.start == start:
+            while self.at() == " ":
+                self.pos += 1
+            found = self.at() == ":" and self.blank(1)
+        self.pos = pos
+        self.start = start
+        return found
+
+    def name(self) -> str:
+        self.pos += 1
+        begin = self.pos
+        while not self.blank() and self.at() not in (
+                ",", "[", "]", "{", "}"):
+            self.pos += 1
+        if begin == self.pos:
+            self.fail("expected a name")
+        return self.text[begin:self.pos]
+
+    def anchor(self, name: str, value: Any) -> None:
+        if name in self.anchors:
+            self.fail("found duplicate anchor " + repr(name))
+        self.anchors[name] = value
+
+    def alias(self) -> Any:
+        name = self.name()
+        if name not in self.anchors:
+            self.fail("found undefined alias " + repr(name))
+        return self.anchors[name]
+
+    def inline(self, parent: int, block: int) -> Any:
+        """A value that is no "key: value" on the same line.  Lines that
+        continue it are indented more than parent."""
+        ch = self.at()
+        if ch == "&":
+            name = self.name()
+            if self.spaces():
+                column = self.token()
+                value: Any = None
+                if column > parent:
+                    value = self.node(parent + 1)
+                elif column == parent and self.at() == "-" \
+                        and self.blank(1):
+                    value = self.sequence(column)
+            else:
+                value = self.inline(parent, block)
+            self.anchor(name, value)
+            return value
+        if ch == "*":
+            value = self.alias()
+        elif ch == "!":
+            return self.fail("tags are not supported")
+        elif ch == "|" or ch == ">":
+            return self.block_scalar(block)
+        elif ch == '"' or ch == "'":
+            value = self.quoted(parent)
+        elif ch == "[" or ch == "{":
+            value = self.flow(parent)
+        else:
+            return self.plain(parent)
+        if not self.spaces():
+            self.fail("expected the end of the value")
+        return value
+
+    def key(self, flow: bool) -> Any:
+        ch = self.at()
+        name = ""
+        if ch == "&":
+            name = self.name()
+            self.spaces()
+            ch = self.at()
+        if ch == "*":
+            value: Any = self.alias()
+        elif ch == '"' or ch == "'":
+            value = self.quoted()
+        elif ch == "[" or ch == "{":
+            return self.fail("found unhashable key")
+        elif ch == "!":
+            return self.fail("tags are not supported")
+        else:
+            self.check_plain()
+            value = self.scalar(self.plain_line(flow))
+        if isinstance(value, (list, dict)):
+            self.fail("found unhashable key")
+        if name:
+            self.anchor(name, value)
+        return value
+
+    def mapping(self, column: int) -> Any:
+        result: Any = {}
+        merged: Any = []
+        while True:
+            if self.at() == "?" and self.blank(1):
+                self.fail('"? " keys are not supported')
+            merge = self.at() == "<"
+            if not self.has_key():
+                self.fail("could not find expected ':'")
+            key: Any = self.key(False)
+            while self.at() == " ":
+                self.pos += 1
+            self.pos += 1
+            if self.spaces():
+                following = self.token()
+                value: Any = None
+                if following > column:
+                    value = self.node(column + 1)
+                elif following == column and self.at() == "-" \
+                        and self.blank(1):
+                    value = self.sequence(column)
+            else:
+                if self.at() == "-" and self.blank(1):
+                    self.fail("a sequence cannot start here")
+                value = self.inline(column, column)
+            if merge and key == "<<":
+                merged.append(value)
+            else:
+                result[key] = value
+            following = self.token()
+            if following < column:
+                break
+            if following > column:
+                self.fail("wrong indentation in a mapping")
+            if self.at() == "-" and self.blank(1):
+                self.fail("expected a key")
+        return self.merge(result, merged)
+
+    def merge(self, result: Any, merged: Any) -> Any:
+        if not merged:
+            return result
+        base: Any = {}
+        for value in merged:
+            sources: Any = value if isinstance(value, list) else [value]
+            for index in range(len(sources) - 1, -1, -1):
+                source: Any = sources[index]
+                if not isinstance(source, dict):
+                    self.fail("expected a mapping for merging")
+                for key in source:
+                    base[key] = source[key]
+        for key in result:
+            base[key] = result[key]
+        return base
+
+    def sequence(self, column: int) -> Any:
+        result: Any = []
+        while True:
+            self.pos += 1
+            if self.spaces():
+                following = self.token()
+                value: Any = None
+                if following > column:
+                    value = self.node(column + 1)
+            else:
+                inner = self.pos - self.start
+                ch = self.at()
+                if (ch == "-" and self.blank(1)) or self.has_key():
+                    value = self.node(inner)
+                else:
+                    value = self.inline(column, column)
+            result.append(value)
+            following = self.token()
+            if following < column:
+                break
+            if following > column:
+                self.fail("wrong indentation in a sequence")
+            if self.at() != "-" or not self.blank(1):
+                break
+        return result
+
+    # ---- scalars ----
+    def plain_line(self, flow: bool) -> str:
+        """The rest of a plain scalar on this line."""
+        begin = self.pos
+        last = self.pos
+        while True:
+            ch = self.at()
+            if ch == "" or ch == "\n":
+                break
+            if ch == ":" and (self.blank(1) or (
+                    flow and self.at(1) in (",", "[", "]", "{", "}"))):
+                break
+            if flow and ch in (",", "[", "]", "{", "}", "?"):
+                break
+            if ch == "#" and self.pos > begin \
+                    and self.text[self.pos - 1] in (" ", "\t"):
+                break
+            self.pos += 1
+            if ch != " " and ch != "\t":
+                last = self.pos
+        self.pos = last
+        return self.text[begin:last]
+
+    def check_plain(self) -> None:
+        ch = self.at()
+        if ch in (",", "]", "}", "#", "%", "@", "`", "|", ">") or (
+                ch in ("-", "?", ":") and self.blank(1)):
+            self.fail("found character " + repr(ch)
+                      + " that cannot start any token")
+
+    def plain(self, parent: int, flow: bool = False) -> Any:
+        self.check_plain()
+        value = self.plain_line(flow)
+        while True:
+            pos = self.pos
+            start = self.start
+            if not self.spaces() or self.at() == "":
+                if not flow and self.at() == ":":
+                    self.fail("mapping values are not allowed here")
+                break
+            comment = "#" in self.text[pos:self.pos]
+            breaks = 0
+            while self.at() == "\n":
+                breaks += 1
+                self.newline()
+                while self.at() == " " or (
+                        self.at() == "\t" and self.pos > self.start):
+                    self.pos += 1
+            column = self.pos - self.start
+            if comment or self.pos >= self.end or self.at() == "#" \
+                    or self.marker() or (not flow and column <= parent) \
+                    or (flow and self.at() in (
+                        ",", "[", "]", "{", "}", "?", ":")):
+                self.pos = pos
+                self.start = start
+                break
+            piece = self.plain_line(flow)
+            if piece == "":
+                self.fail("unexpected character")
+            value += "\n" * (breaks - 1) if breaks > 1 else " "
+            value += piece
+        return self.scalar(value)
+
+    def scalar(self, text: str) -> Any:
+        if text in ("", "~", "null", "Null", "NULL"):
+            return None
+        if text in ("true", "True", "TRUE", "yes", "Yes", "YES",
+                    "on", "On", "ON"):
+            return True
+        if text in ("false", "False", "FALSE", "no", "No", "NO",
+                    "off", "Off", "OFF"):
+            return False
+        if text[0] in "+-.0123456789":
+            number: Any = _int(text)
+            if number is None:
+                number = _float(text)
+            if number is not None:
+                return number
+            if _is_date(text):
+                self.fail("dates are not supported, put "
+                          + repr(text) + " in quotes")
+        return text
+
+    def fold(self, parent: int) -> str:
+        """The line breaks and indentation inside a quoted scalar."""
+        breaks = 0
+        while self.at() == "\n":
+            breaks += 1
+            self.newline()
+            if self.marker():
+                self.fail("found unexpected document separator")
+            while self.at() == " " or self.at() == "\t":
+                self.pos += 1
+        return "\n" * (breaks - 1) if breaks > 1 else " "
+
+    def quoted(self, parent: int = -1) -> str:
+        quote = self.at()
+        self.pos += 1
+        parts: list[str] = []
+        begin = self.pos
+        while True:
+            ch = self.at()
+            if ch == "":
+                self.fail("found unexpected end of stream in a string")
+            if ch == quote:
+                parts.append(self.text[begin:self.pos])
+                self.pos += 1
+                if quote == "'" and self.at() == "'":
+                    begin = self.pos
+                    self.pos += 1
+                    continue
+                return "".join(parts)
+            if ch == "\n":
+                parts.append(self.text[begin:self.pos].rstrip(" \t"))
+                parts.append(self.fold(parent))
+                begin = self.pos
+            elif ch == "\\" and quote == '"':
+                parts.append(self.text[begin:self.pos])
+                self.pos += 1
+                code = self.at()
+                if code == "\n":
+                    folded = self.fold(parent)
+                    if folded != " ":
+                        parts.append(folded)
+                elif code in _ESCAPES:
+                    parts.append(_ESCAPES[code])
+                    self.pos += 1
+                elif code in _HEX_ESCAPES:
+                    size: int = _HEX_ESCAPES[code]
+                    digits = self.text[self.pos + 1:self.pos + 1 + size]
+                    if len(digits) != size or not _digits(
+                            digits, "0123456789abcdefABCDEF"):
+                        self.fail("expected " + str(size)
+                                  + " hexadecimal digits")
+                    parts.append(chr(int(digits, 16)))
+                    self.pos += 1 + size
+                else:
+                    self.fail("found unknown escape character "
+                              + repr(code))
+                begin = self.pos
+            else:
+                self.pos += 1
+
+    def block_scalar(self, parent: int) -> str:
+        folded = self.at() == ">"
+        self.pos += 1
+        chomp = ""
+        size = 0
+        while not self.blank():
+            ch = self.at()
+            if ch in ("+", "-") and chomp == "":
+                chomp = ch
+            elif ch in "123456789" and size == 0:
+                size = int(ch)
+            else:
+                self.fail("unexpected block scalar indicator")
+            self.pos += 1
+        if not self.spaces():
+            self.fail("expected a comment or a line break")
+        if self.at() == "\n":
+            self.newline()
+        least = max(parent + 1, 1)
+        indent = least + size - 1 if size else 0
+        lines: list[str] = []
+        unterminated = False  # the text ends without a line break
+        while self.pos < self.end:
+            stop = self.text.find("\n", self.pos)
+            if stop < 0:
+                stop = self.end
+            line = self.text[self.pos:stop]
+            body = line.lstrip(" ")
+            depth = len(line) - len(body)
+            if body == "" and (indent == 0 or depth <= indent):
+                if indent == 0:
+                    least = max(least, depth)
+                if stop < self.end:
+                    lines.append("")
+            else:
+                if indent == 0:
+                    indent = max(depth, least)
+                if depth < indent:
+                    break
+                lines.append(line[indent:])
+                unterminated = stop == self.end
+            self.pos = min(stop + 1, self.end)
+            self.start = self.pos
+            if stop == self.end:
+                break
+        kept = len(lines)
+        while kept > 0 and lines[kept - 1] == "":
+            kept -= 1
+        trailing = len(lines) - kept
+        out: list[str] = []
+        breaks = 0
+        for index in range(kept):
+            line = lines[index]
+            if index > 0:
+                breaks += 1
+            if line == "":
+                continue
+            if breaks:
+                previous = ""
+                if index - breaks >= 0:
+                    previous = lines[index - breaks]
+                if folded and previous != "" \
+                        and previous[0] not in " \t" \
+                        and line[0] not in " \t":
+                    out.append("\n" * (breaks - 1) if breaks > 1 else " ")
+                else:
+                    out.append("\n" * breaks)
+            out.append(line)
+            breaks = 0
+        if chomp != "-" and kept > 0 and not unterminated:
+            out.append("\n")
+        if chomp == "+":
+            out.append("\n" * trailing)
+        return "".join(out)
+
+    # ---- flow collections ----
+    def flow_token(self) -> str:
+        while self.spaces():
+            if self.at() == "":
+                self.fail("expected ',' or the end of the collection")
+            self.newline()
+            if self.marker():
+                self.fail("found unexpected document separator")
+        return self.at()
+
+    def flow_value(self, parent: int) -> Any:
+        ch = self.flow_token()
+        if ch == "&":
+            name = self.name()
+            ch = self.flow_token()
+            value: Any = None
+            if ch not in (",", "]", "}"):
+                value = self.flow_value(parent)
+            self.anchor(name, value)
+            return value
+        if ch == "*":
+            return self.alias()
+        if ch == "!":
+            return self.fail("tags are not supported")
+        if ch == '"' or ch == "'":
+            return self.quoted(parent)
+        if ch == "[" or ch == "{":
+            return self.flow(parent)
+        if ch == "|" or ch == ">" or ch == "?":
+            self.fail("found character " + repr(ch)
+                      + " that cannot start any token")
+        return self.plain(parent, True)
+
+    def flow(self, parent: int) -> Any:
+        opening = self.at()
+        closing = "]" if opening == "[" else "}"
+        self.pos += 1
+        items: Any = []
+        result: Any = {}
+        merged: Any = []
+        while True:
+            ch = self.flow_token()
+            if ch == closing:
+                self.pos += 1
+                break
+            quoted = ch == '"' or ch == "'"
+            merge = ch == "<"
+            if ch == ":" and (self.blank(1) or self.at(1) in (
+                    ",", "[", "]", "{", "}")):
+                value: Any = None
+            else:
+                value = self.flow_value(parent)
+            ch = self.flow_token()
+            pair = ch == ":" and (quoted or self.blank(1) or self.at(1) in (
+                ",", "[", "]", "{", "}"))
+            if pair:
+                if isinstance(value, (list, dict)):
+                    self.fail("found unhashable key")
+                key: Any = value
+                self.pos += 1
+                ch = self.flow_token()
+                value = None
+                if ch != "," and ch != closing:
+                    value = self.flow_value(parent)
+                if opening == "[":
+                    single: Any = {}
+                    single[key] = value
+                    items.append(single)
+                elif merge and key == "<<":
+                    merged.append(value)
+                else:
+                    result[key] = value
+                ch = self.flow_token()
+            elif opening == "[":
+                items.append(value)
+            else:
+                if isinstance(value, (list, dict)):
+                    self.fail("found unhashable key")
+                result[value] = None
+            if ch == ",":
+                self.pos += 1
+            elif ch != closing:
+                self.fail("expected ',' or " + repr(closing)
+                          + ", but got " + repr(ch))
+        if opening == "[":
+            return items
+        return self.merge(result, merged)
+
+
+def safe_load(stream: Any) -> Any:
+    text: Any = stream
+    if hasattr(stream, "read"):
+        text = stream.read()
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8")
+    source: str = text
+    if source[:1] == "\ufeff":
+        source = source[1:]
+    if "\r" in source:
+        source = source.replace("\r\n", "\n").replace("\r", "\n")
+    for ch in source:
+        if ch < " " and ch != "\n" and ch != "\t":
+            raise YAMLError("special characters are not allowed")
+    return _Parser(source).document()
+
+
+def load(stream: Any, Loader: Any = None) -> Any:
+    return safe_load(stream)
+
+
+def full_load(stream: Any) -> Any:
+    return safe_load(stream)
+'''
+
+
 SHIM_SOURCES = {
     "html": _HTML,
     "html.entities": _HTML_ENTITIES,
@@ -107056,6 +107854,7 @@ SHIM_SOURCES = {
     "pyodide.webloop": _PYODIDE,
     "pyodide.console": _PYODIDE,
     "tomllib": _TOMLLIB,
+    "yaml": _YAML,
     "tomli": _TOMLLIB,
     "tomli_w": _TOMLI_W,
     "cStringIO": _CSTRINGIO,

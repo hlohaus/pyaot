@@ -5761,9 +5761,11 @@ static PYAOT_UNUSED char *py_str_repr(const char *s) {
     size_t cap = strlen(s) * 4 + 3, n = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) py_die("MemoryError");
-    buf[n++] = '\'';
+    /* like CPython: double quotes only around a text with ' and no " */
+    char quote = strchr(s, '\'') && !strchr(s, '"') ? '"' : '\'';
+    buf[n++] = quote;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p == '\'' || *p == '\\') { buf[n++] = '\\'; buf[n++] = (char)*p; }
+        if (*p == quote || *p == '\\') { buf[n++] = '\\'; buf[n++] = (char)*p; }
         else if (*p == '\n') { buf[n++] = '\\'; buf[n++] = 'n'; }
         else if (*p == '\t') { buf[n++] = '\\'; buf[n++] = 't'; }
         else if (*p == '\r') { buf[n++] = '\\'; buf[n++] = 'r'; }
@@ -5771,7 +5773,7 @@ static PYAOT_UNUSED char *py_str_repr(const char *s) {
         else if (*p == 0xC0 && p[1] == 0x80) { n += (size_t)sprintf(buf + n, "\\x00"); p++; }
         else buf[n++] = (char)*p;
     }
-    buf[n++] = '\'';
+    buf[n++] = quote;
     buf[n] = '\0';
     return buf;
 }
@@ -35143,7 +35145,7 @@ class Compiler:
                 "pyodide.code",
                 "pyodide.http",
                 "pyodide.webloop",
-                "pyodide.console", "tomllib", "tomli",
+                "pyodide.console", "tomllib", "tomli", "yaml",
                 "tomli_w", "tables",
                 "tables.file",
                 "tables.filters",
@@ -54329,7 +54331,8 @@ class CodeGenerator:
                     code = f"((void *)({other_c}) == NULL)"
                 return code if isinstance(op, ast.Is) else f"(!{code})"
             if lt in NUMERIC or rt in NUMERIC or \
-                    lt == "complex" or rt == "complex":
+                    lt == "complex" or rt == "complex" or \
+                    lt == rt == "typeobj":  # a name, not an address
                 code = self.compare_code(lc, lt, ast.Eq(), rc, rt, node)
                 return code if isinstance(op, ast.Is) else f"(!{code})"
             code = f"((void *)({lc}) == (void *)({rc}))"
@@ -57470,6 +57473,14 @@ class CodeGenerator:
                         or (bn == "set" and is_set(obj_t))
                         or (bn == "tuple" and is_tuple(obj_t))
                         or (bn == "complex" and obj_t == "complex"))
+                    if match and bn != "object" \
+                            and c_type(obj_t).endswith("*"):
+                        # None is a null pointer of every type.
+                        if tmp is None:
+                            tmp = self.temp("obj")
+                            self.extra_decl(f"{c_type(obj_t)} {tmp};")
+                        checks.append(f"({tmp} != NULL)")
+                        continue
                     checks.append("1" if match else "0")
                     continue
                 if isinstance(cls_node, ast.Name) and \
@@ -57485,8 +57496,8 @@ class CodeGenerator:
                             if info.is_exception and info.exc_base and
                             cls_node.id in c.builtin_exc_ancestors(
                                 info.exc_base)]
-                    checks.append("(" + " || ".join(
-                        f"{tmp}->_tid == {tid}" for tid in tids) + ")"
+                    checks.append(f"({tmp} && (" + " || ".join(
+                        f"{tmp}->_tid == {tid}" for tid in tids) + "))"
                         if tids else "0")
                     continue
                 if isinstance(cls_node, ast.Name):
@@ -57512,8 +57523,8 @@ class CodeGenerator:
                     self.extra_decl(f"{c_type(obj_t)} {tmp};")
                 tids = [str(info.tid) for info in c.classes.values()
                         if c.is_subclass(info.key, key)]
-                checks.append("(" + " || ".join(
-                    f"{tmp}->_tid == {tid}" for tid in tids) + ")"
+                checks.append(f"({tmp} && (" + " || ".join(
+                    f"{tmp}->_tid == {tid}" for tid in tids) + "))"
                     if tids else "0")
             joined = " || ".join(checks) or "0"
             if tmp is not None:
@@ -57630,7 +57641,8 @@ class CodeGenerator:
                     _tag = "flag" if _base_info.enum_kind in (
                         3, 4) else "enum"
                     _base_name = "\x01" + _tag + ":" + _base_name
-                expr = " : ".join(cases + [c_escape(_base_name)])
+                expr = " : ".join([f'!{tmp} ? "NoneType"'] + cases
+                                  + [c_escape(_base_name)])
                 return f"({tmp} = {code}, ({expr}))", "typeobj"
             type_name = {"notimpl": "NotImplementedType",
                          "int": "int", "float": "float", "bool": "bool",
@@ -57668,6 +57680,10 @@ class CodeGenerator:
                     type_name = "async_generator"
                 else:
                     type_name = t
+            if type_name != "NoneType" and c_type(t).endswith("*"):
+                # None is a null pointer of every type.
+                return (f"(({code}) ? {c_escape(type_name)} : "
+                        f"\"NoneType\")"), "typeobj"
             return f"(({code}), {c_escape(type_name)})", "typeobj"
         if name == "id":
             code, t = self.gen_expr(node.args[0], scope)

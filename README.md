@@ -1549,6 +1549,11 @@ compiled with `-std=c11 -Wall -Wextra -lm`
     zip form, less-common element classes are absent, and
     `odf.office.Text` is the text-node class (name
     collision in the union core).
+    `yaml` (standalone, the real package under `--ffi`):
+    reads configuration files — `safe_load`/`load`/`full_load`
+    with block and flow collections, all scalar styles, anchors,
+    aliases and `<<`. Tags, directives, `? ` keys, several
+    documents and dates raise `YAMLError`; there is no dumping.
     `tomllib`/`tomli` (standalone, real modules under
     `--ffi`): a real TOML 1.0 parser — `load`/`loads`,
     `TOMLDecodeError`, tables, array-of-tables, dotted and
